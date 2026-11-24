@@ -16,7 +16,9 @@ use crate::{Diag, Pos};
 
 type R<T> = Result<T, Diag>;
 
-const MAX_REGS: usize = 256;
+/// Registers per method: 0..=254 (255 is `op::NO_REG`, a call's "no
+/// result").
+const MAX_REGS: usize = 255;
 
 /// A checked type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -357,7 +359,7 @@ fn relocate_imports(m: &mut Module) -> R<()> {
         let code = &mut d.code;
         let mut pc = 0;
         while pc < code.len() {
-            let Some((fmt, _)) = op::info(code[pc]) else {
+            let (Some((fmt, _)), Some(size)) = (op::info(code[pc]), op::len(code, pc)) else {
                 break;
             };
             let at = match fmt {
@@ -371,7 +373,7 @@ fn relocate_imports(m: &mut Module) -> R<()> {
                 let nv = if is_method { method(v) } else { class(v) };
                 code[i..i + 2].copy_from_slice(&(nv as u16).to_le_bytes());
             }
-            pc += fmt.size();
+            pc += size;
         }
     }
     Ok(())
@@ -1511,7 +1513,7 @@ impl<'a> Gen<'a> {
         let first = self.args_block(fx, bc, args, pos, true)?;
         fx.emit(&[op::MOV, first, 0]);
         let li = self.method_local(bc)?;
-        fx.emit_call(op::CALL, li, first, 1 + args.len() as u8);
+        fx.emit_call(op::CALL, li, &block(first, 1 + args.len()));
         fx.free_block(first, 1 + args.len());
         Ok(())
     }
@@ -2140,7 +2142,7 @@ impl<'a> Gen<'a> {
                 let (class_op, ctor_op) = (self.class_operand(c, pos)?, self.method_local(ctor)?);
                 fx.emit_rc(op::NEW, first, class_op);
                 let argc = 1 + args.len();
-                fx.emit_call(op::CALL, ctor_op, first, argc as u8);
+                fx.emit_call(op::CALL, ctor_op, &block(first, argc));
                 // keep the instance, free the argument registers
                 fx.free_block(first + 1, argc - 1);
                 Ok(Val::temp(Ty::Class(c), first))
@@ -2333,14 +2335,8 @@ impl<'a> Gen<'a> {
 
     /// Evaluate arguments into a fresh block of registers (the receiver slot
     /// first for instance methods; `receiver_slot` reserves it unfilled).
-    fn args_block(
-        &mut self,
-        fx: &mut Fx,
-        mi: usize,
-        args: &[Expr],
-        pos: Pos,
-        receiver_slot: bool,
-    ) -> R<u8> {
+    /// `args` must be as many as `mi`'s parameters.
+    fn check_argc(&self, mi: usize, args: &[Expr], pos: Pos) -> R<()> {
         let m = &self.methods[mi];
         if args.len() != m.params.len() {
             return Err(Diag::new(
@@ -2353,7 +2349,21 @@ impl<'a> Gen<'a> {
                 ),
             ));
         }
-        let params = m.params.clone();
+        Ok(())
+    }
+
+    /// The arguments of constructor `mi` in a block of registers, the first
+    /// left for the instance (`receiver_slot`).
+    fn args_block(
+        &mut self,
+        fx: &mut Fx,
+        mi: usize,
+        args: &[Expr],
+        pos: Pos,
+        receiver_slot: bool,
+    ) -> R<u8> {
+        self.check_argc(mi, args, pos)?;
+        let params = self.methods[mi].params.clone();
         let mut kinds: Vec<bool> = vec![];
         if receiver_slot {
             kinds.push(true);
@@ -2560,16 +2570,50 @@ impl<'a> Gen<'a> {
                 ),
             ));
         }
-        let kinds: Vec<bool> = params.iter().map(|t| t.is_ref()).collect();
-        let first = fx.block_regs(&kinds, pos)?;
-        fx.mov(first, o.reg);
-        fx.release(o);
-        for (i, (a, &t)) in args.iter().zip(&params[1..]).enumerate() {
-            self.value_to(fx, a, first + 1 + i as u8, t)?;
+        let vals = self.arg_vals(fx, Some(o), args, &params[1..])?;
+        self.call_with(fx, op::CALL, mi, &vals, pos)
+    }
+
+    /// Evaluate call arguments `args` as `params`, after the receiver
+    /// `recv`, each where it lands (a local stays in its register), in order:
+    /// a local read earlier is copied when a later argument may assign
+    /// locals (`F(x, x++)`).
+    fn arg_vals(
+        &mut self,
+        fx: &mut Fx,
+        recv: Option<Val>,
+        args: &[Expr],
+        params: &[Ty],
+    ) -> R<Vec<Val>> {
+        let mut vals: Vec<Val> = recv.into_iter().collect();
+        for (a, &t) in args.iter().zip(params) {
+            if writes_locals(a) {
+                for v in vals.iter_mut() {
+                    *v = fx.copy_to_temp(*v, a.pos)?;
+                }
+            }
+            let v = self.expr_as(fx, a, t)?;
+            vals.push(self.coerce(fx, v, t, a.pos)?);
+        }
+        Ok(vals)
+    }
+
+    /// Call `mi` (`dispatch`: `call` / `call.virt` / `call.iface`) with the
+    /// argument values `vals` (released here); its result in a new temp.
+    fn call_with(
+        &mut self,
+        fx: &mut Fx,
+        dispatch: u8,
+        mi: usize,
+        vals: &[Val],
+        pos: Pos,
+    ) -> R<Val> {
+        let regs: Vec<u8> = vals.iter().map(|v| v.reg).collect();
+        for &v in vals.iter().rev() {
+            fx.release(v);
         }
         let mop = self.method_local(mi)?;
-        fx.emit_call(op::CALL, mop, first, params.len() as u8);
-        fx.free_block(first, params.len());
+        fx.emit_call(dispatch, mop, &regs);
         let ret = self.methods[mi].ret;
         if ret == Ty::Void {
             return Ok(Val {
@@ -2579,7 +2623,7 @@ impl<'a> Gen<'a> {
             });
         }
         let r = fx.temp(ret.is_ref(), pos)?;
-        fx.emit(&[op::RESULT, r]);
+        fx.call_dst(r);
         Ok(Val::temp(ret, r))
     }
 
@@ -2609,29 +2653,10 @@ impl<'a> Gen<'a> {
         } else {
             self.dispatch_op(mi)
         };
-        let has_recv = recv_val.is_some();
-        let first = self.args_block(fx, mi, args, pos, has_recv)?;
-        if let Some(o) = recv_val {
-            if !(o.temp && args.is_empty() && fx.retarget(o.reg, first)) {
-                fx.mov(first, o.reg);
-            }
-            fx.release(o);
-        }
-        let argc = has_recv as usize + args.len();
-        let mop = self.method_local(mi)?;
-        fx.emit_call(dispatch, mop, first, argc as u8);
-        fx.free_block(first, argc);
-        let ret = self.methods[mi].ret;
-        if ret == Ty::Void {
-            return Ok(Val {
-                ty: Ty::Void,
-                reg: 0,
-                temp: false,
-            });
-        }
-        let r = fx.temp(ret.is_ref(), pos)?;
-        fx.emit(&[op::RESULT, r]);
-        Ok(Val::temp(ret, r))
+        self.check_argc(mi, args, pos)?;
+        let params = self.methods[mi].params.clone();
+        let vals = self.arg_vals(fx, recv_val, args, &params)?;
+        self.call_with(fx, dispatch, mi, &vals, pos)
     }
 
     fn binary(&mut self, fx: &mut Fx, o: BinOp, a: &Expr, b: &Expr, pos: Pos) -> R<Val> {
@@ -3314,31 +3339,18 @@ impl<'a> Gen<'a> {
                 .unwrap_or(&m.name);
             return Err(Diag::new(pos, format!("`{what}` is private here")));
         }
-        let mut kinds: Vec<bool> = recv.iter().map(|_| true).collect();
-        kinds.extend(m.params.iter().map(|t| t.is_ref()));
-        let ret = m.ret;
-        let first = fx.block_regs(&kinds, pos)?;
-        for (i, &r) in recv.iter().chain(args).enumerate() {
-            fx.mov(first + i as u8, r);
-        }
         let dispatch = if direct {
             op::CALL
         } else {
             self.dispatch_op(mi)
         };
-        let mop = self.method_local(mi)?;
-        fx.emit_call(dispatch, mop, first, kinds.len() as u8);
-        fx.free_block(first, kinds.len());
-        if ret == Ty::Void {
-            return Ok(Val {
-                ty: Ty::Void,
-                reg: 0,
-                temp: false,
-            });
-        }
-        let r = fx.temp(ret.is_ref(), pos)?;
-        fx.emit(&[op::RESULT, r]);
-        Ok(Val::temp(ret, r))
+        // registers the caller still owns: nothing to release
+        let vals: Vec<Val> = recv
+            .iter()
+            .chain(args)
+            .map(|&r| Val::fixed(Ty::Void, r))
+            .collect();
+        self.call_with(fx, dispatch, mi, &vals, pos)
     }
 
     /// The current value at `p`.
@@ -3874,7 +3886,6 @@ impl Fx {
             o,
             op::MOV
                 | op::CONST
-                | op::RESULT
                 | op::NEW
                 | op::GETF
                 | op::NEG
@@ -3891,10 +3902,18 @@ impl Fx {
             || (op::EQ..=op::GE).contains(&o)
             || (op::FADD..=op::F2I).contains(&o)
             || (op::SCONST..=op::C2S).contains(&o);
-        if !writes_a || self.code[self.last + 1] != src {
+        // a call writes its `dst` when it returns
+        let at = if (op::CALL..=op::CALL_IFACE).contains(&o) {
+            self.last + 3
+        } else if writes_a {
+            self.last + 1
+        } else {
+            return false;
+        };
+        if self.code[at] != src {
             return false;
         }
-        self.code[self.last + 1] = dst;
+        self.code[at] = dst;
         true
     }
 
@@ -3967,11 +3986,20 @@ impl Fx {
         self.code.extend_from_slice(&slot.to_le_bytes());
     }
 
-    fn emit_call(&mut self, o: u8, method: u16, first: u8, argc: u8) {
+    /// A call with arguments in `args`, its result nowhere (`call_dst`
+    /// sets it).
+    fn emit_call(&mut self, o: u8, method: u16, args: &[u8]) {
         self.last = self.code.len();
         self.code.push(o);
         self.code.extend_from_slice(&method.to_le_bytes());
-        self.code.extend_from_slice(&[first, argc]);
+        self.code.extend_from_slice(&[op::NO_REG, args.len() as u8]);
+        self.code.extend_from_slice(args);
+    }
+
+    /// The just-emitted call's result goes to `r`.
+    fn call_dst(&mut self, r: u8) {
+        debug_assert!((op::CALL..=op::CALL_IFACE).contains(&self.code[self.last]));
+        self.code[self.last + 3] = r;
     }
 
     fn mov(&mut self, dst: u8, src: u8) {
@@ -4010,7 +4038,7 @@ impl Fx {
         let (mut pc, mut last) = (0, op::NOP);
         while pc < self.code.len() {
             last = self.code[pc];
-            pc += op::info(last).map_or(1, |(f, _)| f.size());
+            pc += op::len(&self.code, pc).unwrap_or(1);
         }
         matches!(last, op::RET | op::RET_VOID | op::JMP)
     }
@@ -4218,4 +4246,9 @@ fn prim_class_name(name: &str) -> Option<&'static str> {
         "string" => "Ferrite.String",
         _ => return None,
     })
+}
+
+/// Registers `first..first + n`.
+fn block(first: u8, n: usize) -> Vec<u8> {
+    (first..first + n as u8).collect()
 }

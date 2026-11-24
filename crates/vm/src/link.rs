@@ -645,7 +645,8 @@ fn relocate(
     let mut pc = 0;
     while pc < code.len() {
         let (fmt, _) = op::info(code[pc]).ok_or(pc as u32)?;
-        if pc + fmt.size() > code.len() {
+        let size = op::len(code, pc).ok_or(pc as u32)?;
+        if pc + size > code.len() {
             return Err(pc as u32);
         }
         let patch = |code: &mut [u8], i: usize, v: Option<u32>| -> Result<(), u32> {
@@ -677,7 +678,7 @@ fn relocate(
             }
             _ => {}
         }
-        pc += fmt.size();
+        pc += size;
     }
     Ok(())
 }
@@ -697,7 +698,7 @@ fn check_code(p: &Program, mi: u32) -> Result<(), LoadError> {
     while pc < code.len() {
         let o = code[pc];
         let (fmt, _) = op::info(o).ok_or(bad(pc))?;
-        let end = pc + fmt.size();
+        let end = pc + op::len(code, pc).ok_or(bad(pc))?;
         if end > code.len() {
             return Err(bad(pc));
         }
@@ -727,7 +728,8 @@ fn check_code(p: &Program, mi: u32) -> Result<(), LoadError> {
             }
             Fmt::RRC => reg_ok(b[0]) && reg_ok(b[1]) && u16_at(2) < p.classes.len(),
             Fmt::Call => {
-                let (first, argc) = (b[2] as usize, b[3] as usize);
+                let (dst, argc) = (b[2], b[3] as usize);
+                let args = &b[4..];
                 p.methods.get(u16_at(0)).is_some_and(|c| {
                     let iface = p.classes[c.class as usize].is(class_flags::INTERFACE);
                     let dispatch_ok = match o {
@@ -736,7 +738,8 @@ fn check_code(p: &Program, mi: u32) -> Result<(), LoadError> {
                         _ => iface, // CALL_IFACE
                     };
                     dispatch_ok && c.params.len() == argc
-                }) && first + argc <= regs
+                }) && args.iter().all(|&r| reg_ok(r))
+                    && (dst == op::NO_REG || reg_ok(dst))
             }
         };
         if !ok {

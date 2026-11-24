@@ -3,7 +3,8 @@
 //! An instruction is an opcode byte followed by its operands, little-endian:
 //! registers are one byte (a method has at most 256), class / field / method
 //! indices and branch targets two bytes, immediates four. Branch targets are
-//! absolute offsets into the method's code.
+//! absolute offsets into the method's code. A call is the one instruction of
+//! variable length (its argument registers follow it): `len`.
 //!
 //! Registers are untyped 32-bit words; the compiler gives each register one
 //! kind for the whole method (`MethodDef::ref_regs`), so the same `MOV` /
@@ -36,7 +37,9 @@ pub enum Fmt {
     RRB,
     /// `a string16` (a module string, the loader rewrites it to a literal)
     RS,
-    /// `method16 first argc`
+    /// `method16 dst argc arg0 arg1 ...`: the result goes to `dst` when
+    /// the callee returns (`NO_REG`: nowhere); the arguments are any
+    /// registers
     Call,
     /// `a b imm16` (signed)
     RRK,
@@ -47,7 +50,8 @@ pub enum Fmt {
 }
 
 impl Fmt {
-    /// Encoded size including the opcode byte.
+    /// Encoded size including the opcode byte (a call's without its
+    /// argument registers: `len`).
     pub const fn size(self) -> usize {
         match self {
             Fmt::None => 1,
@@ -86,8 +90,6 @@ ops! {
     MOV      = 0x01, RR,   "mov";
     /// `a = imm`
     CONST    = 0x02, RI,   "const";
-    /// `a =` the last call's return value
-    RESULT   = 0x03, R,    "result";
     /// return `a`
     RET      = 0x04, R,    "ret";
     RET_VOID = 0x05, None, "ret.void";
@@ -148,8 +150,9 @@ ops! {
     /// `a = b` if `b` is null or `b is class`, else an InvalidCast fault
     CAST     = 0x35, RRC,  "cast";
 
-    /// call `method` with `argc` arguments in registers `first..`;
-    /// an instance method's receiver is the first (null faults)
+    /// call `method` with `argc` arguments from the listed registers, its
+    /// result into `dst`; an instance method's receiver is the first (null
+    /// faults)
     CALL     = 0x38, Call, "call";
     /// call the receiver's class's override of virtual `method`
     CALL_VIRT  = 0x39, Call, "call.virt";
@@ -255,5 +258,18 @@ pub const fn arith_imm(o: u8, x: i32, k: i32) -> Option<i32> {
         SHLI => x.wrapping_shl(k as u32),
         SHRI => x.wrapping_shr(k as u32),
         _ => (x as u32).wrapping_shr(k as u32) as i32,
+    })
+}
+
+/// A call's `dst` when the result isn't kept.
+pub const NO_REG: u8 = 0xFF;
+
+/// The length of the instruction at `pc` (None: an unassigned opcode, or a
+/// call cut off before its argument count).
+pub fn len(code: &[u8], pc: usize) -> Option<usize> {
+    let (fmt, _) = info(*code.get(pc)?)?;
+    Some(match fmt {
+        Fmt::Call => fmt.size() + *code.get(pc + 4)? as usize,
+        f => f.size(),
     })
 }

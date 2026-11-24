@@ -1889,3 +1889,55 @@ fn constant_zero_divisor_faults() {
     let src = "class Program { void Main() { int x = 5; x %= 0; } }";
     assert_eq!(fault(src, Limits::default()), Fault::DivideByZero);
 }
+
+/// Calls take their arguments from any register and write the result into
+/// the caller's register on return: arguments are still evaluated left to
+/// right, each value as it was then.
+#[test]
+fn call_arguments_and_results() {
+    let src = "
+        class P {
+            public int id;
+            public P(int i) { id = i; }
+            public int Id(int k) { return id * 10 + k; }
+        }
+        class Program {
+            static int Two(int a, int b) { return a * 100 + b; }
+            static int Three(int a, int b, int c) { return a * 10000 + b * 100 + c; }
+            static void Nothing(int a) { }
+            static int Fact(int n) { return n <= 1 ? 1 : n * Fact(n - 1); }
+            void Main() {
+                int x = 1;
+                Debug.Print(Two(x, x++));          // 1, 1 -> 101
+                Debug.Print(Two(x++, x));          // 2, 3 -> 203
+                Debug.Print(Two(x, x = 7));        // 3, 7 -> 307
+                Debug.Print(Three(x, ++x, x));     // 7, 8, 8
+                P p = new P(1);
+                Debug.Print(p.Id(5));              // 15
+                Debug.Print(Two(Two(1, 2), Two(3, 4)));  // 102 * 100 + 304
+                x = Two(x, 1); Debug.Print(x);     // 801
+                x = Two(1, x); Debug.Print(x);     // 100 + 801
+                Nothing(x);
+                Debug.Print(Fact(10));
+                int a = 3; int b = 4;
+                Debug.Print(Two(b, a));            // swapped order: 403
+                Debug.Print(Three(a, a, a));       // 30303
+            }
+        }";
+    assert_eq!(
+        run(src),
+        vec![
+            101,
+            203,
+            307,
+            70808,
+            15,
+            10200 + 304,
+            801,
+            901,
+            3628800,
+            403,
+            30303
+        ]
+    );
+}

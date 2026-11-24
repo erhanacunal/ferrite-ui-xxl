@@ -247,40 +247,46 @@ fn konst(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
     next!(vm, unsafe { pc.add(6) }, r, n)
 }
 
-fn result(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
-    op_reg!(r, pc, 1) = vm.ret;
-    next!(vm, unsafe { pc.add(2) }, r, n)
+/// Pop the frame, put its result `$v` (None: void) where the call said
+/// (`Frame::ret_to`; `ret` when this ends the run), continue in the caller.
+macro_rules! leave {
+    ($vm:ident, $v:expr, $n:ident) => {{
+        let v: Option<u32> = $v;
+        // SAFETY: a frame runs.
+        let f = unsafe { $vm.frames.pop().unwrap_unchecked() };
+        if $vm.frames.len() == $vm.depth {
+            $vm.ret = v.unwrap_or(0);
+            $vm.tc_left = $n;
+            $vm.tc_exit = Exit::Done;
+            return;
+        }
+        if let Some(v) = v
+            && f.ret_to != NO_RET
+        {
+            // SAFETY: a register of the caller's frame (checked `dst`),
+            // still reserved.
+            unsafe { *$vm.regs.as_mut_ptr().add(f.ret_to as usize) = v };
+        }
+        let c = *$vm.frames.last().unwrap();
+        $vm.code = $vm.prog.methods[c.method as usize].code.as_ptr();
+        // SAFETY: the caller's pc is past its call, an instruction start (a
+        // call isn't last); its registers are still reserved.
+        let (pc, r) = unsafe {
+            (
+                $vm.code.add(c.pc as usize),
+                $vm.regs.as_mut_ptr().add(c.base as usize),
+            )
+        };
+        next!($vm, pc, r, $n)
+    }};
 }
 
 fn ret(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
-    vm.ret = op_reg!(r, pc, 1);
-    become leave(vm, pc, r, n)
+    leave!(vm, Some(op_reg!(r, pc, 1)), n)
 }
 
-fn ret_void(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
-    vm.ret = 0;
-    become leave(vm, pc, r, n)
-}
-
-/// Pop the frame (its result in `ret`), continue in the caller.
-fn leave(vm: &mut Vm, _pc: *const u8, _r: *mut u32, n: u32) {
-    vm.frames.pop();
-    if vm.frames.len() == vm.depth {
-        vm.tc_left = n;
-        vm.tc_exit = Exit::Done;
-        return;
-    }
-    let f = *vm.frames.last().unwrap();
-    vm.code = vm.prog.methods[f.method as usize].code.as_ptr();
-    // SAFETY: the caller's pc is past its call, an instruction start (a call
-    // isn't last); its registers are still reserved.
-    let (pc, r) = unsafe {
-        (
-            vm.code.add(f.pc as usize),
-            vm.regs.as_mut_ptr().add(f.base as usize),
-        )
-    };
-    next!(vm, pc, r, n)
+fn ret_void(vm: &mut Vm, _pc: *const u8, _r: *mut u32, n: u32) {
+    leave!(vm, None, n)
 }
 
 fn jmp(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
@@ -487,10 +493,11 @@ fn sat(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
 #[inline(always)]
 fn call<const KIND: u8>(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
     let method = u16_at!(pc, 1);
-    let (first, argc) = (byte!(pc, 3), byte!(pc, 4));
+    let (dst, argc) = (byte!(pc, 3), byte!(pc, 4));
     // SAFETY: a checked method index (`link::check_code`)
     let m = unsafe { vm.prog.methods.get_unchecked(method) };
-    let recv = reg!(r, first);
+    // the receiver (an instance method's first argument)
+    let recv = if argc > 0 { op_reg!(r, pc, 5) } else { 0 };
     let callee = if KIND == op::CALL {
         if !m.is(flags::STATIC) && recv == 0 {
             slow!(vm, pc, r, n);
@@ -525,7 +532,7 @@ fn call<const KIND: u8>(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
     let callee_regs = cm.regs as usize;
     let code = cm.code.as_ptr();
     let depth = vm.frames.len();
-    let next_pc = offset(vm, pc) + 5;
+    let next_pc = offset(vm, pc) + 5 + argc as u32;
     // SAFETY: a frame runs; `r` points into `regs`.
     let top = unsafe { vm.frames.last_mut().unwrap_unchecked() };
     let base = unsafe { r.offset_from(vm.regs.as_ptr()) as usize };
@@ -543,20 +550,25 @@ fn call<const KIND: u8>(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
     // calls)
     // SAFETY: both ranges inside `regs` (grown above), apart (the callee's
     // frame starts past the caller's).
-    unsafe {
-        let regs = vm.regs.as_mut_ptr();
-        let (src, dst) = (regs.add(base + first), regs.add(callee_base));
-        for i in 0..argc {
-            dst.add(i).write_volatile(*src.add(i));
-        }
-        for i in argc..callee_regs {
-            dst.add(i).write_volatile(0);
-        }
+    let regs = vm.regs.as_mut_ptr();
+    let (src, to) = unsafe { (regs.add(base), regs.add(callee_base)) };
+    for i in 0..argc {
+        let a = byte!(pc, 5 + i);
+        unsafe { to.add(i).write_volatile(*src.add(a)) };
     }
+    for i in argc..callee_regs {
+        unsafe { to.add(i).write_volatile(0) };
+    }
+    let ret_to = if dst == op::NO_REG as usize {
+        NO_RET
+    } else {
+        (base + dst) as u32
+    };
     vm.frames.push(Frame {
         method: callee as u32,
         pc: 0,
         base: callee_base as u32,
+        ret_to,
     });
     vm.code = code;
     // SAFETY: reserved above.
@@ -588,7 +600,6 @@ const fn table() -> [Handler; 256] {
     t[op::NOP as usize] = nop;
     t[op::MOV as usize] = mov;
     t[op::CONST as usize] = konst;
-    t[op::RESULT as usize] = result;
     t[op::RET as usize] = ret;
     t[op::RET_VOID as usize] = ret_void;
     t[op::JMP as usize] = jmp;

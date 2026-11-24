@@ -143,11 +143,16 @@ platform port, so the render tree is ported once, onto the new view model.
   Board at 1400 MHz: bench 2.44 -> 1.90 s; empty loop pass 57 -> 29 ns,
   arithmetic 107 -> 46, field 78 -> 64, static call 151 -> 135, array 125
   -> 85, `new` 395 -> 323 (each less the faster loop).
+- 2026-11-24: calls in one instruction. `call` lists its argument
+  registers (any of the caller's: no moves into a block) and a
+  destination the callee's `ret` writes (`result` removed); module format
+  v6, at most 255 registers. Bench 77.2 M -> 58.2 M instructions. Board at
+  1400 MHz: bench 1.90 -> 1.72 s; static call 135 -> 103 ns, instance 146
+  -> 105, virtual 174 -> 134, interface 171 -> 131, delegate 197 -> 163.
 
 ## Next steps
 
-1. String concatenation without the format / copy round trips; calls
-   (argument moves, `result` after every call). Then modules from storage
-   / HTTP.
+1. String concatenation without the format / copy round trips. Then
+   modules from storage / HTTP.
 2. Packed `byte[]`, string interpolation, `StringBuilder`.
 3. Multicast delegates / events.

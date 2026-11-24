@@ -5,7 +5,7 @@ it, the VM reads it. This page explains; the code is the reference.
 
 ## Module (`.frx`)
 
-Little-endian. Header `FRX\0`, version (5), flags, package id (string),
+Little-endian. Header `FRX\0`, version (6), flags, package id (string),
 package version, entry class (an own class, `Program`, or `NONE` =
 0xFFFFFFFF for a library), label (string or `NONE`), permission bits
 (`permissions::NAMES`; a library: 0), requires (count u16, each a package
@@ -35,7 +35,11 @@ Local indices: class `i` is own class `i` below the own count, else import
 ## Execution model
 
 Register-based (Dalvik-like). A frame is a window of the VM's register file:
-the parameters are its first registers, the rest start zeroed. Registers are
+the parameters are its first registers, the rest start zeroed. A call
+names its argument registers one by one (any of the caller's) and a
+destination: the callee's `ret` writes its value there (no separate
+"result" instruction). A method has at most 255 registers (255 is `NO_REG`,
+"no destination"). Registers are
 32-bit words; each has one kind for the whole method (the compiler keeps
 primitive and reference registers apart), so the method's GC map is a single
 bitmap. References are handles into the heap's table (0 = null). A float
@@ -60,7 +64,6 @@ code offsets), immediates four.
 | `nop` 00 | | |
 | `mov` 01 | a b | a = b |
 | `const` 02 | a imm32 | a = imm |
-| `result` 03 | a | a = the last call's return value |
 | `ret` 04 / `ret.void` 05 | a / – | return |
 | `jmp` 06 / `jz` 07 / `jnz` 08 | target / a target | jump (if a == 0 / != 0) |
 | `add`…`ushr` 10–1A | a b c | int a = b op c (wrapping; `div` / `rem` by 0 fault; shifts use 5 bits) |
@@ -72,9 +75,9 @@ code offsets), immediates four.
 | `is` 33 | a b class | a = (b is an instance of class / implements the interface) as 0 / 1; null is not |
 | `as` 34 | a b class | a = b if it is one, else null |
 | `cast` 35 | a b class | a = b if it is one or null, else an `InvalidCast` fault |
-| `call` 38 | method first argc | call `method` with arguments in registers first..; an instance method's receiver is the first (null faults); natives go to the host |
-| `call.virt` 39 | method first argc | call the receiver's class's vtable entry at `method`'s slot |
-| `call.iface` 3A | method first argc | call the receiver's class's implementation of interface method `method` (its itable, sorted, binary search) |
+| `call` 38 | method dst argc r… | call `method` with the argc registers listed as arguments (5 + argc bytes); an instance method's receiver is the first (null faults); its result goes to dst on return (FF: nowhere); natives go to the host |
+| `call.virt` 39 | method dst argc r… | as `call`, the receiver's class's vtable entry at `method`'s slot |
+| `call.iface` 3A | method dst argc r… | as `call`, the receiver's class's implementation of interface method `method` (its itable, sorted, binary search) |
 | `fadd`…`frem` 40–44 | a b c | float a = b op c (IEEE; no fault) |
 | `fneg` 45 | a b | a = -b |
 | `feq`…`fge` 46–4B | a b c | a = (b op c) as 0 / 1 (false with a NaN, but `fne`) |
@@ -125,7 +128,8 @@ an unimplemented interface method fails the load (`Unimplemented`).
 
 Every instruction decodes, register operands are inside the frame, branch
 targets are instruction starts, indices are in range, a call passes the
-callee's parameter count, `ret` matches the return kind, code ends in
+callee's parameter count (its argument and destination registers inside
+the frame), `ret` matches the return kind, code ends in
 `ret` / `ret.void` / `jmp`, superclasses come first, imports and natives
 resolve, `new` names a concrete class, `call` targets a method with code,
 `call.virt` a virtual one, `call.iface` an interface method; interfaces

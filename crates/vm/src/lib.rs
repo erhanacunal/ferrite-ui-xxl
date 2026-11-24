@@ -126,7 +126,13 @@ struct Frame {
     method: u32,
     pc: u32,
     base: u32,
+    /// where its result goes in `regs` (the caller's `dst`), or `NO_RET`
+    ret_to: u32,
 }
+
+/// `Frame::ret_to` of a frame whose result isn't kept in a register (an
+/// `invoke`, a call with `NO_REG`).
+const NO_RET: u32 = u32::MAX;
 
 pub struct Vm {
     pub prog: Program,
@@ -284,7 +290,7 @@ impl Vm {
             self.reserve(base, mi)
                 .map(|()| {
                     self.regs[base..base + args.len()].copy_from_slice(args);
-                    self.enter(mi, base, args.len());
+                    self.enter(mi, base, args.len(), NO_RET);
                 })
                 .and_then(|()| self.run(host, depth))
                 .map(|()| self.ret)
@@ -313,14 +319,16 @@ impl Vm {
     }
 
     /// Push method `mi`'s frame at `base`; its first `argc` registers hold the
-    /// arguments, the rest are zeroed (references null).
-    fn enter(&mut self, mi: u32, base: usize, argc: usize) {
+    /// arguments, the rest are zeroed (references null). Its result goes to
+    /// `regs[ret_to]` (`NO_RET`: only `ret`).
+    fn enter(&mut self, mi: u32, base: usize, argc: usize, ret_to: u32) {
         let n = self.prog.methods[mi as usize].regs as usize;
         self.regs[base + argc..base + n].fill(0);
         self.frames.push(Frame {
             method: mi,
             pc: 0,
             base: base as u32,
+            ret_to,
         });
     }
 
@@ -490,7 +498,7 @@ impl Vm {
         self.steps += 1;
         #[cfg(feature = "prof")]
         self.prof.tick(Some(o));
-        let mut next = pc + op::info(o).map_or(1, |(fmt, _)| fmt.size());
+        let mut next = pc + op::len(code, pc).unwrap_or(1);
         macro_rules! bin {
             ($f:expr) => {{
                 let (x, y) = (self.regs[b()] as i32, self.regs[c()] as i32);
@@ -512,10 +520,12 @@ impl Vm {
                     u32::from_le_bytes([code[pc + 2], code[pc + 3], code[pc + 4], code[pc + 5]]);
                 self.regs[a()] = v;
             }
-            op::RESULT => self.regs[a()] = self.ret,
             op::RET | op::RET_VOID => {
                 self.ret = if o == op::RET { self.regs[a()] } else { 0 };
-                self.frames.pop();
+                let f = self.frames.pop().unwrap();
+                if o == op::RET && f.ret_to != NO_RET {
+                    self.regs[f.ret_to as usize] = self.ret;
+                }
                 if self.frames.len() == depth {
                     #[cfg(feature = "prof")]
                     self.prof.tick(None);
@@ -710,13 +720,14 @@ impl Vm {
             }
             op::CALL | op::CALL_VIRT | op::CALL_IFACE => {
                 let method = u16_at(1) as u32;
-                let (first, argc) = (code[pc + 3] as usize + base, code[pc + 4] as usize);
+                let (dst, argc) = (code[pc + 3], code[pc + 4] as usize);
+                let mut buf = [0u32; 256];
+                for (i, &r) in code[pc + 5..pc + 5 + argc].iter().enumerate() {
+                    buf[i] = self.regs[base + r as usize];
+                }
+                let args = &buf[..argc];
                 let m = &self.prog.methods[method as usize];
-                let recv = if m.is(flags::STATIC) {
-                    0
-                } else {
-                    self.regs[first]
-                };
+                let recv = if m.is(flags::STATIC) { 0 } else { args[0] };
                 if !m.is(flags::STATIC) && recv == 0 {
                     return Err(Fault::NullReference);
                 }
@@ -755,17 +766,23 @@ impl Vm {
                         return Err(Fault::PermissionDenied);
                     }
                     self.ret = if n.id & intrinsics::BIT != 0 {
-                        let mut args = [0u32; 8];
-                        args[..argc].copy_from_slice(&self.regs[first..first + argc]);
-                        self.intrinsic(n.id & !intrinsics::BIT, &args[..argc])?
+                        self.intrinsic(n.id & !intrinsics::BIT, args)?
                     } else {
-                        host.call(n.id, &self.regs[first..first + argc], &mut self.heap)?
+                        host.call(n.id, args, &mut self.heap)?
                     };
+                    if dst != op::NO_REG {
+                        self.regs[base + dst as usize] = self.ret;
+                    }
                 } else {
                     let callee_base = base + frame_regs;
                     self.reserve(callee_base, callee)?;
-                    self.regs.copy_within(first..first + argc, callee_base);
-                    self.enter(callee, callee_base, argc);
+                    self.regs[callee_base..callee_base + argc].copy_from_slice(args);
+                    let ret_to = if dst == op::NO_REG {
+                        NO_RET
+                    } else {
+                        (base + dst as usize) as u32
+                    };
+                    self.enter(callee, callee_base, argc, ret_to);
                 }
                 return Ok(false);
             }

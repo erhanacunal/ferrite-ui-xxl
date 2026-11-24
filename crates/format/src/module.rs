@@ -39,7 +39,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const MAGIC: [u8; 4] = *b"FRX\0";
-pub const VERSION: u16 = 5;
+pub const VERSION: u16 = 6;
 pub const NONE: u32 = u32::MAX;
 
 /// Method flags.

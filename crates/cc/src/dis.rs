@@ -123,7 +123,8 @@ pub fn code(m: &Module, code: &[u8]) -> String {
             pc += 1;
             continue;
         };
-        let b = &code[pc + 1..(pc + fmt.size()).min(code.len())];
+        let size = op::len(code, pc).unwrap_or(fmt.size());
+        let b = &code[pc + 1..(pc + size).min(code.len())];
         let u16_at = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
         let args = match fmt {
             Fmt::None => String::new(),
@@ -162,11 +163,17 @@ pub fn code(m: &Module, code: &[u8]) -> String {
                 let target = m.method_ref(u16_at(0) as u32).map_or("?".to_string(), |r| {
                     format!("{}.{}", m.class_name(r.class), m.str(r.name))
                 });
-                format!("{target} r{}..+{}", b[2], b[3])
+                let args: Vec<String> = b[4..].iter().map(|r| format!("r{r}")).collect();
+                let to = if b[2] == op::NO_REG {
+                    String::new()
+                } else {
+                    format!(" -> r{}", b[2])
+                };
+                format!("{target}({}){to}", args.join(", "))
             }
         };
         writeln!(out, "    {pc:4}: {name:<10} {args}").unwrap();
-        pc += fmt.size();
+        pc += size;
     }
     out
 }
