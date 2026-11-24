@@ -2675,10 +2675,94 @@ impl<'a> Gen<'a> {
             fx.bind(end);
             return Ok(Val::temp(Ty::Bool, r));
         }
+        if o == BinOp::Add && matches!(a.kind, ExprKind::Binary(BinOp::Add, ..)) {
+            // `x + y + z ...` (left-nested): one `concat` for its string part
+            let mut ops = vec![b];
+            let mut left = a;
+            while let ExprKind::Binary(BinOp::Add, l, r) = &left.kind {
+                ops.push(r);
+                left = l;
+            }
+            ops.push(left);
+            ops.reverse();
+            return self.add_chain(fx, &ops, pos);
+        }
         let va = self.expr(fx, a)?;
         let va = fx.stabilize(va, b, pos)?;
         let vb = self.expr(fx, b)?;
         self.operate(fx, o, va, vb, (a.pos, b.pos), pos)
+    }
+
+    /// `ops[0] + ops[1] + ...` left to right, as C# groups it: numbers add
+    /// until a string comes in (`1 + 2 + "x"` is "3x"), from there every
+    /// operand is a part of one `concat` (`"x" + 1 + 2` is "x12").
+    fn add_chain(&mut self, fx: &mut Fx, ops: &[&Expr], pos: Pos) -> R<Val> {
+        let mut acc = (self.expr(fx, ops[0])?, ops[0].pos);
+        let mut parts: Option<Vec<(Val, Pos)>> = None;
+        for e in &ops[1..] {
+            // values read so far stay as they were (`s + (s = "y")`)
+            match &mut parts {
+                Some(ps) => {
+                    for (v, _) in ps.iter_mut() {
+                        *v = fx.stabilize(*v, e, pos)?;
+                    }
+                }
+                None => acc.0 = fx.stabilize(acc.0, e, pos)?,
+            }
+            let v = self.expr(fx, e)?;
+            match &mut parts {
+                // a long chain joins every 32 parts (its registers held
+                // until then)
+                Some(ps) if ps.len() == 32 => {
+                    let head = self.concat(fx, ps, pos)?;
+                    *ps = vec![(head, pos), (v, e.pos)];
+                }
+                Some(ps) => ps.push((v, e.pos)),
+                None if acc.0.ty == Ty::Str || v.ty == Ty::Str => {
+                    parts = Some(vec![acc, (v, e.pos)]);
+                }
+                None => acc.0 = self.operate(fx, BinOp::Add, acc.0, v, (acc.1, e.pos), pos)?,
+            }
+        }
+        match parts {
+            Some(ps) => self.concat(fx, &ps, pos),
+            None => Ok(acc.0),
+        }
+    }
+
+    /// The texts of `parts` (strings, null as "", numbers, chars, bools)
+    /// joined in one new string (at most 255).
+    fn concat(&mut self, fx: &mut Fx, parts: &[(Val, Pos)], pos: Pos) -> R<Val> {
+        let mut list: Vec<(u8, Val)> = Vec::with_capacity(parts.len());
+        for &(v, p) in parts {
+            let k = match v.ty {
+                Ty::Str | Ty::Null => op::cat::STR,
+                Ty::Int => op::cat::INT,
+                Ty::Char => op::cat::CHAR,
+                Ty::Bool => op::cat::BOOL,
+                Ty::Float => op::cat::FLOAT,
+                Ty::Void => return Err(Diag::new(p, "this has no value (`void`)")),
+                t => {
+                    return Err(Diag::new(
+                        p,
+                        format!("can't add a `{}` to a string", self.ty_name(t)),
+                    ));
+                }
+            };
+            list.push((k, v));
+        }
+        // `add_chain` passes at most 33 parts (an instruction takes 255)
+        let mut code = vec![op::CONCAT, 0, list.len() as u8];
+        for &(k, v) in &list {
+            code.extend_from_slice(&[k, v.reg]);
+        }
+        for &(_, v) in list.iter().rev() {
+            fx.release(v);
+        }
+        let r = fx.temp(true, pos)?;
+        code[1] = r;
+        fx.emit(&code);
+        Ok(Val::temp(Ty::Str, r))
     }
 
     /// `va o vb` for the operators that evaluate both operands: string
@@ -2711,13 +2795,7 @@ impl<'a> Gen<'a> {
         };
         let strs = va.ty == Ty::Str || vb.ty == Ty::Str;
         if o == BinOp::Add && strs {
-            let sa = self.stringify(fx, va, at.0)?;
-            let sb = self.stringify(fx, vb, at.1)?;
-            fx.release(sb);
-            fx.release(sa);
-            let r = fx.temp(true, pos)?;
-            fx.emit(&[op::SCAT, r, sa.reg, sb.reg]);
-            return Ok(Val::temp(Ty::Str, r));
+            return self.concat(fx, &[(va, at.0), (vb, at.1)], pos);
         }
         // chars compute and compare as ints
         let as_int = |v: Val| {
@@ -2800,28 +2878,6 @@ impl<'a> Gen<'a> {
             None => fx.emit(&[code, r, va.reg, vb.reg]),
         }
         Ok(Val::temp(ty, r))
-    }
-
-    /// A value as a string operand of `+`: ints, floats and bools convert,
-    /// a string or null stays.
-    fn stringify(&mut self, fx: &mut Fx, v: Val, pos: Pos) -> R<Val> {
-        let code = match v.ty {
-            Ty::Str | Ty::Null => return Ok(v),
-            Ty::Int => op::I2S,
-            Ty::Float => op::F2S,
-            Ty::Bool => op::B2S,
-            Ty::Char => op::C2S,
-            t => {
-                return Err(Diag::new(
-                    pos,
-                    format!("can't add a `{}` to a string", self.ty_name(t)),
-                ));
-            }
-        };
-        fx.release(v);
-        let r = fx.temp(true, pos)?;
-        fx.emit(&[code, r, v.reg]);
-        Ok(Val::temp(Ty::Str, r))
     }
 
     /// Where an assignment / `++` writes. `next` is evaluated after the

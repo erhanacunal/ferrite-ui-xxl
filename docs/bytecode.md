@@ -90,6 +90,7 @@ code offsets), immediates four.
 | `seq` 56 | a b c | a = (b == c) by content (null equals only null) |
 | `slen` 57 / `sat` 58 | a b / a b c | a = b.Length / a = b[c] (chars: code points) |
 | `i2s` 59, `f2s` 5A, `b2s` 5B, `c2s` 5C | a b | a = the text of int / float / bool / char b |
+| `concat` 5D | a n (kind r)… | a = the texts of the n parts joined in one new string (3 + 2n bytes); kind 0 string (null = ""), 1 int, 2 char, 3 bool, 4 float (`op::cat`). The compiler makes one per `+` chain's string part (up to 33 parts, a longer chain joins in steps) |
 | `addi` 60, `muli` 61, `divi` 62, `remi` 63, `andi` 64, `ori` 65, `xori` 66, `shli` 67, `shri` 68, `ushri` 69 | a b imm16 | int a = b op imm (signed 16-bit; as `add`…`ushr`; `divi` / `remi` by 0 don't load) |
 | `jeqi`…`jgei` 6A–6F | a imm16 target | jump if (a op imm) (`jeqi` / `jnei` with 0 also test a handle for null) |
 

@@ -2004,3 +2004,46 @@ fn string_text_in_the_heap() {
     assert_eq!(host.out, [5, 0x20AC, 'y' as i32, 1, 0, 1, 0, 1]);
     assert!(vm.heap.stats().collections > 0);
 }
+
+/// `+` chains: numbers add until a string comes in, then one `concat` of
+/// every part (strings, null, ints, chars, bools, floats); evaluation order
+/// with assignments inside; chains longer than one instruction's 255 parts.
+#[test]
+fn concatenation_chains() {
+    let long: String = (0..300).map(|i| format!(" + {i}")).collect();
+    let src = format!(
+        "class Program {{
+            static string Id(string s) {{ return s; }}
+            void Main() {{
+                string n = null;
+                Debug.Log(1 + 2 + \"x\");
+                Debug.Log(\"x\" + 1 + 2);
+                Debug.Log('a' + 1 + \"x\" + 'a' + 1);
+                Debug.Log(\"f\" + 2.5 + true + n + 'é' + -3);
+                Debug.Log(\"x\" + (1 + 2) + Id(\"y\") + \"z\");
+                string s = \"a\";
+                Debug.Log(s + (s = \"b\") + s);
+                s += 7; s += 'c'; s += \"d\"; Debug.Log(s);
+                Debug.Log(\"\"{long});
+            }}
+        }}"
+    );
+    let want_long: String = (0..300).map(|i| i.to_string()).collect();
+    assert_eq!(
+        logs(&src),
+        [
+            "3x",
+            "x12",
+            "98xa1",
+            "f2.5trueé-3",
+            "x3yz",
+            "abb",
+            "b7cd",
+            want_long.as_str()
+        ]
+    );
+    assert!(
+        error("class P {} class Program { void Main() { Debug.Log(\"x\" + 1 + new P()); } }")
+            .contains("can't add a `P` to a string")
+    );
+}

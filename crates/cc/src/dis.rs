@@ -141,6 +141,16 @@ pub fn code(m: &Module, code: &[u8]) -> String {
             Fmt::RRK => format!("r{}, r{}, {}", b[0], b[1], u16_at(2) as i16),
             Fmt::RRL => format!("r{}, r{}, {}", b[0], b[1], u16_at(2)),
             Fmt::RKL => format!("r{}, {}, {}", b[0], u16_at(1) as i16, u16_at(3)),
+            Fmt::Cat => {
+                let parts: Vec<String> = b[2..]
+                    .chunks(2)
+                    .map(|p| {
+                        let k = op::cat::NAMES.get(p[0] as usize).unwrap_or(&"?");
+                        format!("{k}:r{}", p[1])
+                    })
+                    .collect();
+                format!("r{}, {}", b[0], parts.join(" "))
+            }
             Fmt::RC => format!("r{}, {}", b[0], m.class_name(u16_at(1) as u32)),
             Fmt::RRB => format!(
                 "r{}, r{}, {}",

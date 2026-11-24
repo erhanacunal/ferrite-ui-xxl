@@ -719,6 +719,13 @@ fn check_code(p: &Program, mi: u32) -> Result<(), LoadError> {
             }
             Fmt::RRL => reg_ok(b[0]) && reg_ok(b[1]),
             Fmt::RKL => reg_ok(b[0]),
+            Fmt::Cat => {
+                reg_ok(b[0])
+                    && b[1] > 0
+                    && b[2..]
+                        .chunks(2)
+                        .all(|p| p[0] <= op::cat::FLOAT && reg_ok(p[1]))
+            }
             // only concrete classes are instantiated
             Fmt::RC => {
                 reg_ok(b[0])

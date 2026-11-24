@@ -504,6 +504,20 @@ fn seq(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
     next!(vm, unsafe { pc.add(4) }, r, n)
 }
 
+fn concat(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    let k = byte!(pc, 2);
+    // SAFETY: the parts are inside the instruction (checked at load); the
+    // code isn't changed while this runs.
+    let parts = unsafe { core::slice::from_raw_parts(pc.add(3), 2 * k) };
+    // SAFETY: `r` points into `regs`.
+    let base = unsafe { r.offset_from(vm.regs.as_ptr()) as usize };
+    match vm.concat_parts(parts, base, false) {
+        Ok(Some(h)) => op_reg!(r, pc, 1) = h,
+        _ => slow!(vm, pc, r, n),
+    }
+    next!(vm, unsafe { pc.add(3 + 2 * k) }, r, n)
+}
+
 /// `i2s` / `b2s` / `c2s`
 fn prim_text(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
     // SAFETY: the opcode
@@ -678,6 +692,7 @@ const fn table() -> [Handler; 256] {
     t[op::SLEN as usize] = slen;
     t[op::SCAT as usize] = scat;
     t[op::SEQ as usize] = seq;
+    t[op::CONCAT as usize] = concat;
     t[op::I2S as usize] = prim_text;
     t[op::B2S as usize] = prim_text;
     t[op::C2S as usize] = prim_text;

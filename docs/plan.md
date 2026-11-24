@@ -157,6 +157,12 @@ platform port, so the render tree is ported once, onto the new view model.
   heap goes to `step`). Board at 1400 MHz: `"item " + i` 2488 -> 706 ns,
   bench 1.72 -> 1.55 s. What's left there is two allocations per `+`
   (the number's string, then the result).
+- 2026-11-24: `concat`: a `+` chain's string part is one instruction
+  whose parts may be ints / chars / bools / floats (written straight into
+  the result: no string per number, none per `+`); `1 + 2 + "x"` still
+  adds first. Bench's report line: 9 instructions and 5 intermediate
+  strings -> one. Board: `"item " + i` 706 -> 639 ns (one allocation
+  left: the cost is the allocation itself, next).
 
 ## Next steps
 

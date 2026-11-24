@@ -47,6 +47,9 @@ pub enum Fmt {
     RRL,
     /// `a imm16 target16` (signed immediate)
     RKL,
+    /// `a n kind0 r0 kind1 r1 ...` (`concat`'s parts: a `cat` kind and a
+    /// register each)
+    Cat,
 }
 
 impl Fmt {
@@ -66,6 +69,7 @@ impl Fmt {
             Fmt::Call => 5,
             Fmt::RRK | Fmt::RRL => 5,
             Fmt::RKL => 6,
+            Fmt::Cat => 3,
         }
     }
 }
@@ -205,6 +209,10 @@ ops! {
     B2S      = 0x5B, RR,   "b2s";
     /// `a = b.ToString()` of a char
     C2S      = 0x5C, RR,   "c2s";
+    /// `a =` the texts of `n` parts joined in one new string: each part a
+    /// `cat` kind and a register (a string, null as "", or an int / char /
+    /// bool / float's text)
+    CONCAT   = 0x5D, Cat,  "concat";
 
     // int arithmetic with an immediate: `a = b op imm` (as `add`...`ushr`;
     // `divi` / `remi` by 0 don't load)
@@ -261,6 +269,17 @@ pub const fn arith_imm(o: u8, x: i32, k: i32) -> Option<i32> {
     })
 }
 
+/// The kinds of `concat`'s parts.
+pub mod cat {
+    pub const STR: u8 = 0;
+    pub const INT: u8 = 1;
+    pub const CHAR: u8 = 2;
+    pub const BOOL: u8 = 3;
+    pub const FLOAT: u8 = 4;
+    /// the one-letter names (disassembler)
+    pub const NAMES: [&str; 5] = ["s", "i", "c", "b", "f"];
+}
+
 /// A call's `dst` when the result isn't kept.
 pub const NO_REG: u8 = 0xFF;
 
@@ -270,6 +289,7 @@ pub fn len(code: &[u8], pc: usize) -> Option<usize> {
     let (fmt, _) = info(*code.get(pc)?)?;
     Some(match fmt {
         Fmt::Call => fmt.size() + *code.get(pc + 4)? as usize,
+        Fmt::Cat => fmt.size() + 2 * *code.get(pc + 2)? as usize,
         f => f.size(),
     })
 }

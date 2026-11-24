@@ -57,6 +57,11 @@ pub fn read_str(heap: &Heap, h: u32) -> Option<String> {
     str_bytes(heap, h).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
+/// Char `v` (a code point; an invalid one is U+FFFD).
+fn char_of(v: u32) -> char {
+    char::from_u32(v).unwrap_or('\u{FFFD}')
+}
+
 /// `v`'s decimal text, at the end of `buf` (u32 division: no 64-bit
 /// helper calls on the board).
 fn int_text(v: i32, buf: &mut [u8; 11]) -> &[u8] {
@@ -480,8 +485,7 @@ impl Vm {
                 self.short_string(&buf[from..from + len], len as u32, collect)
             }
             op::C2S => {
-                let c = char::from_u32(v).unwrap_or('\u{FFFD}');
-                let t = c.encode_utf8(&mut buf);
+                let t = char_of(v).encode_utf8(&mut buf);
                 let n = t.len();
                 self.short_string(&buf[..n], 1, collect)
             }
@@ -490,6 +494,84 @@ impl Vm {
                 self.short_string(t, t.len() as u32, collect)
             }
         }
+    }
+
+    /// `concat`: the parts (`cat` kind, register in the frame at `base`
+    /// pairs) joined into one new string. Measured, allocated once, then
+    /// written. A float part needs the formatter: without `collect` (a
+    /// `tc` handler) it gives None as a full heap does.
+    fn concat_parts(
+        &mut self,
+        parts: &[u8],
+        base: usize,
+        collect: bool,
+    ) -> Result<Option<u32>, Fault> {
+        const TEXT: usize = builtin::STRING_HEADER * 4;
+        let mut buf = [0u8; 11];
+        let (mut bytes, mut chars) = (0usize, 0u32);
+        for p in parts.chunks_exact(2) {
+            let v = self.regs[base + p[1] as usize];
+            let (b, c) = match p[0] {
+                op::cat::STR => self.str_header(v)?,
+                op::cat::INT => {
+                    let n = int_text(v as i32, &mut buf).len();
+                    (n, n as u32)
+                }
+                op::cat::CHAR => (char_of(v).len_utf8(), 1),
+                op::cat::BOOL => (if v != 0 { 4 } else { 5 }, if v != 0 { 4 } else { 5 }),
+                _ if !collect => return Ok(None),
+                _ => {
+                    let n = float_text(f32::from_bits(v)).len();
+                    (n, n as u32)
+                }
+            };
+            bytes += b;
+            chars += c;
+        }
+        // a collection here keeps the parts: they are in registers
+        let Some(h) = self.alloc_string(bytes, chars, collect)? else {
+            return Ok(None);
+        };
+        let mut at = TEXT;
+        for p in parts.chunks_exact(2) {
+            let v = self.regs[base + p[1] as usize];
+            let ok = match p[0] {
+                op::cat::STR => {
+                    let (n, _) = self.str_header(v)?;
+                    let ok = n == 0 || self.heap.copy_bytes(v, TEXT, h, at, n);
+                    at += n;
+                    ok
+                }
+                op::cat::INT => {
+                    let t = int_text(v as i32, &mut buf);
+                    let n = t.len();
+                    let from = buf.len() - n;
+                    let ok = self.heap.write_bytes(h, at, &buf[from..]);
+                    at += n;
+                    ok
+                }
+                op::cat::CHAR => {
+                    let mut c = [0u8; 4];
+                    let t = char_of(v).encode_utf8(&mut c);
+                    at += t.len();
+                    self.heap.write_bytes(h, at - t.len(), t.as_bytes())
+                }
+                op::cat::BOOL => {
+                    let t: &[u8] = if v != 0 { b"true" } else { b"false" };
+                    at += t.len();
+                    self.heap.write_bytes(h, at - t.len(), t)
+                }
+                _ => {
+                    let t = float_text(f32::from_bits(v));
+                    at += t.len();
+                    self.heap.write_bytes(h, at - t.len(), t.as_bytes())
+                }
+            };
+            if !ok {
+                return Err(Fault::BadAccess);
+            }
+        }
+        Ok(Some(h))
     }
 
     /// `a == b` by content (null equals only null).
@@ -813,6 +895,13 @@ impl Vm {
             op::SCAT => {
                 let (d, x, y) = (a(), self.regs[b()], self.regs[c()]);
                 self.regs[d] = self.concat(x, y, true)?.ok_or(Fault::OutOfMemory)?;
+            }
+            op::CONCAT => {
+                let (d, n) = (a(), code[pc + 2] as usize);
+                let mut parts = [0u8; 510];
+                parts[..2 * n].copy_from_slice(&code[pc + 3..pc + 3 + 2 * n]);
+                let h = self.concat_parts(&parts[..2 * n], base, true)?;
+                self.regs[d] = h.ok_or(Fault::OutOfMemory)?;
             }
             op::SEQ => {
                 let (x, y) = (self.regs[b()], self.regs[c()]);
