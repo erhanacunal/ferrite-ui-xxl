@@ -225,11 +225,20 @@ platform port, so the render tree is ported once, onto the new view model.
   time is the same alone and beside two spinning processes (1628 ms), so
   switching costs nothing measurable; stop by pid / all and uartboot's
   reset work. This is where the looper's waits (messages, timers) go.
+- 2026-11-24: processes on CPU1 and CPU2, an executor each (a control task
+  receiving that core's runs, `procs::RUNS[i]`); a run goes to the core
+  with the fewest running processes and the process is created there and
+  stays (its heap isn't shared). CPU0 keeps the keys and restarts (a
+  restart is a flag its keys task reads); CPU3 the network. `/api/status`
+  shows each process's core. Board: bench alone 1627 ms of its own time,
+  beside one spin (placed on the other core) the same wall-clock timings,
+  beside two spins sharing a core (arith 45.7 -> 92.9 ns); two benches at
+  once, one per core, 1646 / 1637 ms each (L2 and the allocator shared:
+  ~1%).
 
 ## Next steps
 
-1. Phase 4 next: processes on CPU1-2 (an executor per core, a process
-   created and staying on its core: its heap isn't shared), a looper per app (a message
+1. Phase 4 next: a looper per app (a message
    queue, `Main` returning without ending the app), then the platform port's display side. Then the platform port's display side. Later
    for speed: inlining small methods (constructors and accessors that only
    move fields), a generational collector.

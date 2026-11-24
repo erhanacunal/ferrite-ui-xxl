@@ -767,9 +767,10 @@ fn status_json() -> String {
         .iter()
         .map(|p| {
             format!(
-                "{{\"pid\": {}, \"app\": {}, \"running\": {}, \"steps\": {}, \"result\": {}}}",
+                "{{\"pid\": {}, \"app\": {}, \"core\": {}, \"running\": {}, \"steps\": {}, \"result\": {}}}",
                 p.pid,
                 json_str(&p.app),
+                p.core,
                 p.running,
                 p.steps,
                 json_str(&p.result)

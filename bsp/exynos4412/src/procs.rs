@@ -1,7 +1,9 @@
-//! Processes (docs/plan.md, phase 4): what CPU0 runs (`main.rs`: a task
-//! per process on its embassy executor) and what CPU3 (`net.rs`) asks of
-//! it: requests through a channel (a send wakes CPU0's executor: `SEV`),
-//! the process table behind a spin lock.
+//! Processes (docs/plan.md, phase 4): what CPU1 and CPU2 run (`main.rs`: a
+//! task per process on each core's embassy executor) and what CPU3
+//! (`net.rs`) asks: a run goes to the core with the fewest processes,
+//! through that core's channel (a send wakes the executors: `SEV`), and the
+//! process is created and stays there (its heap isn't shared). The process
+//! table is behind a spin lock; a restart is a flag CPU0 reads.
 //!
 //! A process is an app's own VM (program, heap, frames); its task runs a
 //! slice of [`SLICE`] instructions (`Vm::resume`), then yields to the
@@ -10,6 +12,8 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
@@ -23,22 +27,28 @@ pub const MAX: usize = 16;
 /// Ended processes kept for `/api/status`.
 const HISTORY: usize = 16;
 
-pub enum Request {
-    /// start package `app` as process `pid`
-    Run {
-        pid: u32,
-        app: String,
-    },
-    Restart(BootMode),
+/// The cores processes run on.
+pub const CORES: [usize; 2] = [1, 2];
+
+/// Start package `app` as process `pid`.
+pub struct Run {
+    pub pid: u32,
+    pub app: String,
 }
 
-/// CPU3 sends, CPU0's control task receives.
-pub static REQUESTS: Channel<CriticalSectionRawMutex, Request, 8> = Channel::new();
+/// Per core of [`CORES`]: the runs its control task receives.
+pub static RUNS: [Channel<CriticalSectionRawMutex, Run, 8>; CORES.len()] =
+    [const { Channel::new() }; CORES.len()];
+
+/// 0, or 1 + the `BootMode` asked for (CPU0's keys task restarts).
+static RESTART: AtomicU8 = AtomicU8::new(0);
 
 #[derive(Clone)]
 pub struct Info {
     pub pid: u32,
     pub app: String,
+    /// the core it runs on
+    pub core: usize,
     pub running: bool,
     pub steps: u64,
     /// "" while it runs; then "ok", "killed", a fault or a load error
@@ -65,9 +75,11 @@ pub fn run(app: &str) -> Option<u32> {
     if s.procs.iter().filter(|p| p.running).count() >= MAX {
         return None;
     }
+    let load = |c: usize| s.procs.iter().filter(|p| p.running && p.core == c).count();
+    let at = (0..CORES.len()).min_by_key(|&i| load(CORES[i])).unwrap();
     let pid = s.last_pid + 1;
-    REQUESTS
-        .try_send(Request::Run {
+    RUNS[at]
+        .try_send(Run {
             pid,
             app: app.into(),
         })
@@ -76,6 +88,7 @@ pub fn run(app: &str) -> Option<u32> {
     s.procs.push(Info {
         pid,
         app: app.into(),
+        core: CORES[at],
         running: true,
         steps: 0,
         result: String::new(),
@@ -94,9 +107,20 @@ pub fn kill(pid: Option<u32>) {
 }
 
 pub fn restart(mode: BootMode) {
-    // full: a restart is already among them, or runs are; either way the
-    // request isn't lost for long, and a restart can be asked again
-    let _ = REQUESTS.try_send(Request::Restart(mode));
+    let v = match mode {
+        BootMode::Fastboot => 2,
+        _ => 1,
+    };
+    RESTART.store(v, Ordering::Release);
+}
+
+/// CPU0: the restart asked for, if any.
+pub fn restart_requested() -> Option<BootMode> {
+    match RESTART.load(Ordering::Acquire) {
+        0 => None,
+        2 => Some(BootMode::Fastboot),
+        _ => Some(BootMode::Normal),
+    }
 }
 
 /// CPU0: process `pid` has run `steps` instructions so far; whether it is

@@ -1,14 +1,17 @@
 //! ferrite on the Exynos 4412 (docs/plan.md, phases 3-4).
 //!
 //! CPU0 mounts USERDATA (`storage`), starts the network on CPU3 (`net`:
-//! WiFi + the HTTP API) and runs apps as processes (`procs`): each its own
-//! VM in a task of CPU0's embassy executor ([`process_task`]), which runs
-//! a slice of instructions then yields to the others, with
+//! WiFi + the HTTP API) and CPU1-2 for apps, which run as processes
+//! (`procs`): each its own VM in a task ([`process_task`]) of the embassy
+//! executor of the core it was placed on (the one with the fewest), which
+//! runs a slice of instructions then yields to that core's others, with
 //! `Debug.Print` / `Debug.Log` on the console and in the log ring (`out`;
 //! lines tagged `[pid]` while several run). At boot it starts the app
 //! `xxl/boot.txt` names, else the image's (build.rs); then whatever
 //! `POST /api/run` asks for. A package resolves to the installed module,
 //! else the image's (`apps`).
+//!
+//! CPU0 itself keeps the keys and restarts ([`keys_task`]): the system's side.
 //!
 //! `FERRITE_MHZ` at build time sets the CPU clock first (U-Boot leaves 1000);
 //! the `prof` feature prints the opcode profile. Keys on the console: `r`
@@ -43,7 +46,7 @@ use exynos_4412_rs::drivers::max77686::Max77686;
 use exynos_4412_rs::drivers::power::{self, BootMode};
 use exynos_4412_rs::drivers::timer::Mct;
 use exynos_4412_rs::exceptions::ExceptionFrame;
-use exynos_4412_rs::{BootArgs, console, cpu, embassy, heap, mmu, soc};
+use exynos_4412_rs::{BootArgs, console, cpu, embassy, heap, mmu, smp, soc};
 use ferrite_vm::{Fault, FaultAt, Heap, Host, Limits, Slice, Vm};
 
 use out::say;
@@ -97,11 +100,22 @@ fn main(_args: BootArgs) -> ! {
         .map(|b| String::from_utf8_lossy(&b).trim().to_string())
         .filter(|id| apps::valid_id(id))
         .unwrap_or_else(apps::default_app);
+    for core in procs::CORES {
+        if let Err(e) = smp::start_cpu(core, process_core) {
+            stop(&format!("CPU{core}: {e:?}"));
+        }
+    }
     procs::run(&boot);
-    embassy::run(|spawner| {
-        spawner.spawn(control_task(spawner, mct).unwrap());
-        spawner.spawn(keys_task().unwrap());
-    })
+    embassy::run(|spawner| spawner.spawn(keys_task().unwrap()))
+}
+
+/// CPU1 and CPU2: an executor for processes, the first task the one
+/// receiving this core's runs.
+fn process_core(core: usize) -> ! {
+    Gic::new().init_this_cpu();
+    cpu::enable_irq();
+    cpu::start_cycle_counter();
+    embassy::run(|spawner| spawner.spawn(control_task(spawner, core).unwrap()))
 }
 
 /// A running app: its own VM (program, heap, frames).
@@ -116,28 +130,26 @@ struct Proc {
 /// Processes whose task runs (for the `[pid]` tags).
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
 
-/// CPU3's requests (`procs::REQUESTS`): a process loaded and its task
-/// spawned, a restart.
-#[embassy_executor::task]
-async fn control_task(spawner: Spawner, mct: Mct) {
+/// The runs for this core (`procs::RUNS`): a process loaded here and its
+/// task spawned on this core's executor.
+#[embassy_executor::task(pool_size = 2)]
+async fn control_task(spawner: Spawner, core: usize) {
+    const _: () = assert!(procs::CORES.len() == 2);
+    let at = procs::CORES.iter().position(|&c| c == core).unwrap();
+    let mct = Mct::new();
     loop {
-        match procs::REQUESTS.receive().await {
-            procs::Request::Run { pid, app } => {
-                let r = spawn(pid, &app, mct).and_then(|p| {
-                    process_task(p, mct).map_err(|_| String::from("too many processes"))
-                });
-                match r {
-                    Ok(token) => {
-                        RUNNING.fetch_add(1, Ordering::Relaxed);
-                        spawner.spawn(token);
-                    }
-                    Err(e) => {
-                        say!("[{pid}] {e}");
-                        procs::ended(pid, 0, e);
-                    }
-                }
+        let procs::Run { pid, app } = procs::RUNS[at].receive().await;
+        let r = spawn(pid, &app, mct)
+            .and_then(|p| process_task(p, mct).map_err(|_| String::from("too many processes")));
+        match r {
+            Ok(token) => {
+                RUNNING.fetch_add(1, Ordering::Relaxed);
+                spawner.spawn(token);
             }
-            procs::Request::Restart(mode) => restart(mode),
+            Err(e) => {
+                say!("[{pid}] {e}");
+                procs::ended(pid, 0, e);
+            }
         }
     }
 }
@@ -183,14 +195,17 @@ async fn yield_now() {
     .await
 }
 
-/// The console's keys every 50 ms; without the network, a restart 15 s
-/// after the last process has ended (uart_boot then boots its saved
-/// application).
+/// CPU0: the console's keys and a restart asked for (`procs`) every 50 ms;
+/// without the network, a restart 15 s after the last process has ended
+/// (uart_boot then boots its saved application).
 #[embassy_executor::task]
 async fn keys_task() {
     let mut idle_since: Option<Instant> = None;
     loop {
         keys();
+        if let Some(mode) = procs::restart_requested() {
+            restart(mode);
+        }
         if !net::active() && procs::running() == 0 {
             let since = *idle_since.get_or_insert_with(|| {
                 say!("r: restart, f: fastboot (restart in 15 s)");
@@ -218,7 +233,8 @@ fn spawn(pid: u32, app: &str, mct: Mct) -> Result<Proc, String> {
     }
     vm.start().map_err(|f| fault_text(&vm, f))?;
     say!(
-        "[{pid}] {app} loaded in {} us",
+        "[{pid}] {app} loaded on CPU{} in {} us",
+        cpu::id(),
         (mct.count() - t) / COUNTS_PER_US
     );
     Ok(Proc {
