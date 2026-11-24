@@ -128,12 +128,20 @@ platform port, so the render tree is ported once, onto the new view model.
   `jmp` as much as `add`: the dispatch loop is the cost (ferrite-ui-xl's
   `exec_one` measured ~72 cycles at 1 GHz before its threaded dispatch).
   `const` + `mov` are 28 % of the instructions: the compiler's share.
+- 2026-11-24: interpreter speed. Custom target without frame pointers
+  (no change alone), then threaded dispatch (`tc.rs`: a handler per hot
+  opcode tail-calls the next, `step` the rest), a leaner call, string
+  length / index handlers. Board at 1400 MHz: 12 -> 46 instructions per µs;
+  empty loop pass 376 -> 57 ns, field 262 -> 78, static call 507 -> 151,
+  virtual 593 -> 175, interface 591 -> 184, delegate 688 -> 213, array 431
+  -> 125, `new` 1179 -> 395, string index 424 -> 158; `"item " + i` 2401 ->
+  2494 (the runtime's formatting and allocation, not dispatch).
 
 ## Next steps
 
-1. Interpreter speed: state in locals, threaded dispatch (one indirect
-   branch per handler, `explicit_tail_calls`, as ferrite-ui-xl), Cortex-A9
-   codegen flags; compiler: immediates, compare-and-branch, loop
-   inversion, fewer moves. Then modules from storage / HTTP.
+1. Fewer instructions from the compiler: immediates, compare-and-branch,
+   loop inversion, fewer moves (`const` + `mov` were 28 %). String
+   concatenation without the format / copy round trips. Then modules from
+   storage / HTTP.
 2. Packed `byte[]`, string interpolation, `StringBuilder`.
 3. Multicast delegates / events.

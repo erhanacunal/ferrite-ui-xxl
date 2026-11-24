@@ -21,13 +21,15 @@ Working branch: `main`.
 - `crates/format` — module format + opcodes (`no_std`). The single
   definition: the compiler and the VM both use it, nothing is duplicated.
 - `crates/vm` — loader / checks (`link.rs`), heap + GC (`heap.rs`),
-  interpreter (`lib.rs`). `no_std` + alloc; must build for
-  `armv7a-none-eabihf`.
+  interpreter: threaded handlers (`tc.rs`, `become`) for the hot opcodes,
+  `Vm::step` (`lib.rs`) for the rest and the reference semantics. `no_std` +
+  alloc; must build for `armv7a-none-eabihf`. Feature `prof`: per-opcode
+  counts and time (`fr run --prof`, firmware `-Prof`).
 - `crates/cc` — compiler (lexer, parser, `codegen.rs`, disassembler,
   `manifest.rs`, `package.rs`) and the `fr` command (`lib`, `build`, `run`,
   `dis`). Host only.
-- `bsp/exynos4412` — the firmware (its own cargo workspace, target
-  `armv7a-none-eabihf`): `build.rs` compiles `lib/` and the app into the
+- `bsp/exynos4412` — the firmware (its own cargo workspace, custom target
+  `armv7a-ferrite-eabihf.json`: no frame pointers, build-std, `divide.rs`): `build.rs` compiles `lib/` and the app into the
   image, `main.rs` runs it on the VM with `Debug` on UART2.
 - `vendor/exynos_4412_rs` — the HAL (git submodule, MIT; same commit as
   ferrite-ui-xl's). Its `jpeg` / `mfc` crates are GPL: never depend on them.
@@ -47,7 +49,10 @@ Working branch: `main`.
 - Firmware: `.\exynos4412.ps1` (build), `.\exynos4412.ps1 uart -Port COMx`
   (send over UART2 and print the output), `-App examples\shapes -Libs
   examples\geo` for another app; runs from RAM and restarts the board 15 s
-  after the app ends (uart_boot then boots the saved application). Needs
+  after the app ends (uart_boot then boots the saved application). `-Mhz
+  1400` sets the CPU clock first, `-Prof` prints the opcode profile;
+  `examples/bench` times the basic operations (compare on the board at 1400
+  MHz). Needs
   `git submodule update --init` and rust-objcopy (cargo-binutils).
 
 ## Rules
@@ -64,6 +69,10 @@ Working branch: `main`.
   relocation and checks, the interpreter), the compiler, the disassembler,
   `docs/bytecode.md`. Module-local indices never reach the interpreter: the
   loader rewrites them.
+- A `tc.rs` handler does only what `Vm::step` does on its happy path; every
+  fault and uncommon case goes to `step` (`slow!`), so the two can't
+  disagree. The lang tests run each program both ways and compare output,
+  fault location, instruction count and heap: keep it that way.
 - Natives are resolved by the class's full name (`Ferrite.Debug` + `Print`).
 - A language change: `docs/language.md` and a test in `crates/cc/tests/lang.rs`.
 - Toolchain is pinned in `rust-toolchain.toml` (same nightly as ferrite-ui-xl).
