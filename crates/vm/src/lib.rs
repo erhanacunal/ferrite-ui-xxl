@@ -241,6 +241,11 @@ pub struct Vm {
     pub clock: Option<fn() -> u32>,
     /// the clock's ticks spent collecting
     pub gc_ticks: u64,
+    /// images decoded (`Image.Load`), the clock's ticks for them, and the
+    /// last one's width, height and ticks
+    pub decoded: u32,
+    pub decode_ticks: u64,
+    pub last_decode: (u32, u32, u64),
     /// asked about every ~million instructions: true stops the program with
     /// `Fault::Stopped`
     pub stop: Option<fn() -> bool>,
@@ -275,6 +280,10 @@ pub struct Vm {
     drawing: ferrite_gfx::List,
     /// the last frame `Screen.Show()` ended, till the host takes it
     shown: Option<ferrite_gfx::List>,
+    /// decoded pixels of each `Ferrite.Image` object, by its handle; an
+    /// entry goes when the collector frees its object (a frame that draws
+    /// it keeps its own reference)
+    pub(crate) images: alloc::collections::BTreeMap<u32, alloc::sync::Arc<ferrite_gfx::Image>>,
     /// frame depth the running `run` returns at
     depth: usize,
     /// the top frame's code while `tc` runs
@@ -352,6 +361,9 @@ impl Vm {
             threaded: true,
             clock: None,
             gc_ticks: 0,
+            decoded: 0,
+            decode_ticks: 0,
+            last_decode: (0, 0, 0),
             stop: None,
             slice_end: u64::MAX,
             queued: Vec::new(),
@@ -367,6 +379,7 @@ impl Vm {
             screen: (1280, 800),
             drawing: ferrite_gfx::List::new(),
             shown: None,
+            images: alloc::collections::BTreeMap::new(),
             depth: 0,
             code: core::ptr::null(),
             tc_exit: tc::Exit::Done,
@@ -454,6 +467,11 @@ impl Vm {
             },
         });
         true
+    }
+
+    /// `Ferrite.Image` objects holding pixels.
+    pub fn images_live(&self) -> usize {
+        self.images.len()
     }
 
     /// The frame `Screen.Show()` last ended, if not taken yet.
@@ -999,6 +1017,7 @@ impl Vm {
             literals,
             messages,
             handler,
+            images,
             ..
         } = self;
         let methods = &prog.methods;
@@ -1025,6 +1044,8 @@ impl Vm {
                 .chain(frame_refs),
             &*prog,
         );
+        // freed handles are reused only by later allocations
+        images.retain(|&h, _| heap.is_live(h));
     }
 
     /// Run until the frame stack is back to `depth`: threaded (`tc`), each

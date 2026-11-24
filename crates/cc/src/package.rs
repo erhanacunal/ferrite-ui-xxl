@@ -1,6 +1,7 @@
 //! Packages on disk: a directory with `package.toml` and `.fr` files,
 //! compiled against the libraries it requires (`fr`, the firmware's
-//! build script).
+//! build script), and its files under `res/` (images and the like: the
+//! module's resources, by their path there).
 
 use std::path::{Path, PathBuf};
 
@@ -112,8 +113,33 @@ pub fn build_package(dir: &Path, libs: Option<&Libraries>) -> Result<(Module, Ma
         requires: &man.requires,
         ..Options::new(&man.id, man.version, !man.library)
     };
-    let m = compile_files(&files, &deps, &opts)?;
+    let mut m = compile_files(&files, &deps, &opts)?;
+    let res = dir.join("res");
+    if res.is_dir() {
+        collect_resources(&res, "", &mut m.resources)?;
+        m.resources.sort_by(|a, b| a.name.cmp(&b.name));
+    }
     Ok((m, man))
+}
+
+/// Every file under `dir`, named by its path from `res/` (`/`-separated).
+fn collect_resources(
+    dir: &Path,
+    prefix: &str,
+    out: &mut Vec<ferrite_format::module::Resource>,
+) -> Result<(), String> {
+    for e in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let p = e.map_err(|e| e.to_string())?.path();
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        let name = format!("{prefix}{name}");
+        if p.is_dir() {
+            collect_resources(&p, &format!("{name}/"), out)?;
+        } else {
+            let data = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+            out.push(ferrite_format::module::Resource { name, data });
+        }
+    }
+    Ok(())
 }
 
 pub fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {

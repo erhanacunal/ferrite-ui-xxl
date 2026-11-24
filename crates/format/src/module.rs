@@ -29,6 +29,7 @@
 //! methods:        count u32, each: class u32, name u32, flags u16, ret type,
 //!                 params: count u8 + types, regs u16,
 //!                 ref map ((regs + 7) / 8 bytes), code: len u32 + bytes
+//! resources:      count u32, each: name len u16 + UTF-8, data len u32 + bytes
 //! type = kind u8 + class u32 (a Ref's class, else NONE) + array dims u8
 //! ```
 //!
@@ -39,7 +40,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const MAGIC: [u8; 4] = *b"FRX\0";
-pub const VERSION: u16 = 6;
+pub const VERSION: u16 = 7;
 pub const NONE: u32 = u32::MAX;
 
 /// Method flags.
@@ -242,6 +243,14 @@ impl MethodDef {
     }
 }
 
+/// A file of the package (`res/NAME`: images and the like), carried as is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Resource {
+    /// its path under `res/`, `/`-separated (`photo.jpg`, `icons/home.png`)
+    pub name: String,
+    pub data: Vec<u8>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Module {
     /// package id (`com.example.hello`, `ferrite.framework`)
@@ -262,6 +271,8 @@ pub struct Module {
     pub permissions: u32,
     /// packages it imports from (or declared it needs), with minimum versions
     pub requires: Vec<Require>,
+    /// its files, by name
+    pub resources: Vec<Resource>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -363,6 +374,13 @@ impl Module {
             put32(&mut w, m.code.len() as u32);
             w.extend_from_slice(&m.code);
         }
+        put32(&mut w, self.resources.len() as u32);
+        for r in &self.resources {
+            put16(&mut w, r.name.len() as u16);
+            w.extend_from_slice(r.name.as_bytes());
+            put32(&mut w, r.data.len() as u32);
+            w.extend_from_slice(&r.data);
+        }
         w
     }
 
@@ -455,6 +473,15 @@ impl Module {
                 regs,
                 ref_regs,
                 code,
+            });
+        }
+        for _ in 0..r.u32()? {
+            let n = r.u16()? as usize;
+            let name = core::str::from_utf8(r.bytes(n)?).map_err(|_| ReadError::Utf8)?;
+            let n = r.u32()? as usize;
+            m.resources.push(Resource {
+                name: String::from(name),
+                data: r.bytes(n)?.to_vec(),
             });
         }
         if r.at != b.len() {
@@ -564,6 +591,10 @@ mod tests {
             requires: vec![Require {
                 name: 3,
                 version: 2,
+            }],
+            resources: vec![Resource {
+                name: "icons/a.png".into(),
+                data: vec![1, 2, 3],
             }],
         };
         assert_eq!(Module::read(&m.write()), Ok(m.clone()));

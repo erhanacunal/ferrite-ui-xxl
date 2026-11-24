@@ -182,7 +182,7 @@ async fn control_task(spawner: Spawner, core: usize) {
 #[embassy_executor::task(pool_size = 16)]
 async fn process_task(mut p: Proc, mct: Mct, at: usize) {
     const _: () = assert!(procs::MAX == 16);
-    let (mut used, mut seen) = (0, u32::MAX);
+    let (mut used, mut seen, mut decoded) = (0, u32::MAX, 0);
     // the MCT's count (embassy's `Instant` is it in µs)
     let mut t = mct.count();
     let result = loop {
@@ -198,6 +198,17 @@ async fn process_task(mut p: Proc, mct: Mct, at: usize) {
         t = end;
         if let Some(frame) = p.vm.take_frame() {
             procs::show(p.pid, frame);
+        }
+        if p.vm.decoded != decoded {
+            decoded = p.vm.decoded;
+            let mhz = (cpufreq::arm_hz() / 1_000_000).max(1) as u64;
+            let (w, h, ticks) = p.vm.last_decode;
+            say!(
+                "[{}] image {w}x{h} decoded in {} us ({decoded} images, {} us in all)",
+                p.pid,
+                ticks / mhz,
+                p.vm.decode_ticks / mhz
+            );
         }
         let wait = match r {
             Ok(Slice::Yield) => None,

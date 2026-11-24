@@ -2484,6 +2484,73 @@ fn screen_frames_and_touch() {
     );
 }
 
+#[test]
+fn images_from_resources() {
+    let fw = framework();
+    let mut app = build_app(
+        r#"
+        class Program {
+            void Main() {
+                Image p = Image.Load("dot.png");
+                Debug.Print(p.Width * 10 + p.Height);
+                if (Image.Load("nothing.png") == null) { Debug.Print(1); }
+                if (Image.Load("bad.png") == null) { Debug.Print(2); }
+                Image j = Image.Load("pics/j.jpg");
+                Debug.Print(j.Width * 100 + j.Height);
+                Screen.Clear(0xffffff);
+                Screen.DrawImage(p, 0, 0);
+                Screen.DrawImageScaled(j, 10, 0, 8, 4);
+                Screen.Show();
+            }
+        }
+        "#,
+        std::slice::from_ref(&fw),
+    )
+    .unwrap();
+    let res = |name: &str, data: &[u8]| ferrite_format::module::Resource {
+        name: name.into(),
+        data: data.to_vec(),
+    };
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../image/testdata/");
+    app.resources = vec![
+        res("dot.png", &std::fs::read(format!("{dir}2x2.png")).unwrap()),
+        res("bad.png", b"\x89PNG\r\n\x1a\nbroken"),
+        res(
+            "pics/j.jpg",
+            &std::fs::read(format!("{dir}16x8.jpg")).unwrap(),
+        ),
+    ];
+    // resources survive the module file
+    let app = Module::read(&app.write()).unwrap();
+    let mut vm = Vm::new(load(vec![fw, app]).unwrap(), Limits::default());
+    vm.screen = (20, 4);
+    let mut h = Rec::default();
+    vm.start().unwrap();
+    assert_eq!(vm.resume(&mut h, u64::MAX).unwrap(), Slice::Done);
+    assert_eq!(h.out, [22, 1, 2, 1608]);
+    assert_eq!(vm.images_live(), 2);
+    // nothing references the images now: their pixels go, the frame keeps
+    // its own
+    vm.collect();
+    assert_eq!(vm.images_live(), 0);
+    let f = vm.take_frame().unwrap();
+    let mut px = vec![0u32; 20 * 4];
+    f.play(&mut ferrite_gfx::Surface::new(&mut px, 20, 4, 20).unwrap());
+    // red, green / blue, transparent (white shows)
+    assert_eq!(
+        (px[0], px[1], px[20], px[21]),
+        (0xff0000, 0x00ff00, 0x0000ff, 0xffffff)
+    );
+    // the JPEG halved: black left, white right
+    assert!(
+        px[10] & 0xff < 20 && px[17] & 0xff > 235,
+        "{:x} {:x}",
+        px[10],
+        px[17]
+    );
+    assert_eq!(px[3 * 20 + 18], 0xffffff);
+}
+
 /// `Input.Touch`'s packing, as the system makes a touch's arg.
 fn ferrite_touch(x: i32, y: i32, finger: i32) -> i32 {
     x | y << 12 | finger << 24

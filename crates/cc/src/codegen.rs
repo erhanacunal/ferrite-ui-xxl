@@ -307,6 +307,7 @@ pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
         label,
         permissions: opts.permissions,
         requires,
+        resources: Vec::new(),
     };
     relocate_imports(&mut m)?;
     Ok(m)

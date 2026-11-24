@@ -304,11 +304,27 @@ platform port, so the render tree is ported once, onto the new view model.
   the screenshot matches the host's; a frame of it draws in 87 ms with an
   empty glyph cache, 26 ms after (most of it reading the uncached
   framebuffer back to blend: draw into a cached buffer, or the GPU, next).
+- 2026-11-24: images. `crates/image` decodes PNG and JPEG in software
+  (`zune-png` / `zune-jpeg`, as xl's CPU JPEG path; the SoC's codec stays
+  out, its crate is GPL) into a `gfx::Image` (ARGB). Modules carry the
+  package's `res/` files (format v7, resources section); `Image.Load(name)`
+  decodes one. The VM keeps the pixels per `Image` handle and drops them
+  after the collection that frees the object; a display list holds the
+  images it draws (`Arc`), so a frame on screen outlives them. gfx's
+  `IMAGE` op scales (nearest pixel, 16.16 stepped) and blends by alpha;
+  `Target` is now `read` / `write` a row (blend built on them). The board's
+  backlight is at 6 % while developing. Board (1000 MHz,
+  `examples/gallery`: a 1600x1000 JPEG fit to the screen, PNG icons with
+  alpha at 1x-3x, text): the three images decode in 110 ms (the JPEG ~105
+  ms, the PNGs 1-4 ms), a frame draws in 27-29 ms (145 ms before the
+  stepped scaling: a 64-bit division per pixel is a software call on the
+  A9).
 
 ## Next steps
 
-1. The display side next: images, then xl's display
-   list ops and GPU player; the sim (a host window) for golden tests; then
+1. The display side next: drawing into a cached buffer (blending reads the
+   uncached framebuffer back), then xl's display list ops and GPU player
+   (scaled images filtered there); the sim (a host window) for golden tests; then
    phase 5's windows and views (`View.OnDraw(Canvas)`, invalidate). Later
    for speed: inlining small methods (constructors and accessors that only
    move fields), a generational collector.

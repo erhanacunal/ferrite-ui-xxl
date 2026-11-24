@@ -20,4 +20,9 @@ public class Screen {
     // a size's height above the baseline, and from one baseline to the next
     public static extern int TextAscent(int size);
     public static extern int LineHeight(int size);
+    // `image` at (x, y), its own size; its transparent parts show what's
+    // under them
+    public static extern void DrawImage(Image image, int x, int y);
+    // `image` stretched to width x height (nearest pixel)
+    public static extern void DrawImageScaled(Image image, int x, int y, int width, int height);
 }

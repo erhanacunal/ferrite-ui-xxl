@@ -30,6 +30,11 @@ Working branch: `main`.
   `c/ferrite_libc.c`), `c/ferrite_ft.c` the few calls Rust makes; a glyph
   cache behind a spin lock (any core). Default font Roboto Regular
   (`fonts/`, OFL 1.1). gfx's TEXT op plays through it.
+- `crates/image` — PNG / JPEG decoding in software (`zune-png` /
+  `zune-jpeg`, no_std, MIT / Apache-2.0 / Zlib) into `ferrite_gfx::Image`
+  (ARGB, straight alpha). The VM keeps an `Image` object's pixels by its
+  handle (`Vm::images`), dropped after the collection that frees it; a
+  package's `res/` files are module resources (`Program::resource`).
 - `crates/vm` — loader / checks (`link.rs`), heap + GC (`heap.rs`),
   interpreter: threaded handlers (`tc.rs`, `become`) for the hot opcodes,
   `Vm::step` (`lib.rs`) for the rest and the reference semantics. `no_std` +

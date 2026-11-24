@@ -56,6 +56,11 @@ enum Op {
     TextWidth,
     TextAscent,
     LineHeight,
+    ImageDecode,
+    ImageWidth,
+    ImageHeight,
+    DrawImage,
+    DrawImageScaled,
 }
 
 /// A parameter / return type: kind and array dimensions.
@@ -76,6 +81,7 @@ const CHR: &str = "Ferrite.Char";
 const LOOPER: &str = "Ferrite.Looper";
 const PROCESS: &str = "Ferrite.Process";
 const SCREEN: &str = "Ferrite.Screen";
+const IMAGE: &str = "Ferrite.Image";
 
 /// class, method, op, parameters, return
 const TABLE: &[(&str, &str, Op, &[T], T)] = &[
@@ -118,6 +124,17 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (SCREEN, "TextWidth", Op::TextWidth, &[S, I], I),
     (SCREEN, "TextAscent", Op::TextAscent, &[I], I),
     (SCREEN, "LineHeight", Op::LineHeight, &[I], I),
+    (SCREEN, "DrawImage", Op::DrawImage, &[R, I, I], V),
+    (
+        SCREEN,
+        "DrawImageScaled",
+        Op::DrawImageScaled,
+        &[R, I, I, I, I],
+        V,
+    ),
+    (IMAGE, "Decode", Op::ImageDecode, &[R, S], B),
+    (IMAGE, "WidthOf", Op::ImageWidth, &[R], I),
+    (IMAGE, "HeightOf", Op::ImageHeight, &[R], I),
 ];
 
 /// The intrinsic `class.method`, if `m` (static) has its signature: its id
@@ -335,6 +352,54 @@ impl Vm {
             }
             Op::TextAscent => ferrite_text::with(|e| e.metrics(a(0) as i32).ascent) as u32,
             Op::LineHeight => ferrite_text::with(|e| e.metrics(a(0) as i32).line_height) as u32,
+            Op::ImageDecode => {
+                if a(0) == 0 {
+                    return Err(Fault::NullReference);
+                }
+                let name = self.text(a(1))?;
+                let Some(data) = self.prog.resource(&name).cloned() else {
+                    return Ok(0);
+                };
+                let t = self.clock.map(|c| c());
+                let r = ferrite_image::decode(&data);
+                if let (Some(c), Some(t), Ok(img)) = (self.clock, t, &r) {
+                    let ticks = c().wrapping_sub(t) as u64;
+                    self.decoded += 1;
+                    self.decode_ticks += ticks;
+                    self.last_decode = (img.width(), img.height(), ticks);
+                }
+                match r {
+                    Ok(img) => {
+                        self.images.insert(a(0), alloc::sync::Arc::new(img));
+                        1
+                    }
+                    Err(_) => 0,
+                }
+            }
+            Op::ImageWidth | Op::ImageHeight => {
+                if a(0) == 0 {
+                    return Err(Fault::NullReference);
+                }
+                self.images.get(&a(0)).map_or(0, |i| match op {
+                    Op::ImageWidth => i.width(),
+                    _ => i.height(),
+                })
+            }
+            Op::DrawImage | Op::DrawImageScaled => {
+                if a(0) == 0 {
+                    return Err(Fault::NullReference);
+                }
+                // an Image that holds nothing draws nothing
+                if let Some(img) = self.images.get(&a(0)).cloned() {
+                    let i = |k: usize| a(k) as i32;
+                    let (w, h) = match op {
+                        Op::DrawImage => (img.width() as i32, img.height() as i32),
+                        _ => (i(3), i(4)),
+                    };
+                    self.drawing()?.image(&img, i(1), i(2), w, h);
+                }
+                0
+            }
             Op::Send => {
                 let text = match a(3) {
                     0 => None,

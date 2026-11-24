@@ -14,6 +14,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use ferrite_format::module::{NONE, class_flags, flags};
@@ -138,6 +139,8 @@ pub struct Package {
     pub label: Option<String>,
     /// what it asks for (an app)
     pub permissions: u32,
+    /// its files (`res/`), by name; shared with what draws them
+    pub resources: Vec<(String, Arc<[u8]>)>,
 }
 
 /// A native method as the host implements it.
@@ -205,6 +208,16 @@ impl Program {
         r
     }
 
+    /// Resource `name`: the app's, else a library's (the latest loaded
+    /// first).
+    pub fn resource(&self, name: &str) -> Option<&Arc<[u8]>> {
+        self.packages
+            .iter()
+            .rev()
+            .find_map(|p| p.resources.iter().find(|(n, _)| n == name))
+            .map(|(_, d)| d)
+    }
+
     /// Class by full name.
     pub fn class(&self, name: &str) -> Option<u32> {
         self.by_name.get(name).copied()
@@ -254,7 +267,7 @@ impl Program {
     }
 
     fn link(&mut self, module: Module, natives: &mut impl Natives) -> Result<(), LoadError> {
-        let m = module;
+        let mut m = module;
         let (own_c, own_m) = (m.classes.len(), m.methods.len());
         let (base_c, base_m) = (self.classes.len() as u32, self.methods.len() as u32);
         if base_c as usize + own_c > u16::MAX as usize
@@ -484,6 +497,10 @@ impl Program {
             version: m.package_version,
             label: (m.label != NONE).then(|| m.str(m.label).to_string()),
             permissions: m.permissions,
+            resources: core::mem::take(&mut m.resources)
+                .into_iter()
+                .map(|r| (r.name, Arc::from(r.data)))
+                .collect(),
         });
         Ok(())
     }

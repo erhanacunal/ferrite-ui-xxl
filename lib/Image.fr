@@ -1,0 +1,26 @@
+namespace Ferrite;
+
+// A picture: a PNG or JPEG of the app's package (its `res/` directory; a
+// library's too), decoded once, in software. Draw it with Screen.DrawImage.
+// Its pixels go when it is no longer referenced (a frame on the screen keeps
+// its own).
+public class Image {
+    // `res/NAME` decoded (`photo.jpg`, `icons/home.png`); null if there is
+    // no such file or it isn't a PNG or JPEG it can read
+    public static Image Load(string name) {
+        Image image = new Image();
+        if (!Decode(image, name)) {
+            return null;
+        }
+        return image;
+    }
+
+    public int Width { get { return WidthOf(this); } }
+    public int Height { get { return HeightOf(this); } }
+
+    private Image() { }
+
+    private static extern bool Decode(Image image, string name);
+    private static extern int WidthOf(Image image);
+    private static extern int HeightOf(Image image);
+}

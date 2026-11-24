@@ -143,18 +143,14 @@ impl Target for Fb<'_> {
         self.0.fill_rect(x0, y0, x1 - x0, y1 - y0, color);
     }
 
-    /// Read back, mixed, written as one span (a glyph's row: short).
-    fn blend(&mut self, x: usize, y: usize, coverage: &[u8], color: u32) {
-        let mut row = [0u32; 512];
-        for (i, part) in coverage.chunks(row.len()).enumerate() {
-            let x = x + i * row.len();
-            let at = y * self.0.width() + x;
-            let under = &self.0.pixels()[at..at + part.len()];
-            for ((o, &u), &a) in row.iter_mut().zip(under).zip(part) {
-                *o = ferrite_gfx::blend(u, color, a);
-            }
-            self.0.write_span(x, y, &row[..part.len()]);
-        }
+    // (blend: the trait's, a row read back, mixed, written as one span)
+    fn read(&self, x: usize, y: usize, out: &mut [u32]) {
+        let at = y * self.0.width() + x;
+        out.copy_from_slice(&self.0.pixels()[at..at + out.len()]);
+    }
+
+    fn write(&mut self, x: usize, y: usize, pixels: &[u32]) {
+        self.0.write_span(x, y, pixels);
     }
 }
 

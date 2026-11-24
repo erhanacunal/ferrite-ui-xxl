@@ -49,6 +49,10 @@ carry no state).
   "com.example.geo" = 2
   ```
 
+  Files under the package's `res/` go into the module as they are, by
+  their path there (`res/icons/star.png` is `icons/star.png`): images for
+  `Image.Load`.
+
   The module records the package id, version, label, permissions and what
   it requires: the manifest's libraries, plus every package its code imports
   from (at the version compiled against; the framework `ferrite.framework`
@@ -161,7 +165,13 @@ carry no state).
   `Height()`. `Screen.DrawText(x, y, text, size, color)` draws text in the
   default font (Roboto, FreeType, anti-aliased) at `size` pixels per em,
   its baseline from (x, y); `Screen.TextWidth(text, size)`,
-  `TextAscent(size)`, `LineHeight(size)` measure (`examples/text`). A
+  `TextAscent(size)`, `LineHeight(size)` measure (`examples/text`).
+  `Image.Load(name)` decodes a PNG or JPEG of the package's `res/` (a
+  library's too; null if missing or unreadable), once, in software;
+  `image.Width` / `Height`; `Screen.DrawImage(image, x, y)` draws it,
+  `Screen.DrawImageScaled(image, x, y, w, h)` stretched (nearest pixel),
+  its alpha blended. The pixels go when the `Image` is unreferenced
+  (collected); a frame keeps what it draws (`examples/gallery`). A
   frame is the whole picture. Touches come to the foreground
   as messages: `what` -2 down, -3 moved, -4 lifted, `arg` the position and
   finger (`Input.X(arg)`, `Input.Y(arg)`, `Input.Finger(arg)`;

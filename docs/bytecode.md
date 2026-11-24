@@ -5,7 +5,7 @@ it, the VM reads it. This page explains; the code is the reference.
 
 ## Module (`.frx`)
 
-Little-endian. Header `FRX\0`, version (6), flags, package id (string),
+Little-endian. Header `FRX\0`, version (7), flags, package id (string),
 package version, entry class (an own class, `Program`, or `NONE` =
 0xFFFFFFFF for a library), label (string or `NONE`), permission bits
 (`permissions::NAMES`; a library: 0), requires (count u16, each a package
@@ -23,6 +23,9 @@ id string + minimum version). Then the tables:
   return type, parameter types (an instance method's first is the receiver),
   register count, reference-register bitmap, code. A constructor is named
   `.ctor`.
+- **resources:** the package's files under `res/` (images and the like):
+  name (its path there, `/`-separated; length u16 + UTF-8), data (length
+  u32 + bytes), as they are.
 
 A type is a kind, for `Ref` a class, and array dimensions (`int[][]` = Int,
 2). Kinds: `Void` 0, `Int` 1, `Bool` 2, `Float` 3, `Ref` 4, `Str` 5, `Char` 6 (a code point). Types

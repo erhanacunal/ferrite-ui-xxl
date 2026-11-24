@@ -16,14 +16,18 @@
 //! | [`op::CLEAR`] | color |
 //! | [`op::FILL_RECT`] | x, y, width, height, color |
 //! | [`op::TEXT`] | x, y (the baseline), size (px per em), color, byte length, the UTF-8 bytes packed 4 a word (little-endian) |
+//! | [`op::IMAGE`] | index (into the list's [`List::images`]), x, y, width, height |
 //!
 //! Text is drawn by `ferrite_text` (FreeType, the default font): each
-//! glyph's coverage blended over what is there ([`Target::blend`]).
+//! glyph's coverage blended over what is there ([`Target::blend`]). An image
+//! is scaled to width x height (nearest pixel) and blended by its alpha
+//! (an opaque one simply copied); the list holds the images it draws.
 
 #![no_std]
 
 extern crate alloc;
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// The ops of a [`List`].
@@ -31,6 +35,54 @@ pub mod op {
     pub const CLEAR: u32 = 1;
     pub const FILL_RECT: u32 = 2;
     pub const TEXT: u32 = 3;
+    pub const IMAGE: u32 = 4;
+}
+
+/// Decoded pixels, `width` a row: `0xAARRGGBB`, straight (not
+/// premultiplied) alpha.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Image {
+    width: u32,
+    height: u32,
+    pixels: Vec<u32>,
+    /// every alpha 255
+    opaque: bool,
+}
+
+impl Image {
+    /// Panics unless `pixels` holds width x height.
+    pub fn new(width: u32, height: u32, pixels: Vec<u32>) -> Image {
+        assert_eq!(pixels.len(), width as usize * height as usize);
+        let opaque = pixels.iter().all(|&p| p >> 24 == 255);
+        Image {
+            width,
+            height,
+            pixels,
+            opaque,
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn pixels(&self) -> &[u32] {
+        &self.pixels
+    }
+
+    pub fn opaque(&self) -> bool {
+        self.opaque
+    }
+}
+
+impl core::fmt::Debug for Image {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        write!(f, "Image({}x{})", self.width, self.height)
+    }
 }
 
 /// `0x00RRGGBB` from its parts.
@@ -42,11 +94,21 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct List {
     words: Vec<u32>,
+    /// what its IMAGE ops draw, each once
+    images: Vec<Arc<Image>>,
 }
 
 impl List {
     pub const fn new() -> List {
-        List { words: Vec::new() }
+        List {
+            words: Vec::new(),
+            images: Vec::new(),
+        }
+    }
+
+    /// The images it draws (IMAGE's index).
+    pub fn images(&self) -> &[Arc<Image>] {
+        &self.images
     }
 
     /// Its encoding (the table in the module's header).
@@ -61,6 +123,7 @@ impl List {
     pub fn clear(&mut self, color: u32) {
         // everything before it is covered
         self.words.clear();
+        self.images.clear();
         self.words.extend_from_slice(&[op::CLEAR, color]);
     }
 
@@ -98,6 +161,28 @@ impl List {
             w[..c.len()].copy_from_slice(c);
             self.words.push(u32::from_le_bytes(w));
         }
+    }
+
+    /// `image` scaled to `width` x `height` at (x, y).
+    pub fn image(&mut self, image: &Arc<Image>, x: i32, y: i32, width: i32, height: i32) {
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let k = match self.images.iter().position(|i| Arc::ptr_eq(i, image)) {
+            Some(k) => k,
+            None => {
+                self.images.push(image.clone());
+                self.images.len() - 1
+            }
+        };
+        self.words.extend_from_slice(&[
+            op::IMAGE,
+            k as u32,
+            x as u32,
+            y as u32,
+            width as u32,
+            height as u32,
+        ]);
     }
 
     /// Play it into `s`. An undecodable op ends the list there.
@@ -138,6 +223,18 @@ impl List {
                     text(s, x as i32, y as i32, px as i32, c, t);
                     i += 6 + words;
                 }
+                op::IMAGE => {
+                    let (Some(k), Some(x), Some(y), Some(wd), Some(h)) =
+                        (arg(1), arg(2), arg(3), arg(4), arg(5))
+                    else {
+                        return;
+                    };
+                    let Some(img) = self.images.get(k as usize) else {
+                        return;
+                    };
+                    image(s, img, x as i32, y as i32, wd as i32, h as i32);
+                    i += 6;
+                }
                 _ => return,
             }
         }
@@ -150,9 +247,74 @@ pub trait Target {
     fn size(&self) -> (usize, usize);
     /// Columns `x0..x1` of rows `y0..y1` (inside) in `color`.
     fn fill_clipped(&mut self, x0: usize, y0: usize, x1: usize, y1: usize, color: u32);
+    /// Row `y`'s pixels from column `x` into `out` (all inside).
+    fn read(&self, x: usize, y: usize, out: &mut [u32]);
+    /// `pixels` into row `y` from column `x` (all inside).
+    fn write(&mut self, x: usize, y: usize, pixels: &[u32]);
     /// `color` over row `y` from column `x` (all inside), each pixel by its
     /// `coverage` (0 none, 255 all): [`blend`].
-    fn blend(&mut self, x: usize, y: usize, coverage: &[u8], color: u32);
+    fn blend(&mut self, x: usize, y: usize, coverage: &[u8], color: u32) {
+        let mut buf = [0u32; SPAN];
+        for (i, part) in coverage.chunks(SPAN).enumerate() {
+            let x = x + i * SPAN;
+            let row = &mut buf[..part.len()];
+            self.read(x, y, row);
+            for (p, &a) in row.iter_mut().zip(part) {
+                *p = blend(*p, color, a);
+            }
+            self.write(x, y, row);
+        }
+    }
+}
+
+/// Pixels a row is drawn in at a time (a stack buffer).
+const SPAN: usize = 256;
+
+/// `img` scaled to `w` x `h` at (x, y), clipped: each target pixel takes
+/// the source pixel its position falls in (16.16 fixed point, stepped: no
+/// division per pixel, which the A9 does in software for 64 bits).
+fn image(s: &mut impl Target, img: &Image, x: i32, y: i32, w: i32, h: i32) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let (sw, sh) = s.size();
+    let clip = |v: i64, size: usize| v.clamp(0, size as i64);
+    let (x, y, w, h) = (x as i64, y as i64, w as i64, h as i64);
+    let (x0, x1) = (clip(x, sw), clip(x + w, sw));
+    let (y0, y1) = (clip(y, sh), clip(y + h, sh));
+    let (iw, ih) = (img.width as i64, img.height as i64);
+    // source columns per target column; (w - 1) steps stay below iw << 16
+    // (iw <= 8192: 2^29)
+    let step = ((iw << 16) / w) as u32;
+    let mut buf = [0u32; SPAN];
+    let mut under = [0u32; SPAN];
+    for dy in y0..y1 {
+        let sy = ((dy - y) * ih / h) as usize;
+        let src = &img.pixels[sy * iw as usize..][..iw as usize];
+        let mut cx = x0;
+        while cx < x1 {
+            let n = ((x1 - cx) as usize).min(SPAN);
+            let row = &mut buf[..n];
+            let mut pos = ((cx - x) as u64 * step as u64) as u32;
+            for p in row.iter_mut() {
+                *p = src[(pos >> 16) as usize];
+                pos = pos.wrapping_add(step);
+            }
+            if img.opaque {
+                for p in row.iter_mut() {
+                    *p &= 0x00ff_ffff;
+                }
+            } else {
+                let u = &mut under[..n];
+                s.read(cx as usize, dy as usize, u);
+                for (p, &b) in row.iter_mut().zip(u.iter()) {
+                    *p = blend(b, *p & 0x00ff_ffff, (*p >> 24) as u8);
+                }
+            }
+            s.write(cx as usize, dy as usize, row);
+            cx += n as i64;
+        }
+    }
 }
 
 /// `color` over `under` by coverage `a` (0..=255).
@@ -246,6 +408,16 @@ impl Target for Surface<'_> {
         }
     }
 
+    fn read(&self, x: usize, y: usize, out: &mut [u32]) {
+        let at = y * self.stride + x;
+        out.copy_from_slice(&self.pixels[at..at + out.len()]);
+    }
+
+    fn write(&mut self, x: usize, y: usize, pixels: &[u32]) {
+        let at = y * self.stride + x;
+        self.pixels[at..at + pixels.len()].copy_from_slice(pixels);
+    }
+
     fn blend(&mut self, x: usize, y: usize, coverage: &[u8], color: u32) {
         let at = y * self.stride + x;
         for (p, &a) in self.pixels[at..at + coverage.len()]
@@ -304,6 +476,7 @@ mod tests {
                 op::FILL_RECT,
                 0,
             ],
+            images: Vec::new(),
         };
         l.play(&mut s);
         assert_eq!(px, [9, 0, 0, 0]);
@@ -337,8 +510,46 @@ mod tests {
         bad.text(0, 0, 10, 1, "abc");
         let mut cut = bad.words().to_vec();
         cut.pop();
-        let cut = List { words: cut };
+        let cut = List {
+            words: cut,
+            images: Vec::new(),
+        };
         let mut px2 = vec![0u32; 4];
         cut.play(&mut Surface::new(&mut px2, 2, 2, 2).unwrap());
+    }
+
+    #[test]
+    fn images_scaled_and_blended() {
+        // 2x1: opaque red, half-transparent blue
+        let img = Arc::new(Image::new(2, 1, vec![0xffff0000, 0x800000ff]));
+        assert!(!img.opaque());
+        let solid = Arc::new(Image::new(1, 1, vec![0xff00ff00]));
+        let mut px = vec![0u32; 8 * 4];
+        let mut s = Surface::new(&mut px, 8, 4, 8).unwrap();
+        let mut l = List::new();
+        l.clear(0xffffff);
+        // twice the size: 4x2 at (-1, 1), its left column clipped
+        l.image(&img, -1, 1, 4, 2);
+        l.image(&solid, 6, 0, 5, 1);
+        l.image(&img, 0, 3, 0, 1);
+        l.play(&mut s);
+        // one entry per image
+        assert_eq!(l.images().len(), 2);
+        assert_eq!(s.get(0, 1), 0xff0000);
+        // blue at alpha 128 over white
+        assert_eq!(s.get(1, 1), 0x7f7fff);
+        assert_eq!((s.get(2, 2), s.get(3, 2)), (0x7f7fff, 0xffffff));
+        assert_eq!((s.get(0, 0), s.get(0, 3)), (0xffffff, 0xffffff));
+        assert_eq!(
+            (s.get(6, 0), s.get(7, 0), s.get(5, 0)),
+            (0x00ff00, 0x00ff00, 0xffffff)
+        );
+        // a bad index ends the list
+        let bad = List {
+            words: vec![op::IMAGE, 5, 0, 0, 1, 1, op::CLEAR, 1],
+            images: Vec::new(),
+        };
+        bad.play(&mut s);
+        assert_eq!(s.get(4, 3), 0xffffff);
     }
 }

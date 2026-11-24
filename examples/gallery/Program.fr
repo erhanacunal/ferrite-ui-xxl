@@ -1,0 +1,50 @@
+namespace Gallery;
+
+using Ferrite;
+
+// Images from the package's res/ directory: a JPEG photo (1600x1000) fit to
+// the screen or at its own size (cropped), PNG icons with transparency over
+// it at 1x-3x. A touch switches the photo's mode; key q quits.
+class Program {
+    Image photo;
+    Image star;
+    Image badge;
+    bool fit = true;
+
+    void Draw() {
+        int w = Screen.Width();
+        int h = Screen.Height();
+        if (fit) {
+            Screen.DrawImageScaled(photo, 0, 0, w, h);
+        } else {
+            Screen.Clear(0x101018);
+            Screen.DrawImage(photo, (w - photo.Width) / 2, (h - photo.Height) / 2);
+        }
+        int x = 40;
+        for (int s = 1; s <= 3; s++) {
+            int size = star.Width * s;
+            Screen.DrawImageScaled(star, x, h - 40 - size, size, size);
+            x += size + 32;
+        }
+        string mode = "fit";
+        if (!fit) { mode = "own size"; }
+        string label = "photo.jpg " + photo.Width + "x" + photo.Height + ", " + mode + ": touch to switch";
+        // the badge stretched to the label
+        Screen.DrawImageScaled(badge, 32, 24, Screen.TextWidth(label, 26) + 48, badge.Height);
+        Screen.DrawText(56, 66, label, 26, 0xffffff);
+        Screen.Show();
+    }
+
+    void On(int what, int arg, string text) {
+        if (Input.IsDown(what)) { fit = !fit; Draw(); }
+        if (Input.IsKey(what) && arg == 'q') { Looper.Quit(); }
+    }
+
+    void Main() {
+        photo = Image.Load("photo.jpg");
+        star = Image.Load("icons/star.png");
+        badge = Image.Load("icons/badge.png");
+        Looper.SetHandler(On);
+        Draw();
+    }
+}

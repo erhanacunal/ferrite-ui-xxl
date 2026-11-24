@@ -1,0 +1,16 @@
+[package]
+name = "ferrite-image"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# Images: PNG and JPEG decoded in software (zune-png / zune-jpeg: no_std,
+# MIT / Apache-2.0 / Zlib) into ferrite_gfx::Image. `no_std` + alloc.
+[lib]
+name = "ferrite_image"
+
+[dependencies]
+ferrite-gfx = { path = "../gfx" }
+zune-core = { version = "0.5", default-features = false }
+zune-jpeg = { version = "0.5", default-features = false }
+zune-png = { version = "0.5", default-features = false }
