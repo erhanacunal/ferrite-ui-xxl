@@ -118,11 +118,22 @@ platform port, so the render tree is ported once, onto the new view model.
   instructions in 262 ms = 8 per µs, 31 collections (16 K-word initial
   heap). The baseline for phase 7. The HAL's heap_test `memory.x` (1 GiB
   heap) overruns the board's 1 GiB of DRAM: use ferrite-ui-xl's layout.
+- 2026-11-24: measuring: `Debug.Micros()`, `examples/bench` (ns per
+  operation, the empty loop subtracted), the VM's `prof` feature (count and
+  time per opcode; `fr run --prof`, firmware `-Prof` with the cycle
+  counter), firmware `-Mhz`. Board at 1400 MHz: the empty loop pass 376 ns,
+  field += 262, static call 507, virtual 593, interface 591, delegate 688,
+  array 431, `new` 1179, `"item " + i` 2401 (beyond the loop); 12
+  instructions per µs. Every opcode costs ~120-150 cycles, `mov` / `const` /
+  `jmp` as much as `add`: the dispatch loop is the cost (ferrite-ui-xl's
+  `exec_one` measured ~72 cycles at 1 GHz before its threaded dispatch).
+  `const` + `mov` are 28 % of the instructions: the compiler's share.
 
 ## Next steps
 
-1. VM on the board, next: modules from storage (USERDATA ext4) or HTTP
-   instead of compiled in; the CPU clock and an interpreter profile on the
-   board.
+1. Interpreter speed: state in locals, threaded dispatch (one indirect
+   branch per handler, `explicit_tail_calls`, as ferrite-ui-xl), Cortex-A9
+   codegen flags; compiler: immediates, compare-and-branch, loop
+   inversion, fewer moves. Then modules from storage / HTTP.
 2. Packed `byte[]`, string interpolation, `StringBuilder`.
 3. Multicast delegates / events.
