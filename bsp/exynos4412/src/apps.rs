@@ -59,7 +59,8 @@ pub fn valid_id(id: &str) -> bool {
 }
 
 /// Package `id`'s module: `extra` if it is that one (being installed), the
-/// installed one, else the image's.
+/// installed one, else the image's. An installed one this firmware can't
+/// read (a module format older than it) gives way to the image's, if any.
 fn find(id: &str, extra: Option<(&str, &[u8])>) -> Result<Module, String> {
     let read = |b: &[u8]| Module::read(b).map_err(|e| format!("{id}: bad module ({e:?})"));
     if let Some((x, b)) = extra
@@ -67,10 +68,14 @@ fn find(id: &str, extra: Option<(&str, &[u8])>) -> Result<Module, String> {
     {
         return read(b);
     }
+    let bundled = bundled().into_iter().find(|(x, _)| x == id);
     if let Some(b) = storage::read(storage::PACKAGES, &file_name(id), MODULE_MAX) {
-        return read(&b);
+        match (read(&b), &bundled) {
+            (Err(e), Some(_)) => crate::out::say!("{e}: the image's instead"),
+            (r, _) => return r,
+        }
     }
-    match bundled().into_iter().find(|(x, _)| x == id) {
+    match bundled {
         Some((_, b)) => read(b),
         None => Err(format!("package {id} is not installed")),
     }
