@@ -7,8 +7,12 @@ pub enum Type {
     Void,
     Int,
     Bool,
+    Float,
+    Str,
     /// a class name as written (`View`, `Ferrite.UI.View`)
     Class(String),
+    /// `T[]`
+    Array(Box<Type>),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -107,6 +111,14 @@ pub enum Stmt {
     Break(Pos),
     Continue(Pos),
     Block(Block),
+    /// `foreach (T x in e)` / `foreach (var x in e)` over an array or a string
+    Foreach {
+        ty: Option<Type>,
+        name: String,
+        iter: Expr,
+        body: Block,
+        pos: Pos,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +160,8 @@ pub struct Expr {
 #[derive(Debug)]
 pub enum ExprKind {
     Int(i64),
+    Float(f32),
+    Str(String),
     Bool(bool),
     Null,
     This,
@@ -172,4 +186,13 @@ pub enum ExprKind {
     As(Box<Expr>, Type),
     /// `(T)e`
     Cast(Type, Box<Expr>),
+    /// `a[i]`
+    Index(Box<Expr>, Box<Expr>),
+    /// `new T[n]` (elements of type `T`; `new int[n][]`: `int[]`) or
+    /// `new T[] { a, b }`
+    NewArray {
+        elem: Type,
+        len: Option<Box<Expr>>,
+        init: Option<Vec<Expr>>,
+    },
 }

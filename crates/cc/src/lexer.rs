@@ -6,6 +6,9 @@ use crate::{Diag, Pos};
 pub enum Tok {
     Ident(String),
     Int(i64),
+    Float(f32),
+    /// a string literal's text (escapes resolved)
+    Str(String),
     /// a keyword or punctuation, as written
     Sym(&'static str),
     Eof,
@@ -21,7 +24,11 @@ const KEYWORDS: &[&str] = &[
     "void",
     "int",
     "bool",
+    "float",
+    "string",
     "var",
+    "foreach",
+    "in",
     "new",
     "return",
     "if",
@@ -117,12 +124,111 @@ pub fn lex(file: u16, src: &str) -> Result<Vec<Token>, Diag> {
                 None => Tok::Ident(word.to_string()),
             };
             out.push(Token { tok, pos: p });
+        } else if ch == b'"' || ch == b'\'' {
+            // a string, or a character (its code as an int)
+            let quote = ch;
+            i += 1;
+            let mut text = String::new();
+            loop {
+                let Some(&c) = b.get(i) else {
+                    return Err(Diag::new(p, "unterminated literal"));
+                };
+                if c == b'\n' {
+                    return Err(Diag::new(p, "unterminated literal (a line break inside)"));
+                }
+                i += 1;
+                if c == quote {
+                    break;
+                }
+                if c != b'\\' {
+                    // copy the whole UTF-8 character
+                    let n = src[i - 1..].chars().next().unwrap().len_utf8();
+                    text.push_str(&src[i - 1..i - 1 + n]);
+                    i += n - 1;
+                    continue;
+                }
+                let e = b.get(i).copied().unwrap_or(0);
+                i += 1;
+                text.push(match e {
+                    b'n' => '\n',
+                    b't' => '\t',
+                    b'r' => '\r',
+                    b'0' => '\0',
+                    b'\\' => '\\',
+                    b'"' => '"',
+                    b'\'' => '\'',
+                    _ => {
+                        return Err(Diag::new(
+                            p,
+                            "unknown escape (`\\n \\t \\r \\0 \\\\ \\\" \\'`)",
+                        ));
+                    }
+                });
+            }
+            let tok = if quote == b'"' {
+                Tok::Str(text)
+            } else {
+                let mut cs = text.chars();
+                match (cs.next(), cs.next()) {
+                    (Some(c), None) => Tok::Int(c as i64),
+                    _ => return Err(Diag::new(p, "a character literal holds one character")),
+                }
+            };
+            col += src[start..i].chars().count() as u32;
+            out.push(Token { tok, pos: p });
+            continue;
+        } else if ch.is_ascii_digit() && !(b[i..].starts_with(b"0x") || b[i..].starts_with(b"0X")) {
+            // decimal: an int, or a float with `.digits`, an exponent or `f`
+            while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'_') {
+                i += 1;
+            }
+            let mut is_float = false;
+            if b.get(i) == Some(&b'.') && b.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+                is_float = true;
+                i += 1;
+                while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'_') {
+                    i += 1;
+                }
+            }
+            if matches!(b.get(i), Some(b'e' | b'E')) {
+                let mut j = i + 1;
+                if matches!(b.get(j), Some(b'+' | b'-')) {
+                    j += 1;
+                }
+                if b.get(j).is_some_and(|c| c.is_ascii_digit()) {
+                    is_float = true;
+                    i = j;
+                    while i < b.len() && b[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+            }
+            let text: String = src[start..i].chars().filter(|&c| c != '_').collect();
+            if matches!(b.get(i), Some(b'f' | b'F')) {
+                is_float = true;
+                i += 1;
+            }
+            if i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                return Err(Diag::new(p, format!("bad number `{}`", &src[start..=i])));
+            }
+            let tok = if is_float {
+                let v: f32 = text
+                    .parse()
+                    .map_err(|_| Diag::new(p, format!("bad number `{text}`")))?;
+                Tok::Float(v)
+            } else {
+                let v = text
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|&v| v <= u32::MAX as i64)
+                    .ok_or_else(|| Diag::new(p, format!("bad number `{}`", &src[start..i])))?;
+                Tok::Int(v)
+            };
+            out.push(Token { tok, pos: p });
         } else if ch.is_ascii_digit() {
-            let (radix, digits) = if b[i..].starts_with(b"0x") || b[i..].starts_with(b"0X") {
+            let (radix, digits) = {
                 i += 2;
                 (16, i)
-            } else {
-                (10, i)
             };
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                 i += 1;

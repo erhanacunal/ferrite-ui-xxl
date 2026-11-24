@@ -10,12 +10,52 @@ extern crate alloc;
 pub mod heap;
 pub mod link;
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use ferrite_format::module::{NONE, flags};
 use ferrite_format::op;
 
 pub use heap::Heap;
 pub use link::{LoadError, Natives, Program};
+
+/// Class ids of the built-in heap objects (outside the program's classes).
+pub mod builtin {
+    /// an array of primitives: one word per element
+    pub const ARRAY_PRIM: u32 = 0xFFFF_FF00;
+    /// an array of references
+    pub const ARRAY_REF: u32 = 0xFFFF_FF01;
+    /// a string: slot 0 = byte length, then the UTF-8 bytes packed
+    /// little-endian, four per word
+    pub const STRING: u32 = 0xFFFF_FF02;
+}
+
+/// The bytes of string `h` (None if it isn't a string).
+pub fn str_bytes(heap: &Heap, h: u32) -> Option<Vec<u8>> {
+    if heap.class_of(h)? != builtin::STRING {
+        return None;
+    }
+    let w = heap.words(h)?;
+    let len = (*w.first()? as usize).min((w.len() - 1) * 4);
+    let mut out = Vec::with_capacity(len);
+    for word in &w[1..] {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out.truncate(len);
+    Some(out)
+}
+
+/// String `h` as text (invalid UTF-8 replaced).
+pub fn read_str(heap: &Heap, h: u32) -> Option<String> {
+    str_bytes(heap, h).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// A float's text, as `F2S` makes it.
+fn float_text(f: f32) -> String {
+    use core::fmt::Write;
+    let mut s = String::new();
+    let _ = write!(s, "{f}");
+    s
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
@@ -27,6 +67,10 @@ pub enum Fault {
     BadAccess,
     /// `(T)x` on an object that isn't a `T`
     InvalidCast,
+    /// an array index outside `0..Length` (or a string's)
+    IndexOutOfRange,
+    /// `new T[n]` with `n < 0`
+    NegativeSize,
     NoEntry,
     /// raised by a native method (its own code)
     Native(u32),
@@ -79,6 +123,8 @@ pub struct Vm {
     frames: Vec<Frame>,
     /// handles kept alive outside any frame (the Program instance)
     pinned: Vec<u32>,
+    /// per literal: its string, allocated on first use (0 = not yet)
+    literals: Vec<u32>,
     ret: u32,
     limits: Limits,
     /// instructions executed
@@ -93,6 +139,7 @@ impl Vm {
             regs: Vec::new(),
             frames: Vec::new(),
             pinned: Vec::new(),
+            literals: Vec::new(),
             ret: 0,
             limits,
             steps: 0,
@@ -192,6 +239,55 @@ impl Vm {
     /// Allocate an instance of `class`, collecting / growing as needed.
     fn new_object(&mut self, class: u32) -> Result<u32, Fault> {
         let slots = self.prog.classes[class as usize].slots as usize;
+        self.alloc(class, slots)
+    }
+
+    /// A string holding `bytes`.
+    pub fn new_string(&mut self, bytes: &[u8]) -> Result<u32, Fault> {
+        let h = self.alloc(builtin::STRING, 1 + bytes.len().div_ceil(4))?;
+        let w = self.heap.words_mut(h).ok_or(Fault::OutOfMemory)?;
+        w[0] = bytes.len() as u32;
+        for (i, chunk) in bytes.chunks(4).enumerate() {
+            let mut b = [0u8; 4];
+            b[..chunk.len()].copy_from_slice(chunk);
+            w[1 + i] = u32::from_le_bytes(b);
+        }
+        Ok(h)
+    }
+
+    /// The bytes of a string register value (null = empty).
+    fn string_arg(&self, h: u32) -> Result<Vec<u8>, Fault> {
+        if h == 0 {
+            return Ok(Vec::new());
+        }
+        str_bytes(&self.heap, h).ok_or(Fault::BadAccess)
+    }
+
+    /// Length of array `h`.
+    fn array_len(&self, h: u32) -> Result<usize, Fault> {
+        if h == 0 {
+            return Err(Fault::NullReference);
+        }
+        match self.heap.class_of(h) {
+            Some(builtin::ARRAY_PRIM | builtin::ARRAY_REF) => {
+                self.heap.slots_of(h).ok_or(Fault::BadAccess)
+            }
+            _ => Err(Fault::BadAccess),
+        }
+    }
+
+    /// Array `h`'s slot `i` (checked).
+    fn element(&self, h: u32, i: u32) -> Result<usize, Fault> {
+        let n = self.array_len(h)?;
+        if (i as usize) < n {
+            Ok(i as usize)
+        } else {
+            Err(Fault::IndexOutOfRange)
+        }
+    }
+
+    /// Allocate `slots` zeroed words of class `class`.
+    fn alloc(&mut self, class: u32, slots: usize) -> Result<u32, Fault> {
         if !self.heap.fits(slots) {
             self.collect();
             if !self.heap.fits(slots) && !self.heap.grow_for(slots) {
@@ -210,6 +306,7 @@ impl Vm {
             regs,
             frames,
             pinned,
+            literals,
             ..
         } = self;
         let methods = &prog.methods;
@@ -221,7 +318,11 @@ impl Vm {
                 .filter(|&r| m.is_ref_reg(r))
                 .map(move |r| regs[base + r])
         });
-        heap.collect(pinned.iter().copied().chain(frame_refs), &*prog);
+        let literals = literals.iter().copied();
+        heap.collect(
+            pinned.iter().copied().chain(literals).chain(frame_refs),
+            &*prog,
+        );
     }
 
     /// Run until the frame stack is back to `depth`.
@@ -244,6 +345,13 @@ impl Vm {
                 ($f:expr) => {{
                     let (x, y) = (self.regs[b()] as i32, self.regs[c()] as i32);
                     self.regs[a()] = $f(x, y) as u32;
+                }};
+            }
+            macro_rules! fbin {
+                ($f:expr) => {{
+                    let x = f32::from_bits(self.regs[b()]);
+                    let y = f32::from_bits(self.regs[c()]);
+                    self.regs[a()] = $f(x, y);
                 }};
             }
             match o {
@@ -343,11 +451,104 @@ impl Vm {
                         _ => return Err(Fault::InvalidCast),
                     };
                 }
+                op::FADD => fbin!(|x: f32, y: f32| (x + y).to_bits()),
+                op::FSUB => fbin!(|x: f32, y: f32| (x - y).to_bits()),
+                op::FMUL => fbin!(|x: f32, y: f32| (x * y).to_bits()),
+                op::FDIV => fbin!(|x: f32, y: f32| (x / y).to_bits()),
+                op::FREM => fbin!(|x: f32, y: f32| (x % y).to_bits()),
+                op::FNEG => self.regs[a()] = (-f32::from_bits(self.regs[b()])).to_bits(),
+                op::FEQ => fbin!(|x, y| (x == y) as u32),
+                op::FNE => fbin!(|x, y| (x != y) as u32),
+                op::FLT => fbin!(|x, y| (x < y) as u32),
+                op::FLE => fbin!(|x, y| (x <= y) as u32),
+                op::FGT => fbin!(|x, y| (x > y) as u32),
+                op::FGE => fbin!(|x, y| (x >= y) as u32),
+                op::I2F => self.regs[a()] = (self.regs[b()] as i32 as f32).to_bits(),
+                op::F2I => self.regs[a()] = f32::from_bits(self.regs[b()]) as i32 as u32,
+                op::NEWARR => {
+                    let n = self.regs[b()] as i32;
+                    if n < 0 {
+                        return Err(Fault::NegativeSize);
+                    }
+                    let class = if code[pc + 3] != 0 {
+                        builtin::ARRAY_REF
+                    } else {
+                        builtin::ARRAY_PRIM
+                    };
+                    let d = a();
+                    self.regs[d] = self.alloc(class, n as usize)?;
+                }
+                op::ALEN => {
+                    let h = self.regs[b()];
+                    self.regs[a()] = self.array_len(h)? as u32;
+                }
+                op::AGET => {
+                    let h = self.regs[b()];
+                    let i = self.element(h, self.regs[c()])?;
+                    self.regs[a()] = self.heap.get(h, i).ok_or(Fault::BadAccess)?;
+                }
+                op::APUT => {
+                    let h = self.regs[b()];
+                    let i = self.element(h, self.regs[c()])?;
+                    self.heap.set(h, i, self.regs[a()]);
+                }
+                op::SCONST => {
+                    let (d, lit) = (a(), u16_at(2));
+                    if self.literals.len() < self.prog.literals.len() {
+                        self.literals.resize(self.prog.literals.len(), 0);
+                    }
+                    if self.literals[lit] == 0 {
+                        let bytes = core::mem::take(&mut self.prog.literals[lit]);
+                        let h = self.new_string(&bytes);
+                        self.prog.literals[lit] = bytes;
+                        self.literals[lit] = h?;
+                    }
+                    self.regs[d] = self.literals[lit];
+                }
+                op::SCAT => {
+                    let mut s = self.string_arg(self.regs[b()])?;
+                    s.extend_from_slice(&self.string_arg(self.regs[c()])?);
+                    let d = a();
+                    self.regs[d] = self.new_string(&s)?;
+                }
+                op::SEQ => {
+                    let (x, y) = (self.regs[b()], self.regs[c()]);
+                    let eq =
+                        x == y || x != 0 && y != 0 && self.string_arg(x)? == self.string_arg(y)?;
+                    self.regs[a()] = eq as u32;
+                }
+                op::SLEN | op::SAT => {
+                    let h = self.regs[b()];
+                    if h == 0 {
+                        return Err(Fault::NullReference);
+                    }
+                    let s = self.string_arg(h)?;
+                    self.regs[a()] = if o == op::SLEN {
+                        s.len() as u32
+                    } else {
+                        *s.get(self.regs[c()] as usize)
+                            .ok_or(Fault::IndexOutOfRange)? as u32
+                    };
+                }
+                op::I2S | op::F2S | op::B2S => {
+                    let v = self.regs[b()];
+                    let text = match o {
+                        op::I2S => alloc::format!("{}", v as i32),
+                        op::F2S => float_text(f32::from_bits(v)),
+                        _ => String::from(if v != 0 { "true" } else { "false" }),
+                    };
+                    let d = a();
+                    self.regs[d] = self.new_string(text.as_bytes())?;
+                }
                 op::CALL | op::CALL_VIRT | op::CALL_IFACE => {
                     let method = u16_at(1) as u32;
                     let (first, argc) = (code[pc + 3] as usize + base, code[pc + 4] as usize);
                     let m = &self.prog.methods[method as usize];
-                    let recv = self.regs[first];
+                    let recv = if m.is(flags::STATIC) {
+                        0
+                    } else {
+                        self.regs[first]
+                    };
                     if !m.is(flags::STATIC) && recv == 0 {
                         return Err(Fault::NullReference);
                     }
@@ -356,7 +557,11 @@ impl Vm {
                         op::CALL => method,
                         _ => {
                             let class = self.heap.class_of(recv).ok_or(Fault::BadAccess)?;
-                            let cls = &self.prog.classes[class as usize];
+                            let cls = self
+                                .prog
+                                .classes
+                                .get(class as usize)
+                                .ok_or(Fault::BadAccess)?;
                             let target = if o == op::CALL_VIRT {
                                 cls.vtable
                                     .get(self.prog.vslots[method as usize] as usize)

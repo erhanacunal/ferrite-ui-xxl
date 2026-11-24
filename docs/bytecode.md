@@ -5,11 +5,11 @@ it, the VM reads it. This page explains; the code is the reference.
 
 ## Module (`.frx`)
 
-Little-endian. Header `FRX\0`, version (3), flags, package id (string),
+Little-endian. Header `FRX\0`, version (4), flags, package id (string),
 package version, entry class (an own class, `Program`, or `NONE` =
 0xFFFFFFFF for a library). Then the tables:
 
-- **strings:** names. Length u16 + UTF-8.
+- **strings:** names and string literals. Length u16 + UTF-8.
 - **import classes:** full names of classes defined by modules loaded before.
 - **import methods:** (class, name) of methods of imported classes.
 - **field refs:** (class, name) of every field the code reads or writes.
@@ -22,9 +22,10 @@ package version, entry class (an own class, `Program`, or `NONE` =
   register count, reference-register bitmap, code. A constructor is named
   `.ctor`.
 
-A type is a kind plus, for `Ref`, a class. Kinds: `Void` 0, `Int` 1, `Bool`
-2, `Float` 3, `Ref` 4. Types carry the class so a compiler can read a library
-module as its declarations (no header files).
+A type is a kind, for `Ref` a class, and array dimensions (`int[][]` = Int,
+2). Kinds: `Void` 0, `Int` 1, `Bool` 2, `Float` 3, `Ref` 4, `Str` 5. Types
+carry the class so a compiler can read a library module as its declarations
+(no header files).
 
 Local indices: class `i` is own class `i` below the own count, else import
 `i - own`; methods the same; a field operand indexes the field refs.
@@ -35,7 +36,15 @@ Register-based (Dalvik-like). A frame is a window of the VM's register file:
 the parameters are its first registers, the rest start zeroed. Registers are
 32-bit words; each has one kind for the whole method (the compiler keeps
 primitive and reference registers apart), so the method's GC map is a single
-bitmap. References are handles into the heap's table (0 = null).
+bitmap. References are handles into the heap's table (0 = null). A float
+is its f32 bits in a word.
+
+Besides class instances the heap holds built-in objects with reserved class
+ids: arrays of primitives / of references (one word per element; the slot
+count is the length; the collector traces every slot of a reference array)
+and strings (slot 0 = byte length, then the UTF-8 bytes packed four per
+word, little-endian). A string literal is allocated on first use and kept
+(one shared, immutable instance).
 
 ## Instructions
 
@@ -62,6 +71,18 @@ code offsets), immediates four.
 | `call` 38 | method first argc | call `method` with arguments in registers first..; an instance method's receiver is the first (null faults); natives go to the host |
 | `call.virt` 39 | method first argc | call the receiver's class's vtable entry at `method`'s slot |
 | `call.iface` 3A | method first argc | call the receiver's class's implementation of interface method `method` (its itable, sorted, binary search) |
+| `fadd`…`frem` 40–44 | a b c | float a = b op c (IEEE; no fault) |
+| `fneg` 45 | a b | a = -b |
+| `feq`…`fge` 46–4B | a b c | a = (b op c) as 0 / 1 (false with a NaN, but `fne`) |
+| `i2f` 4C / `f2i` 4D | a b | a = (float)b / (int)b (toward zero, saturating, NaN = 0) |
+| `newarr` 50 | a b imm8 | a = a new array of b elements (b < 0 faults); imm 1 = references |
+| `alen` 51 | a b | a = b.Length |
+| `aget` 52 / `aput` 53 | a b c | a = b[c] / b[c] = a (null b, c outside faults) |
+| `sconst` 54 | a string | a = the literal (the loader rewrites the module string index to a program literal) |
+| `scat` 55 | a b c | a = b + c (null = "") |
+| `seq` 56 | a b c | a = (b == c) by content (null equals only null) |
+| `slen` 57 / `sat` 58 | a b / a b c | a = b.Length / a = b[c] (a byte) |
+| `i2s` 59, `f2s` 5A, `b2s` 5B | a b | a = the text of int / float / bool b |
 
 ## Linking (`crates/vm/src/link.rs`)
 
@@ -92,6 +113,7 @@ callee's parameter count, `ret` matches the return kind, code ends in
 `ret` / `ret.void` / `jmp`, superclasses come first, imports and natives
 resolve, `new` names a concrete class, `call` targets a method with code,
 `call.virt` a virtual one, `call.iface` an interface method; interfaces
-have only abstract instance methods and no fields. A dispatched call checks
-the target's parameter count. Handles are checked on every use, so a bad module can fault but not
+have only abstract instance methods and no fields, `sconst` names a string
+of the module. A dispatched call checks the target's parameter count; array
+and string instructions check the object's class. Handles are checked on every use, so a bad module can fault but not
 corrupt memory. A kind-checking verifier comes later.

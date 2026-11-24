@@ -40,9 +40,23 @@ carry no state).
   them (docs/bytecode.md "Linking"), so a library may add members or change
   its layout without recompiling apps. An app may subclass a library class;
   `private` library members are hidden from it.
-- **Types:** `int` (32-bit, wrapping), `bool`, `void` (returns only), class
-  types. `null` for any class type. No implicit conversions; conditions are
-  `bool`.
+- **Types:** `int` (32-bit, wrapping), `float` (32-bit IEEE), `bool`,
+  `string`, `void` (returns only), class and interface types, arrays
+  (`int[]`, `Shape[]`, `int[][]`). `null` for any reference type (classes,
+  strings, arrays). The one implicit conversion is `int` → `float`
+  (assignments, arguments, returns, array elements, mixed arithmetic);
+  `(int)f` truncates toward zero (saturating, NaN = 0), `(float)i`.
+  Conditions are `bool`.
+- **Literals:** `42`, `0xFF`, `1_000`, `1.5`, `1e3`, `2f`, `"text"` (escapes
+  `\n \t \r \0 \\ \" \'`), `'a'` (an `int`: the character's code), `true`,
+  `false`, `null`.
+- **Strings:** immutable UTF-8; one shared instance per literal. `+`
+  concatenates (an `int`, `float` or `bool` operand converts; null counts as
+  `""`), `== !=` compare contents, `s.Length` (bytes), `s[i]` (a byte as an
+  `int`; no `char` type yet). `Debug.Log(string)` prints one.
+- **Arrays:** `new int[n]` (zeroed / null elements), `new int[] { 1, 2 }`,
+  jagged `new int[n][]`; `a[i]` (outside `0..Length` faults), `a.Length`.
+  Invariant: a `Bird[]` is not an `Animal[]`. Elements are one word each.
 - **Classes:** fields (with initializers), one constructor (`Name(params)`,
   implicit when absent), instance and static methods, single inheritance
   (`class B : A, IX, IY`: the base class first, then interfaces): fields and
@@ -74,22 +88,28 @@ carry no state).
   natives implemented by the host, resolved by `Class.Method` at load.
 - **Statements:** `int x = e;`, `var x = e;`, `T x;` (zero / null),
   assignment and `+= -= *= /= %= &= |= ^= <<= >>= >>>=`, `++` / `--` (prefix,
-  postfix), calls, `new`, `if` / `else`, `while`, `for`, `break`, `continue`,
-  `return`, blocks. A non-void method must return on every path.
-- **Expressions:** `+ - * / %` (C# truncating division; `/` and `%` by zero
-  fault), `& | ^ ~ << >> >>>`, comparisons, `== !=` on objects (identity),
-  `&& || !` (short-circuit), `?:`, field access chains, `new C(args)`.
+  postfix; on locals, fields and elements; `+=` also on strings), calls,
+  `new`, `if` / `else`, `while`, `for`, `foreach (T x in e)` (`var` too;
+  over an array or a string's bytes; `e` is evaluated once), `break`,
+  `continue`, `return`, blocks. A non-void method must return on every path.
+- **Expressions:** `+ - * / %` (int: C# truncating division, `/` and `%` by
+  zero fault; float: IEEE, no fault), `& | ^ ~ << >> >>>` (ints), comparisons,
+  `== !=` on objects and arrays (identity), on strings (contents), `&& || !`
+  (short-circuit), `?:`, field access chains, `a[i]`, `new C(args)`,
+  `new T[n]`.
 - **Memory:** garbage collected (precise mark-compact, per process). No
   `free`.
-- **Faults:** null reference, divide by zero, invalid cast, stack
-  overflow, out of memory end the program (`FaultAt`: method + pc).
+- **Faults:** null reference, divide by zero, invalid cast, index out of
+  range, negative array size, stack overflow, out of memory end the
+  program (`FaultAt`: method + pc).
 
 ## Next
 
 - A package manifest (permissions, the libraries an app needs with their
   versions); the framework loaded once and shared by all processes (the boot
   image).
-- `float`, `string` (immutable, UTF-8), arrays (`int[]`, `T[]`), `foreach`.
+- `char`, string methods (`Substring`, `IndexOf`, `Split`, formatting),
+  `byte[]` packed four per word, `int.Parse`.
 - Delegates / lambdas (event handlers), properties (`get` / `set`).
 - Exceptions (`try` / `catch` / `throw`), then generics.
 - Several compile errors per run, warnings.

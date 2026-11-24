@@ -3,4 +3,5 @@ namespace Ferrite;
 // Debug output (the host runner prints to stdout, the board to its console).
 public class Debug {
     public static extern void Print(int value);
+    public static extern void Log(string text);
 }

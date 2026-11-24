@@ -88,11 +88,15 @@ platform port, so the render tree is ported once, onto the new view model.
   `base.F()`, `is` / `as` / casts, C# constructor order; vtables and itables
   built at load (`call.virt`, `call.iface`), so library virtuals link by
   name too. 30 tests.
+- 2026-11-24: `float`, `string` (immutable UTF-8, literals shared, `+`
+  with conversions, content equality), arrays (prim / ref, jagged,
+  initializers), `foreach`, `Debug.Log`; module format v4 (array dims,
+  string kind). 37 tests.
 
 ## Next steps
 
-1. `float`, `string`, arrays (`foreach`).
-2. VM on the board: a minimal BSP entry that runs a module from storage and
+1. VM on the board: a minimal BSP entry that runs a module from storage and
    prints over the console (the start of phase 3).
+2. Delegates / lambdas (event handlers), properties.
 3. Package manifest (permissions, required libraries + versions).
-4. Delegates / lambdas (event handlers), properties.
+4. String methods, `char`, packed `byte[]`.

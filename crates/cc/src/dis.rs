@@ -86,14 +86,16 @@ pub fn module(m: &Module) -> String {
 }
 
 fn ty(m: &Module, t: TypeRef) -> String {
-    match t.kind {
+    let base: String = match t.kind {
         Kind::Void => "void".into(),
         Kind::Int => "int".into(),
         Kind::Bool => "bool".into(),
         Kind::Float => "float".into(),
+        Kind::Str => "string".into(),
         Kind::Ref if t.class == NONE => "ref".into(),
         Kind::Ref => m.class_name(t.class).to_string(),
-    }
+    };
+    base + &"[]".repeat(t.dims as usize)
 }
 
 pub fn code(m: &Module, code: &[u8]) -> String {
@@ -121,6 +123,13 @@ pub fn code(m: &Module, code: &[u8]) -> String {
             Fmt::L => format!("{}", u16_at(0)),
             Fmt::RL => format!("r{}, {}", b[0], u16_at(1)),
             Fmt::RC => format!("r{}, {}", b[0], m.class_name(u16_at(1) as u32)),
+            Fmt::RRB => format!(
+                "r{}, r{}, {}",
+                b[0],
+                b[1],
+                if b[2] != 0 { "ref" } else { "prim" }
+            ),
+            Fmt::RS => format!("r{}, {:?}", b[0], m.str(u16_at(1) as u32)),
             Fmt::RRC => format!("r{}, r{}, {}", b[0], b[1], m.class_name(u16_at(2) as u32)),
             Fmt::RRF => {
                 let field = m

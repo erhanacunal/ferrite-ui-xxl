@@ -32,6 +32,10 @@ pub enum Fmt {
     RRF,
     /// `a b class16`
     RRC,
+    /// `a b imm8`
+    RRB,
+    /// `a string16` (a module string, the loader rewrites it to a literal)
+    RS,
     /// `method16 first argc`
     Call,
 }
@@ -47,7 +51,7 @@ impl Fmt {
             Fmt::RI => 6,
             Fmt::L => 3,
             Fmt::RL => 4,
-            Fmt::RC => 4,
+            Fmt::RC | Fmt::RS | Fmt::RRB => 4,
             Fmt::RRF | Fmt::RRC => 5,
             Fmt::Call => 5,
         }
@@ -134,4 +138,49 @@ ops! {
     CALL_VIRT  = 0x39, Call, "call.virt";
     /// call the receiver's class's implementation of interface `method`
     CALL_IFACE = 0x3A, Call, "call.iface";
+
+    // float (f32 bits in a register): `a = b op c`
+    FADD     = 0x40, RRR,  "fadd";
+    FSUB     = 0x41, RRR,  "fsub";
+    FMUL     = 0x42, RRR,  "fmul";
+    /// IEEE: by zero gives an infinity / NaN, no fault
+    FDIV     = 0x43, RRR,  "fdiv";
+    FREM     = 0x44, RRR,  "frem";
+    FNEG     = 0x45, RR,   "fneg";
+    // float comparisons: `a = (b op c)` as 0 / 1 (false with a NaN, but `fne`)
+    FEQ      = 0x46, RRR,  "feq";
+    FNE      = 0x47, RRR,  "fne";
+    FLT      = 0x48, RRR,  "flt";
+    FLE      = 0x49, RRR,  "fle";
+    FGT      = 0x4A, RRR,  "fgt";
+    FGE      = 0x4B, RRR,  "fge";
+    /// `a = (float)b`
+    I2F      = 0x4C, RR,   "i2f";
+    /// `a = (int)b`, toward zero, saturating, NaN = 0
+    F2I      = 0x4D, RR,   "f2i";
+
+    /// `a = new array of b elements` (b < 0 faults); imm 1 = references
+    /// (null), 0 = primitives (zero)
+    NEWARR   = 0x50, RRB,  "newarr";
+    /// `a = b.Length`
+    ALEN     = 0x51, RR,   "alen";
+    /// `a = b[c]` (null `b` / index outside faults)
+    AGET     = 0x52, RRR,  "aget";
+    /// `b[c] = a`
+    APUT     = 0x53, RRR,  "aput";
+
+    /// `a = the string literal` (one shared, immutable instance)
+    SCONST   = 0x54, RS,   "sconst";
+    /// `a = b + c` (a null string counts as "")
+    SCAT     = 0x55, RRR,  "scat";
+    /// `a = (b == c)` by content as 0 / 1 (null equals only null)
+    SEQ      = 0x56, RRR,  "seq";
+    /// `a = b.Length` (bytes)
+    SLEN     = 0x57, RR,   "slen";
+    /// `a = b[c]` (a byte, 0..255)
+    SAT      = 0x58, RRR,  "sat";
+    /// `a = b.ToString()` of an int / float / bool
+    I2S      = 0x59, RR,   "i2s";
+    F2S      = 0x5A, RR,   "f2s";
+    B2S      = 0x5B, RR,   "b2s";
 }

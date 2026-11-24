@@ -54,6 +54,8 @@ impl Parser {
         let found = match self.peek() {
             Tok::Ident(n) => format!("`{n}`"),
             Tok::Int(v) => format!("`{v}`"),
+            Tok::Float(v) => format!("`{v}`"),
+            Tok::Str(s) => format!("\"{s}\""),
             Tok::Sym(s) => format!("`{s}`"),
             Tok::Eof => "end of file".to_string(),
         };
@@ -221,8 +223,27 @@ impl Parser {
         Ok(c)
     }
 
+    /// A type: a base type, then `[]` per array dimension.
     fn ty(&mut self) -> R<Type> {
+        let mut t = self.base_ty()?;
+        while self.is("[") && *self.peek_at(1) == Tok::Sym("]") {
+            self.bump();
+            self.bump();
+            t = Type::Array(Box::new(t));
+        }
+        Ok(t)
+    }
+
+    fn base_ty(&mut self) -> R<Type> {
         Ok(match self.peek().clone() {
+            Tok::Sym("float") => {
+                self.bump();
+                Type::Float
+            }
+            Tok::Sym("string") => {
+                self.bump();
+                Type::Str
+            }
             Tok::Sym("void") => {
                 self.bump();
                 Type::Void
@@ -270,19 +291,26 @@ impl Parser {
     /// Does a local declaration start here?
     fn at_local(&self) -> bool {
         match self.peek() {
-            Tok::Sym("int" | "bool" | "var") => true,
-            // `T x` or `A.B.T x`
+            Tok::Sym("int" | "bool" | "float" | "string" | "var") => true,
+            // `T x`, `A.B.T x`, `T[] x`
             Tok::Ident(_) => {
-                let mut i = 1;
-                while *self.peek_at(i) == Tok::Sym(".")
-                    && matches!(self.peek_at(i + 1), Tok::Ident(_))
-                {
-                    i += 2;
-                }
+                let i = self.skip_type_name(0);
                 matches!(self.peek_at(i), Tok::Ident(_))
             }
             _ => false,
         }
+    }
+
+    /// The index after a (dotted) class name at `i` and its `[]`s.
+    fn skip_type_name(&self, mut i: usize) -> usize {
+        i += 1;
+        while *self.peek_at(i) == Tok::Sym(".") && matches!(self.peek_at(i + 1), Tok::Ident(_)) {
+            i += 2;
+        }
+        while *self.peek_at(i) == Tok::Sym("[") && *self.peek_at(i + 1) == Tok::Sym("]") {
+            i += 2;
+        }
+        i
     }
 
     fn local(&mut self) -> R<Stmt> {
@@ -359,6 +387,26 @@ impl Parser {
                 cond,
                 step,
                 body: self.body()?,
+            });
+        }
+        if self.eat("foreach") {
+            self.expect("(")?;
+            let ty = if self.eat("var") {
+                None
+            } else {
+                Some(self.ty()?)
+            };
+            let name = self.ident()?;
+            self.expect("in")?;
+            let iter = self.expr()?;
+            self.expect(")")?;
+            let body = self.body()?;
+            return Ok(Stmt::Foreach {
+                ty,
+                name,
+                iter,
+                body,
+                pos,
             });
         }
         if self.eat("return") {
@@ -495,6 +543,12 @@ impl Parser {
                     pos,
                 });
             }
+            if let (UnOp::Neg, ExprKind::Float(v)) = (op, &e.kind) {
+                return Ok(Expr {
+                    kind: ExprKind::Float(-v),
+                    pos,
+                });
+            }
             return Ok(Expr {
                 kind: ExprKind::Unary(op, Box::new(e)),
                 pos,
@@ -519,6 +573,13 @@ impl Parser {
                     kind: ExprKind::Call(Box::new(e), args),
                     pos,
                 };
+            } else if self.eat("[") {
+                let i = self.expr()?;
+                self.expect("]")?;
+                e = Expr {
+                    kind: ExprKind::Index(Box::new(e), Box::new(i)),
+                    pos,
+                };
             } else if self.is("++") || self.is("--") {
                 let d = if self.is("++") { 1 } else { -1 };
                 self.bump();
@@ -535,27 +596,40 @@ impl Parser {
     /// After a `(`: is this a cast `(T)e`? A type, `)`, then something that
     /// starts an operand (not `+` / `-`, so `(a) - b` stays a subtraction).
     fn at_cast(&self) -> bool {
-        let mut i = 0;
-        match self.peek_at(i) {
-            Tok::Sym("int" | "bool") => {}
-            Tok::Ident(_) => {
-                while *self.peek_at(i + 1) == Tok::Sym(".")
-                    && matches!(self.peek_at(i + 2), Tok::Ident(_))
-                {
+        // the index after the type
+        let i = match self.peek_at(0) {
+            Tok::Sym("int" | "bool" | "float" | "string") => {
+                let mut i = 1;
+                while *self.peek_at(i) == Tok::Sym("[") && *self.peek_at(i + 1) == Tok::Sym("]") {
                     i += 2;
                 }
+                i
             }
+            Tok::Ident(_) => self.skip_type_name(0),
             _ => return false,
-        }
-        if *self.peek_at(i + 1) != Tok::Sym(")") {
+        };
+        if *self.peek_at(i) != Tok::Sym(")") {
             return false;
         }
+        // `(int)-x` is a cast too when the type is a keyword
+        let keyword = matches!(self.peek_at(0), Tok::Sym(_));
         matches!(
-            self.peek_at(i + 2),
+            self.peek_at(i + 1),
             Tok::Ident(_)
                 | Tok::Int(_)
+                | Tok::Float(_)
+                | Tok::Str(_)
                 | Tok::Sym("(" | "this" | "base" | "new" | "null" | "true" | "false" | "!" | "~")
-        )
+        ) || keyword && matches!(self.peek_at(i + 1), Tok::Sym("-" | "+"))
+    }
+
+    /// After `new`: a class name followed by `[` (an array of objects)?
+    fn is_array_new(&self) -> bool {
+        let mut i = 1;
+        while *self.peek_at(i) == Tok::Sym(".") && matches!(self.peek_at(i + 1), Tok::Ident(_)) {
+            i += 2;
+        }
+        *self.peek_at(i) == Tok::Sym("[")
     }
 
     fn args(&mut self) -> R<Vec<Expr>> {
@@ -578,6 +652,8 @@ impl Parser {
         let save = self.at;
         let kind = match self.bump() {
             Tok::Int(v) => ExprKind::Int(v),
+            Tok::Float(v) => ExprKind::Float(v),
+            Tok::Str(s) => ExprKind::Str(s),
             Tok::Ident(n) => ExprKind::Name(n),
             Tok::Sym("true") => ExprKind::Bool(true),
             Tok::Sym("false") => ExprKind::Bool(false),
@@ -596,8 +672,43 @@ impl Parser {
                 return Ok(e);
             }
             Tok::Sym("new") => {
-                let name = self.qname()?;
-                ExprKind::New(name, self.args()?)
+                if matches!(self.peek(), Tok::Ident(_)) && !self.is_array_new() {
+                    let name = self.qname()?;
+                    ExprKind::New(name, self.args()?)
+                } else {
+                    let base = self.base_ty()?;
+                    self.expect("[")?;
+                    let len = if self.is("]") {
+                        None
+                    } else {
+                        Some(Box::new(self.expr()?))
+                    };
+                    self.expect("]")?;
+                    // `new int[n][]`: the elements are `int[]`
+                    let mut elem = base;
+                    while self.is("[") && *self.peek_at(1) == Tok::Sym("]") {
+                        self.bump();
+                        self.bump();
+                        elem = Type::Array(Box::new(elem));
+                    }
+                    let init = if self.eat("{") {
+                        let mut items = vec![];
+                        while !self.eat("}") {
+                            items.push(self.expr()?);
+                            if !self.eat(",") {
+                                self.expect("}")?;
+                                break;
+                            }
+                        }
+                        Some(items)
+                    } else {
+                        None
+                    };
+                    if len.is_none() && init.is_none() {
+                        return Err(Diag::new(pos, "`new T[]` needs a length or `{ elements }`"));
+                    }
+                    ExprKind::NewArray { elem, len, init }
+                }
             }
             _ => {
                 self.at = save;

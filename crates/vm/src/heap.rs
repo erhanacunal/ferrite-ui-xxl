@@ -125,6 +125,19 @@ impl Heap {
         self.at(h).map(|at| self.arena[at + 2] as usize)
     }
 
+    /// An object's slots.
+    pub fn words(&self, h: u32) -> Option<&[u32]> {
+        let at = self.at(h)?;
+        let n = self.arena[at + 2] as usize;
+        Some(&self.arena[at + HDR..at + HDR + n])
+    }
+
+    pub fn words_mut(&mut self, h: u32) -> Option<&mut [u32]> {
+        let at = self.at(h)?;
+        let n = self.arena[at + 2] as usize;
+        Some(&mut self.arena[at + HDR..at + HDR + n])
+    }
+
     pub fn get(&self, h: u32, slot: usize) -> Option<u32> {
         let at = self.at(h)?;
         (slot < self.arena[at + 2] as usize).then(|| self.arena[at + HDR + slot])

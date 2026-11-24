@@ -7,22 +7,39 @@ use ferrite_vm::{Fault, Heap, Host, Limits, LoadError, Natives, Program, Vm};
 
 /// The framework the tests compile against (a separate library module).
 const LIB: &str = "namespace Ferrite;
-    public class Debug { public static extern void Print(int value); }";
+    public class Debug {
+        public static extern void Print(int value);
+        public static extern void Log(string text);
+    }";
 
 #[derive(Default)]
 struct Rec {
     out: Vec<i32>,
+    log: Vec<String>,
 }
 
 impl Natives for Rec {
     fn resolve(&mut self, class: &str, method: &str) -> Option<u32> {
-        (class == "Ferrite.Debug" && method == "Print").then_some(1)
+        match (class, method) {
+            ("Ferrite.Debug", "Print") => Some(1),
+            ("Ferrite.Debug", "Log") => Some(2),
+            _ => None,
+        }
     }
 }
 
 impl Host for Rec {
-    fn call(&mut self, _id: u32, args: &[u32], _heap: &mut Heap) -> Result<u32, Fault> {
-        self.out.push(args[0] as i32);
+    fn call(&mut self, id: u32, args: &[u32], heap: &mut Heap) -> Result<u32, Fault> {
+        if id == 2 {
+            let text = if args[0] == 0 {
+                "null".to_string()
+            } else {
+                ferrite_vm::read_str(heap, args[0]).unwrap()
+            };
+            self.log.push(text);
+        } else {
+            self.out.push(args[0] as i32);
+        }
         Ok(0)
     }
 }
@@ -854,4 +871,237 @@ fn library_virtuals_and_interfaces_link_by_name() {
         public class Base { public virtual int Get() { return 1; } public int Call() { return Get(); } }");
     let e = load(vec![fw, v3, app]).err().unwrap();
     assert_eq!(e, LoadError::Unimplemented("Mine.More".into()));
+}
+
+/// Run a program; what it logged (`Debug.Log`).
+fn logs(src: &str) -> Vec<String> {
+    let fw = framework();
+    let app =
+        build_app(src, std::slice::from_ref(&fw)).unwrap_or_else(|e| panic!("compile error: {e}"));
+    let mut vm = Vm::new(load(vec![fw, app]).unwrap(), Limits::default());
+    let mut host = Rec::default();
+    vm.run_main(&mut host).unwrap();
+    host.log
+}
+
+fn main_logs(body: &str) -> Vec<String> {
+    logs(&format!("class Program {{ void Main() {{ {body} }} }}"))
+}
+
+#[test]
+fn floats() {
+    let out = main_logs(
+        "float a = 1.5; float b = 2;          // an int widens
+         Debug.Log(\"\" + (a + b)); Debug.Log(\"\" + a * 4); Debug.Log(\"\" + (7 / 2.0f));
+         Debug.Log(\"\" + -a); Debug.Log(\"\" + 1e3); Debug.Log(\"\" + 10 % 3.5);
+         float z = 0; Debug.Log(\"\" + 1 / z);
+         int n = (int)2.9; Debug.Log(\"\" + n); Debug.Log(\"\" + (int)-2.9f);
+         float f = (float)7 / 2; Debug.Log(\"\" + f);
+         a += 1; a++; Debug.Log(\"\" + a);
+         Debug.Log(a > 3 ? \"gt\" : \"le\"); Debug.Log(\"\" + (2 == 2.0f));",
+    );
+    assert_eq!(
+        out,
+        [
+            "3.5", "6", "3.5", "-1.5", "1000", "3", "inf", "2", "-2", "3.5", "3.5", "gt", "true"
+        ]
+    );
+}
+
+#[test]
+fn strings() {
+    let out = logs(
+        "class Program {
+            string name = \"ferrite\";
+            string Greet(string who) { return \"hi \" + who + \"!\"; }
+            void Main() {
+                Debug.Log(Greet(name));
+                Debug.Log(\"n=\" + 42 + \", ok=\" + true + \", f=\" + 0.25);
+                string s = \"ab\"; s += \"c\"; s += 1;
+                Debug.Log(s); Debug.Print(s.Length);
+                Debug.Print(s[0]); Debug.Print('c');
+                string t = \"abc1\"; string n = null;
+                Debug.Log(\"\" + (s == t) + (s != t) + (s == \"x\") + (n == null) + (n == s));
+                Debug.Log(n + \"|\" + null);
+                Debug.Log(\"tab\\there \\\"q\\\" é\"); Debug.Print(\"é\".Length);
+            }
+        }",
+    );
+    assert_eq!(
+        out,
+        [
+            "hi ferrite!",
+            "n=42, ok=true, f=0.25",
+            "abc1",
+            "truefalsefalsetruefalse",
+            "|",
+            "tab\there \"q\" é"
+        ]
+    );
+    let nums = run(
+        "class Program { void Main() {
+            string s = \"abc1\"; Debug.Print(s.Length); Debug.Print(s[0]); Debug.Print('c'); Debug.Print(\"é\".Length);
+        } }",
+    );
+    assert_eq!(nums, vec![4, 97, 99, 2]);
+}
+
+#[test]
+fn arrays() {
+    let out = main(
+        "int[] a = new int[5];
+         for (int i = 0; i < a.Length; i++) a[i] = i * i;
+         a[1] += 10; a[2]++; ++a[3];
+         Debug.Print(a.Length); Debug.Print(a[1]); Debug.Print(a[2]); Debug.Print(a[3]); Debug.Print(a[4]);
+         int[] b = new int[] { 3, 1, 4, 1, 5 };
+         int sum = 0; foreach (int x in b) sum += x; Debug.Print(sum);
+         int[][] grid = new int[3][];
+         grid[1] = new int[] { 7, 8 };
+         Debug.Print(grid[1][1]); Debug.Print(grid[0] == null ? 1 : 0);
+         float[] fs = new float[] { 1, 2.5f }; float t = 0; foreach (var f in fs) t += f; Debug.Print((int)(t * 10));
+         bool[] flags = new bool[2]; flags[1] = true; Debug.Print(flags[0] ? 1 : 0); Debug.Print(flags[1] ? 1 : 0);
+         int n = 0; foreach (var c in \"hey\") { if (c == 'e') continue; n += c; } Debug.Print(n);
+         int k = 0; foreach (int x in b) { if (x == 4) break; k++; } Debug.Print(k);
+         int i2 = 0; int[] arr = b; arr[i2++] = 9; Debug.Print(b[0]); Debug.Print(i2);",
+    );
+    assert_eq!(
+        out,
+        vec![5, 11, 5, 10, 16, 14, 8, 1, 35, 0, 1, 225, 2, 9, 1]
+    );
+}
+
+#[test]
+fn object_arrays_and_gc() {
+    let out = run(
+        "class Node { public int v; public Node(int v) { this.v = v; } }
+        class Program {
+            Node[] keep = new Node[100];
+            void Main() {
+                for (int round = 0; round < 50; round++) {
+                    for (int i = 0; i < 100; i++) {
+                        Node[] tmp = new Node[10];      // garbage
+                        tmp[0] = new Node(i);
+                        if (round == 49) keep[i] = tmp[0];
+                    }
+                    string s = \"r\" + round;           // garbage strings
+                }
+                int sum = 0;
+                foreach (Node n in keep) sum += n.v;
+                Debug.Print(sum);
+                string[] names = new string[] { \"a\", \"b\" };
+                Debug.Print(names[1] == \"b\" ? 1 : 0);
+            }
+        }",
+    );
+    assert_eq!(out, vec![4950, 1]);
+}
+
+#[test]
+fn value_faults() {
+    let f = |body: &str| {
+        fault(
+            &format!("class Program {{ void Main() {{ {body} }} }}"),
+            Limits::default(),
+        )
+    };
+    assert_eq!(f("int[] a = new int[2]; a[2] = 1;"), Fault::IndexOutOfRange);
+    assert_eq!(
+        f("int[] a = new int[2]; int x = a[-1];"),
+        Fault::IndexOutOfRange
+    );
+    assert_eq!(f("int[] a = new int[-1];"), Fault::NegativeSize);
+    assert_eq!(f("int[] a = null; int x = a.Length;"), Fault::NullReference);
+    assert_eq!(
+        f("string s = \"ab\"; int x = s[2];"),
+        Fault::IndexOutOfRange
+    );
+    assert_eq!(
+        f("string s = null; int x = s.Length;"),
+        Fault::NullReference
+    );
+    let small = Limits {
+        heap_initial_words: 64,
+        heap_limit_words: 256,
+        ..Limits::default()
+    };
+    assert_eq!(
+        fault(
+            "class Program { void Main() { int[] a = new int[1000]; } }",
+            small
+        ),
+        Fault::OutOfMemory
+    );
+}
+
+#[test]
+fn value_type_errors() {
+    let cases: &[(&str, &str)] = &[
+        ("int x = 1.5;", "expected `int`, found `float`"),
+        ("string s = 1;", "expected `string`, found `int`"),
+        (
+            "int x = 1 << 2.0f;",
+            "can't apply `<<` to `int` and `float`",
+        ),
+        ("bool b = \"a\" < \"b\";", "can't apply `<`"),
+        ("bool b = \"a\" == 1;", "can't apply `==`"),
+        (
+            "int[] a = new int[2]; float[] f = a;",
+            "expected `float[]`, found `int[]`",
+        ),
+        ("string s = \"ab\"; s[0] = 1;", "strings are immutable"),
+        ("int[] a = new int[2]; a.Length = 3;", "read-only"),
+        ("int x = 1; int y = x[0];", "`int` can't be indexed"),
+        (
+            "int[] a = new int[] { 1, true };",
+            "expected `int`, found `bool`",
+        ),
+        (
+            "foreach (int x in 5) {}",
+            "`foreach` goes over an array or a string",
+        ),
+        (
+            "int[] a = new int[1]; foreach (bool x in a) {}",
+            "expected `bool`, found `int`",
+        ),
+        (
+            "string s = \"a\" + new Program();",
+            "can't add a `Program` to a string",
+        ),
+        ("int[] a = new int[2] { 1, 2 };", "not both"),
+        ("var v = new void[2];", "no arrays of `void`"),
+    ];
+    for (body, want) in cases {
+        let e = error(&format!("class Program {{ void Main() {{ {body} }} }}"));
+        assert!(e.contains(want), "{body}\n  expected `{want}`, got: {e}");
+    }
+}
+
+/// Arrays, strings and floats cross module boundaries in signatures.
+#[test]
+fn library_values() {
+    let fw = framework();
+    let lib = build_lib(
+        "namespace Lib; public class Text {
+            public static string Join(string[] parts, string sep) {
+                string out = \"\";
+                for (int i = 0; i < parts.Length; i++) { if (i > 0) out += sep; out += parts[i]; }
+                return out;
+            }
+            public static float Avg(int[] xs) { float s = 0; foreach (int x in xs) s += x; return s / xs.Length; }
+        }",
+        std::slice::from_ref(&fw),
+        "test.lib",
+    );
+    let app = build_app(
+        "using Lib; class Program { void Main() {
+            Debug.Log(Text.Join(new string[] { \"a\", \"b\", \"c\" }, \", \"));
+            Debug.Log(\"\" + Text.Avg(new int[] { 1, 2, 4 }));
+        } }",
+        &[fw.clone(), lib.clone()],
+    )
+    .unwrap();
+    let mut vm = Vm::new(load(vec![fw, lib, app]).unwrap(), Limits::default());
+    let mut host = Rec::default();
+    vm.run_main(&mut host).unwrap();
+    assert_eq!(host.log, ["a, b, c", "2.3333333"]);
 }

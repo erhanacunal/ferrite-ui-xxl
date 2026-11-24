@@ -103,6 +103,8 @@ pub struct Program {
     pub natives: Vec<u32>,
     /// per method: its vtable slot (NONE when not virtual)
     pub vslots: Vec<u32>,
+    /// string literals (`sconst` operands), UTF-8
+    pub literals: Vec<Vec<u8>>,
     /// the app's `Program` class, NONE until an app is loaded
     pub entry: u32,
     /// package ids of the loaded modules, in load order
@@ -117,6 +119,9 @@ pub trait Natives {
 
 impl Layout for Program {
     fn is_ref_slot(&self, class: u32, slot: usize) -> bool {
+        if class == crate::builtin::ARRAY_REF {
+            return true;
+        }
         self.classes
             .get(class as usize)
             .and_then(|c| c.ref_slots.get(slot / 8))
@@ -135,7 +140,7 @@ impl Program {
     /// Load one module (its imports must already be loaded). On error the
     /// program is left as it was.
     pub fn load(&mut self, module: Module, natives: &mut impl Natives) -> Result<(), LoadError> {
-        let (nc, nm) = (self.classes.len(), self.methods.len());
+        let (nc, nm, nl) = (self.classes.len(), self.methods.len(), self.literals.len());
         let entry = self.entry;
         let r = self.link(module, natives);
         if r.is_err() {
@@ -146,6 +151,7 @@ impl Program {
             self.method_names.truncate(nm);
             self.natives.truncate(nm);
             self.vslots.truncate(nm);
+            self.literals.truncate(nl);
             for c in &mut self.classes {
                 c.methods.retain(|&(_, m)| (m as usize) < nm);
             }
@@ -225,8 +231,8 @@ impl Program {
         let map_type = |t: TypeRef| -> Option<TypeRef> {
             if t.kind == Kind::Ref && t.class != NONE {
                 Some(TypeRef {
-                    kind: t.kind,
                     class: map_class(t.class)?,
+                    ..t
                 })
             } else {
                 Some(t)
@@ -290,7 +296,7 @@ impl Program {
                 if refs.len() * 8 <= slots {
                     refs.push(0);
                 }
-                if f.ty.kind == Kind::Ref {
+                if f.ty.is_ref() {
                     refs[slots / 8] |= 1 << (slots % 8);
                 }
                 fields.push((m.str(f.name).to_string(), slots as u16));
@@ -351,6 +357,7 @@ impl Program {
         }
 
         // methods: types and code to global indices
+        let mut lit_map: Vec<u32> = alloc::vec![NONE; m.strings.len()];
         for (i, d) in m.methods.iter().enumerate() {
             let gi = base_m + i as u32;
             let bad = LoadError::BadMethod { method: gi };
@@ -361,8 +368,22 @@ impl Program {
                 params: params.ok_or(bad.clone())?,
                 ..d.clone()
             };
-            relocate(&mut def.code, &class_map, &method_map, &field_map)
-                .map_err(|pc| LoadError::BadCode { method: gi, pc })?;
+            let mut literal = |s: usize| -> Option<u32> {
+                let text = m.strings.get(s)?;
+                if lit_map[s] == NONE {
+                    lit_map[s] = self.literals.len() as u32;
+                    self.literals.push(text.as_bytes().to_vec());
+                }
+                Some(lit_map[s])
+            };
+            relocate(
+                &mut def.code,
+                &class_map,
+                &method_map,
+                &field_map,
+                &mut literal,
+            )
+            .map_err(|pc| LoadError::BadCode { method: gi, pc })?;
             self.method_names.push(m.str(d.name).to_string());
             self.natives.push(0);
             self.vslots.push(NONE);
@@ -395,15 +416,13 @@ impl Program {
         )
     }
 
-    /// Same parameter and return kinds?
+    /// Same parameter and return kinds (and array dimensions)?
     fn same_signature(&self, a: u32, b: u32) -> bool {
         let (a, b) = (&self.methods[a as usize], &self.methods[b as usize]);
-        a.ret.kind == b.ret.kind
+        let same = |x: &TypeRef, y: &TypeRef| x.kind == y.kind && x.dims == y.dims;
+        same(&a.ret, &b.ret)
             && a.params.len() == b.params.len()
-            && a.params
-                .iter()
-                .zip(&b.params)
-                .all(|(x, y)| x.kind == y.kind)
+            && a.params.iter().zip(&b.params).all(|(x, y)| same(x, y))
     }
 
     /// The vtable (the superclass's, an override replacing the slot of the
@@ -506,7 +525,7 @@ impl Program {
         let kinds_ok = !m.params.iter().any(|p| p.kind == Kind::Void);
         if m.params.len() > m.regs as usize
             || !kinds_ok
-            || (instance && m.params.first().map(|p| p.kind) != Some(Kind::Ref))
+            || (instance && !m.params.first().is_some_and(|p| p.is_object()))
             || m.ref_regs.len() != (m.regs as usize).div_ceil(8)
         {
             return Err(LoadError::BadMethod { method: gi });
@@ -529,7 +548,13 @@ impl Program {
 
 /// Rewrite a method's module-local operands to global ones. Err(pc) on an
 /// undecodable instruction or an index out of range.
-fn relocate(code: &mut [u8], classes: &[u32], methods: &[u32], fields: &[u16]) -> Result<(), u32> {
+fn relocate(
+    code: &mut [u8],
+    classes: &[u32],
+    methods: &[u32],
+    fields: &[u16],
+    literal: &mut impl FnMut(usize) -> Option<u32>,
+) -> Result<(), u32> {
     let mut pc = 0;
     while pc < code.len() {
         let (fmt, _) = op::info(code[pc]).ok_or(pc as u32)?;
@@ -558,6 +583,10 @@ fn relocate(code: &mut [u8], classes: &[u32], methods: &[u32], fields: &[u16]) -
             Fmt::RRF => {
                 let v = fields.get(local(code, pc + 3)).map(|&s| s as u32);
                 patch(code, pc + 3, v)?;
+            }
+            Fmt::RS => {
+                let v = literal(local(code, pc + 2));
+                patch(code, pc + 2, v)?;
             }
             _ => {}
         }
@@ -592,7 +621,8 @@ fn check_code(p: &Program, mi: u32) -> Result<(), LoadError> {
         let ok = match fmt {
             Fmt::None | Fmt::L => true,
             Fmt::R | Fmt::RI | Fmt::RL => reg_ok(b[0]),
-            Fmt::RR | Fmt::RRF => reg_ok(b[0]) && reg_ok(b[1]),
+            Fmt::RR | Fmt::RRF | Fmt::RRB => reg_ok(b[0]) && reg_ok(b[1]),
+            Fmt::RS => reg_ok(b[0]) && u16_at(1) < p.literals.len(),
             Fmt::RRR => reg_ok(b[0]) && reg_ok(b[1]) && reg_ok(b[2]),
             // only concrete classes are instantiated
             Fmt::RC => {

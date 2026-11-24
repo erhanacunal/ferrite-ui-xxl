@@ -27,7 +27,7 @@
 //! methods:        count u32, each: class u32, name u32, flags u16, ret type,
 //!                 params: count u8 + types, regs u16,
 //!                 ref map ((regs + 7) / 8 bytes), code: len u32 + bytes
-//! type = kind u8 + class u32 (a Ref's class, else NONE)
+//! type = kind u8 + class u32 (a Ref's class, else NONE) + array dims u8
 //! ```
 //!
 //! Names are string indices. `NONE` marks "no class" (no superclass, no entry,
@@ -37,7 +37,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const MAGIC: [u8; 4] = *b"FRX\0";
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 pub const NONE: u32 = u32::MAX;
 
 /// Method flags.
@@ -77,6 +77,8 @@ pub enum Kind {
     Float = 3,
     /// an object handle (0 = null)
     Ref = 4,
+    /// a string handle
+    Str = 5,
 }
 
 impl Kind {
@@ -87,26 +89,52 @@ impl Kind {
             2 => Kind::Bool,
             3 => Kind::Float,
             4 => Kind::Ref,
+            5 => Kind::Str,
             _ => return None,
         })
     }
 }
 
-/// A declared type: its kind and, for a reference, its class (local index).
+/// A declared type: its (element) kind, for a reference its class (local
+/// index), and its array dimensions (`int[][]`: Int, 2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TypeRef {
     pub kind: Kind,
     pub class: u32,
+    pub dims: u8,
 }
 
 impl TypeRef {
     pub const VOID: TypeRef = TypeRef {
         kind: Kind::Void,
         class: NONE,
+        dims: 0,
     };
 
     pub fn prim(kind: Kind) -> TypeRef {
-        TypeRef { kind, class: NONE }
+        TypeRef {
+            kind,
+            class: NONE,
+            dims: 0,
+        }
+    }
+
+    pub fn class(class: u32) -> TypeRef {
+        TypeRef {
+            kind: Kind::Ref,
+            class,
+            dims: 0,
+        }
+    }
+
+    /// Does a register / slot of this type hold a handle?
+    pub fn is_ref(self) -> bool {
+        self.dims > 0 || matches!(self.kind, Kind::Ref | Kind::Str)
+    }
+
+    /// An object reference (not an array or a string)?
+    pub fn is_object(self) -> bool {
+        self.dims == 0 && self.kind == Kind::Ref
     }
 }
 
@@ -383,6 +411,7 @@ fn put32(w: &mut Vec<u8>, v: u32) {
 fn put_type(w: &mut Vec<u8>, t: TypeRef) {
     w.push(t.kind as u8);
     put32(w, t.class);
+    w.push(t.dims);
 }
 
 struct Reader<'a> {
@@ -415,6 +444,7 @@ impl<'a> Reader<'a> {
         Ok(TypeRef {
             kind,
             class: self.u32()?,
+            dims: self.u8()?,
         })
     }
 }
@@ -450,6 +480,7 @@ mod tests {
                     ty: TypeRef {
                         kind: Kind::Ref,
                         class: 1,
+                        dims: 2,
                     },
                 }],
             }],
@@ -458,10 +489,7 @@ mod tests {
                 name: 1,
                 flags: 0,
                 ret: TypeRef::VOID,
-                params: vec![TypeRef {
-                    kind: Kind::Ref,
-                    class: 0,
-                }],
+                params: vec![TypeRef::class(0)],
                 regs: 9,
                 ref_regs: vec![1, 0],
                 code: vec![crate::op::RET_VOID],

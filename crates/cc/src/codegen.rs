@@ -4,6 +4,7 @@
 //! has one kind (primitive / reference) for the whole method; freed ones are
 //! reused only by the same kind, so the method's GC map is one bitmap.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use ferrite_format::module::{NONE, class_flags, field_flags, flags};
@@ -23,22 +24,21 @@ enum Ty {
     Void,
     Int,
     Bool,
+    Float,
+    Str,
     /// the type of `null`
     Null,
     Class(usize),
+    /// an array type: index into `Gen::arrays` (its element type)
+    Array(usize),
 }
 
 impl Ty {
     fn is_ref(self) -> bool {
-        matches!(self, Ty::Null | Ty::Class(_))
+        matches!(self, Ty::Null | Ty::Class(_) | Ty::Str | Ty::Array(_))
     }
-    fn kind(self) -> Kind {
-        match self {
-            Ty::Void => Kind::Void,
-            Ty::Int => Kind::Int,
-            Ty::Bool => Kind::Bool,
-            Ty::Null | Ty::Class(_) => Kind::Ref,
-        }
+    fn is_num(self) -> bool {
+        matches!(self, Ty::Int | Ty::Float)
     }
 }
 
@@ -127,6 +127,8 @@ pub struct Gen<'a> {
     field_ref_ids: HashMap<(u32, String), u32>,
     /// scope of the code being generated
     scope: usize,
+    /// array types by index (`Ty::Array`): their element types
+    arrays: RefCell<Vec<Ty>>,
 }
 
 pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
@@ -148,6 +150,7 @@ pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
         field_refs: vec![],
         field_ref_ids: HashMap::new(),
         scope: 0,
+        arrays: RefCell::new(vec![]),
     };
     for u in units {
         let s = g.scopes.len();
@@ -278,12 +281,40 @@ impl<'a> Gen<'a> {
     }
 
     fn type_ref(&mut self, t: Ty) -> TypeRef {
+        let mut dims = 0u8;
+        let mut t = t;
+        while let Ty::Array(i) = t {
+            dims += 1;
+            t = self.arrays.borrow()[i];
+        }
+        let (kind, class) = match t {
+            Ty::Void => (Kind::Void, NONE),
+            Ty::Int => (Kind::Int, NONE),
+            Ty::Bool => (Kind::Bool, NONE),
+            Ty::Float => (Kind::Float, NONE),
+            Ty::Str => (Kind::Str, NONE),
+            Ty::Class(c) => (Kind::Ref, self.class_local(c)),
+            Ty::Null | Ty::Array(_) => unreachable!("no declared type"),
+        };
+        TypeRef { kind, class, dims }
+    }
+
+    /// The array type of `elem`s.
+    fn array_of(&self, elem: Ty) -> Ty {
+        let mut a = self.arrays.borrow_mut();
+        match a.iter().position(|&e| e == elem) {
+            Some(i) => Ty::Array(i),
+            None => {
+                a.push(elem);
+                Ty::Array(a.len() - 1)
+            }
+        }
+    }
+
+    fn elem_of(&self, t: Ty) -> Option<Ty> {
         match t {
-            Ty::Class(c) => TypeRef {
-                kind: Kind::Ref,
-                class: self.class_local(c),
-            },
-            _ => TypeRef::prim(t.kind()),
+            Ty::Array(i) => Some(self.arrays.borrow()[i]),
+            _ => None,
         }
     }
 
@@ -344,7 +375,16 @@ impl<'a> Gen<'a> {
             Type::Void => Ty::Void,
             Type::Int => Ty::Int,
             Type::Bool => Ty::Bool,
+            Type::Float => Ty::Float,
+            Type::Str => Ty::Str,
             Type::Class(n) => Ty::Class(self.resolve_class(n, pos)?),
+            Type::Array(e) => {
+                let e = self.resolve(e, pos)?;
+                if e == Ty::Void {
+                    return Err(Diag::new(pos, "no arrays of `void`"));
+                }
+                self.array_of(e)
+            }
         })
     }
 
@@ -379,6 +419,9 @@ impl<'a> Gen<'a> {
         match t {
             Ty::Void => "void".into(),
             Ty::Int => "int".into(),
+            Ty::Float => "float".into(),
+            Ty::Str => "string".into(),
+            Ty::Array(i) => format!("{}[]", self.ty_name(self.arrays.borrow()[i])),
             Ty::Bool => "bool".into(),
             Ty::Null => "null".into(),
             Ty::Class(c) => self.classes[c].name.clone(),
@@ -403,10 +446,35 @@ impl<'a> Gen<'a> {
     /// Can a value of type `from` be stored where `to` is expected?
     fn assignable(&self, from: Ty, to: Ty) -> bool {
         match (from, to) {
-            (Ty::Null, Ty::Class(_)) => true,
+            (Ty::Null, t) => t.is_ref(),
             (Ty::Class(a), Ty::Class(b)) => self.is_subclass(a, b),
             _ => from == to && from != Ty::Void,
         }
+    }
+
+    /// `v` as a `want`: an int widens to a float, anything else must be
+    /// assignable.
+    fn coerce(&self, fx: &mut Fx, v: Val, want: Ty, pos: Pos) -> R<Val> {
+        if v.ty == Ty::Int && want == Ty::Float {
+            fx.release(v);
+            let r = fx.temp(false, pos)?;
+            fx.emit(&[op::I2F, r, v.reg]);
+            return Ok(Val::temp(Ty::Float, r));
+        }
+        if v.ty == Ty::Void {
+            return Err(Diag::new(pos, "this has no value (`void`)"));
+        }
+        self.expect_ty(v.ty, want, pos)?;
+        Ok(v)
+    }
+
+    /// The value of type `got` just stored in `reg` as a `want` (in place).
+    fn coerce_in(&self, fx: &mut Fx, reg: u8, got: Ty, want: Ty, pos: Pos) -> R<()> {
+        if got == Ty::Int && want == Ty::Float {
+            fx.emit(&[op::I2F, reg, reg]);
+            return Ok(());
+        }
+        self.expect_ty(got, want, pos)
     }
 
     fn expect_ty(&self, got: Ty, want: Ty, pos: Pos) -> R<()> {
@@ -467,18 +535,18 @@ impl<'a> Gen<'a> {
             })
         };
         let ty_of = |g: &Gen, t: TypeRef| -> R<Ty> {
-            Ok(match t.kind {
+            let mut ty = match t.kind {
                 Kind::Void => Ty::Void,
                 Kind::Int => Ty::Int,
                 Kind::Bool => Ty::Bool,
+                Kind::Float => Ty::Float,
+                Kind::Str => Ty::Str,
                 Kind::Ref => Ty::Class(class_of(g, t.class)?),
-                Kind::Float => {
-                    return Err(Diag::new(
-                        at,
-                        format!("library `{pkg}` uses `float` (not supported yet)"),
-                    ));
-                }
-            })
+            };
+            for _ in 0..t.dims {
+                ty = g.array_of(ty);
+            }
+            Ok(ty)
         };
         // classes are in base-first order (the loader checks it)
         for (i, c) in lib.classes.iter().enumerate() {
@@ -1092,7 +1160,7 @@ impl<'a> Gen<'a> {
             let n = def_base.params.len();
             let mut refs = vec![0u8; n.div_ceil(8)];
             for (i, t) in def_base.params.iter().enumerate() {
-                if t.kind == Kind::Ref {
+                if t.is_ref() {
                     refs[i / 8] |= 1 << (i % 8);
                 }
             }
@@ -1214,7 +1282,7 @@ impl<'a> Gen<'a> {
                 let fty = self.classes[class].fields[f].ty;
                 let fr = self.field_ref(class, &fd.name)?;
                 let v = self.expr(fx, init)?;
-                self.expect_ty(v.ty, fty, init.pos)?;
+                let v = self.coerce(fx, v, fty, init.pos)?;
                 fx.emit_rrf(op::PUTF, v.reg, 0, fr);
                 fx.release(v);
             }
@@ -1259,8 +1327,7 @@ impl<'a> Gen<'a> {
                     }
                     (Some(t), Some(e)) => {
                         let r = fx.alloc(t.is_ref(), *pos)?;
-                        let v = self.expr_to(fx, e, r)?;
-                        self.expect_ty(v, t, e.pos)?;
+                        self.value_to(fx, e, r, t)?;
                         fx.scopes
                             .last_mut()
                             .unwrap()
@@ -1378,7 +1445,7 @@ impl<'a> Gen<'a> {
                 }
                 (Some(e), want) => {
                     let v = self.expr(fx, e)?;
-                    self.expect_ty(v.ty, want, e.pos)?;
+                    let v = self.coerce(fx, v, want, e.pos)?;
                     fx.emit(&[op::RET, v.reg]);
                     fx.release(v);
                 }
@@ -1395,6 +1462,90 @@ impl<'a> Gen<'a> {
                 fx.jump(op::JMP, None, target);
             }
             Stmt::Block(b) => self.block(fx, b)?,
+            Stmt::Foreach {
+                ty,
+                name,
+                iter,
+                body,
+                pos,
+            } => self.foreach(fx, ty.as_ref(), name, iter, body, *pos)?,
+        }
+        Ok(())
+    }
+
+    /// `foreach (T x in e) body`: `e` once, then its elements by index.
+    fn foreach(
+        &mut self,
+        fx: &mut Fx,
+        ty: Option<&Type>,
+        name: &str,
+        iter: &Expr,
+        body: &Block,
+        pos: Pos,
+    ) -> R<()> {
+        if fx.find(name).is_some() {
+            return Err(Diag::new(pos, format!("`{name}` is already declared here")));
+        }
+        let v = self.expr(fx, iter)?;
+        let (elem, len_op, get_op) = match v.ty {
+            Ty::Array(_) => (self.elem_of(v.ty).unwrap(), op::ALEN, op::AGET),
+            Ty::Str => (Ty::Int, op::SLEN, op::SAT),
+            t => {
+                return Err(Diag::new(
+                    iter.pos,
+                    format!(
+                        "`foreach` goes over an array or a string, not `{}`",
+                        self.ty_name(t)
+                    ),
+                ));
+            }
+        };
+        let var_ty = match ty {
+            Some(t) => self.resolve(t, pos)?,
+            None => elem,
+        };
+        // hidden: the sequence (copied: the body may assign the variable), its
+        // length, the index
+        let seq = fx.alloc(true, pos)?;
+        fx.mov(seq, v.reg);
+        fx.release(v);
+        let len = fx.alloc(false, pos)?;
+        fx.emit(&[len_op, len, seq]);
+        let i = fx.alloc(false, pos)?;
+        fx.emit_ri(op::CONST, i, 0);
+        let one = fx.alloc(false, pos)?;
+        fx.emit_ri(op::CONST, one, 1);
+        let (top, cont, end) = (fx.label(), fx.label(), fx.label());
+        fx.bind(top);
+        let more = fx.temp(false, pos)?;
+        fx.emit(&[op::LT, more, i, len]);
+        fx.jump(op::JZ, Some(more), end);
+        fx.free(more);
+        let x = fx.alloc(var_ty.is_ref(), pos)?;
+        if var_ty.is_ref() != elem.is_ref() {
+            return Err(Diag::new(
+                pos,
+                format!(
+                    "expected `{}`, found `{}`",
+                    self.ty_name(var_ty),
+                    self.ty_name(elem)
+                ),
+            ));
+        }
+        fx.emit(&[get_op, x, seq, i]);
+        self.coerce_in(fx, x, elem, var_ty, pos)?;
+        fx.scopes
+            .push(vec![(name.to_string(), Local { reg: x, ty: var_ty })]);
+        fx.loops.push(Loop { brk: end, cont });
+        self.block(fx, body)?;
+        fx.loops.pop();
+        fx.scopes.pop();
+        fx.bind(cont);
+        fx.emit(&[op::ADD, i, i, one]);
+        fx.jump(op::JMP, None, top);
+        fx.bind(end);
+        for r in [x, seq, len, i, one] {
+            fx.free(r);
         }
         Ok(())
     }
@@ -1449,6 +1600,22 @@ impl<'a> Gen<'a> {
     /// Evaluate `e` into register `dst`; returns its type.
     fn expr_to(&mut self, fx: &mut Fx, e: &Expr, dst: u8) -> R<Ty> {
         let v = self.expr(fx, e)?;
+        self.val_to(fx, v, e, dst)
+    }
+
+    /// Evaluate `e` into register `dst` as a `want` (an int widens to a
+    /// float).
+    fn value_to(&mut self, fx: &mut Fx, e: &Expr, dst: u8, want: Ty) -> R<()> {
+        let v = self.expr(fx, e)?;
+        if v.ty != Ty::Void && v.ty.is_ref() != fx.kinds[dst as usize] {
+            self.expect_ty(v.ty, want, e.pos)?;
+        }
+        let got = self.val_to(fx, v, e, dst)?;
+        self.coerce_in(fx, dst, got, want, e.pos)
+    }
+
+    /// Move evaluated `v` (of expression `e`) into `dst`.
+    fn val_to(&mut self, fx: &mut Fx, v: Val, e: &Expr, dst: u8) -> R<Ty> {
         if v.ty == Ty::Void {
             return Err(Diag::new(e.pos, "this has no value (`void`)"));
         }
@@ -1475,6 +1642,78 @@ impl<'a> Gen<'a> {
                 let r = fx.temp(false, pos)?;
                 fx.emit_ri(op::CONST, r, *v as i32);
                 Ok(Val::temp(Ty::Int, r))
+            }
+            ExprKind::Float(v) => {
+                let r = fx.temp(false, pos)?;
+                fx.emit_ri(op::CONST, r, v.to_bits() as i32);
+                Ok(Val::temp(Ty::Float, r))
+            }
+            ExprKind::Str(text) => {
+                let i = self.intern(text);
+                let i = u16::try_from(i)
+                    .map_err(|_| Diag::new(pos, "too many strings in the module"))?;
+                let r = fx.temp(true, pos)?;
+                fx.emit_rc(op::SCONST, r, i);
+                Ok(Val::temp(Ty::Str, r))
+            }
+            ExprKind::Index(a, i) => {
+                let v = self.expr(fx, a)?;
+                let v = fx.stabilize(v, i, pos)?;
+                let (code, ty) = match v.ty {
+                    Ty::Str => (op::SAT, Ty::Int),
+                    Ty::Array(_) => (op::AGET, self.elem_of(v.ty).unwrap()),
+                    t => {
+                        return Err(Diag::new(
+                            pos,
+                            format!("`{}` can't be indexed", self.ty_name(t)),
+                        ));
+                    }
+                };
+                let x = self.expr(fx, i)?;
+                self.expect_ty(x.ty, Ty::Int, i.pos)?;
+                fx.release(x);
+                fx.release(v);
+                let r = fx.temp(ty.is_ref(), pos)?;
+                fx.emit(&[code, r, v.reg, x.reg]);
+                Ok(Val::temp(ty, r))
+            }
+            ExprKind::NewArray { elem, len, init } => {
+                let elem = self.resolve(elem, pos)?;
+                if elem == Ty::Void {
+                    return Err(Diag::new(pos, "no arrays of `void`"));
+                }
+                let ty = self.array_of(elem);
+                let n = match (len, init) {
+                    (Some(_), Some(_)) => {
+                        return Err(Diag::new(pos, "give a length or the elements, not both"));
+                    }
+                    (Some(l), None) => {
+                        let n = self.expr(fx, l)?;
+                        self.expect_ty(n.ty, Ty::Int, l.pos)?;
+                        n
+                    }
+                    (None, Some(items)) => {
+                        let r = fx.temp(false, pos)?;
+                        fx.emit_ri(op::CONST, r, items.len() as i32);
+                        Val::temp(Ty::Int, r)
+                    }
+                    (None, None) => unreachable!(),
+                };
+                fx.release(n);
+                let arr = fx.temp(true, pos)?;
+                fx.emit(&[op::NEWARR, arr, n.reg, elem.is_ref() as u8]);
+                if let Some(items) = init {
+                    let idx = fx.temp(false, pos)?;
+                    for (k, item) in items.iter().enumerate() {
+                        let v = self.expr(fx, item)?;
+                        let v = self.coerce(fx, v, elem, item.pos)?;
+                        fx.emit_ri(op::CONST, idx, k as i32);
+                        fx.emit(&[op::APUT, v.reg, arr, idx]);
+                        fx.release(v);
+                    }
+                    fx.free(idx);
+                }
+                Ok(Val::temp(ty, arr))
             }
             ExprKind::Bool(b) => {
                 let r = fx.temp(false, pos)?;
@@ -1512,6 +1751,13 @@ impl<'a> Gen<'a> {
                     ));
                 }
                 let o = self.expr(fx, obj)?;
+                if name == "Length" && matches!(o.ty, Ty::Array(_) | Ty::Str) {
+                    fx.release(o);
+                    let r = fx.temp(false, pos)?;
+                    let code = if o.ty == Ty::Str { op::SLEN } else { op::ALEN };
+                    fx.emit(&[code, r, o.reg]);
+                    return Ok(Val::temp(Ty::Int, r));
+                }
                 let Ty::Class(c) = o.ty else {
                     return Err(Diag::new(
                         pos,
@@ -1557,6 +1803,7 @@ impl<'a> Gen<'a> {
             ExprKind::Unary(u, a) => {
                 let v = self.expr(fx, a)?;
                 let (want, code) = match u {
+                    UnOp::Neg if v.ty == Ty::Float => (Ty::Float, op::FNEG),
                     UnOp::Neg => (Ty::Int, op::NEG),
                     UnOp::Inv => (Ty::Int, op::INV),
                     UnOp::Not => (Ty::Bool, op::NOT),
@@ -1629,6 +1876,17 @@ impl<'a> Gen<'a> {
             ExprKind::Cast(t, a) => {
                 let target = self.resolve(t, pos)?;
                 let v = self.expr(fx, a)?;
+                let numeric = match (v.ty, target) {
+                    (Ty::Float, Ty::Int) => Some(op::F2I),
+                    (Ty::Int, Ty::Float) => Some(op::I2F),
+                    _ => None,
+                };
+                if let Some(code) = numeric {
+                    fx.release(v);
+                    let r = fx.temp(false, pos)?;
+                    fx.emit(&[code, r, v.reg]);
+                    return Ok(Val::temp(target, r));
+                }
                 if self.assignable(v.ty, target) {
                     // an upcast or no conversion: only the static type changes
                     return Ok(Val { ty: target, ..v });
@@ -1745,8 +2003,7 @@ impl<'a> Gen<'a> {
         let first = fx.block_regs(&kinds, pos)?;
         let skip = receiver_slot as u8;
         for (i, (a, &t)) in args.iter().zip(&params).enumerate() {
-            let got = self.expr_to(fx, a, first + skip + i as u8)?;
-            self.expect_ty(got, t, a.pos)?;
+            self.value_to(fx, a, first + skip + i as u8, t)?;
         }
         Ok(first)
     }
@@ -1925,35 +2182,197 @@ impl<'a> Gen<'a> {
         let va = self.expr(fx, a)?;
         let va = fx.stabilize(va, b, pos)?;
         let vb = self.expr(fx, b)?;
-        let (code, ty) = match o {
-            BinOp::Eq | BinOp::Ne => {
-                let ok = (va.ty == vb.ty && va.ty != Ty::Void)
-                    || (va.ty.is_ref()
-                        && vb.ty.is_ref()
-                        && (self.assignable(va.ty, vb.ty) || self.assignable(vb.ty, va.ty)));
-                if !ok {
-                    return Err(Diag::new(
-                        pos,
-                        format!(
-                            "can't compare `{}` with `{}`",
-                            self.ty_name(va.ty),
-                            self.ty_name(vb.ty)
-                        ),
-                    ));
-                }
-                (if o == BinOp::Eq { op::EQ } else { op::NE }, Ty::Bool)
+        self.operate(fx, o, va, vb, (a.pos, b.pos), pos)
+    }
+
+    /// `va o vb` for the operators that evaluate both operands: string
+    /// concatenation and equality, float arithmetic (an int operand widens),
+    /// int arithmetic, identity comparison of objects.
+    fn operate(
+        &mut self,
+        fx: &mut Fx,
+        o: BinOp,
+        va: Val,
+        vb: Val,
+        at: (Pos, Pos),
+        pos: Pos,
+    ) -> R<Val> {
+        for (v, p) in [(va, at.0), (vb, at.1)] {
+            if v.ty == Ty::Void {
+                return Err(Diag::new(p, "this has no value (`void`)"));
             }
-            _ => {
-                self.expect_ty(va.ty, Ty::Int, a.pos)?;
-                self.expect_ty(vb.ty, Ty::Int, b.pos)?;
-                arith(o)
+        }
+        let mismatch = |g: &Gen| {
+            Diag::new(
+                pos,
+                format!(
+                    "can't apply `{}` to `{}` and `{}`",
+                    op_text(o),
+                    g.ty_name(va.ty),
+                    g.ty_name(vb.ty)
+                ),
+            )
+        };
+        let strs = va.ty == Ty::Str || vb.ty == Ty::Str;
+        if o == BinOp::Add && strs {
+            let sa = self.stringify(fx, va, at.0)?;
+            let sb = self.stringify(fx, vb, at.1)?;
+            fx.release(sb);
+            fx.release(sa);
+            let r = fx.temp(true, pos)?;
+            fx.emit(&[op::SCAT, r, sa.reg, sb.reg]);
+            return Ok(Val::temp(Ty::Str, r));
+        }
+        let eq = matches!(o, BinOp::Eq | BinOp::Ne);
+        if eq && strs {
+            if !matches!((va.ty, vb.ty), (Ty::Str | Ty::Null, Ty::Str | Ty::Null)) {
+                return Err(mismatch(self));
             }
+            fx.release(vb);
+            fx.release(va);
+            let r = fx.temp(false, pos)?;
+            fx.emit(&[op::SEQ, r, va.reg, vb.reg]);
+            if o == BinOp::Ne {
+                fx.emit(&[op::NOT, r, r]);
+            }
+            return Ok(Val::temp(Ty::Bool, r));
+        }
+        if va.ty == Ty::Float || vb.ty == Ty::Float {
+            if !(va.ty.is_num() && vb.ty.is_num()) {
+                return Err(mismatch(self));
+            }
+            let (code, ty) = match o {
+                BinOp::Add => (op::FADD, Ty::Float),
+                BinOp::Sub => (op::FSUB, Ty::Float),
+                BinOp::Mul => (op::FMUL, Ty::Float),
+                BinOp::Div => (op::FDIV, Ty::Float),
+                BinOp::Rem => (op::FREM, Ty::Float),
+                BinOp::Eq => (op::FEQ, Ty::Bool),
+                BinOp::Ne => (op::FNE, Ty::Bool),
+                BinOp::Lt => (op::FLT, Ty::Bool),
+                BinOp::Le => (op::FLE, Ty::Bool),
+                BinOp::Gt => (op::FGT, Ty::Bool),
+                BinOp::Ge => (op::FGE, Ty::Bool),
+                _ => return Err(mismatch(self)),
+            };
+            let fa = self.coerce(fx, va, Ty::Float, at.0)?;
+            let fb = self.coerce(fx, vb, Ty::Float, at.1)?;
+            fx.release(fb);
+            fx.release(fa);
+            let r = fx.temp(false, pos)?;
+            fx.emit(&[code, r, fa.reg, fb.reg]);
+            return Ok(Val::temp(ty, r));
+        }
+        let (code, ty) = if eq {
+            let ok = (va.ty == vb.ty && !matches!(va.ty, Ty::Void))
+                || (va.ty.is_ref()
+                    && vb.ty.is_ref()
+                    && (self.assignable(va.ty, vb.ty) || self.assignable(vb.ty, va.ty)));
+            if !ok {
+                return Err(mismatch(self));
+            }
+            (if o == BinOp::Eq { op::EQ } else { op::NE }, Ty::Bool)
+        } else {
+            if va.ty != Ty::Int || vb.ty != Ty::Int {
+                return Err(mismatch(self));
+            }
+            arith(o)
         };
         fx.release(vb);
         fx.release(va);
         let r = fx.temp(false, pos)?;
         fx.emit(&[code, r, va.reg, vb.reg]);
         Ok(Val::temp(ty, r))
+    }
+
+    /// A value as a string operand of `+`: ints, floats and bools convert,
+    /// a string or null stays.
+    fn stringify(&mut self, fx: &mut Fx, v: Val, pos: Pos) -> R<Val> {
+        let code = match v.ty {
+            Ty::Str | Ty::Null => return Ok(v),
+            Ty::Int => op::I2S,
+            Ty::Float => op::F2S,
+            Ty::Bool => op::B2S,
+            t => {
+                return Err(Diag::new(
+                    pos,
+                    format!("can't add a `{}` to a string", self.ty_name(t)),
+                ));
+            }
+        };
+        fx.release(v);
+        let r = fx.temp(true, pos)?;
+        fx.emit(&[code, r, v.reg]);
+        Ok(Val::temp(Ty::Str, r))
+    }
+
+    /// Where an assignment / `++` writes. `next` is evaluated after the
+    /// target's parts (the assigned value).
+    fn place(&mut self, fx: &mut Fx, target: &Expr, next: Option<&Expr>) -> R<Place> {
+        match &target.kind {
+            ExprKind::Name(n) if fx.find(n).is_some() => Ok(Place::Local(fx.find(n).unwrap())),
+            ExprKind::Name(_) | ExprKind::Field(..) => {
+                let (obj, ty, slot) = self.field_target(fx, target)?;
+                Ok(Place::Field { obj, ty, slot })
+            }
+            ExprKind::Index(a, i) => {
+                let arr = self.expr(fx, a)?;
+                let Some(ty) = self.elem_of(arr.ty) else {
+                    let what = if arr.ty == Ty::Str {
+                        "strings are immutable".to_string()
+                    } else {
+                        format!("`{}` can't be indexed", self.ty_name(arr.ty))
+                    };
+                    return Err(Diag::new(target.pos, what));
+                };
+                let arr = fx.stabilize(arr, i, target.pos)?;
+                let arr = match next {
+                    Some(n) => fx.stabilize(arr, n, target.pos)?,
+                    None => arr,
+                };
+                let idx = self.expr(fx, i)?;
+                self.expect_ty(idx.ty, Ty::Int, i.pos)?;
+                let idx = match next {
+                    Some(n) => fx.stabilize(idx, n, target.pos)?,
+                    None => idx,
+                };
+                Ok(Place::Index { arr, idx, ty })
+            }
+            _ => Err(Diag::new(target.pos, "can't assign to this")),
+        }
+    }
+
+    /// The current value at `p`.
+    fn load(&mut self, fx: &mut Fx, p: &Place, pos: Pos) -> R<Val> {
+        Ok(match *p {
+            Place::Local(l) => Val::fixed(l.ty, l.reg),
+            Place::Field { obj, ty, slot } => {
+                let r = fx.temp(ty.is_ref(), pos)?;
+                fx.emit_rrf(op::GETF, r, obj.reg, slot);
+                Val::temp(ty, r)
+            }
+            Place::Index { arr, idx, ty } => {
+                let r = fx.temp(ty.is_ref(), pos)?;
+                fx.emit(&[op::AGET, r, arr.reg, idx.reg]);
+                Val::temp(ty, r)
+            }
+        })
+    }
+
+    /// Write register `reg` to `p` and free its parts.
+    fn store(&mut self, fx: &mut Fx, p: Place, reg: u8) {
+        match p {
+            Place::Local(l) => fx.mov(l.reg, reg),
+            Place::Field { obj, slot, .. } => {
+                fx.emit_rrf(op::PUTF, reg, obj.reg, slot);
+                fx.release(obj);
+            }
+            Place::Index { arr, idx, .. } => {
+                fx.emit(&[op::APUT, reg, arr.reg, idx.reg]);
+                fx.release(idx);
+                fx.release(arr);
+            }
+        }
     }
 
     fn assign(
@@ -1964,58 +2383,34 @@ impl<'a> Gen<'a> {
         value: &Expr,
         pos: Pos,
     ) -> R<Val> {
-        if let Some(BinOp::AndAnd | BinOp::OrOr) = o {
-            unreachable!("not a compound operator");
+        let p = self.place(fx, target, Some(value))?;
+        let ty = p.ty();
+        if let (Place::Local(l), None) = (p, o) {
+            self.value_to(fx, value, l.reg, l.ty)?;
+            return Ok(Val::fixed(l.ty, l.reg));
         }
-        match &target.kind {
-            ExprKind::Name(n) if fx.find(n).is_some() => {
-                let l = fx.find(n).unwrap();
-                match o {
-                    None => {
-                        let t = self.expr_to(fx, value, l.reg)?;
-                        self.expect_ty(t, l.ty, value.pos)?;
-                    }
-                    Some(o) => {
-                        self.expect_ty(l.ty, Ty::Int, target.pos)?;
-                        let v = self.expr(fx, value)?;
-                        self.expect_ty(v.ty, Ty::Int, value.pos)?;
-                        fx.emit(&[arith(o).0, l.reg, l.reg, v.reg]);
-                        fx.release(v);
-                    }
-                }
-                Ok(Val::fixed(l.ty, l.reg))
+        let v = match o {
+            None => {
+                let v = self.expr(fx, value)?;
+                self.coerce(fx, v, ty, value.pos)?
             }
-            ExprKind::Name(_) | ExprKind::Field(..) => {
-                let (obj, fty, slot) = self.field_target(fx, target)?;
-                if o.is_none() {
-                    // store the value's register as it is (a local needs no copy)
-                    let v = self.expr(fx, value)?;
-                    if v.ty == Ty::Void {
-                        return Err(Diag::new(value.pos, "this has no value (`void`)"));
-                    }
-                    self.expect_ty(v.ty, fty, value.pos)?;
-                    fx.emit_rrf(op::PUTF, v.reg, obj.reg, slot);
-                    fx.release(obj);
-                    return Ok(Val { ty: fty, ..v });
-                }
-                let r = fx.temp(fty.is_ref(), pos)?;
-                match o {
-                    None => unreachable!(),
-                    Some(o) => {
-                        self.expect_ty(fty, Ty::Int, target.pos)?;
-                        fx.emit_rrf(op::GETF, r, obj.reg, slot);
-                        let v = self.expr(fx, value)?;
-                        self.expect_ty(v.ty, Ty::Int, value.pos)?;
-                        fx.emit(&[arith(o).0, r, r, v.reg]);
-                        fx.release(v);
-                    }
-                }
-                fx.emit_rrf(op::PUTF, r, obj.reg, slot);
-                fx.release(obj);
-                Ok(Val::temp(fty, r))
+            Some(o) => {
+                let cur = self.load(fx, &p, pos)?;
+                let cur = fx.stabilize(cur, value, pos)?;
+                let v = self.expr(fx, value)?;
+                let r = self.operate(fx, o, cur, v, (target.pos, value.pos), pos)?;
+                self.coerce(fx, r, ty, pos)?
             }
-            _ => Err(Diag::new(target.pos, "can't assign to this")),
+        };
+        if let Place::Local(l) = p {
+            if !(v.temp && fx.retarget(v.reg, l.reg)) {
+                fx.mov(l.reg, v.reg);
+            }
+            fx.release(v);
+            return Ok(Val::fixed(l.ty, l.reg));
         }
+        self.store(fx, p, v.reg);
+        Ok(Val { ty, ..v })
     }
 
     /// The object and slot an assignment to a field writes.
@@ -2028,10 +2423,12 @@ impl<'a> Gen<'a> {
             ExprKind::Field(obj, n) => {
                 let o = self.expr(fx, obj)?;
                 let Ty::Class(c) = o.ty else {
-                    return Err(Diag::new(
-                        target.pos,
-                        format!("`{}` has no fields", self.ty_name(o.ty)),
-                    ));
+                    let what = if matches!(o.ty, Ty::Array(_) | Ty::Str) && n == "Length" {
+                        "`Length` is read-only".to_string()
+                    } else {
+                        format!("`{}` has no fields", self.ty_name(o.ty))
+                    };
+                    return Err(Diag::new(target.pos, what));
                 };
                 let (t, s) = self.field_of(fx, c, n, target.pos)?;
                 // the value is evaluated next: keep the object in a temp
@@ -2043,48 +2440,95 @@ impl<'a> Gen<'a> {
     }
 
     fn inc_dec(&mut self, fx: &mut Fx, target: &Expr, d: i32, prefix: bool, pos: Pos) -> R<Val> {
+        if !matches!(
+            target.kind,
+            ExprKind::Name(_) | ExprKind::Field(..) | ExprKind::Index(..)
+        ) {
+            return Err(Diag::new(
+                target.pos,
+                "`++` / `--` need a variable, a field or an element",
+            ));
+        }
+        let p = self.place(fx, target, None)?;
+        let ty = p.ty();
+        let (add, bits) = match ty {
+            Ty::Float => (op::FADD, (d as f32).to_bits() as i32),
+            _ => {
+                self.expect_ty(ty, Ty::Int, target.pos)?;
+                (op::ADD, d)
+            }
+        };
         let one = fx.temp(false, pos)?;
-        fx.emit_ri(op::CONST, one, d);
-        let result = match &target.kind {
-            ExprKind::Name(n) if fx.find(n).is_some() => {
-                let l = fx.find(n).unwrap();
-                self.expect_ty(l.ty, Ty::Int, target.pos)?;
+        fx.emit_ri(op::CONST, one, bits);
+        let result = match p {
+            Place::Local(l) => {
                 if prefix {
-                    fx.emit(&[op::ADD, l.reg, l.reg, one]);
-                    Val::fixed(Ty::Int, l.reg)
+                    fx.emit(&[add, l.reg, l.reg, one]);
+                    Val::fixed(ty, l.reg)
                 } else {
                     let old = fx.temp(false, pos)?;
                     fx.mov(old, l.reg);
-                    fx.emit(&[op::ADD, l.reg, l.reg, one]);
-                    Val::temp(Ty::Int, old)
-                }
-            }
-            ExprKind::Name(_) | ExprKind::Field(..) => {
-                let (obj, fty, slot) = self.field_target(fx, target)?;
-                self.expect_ty(fty, Ty::Int, target.pos)?;
-                let cur = fx.temp(false, pos)?;
-                fx.emit_rrf(op::GETF, cur, obj.reg, slot);
-                let newv = fx.temp(false, pos)?;
-                fx.emit(&[op::ADD, newv, cur, one]);
-                fx.emit_rrf(op::PUTF, newv, obj.reg, slot);
-                fx.release(obj);
-                if prefix {
-                    fx.free(cur);
-                    Val::temp(Ty::Int, newv)
-                } else {
-                    fx.free(newv);
-                    Val::temp(Ty::Int, cur)
+                    fx.emit(&[add, l.reg, l.reg, one]);
+                    Val::temp(ty, old)
                 }
             }
             _ => {
-                return Err(Diag::new(
-                    target.pos,
-                    "`++` / `--` need a variable or a field",
-                ));
+                let cur = self.load(fx, &p, pos)?;
+                let newv = fx.temp(false, pos)?;
+                fx.emit(&[add, newv, cur.reg, one]);
+                self.store(fx, p, newv);
+                if prefix {
+                    fx.release(cur);
+                    Val::temp(ty, newv)
+                } else {
+                    fx.free(newv);
+                    cur
+                }
             }
         };
         fx.free(one);
         Ok(result)
+    }
+}
+
+/// Where an assignment writes.
+#[derive(Clone, Copy)]
+enum Place {
+    Local(Local),
+    Field { obj: Val, ty: Ty, slot: u16 },
+    Index { arr: Val, idx: Val, ty: Ty },
+}
+
+impl Place {
+    fn ty(&self) -> Ty {
+        match *self {
+            Place::Local(l) => l.ty,
+            Place::Field { ty, .. } | Place::Index { ty, .. } => ty,
+        }
+    }
+}
+
+fn op_text(o: BinOp) -> &'static str {
+    match o {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        BinOp::Rem => "%",
+        BinOp::And => "&",
+        BinOp::Or => "|",
+        BinOp::Xor => "^",
+        BinOp::Shl => "<<",
+        BinOp::Shr => ">>",
+        BinOp::Ushr => ">>>",
+        BinOp::Eq => "==",
+        BinOp::Ne => "!=",
+        BinOp::Lt => "<",
+        BinOp::Le => "<=",
+        BinOp::Gt => ">",
+        BinOp::Ge => ">=",
+        BinOp::AndAnd => "&&",
+        BinOp::OrOr => "||",
     }
 }
 
@@ -2338,9 +2782,24 @@ impl Fx {
         let o = self.code[self.last];
         let writes_a = matches!(
             o,
-            op::MOV | op::CONST | op::RESULT | op::NEW | op::GETF | op::NEG | op::NOT | op::INV
+            op::MOV
+                | op::CONST
+                | op::RESULT
+                | op::NEW
+                | op::GETF
+                | op::NEG
+                | op::NOT
+                | op::INV
+                | op::IS
+                | op::AS
+                | op::CAST
+                | op::NEWARR
+                | op::ALEN
+                | op::AGET
         ) || (op::ADD..=op::USHR).contains(&o)
-            || (op::EQ..=op::GE).contains(&o);
+            || (op::EQ..=op::GE).contains(&o)
+            || (op::FADD..=op::F2I).contains(&o)
+            || (op::SCONST..=op::B2S).contains(&o);
         if !writes_a || self.code[self.last + 1] != src {
             return false;
         }
@@ -2437,7 +2896,15 @@ impl Fx {
 fn writes_locals(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Assign(..) | ExprKind::IncDec(..) => true,
-        ExprKind::Field(a, _) | ExprKind::Unary(_, a) => writes_locals(a),
+        ExprKind::Field(a, _)
+        | ExprKind::Unary(_, a)
+        | ExprKind::Is(a, _)
+        | ExprKind::As(a, _)
+        | ExprKind::Cast(_, a) => writes_locals(a),
+        ExprKind::Index(a, b) => writes_locals(a) || writes_locals(b),
+        ExprKind::NewArray { len, init, .. } => {
+            len.as_deref().is_some_and(writes_locals) || init.iter().flatten().any(writes_locals)
+        }
         ExprKind::Binary(_, a, b) => writes_locals(a) || writes_locals(b),
         ExprKind::Cond(a, b, c) => writes_locals(a) || writes_locals(b) || writes_locals(c),
         ExprKind::Call(c, args) => writes_locals(c) || args.iter().any(writes_locals),

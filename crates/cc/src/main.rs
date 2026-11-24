@@ -194,21 +194,32 @@ fn compile_files(files: &[PathBuf], libs: &[Module], opts: &Options) -> Result<M
 struct Console;
 
 const PRINT: u32 = 1;
+const LOG: u32 = 2;
 
 impl Natives for Console {
     fn resolve(&mut self, class: &str, method: &str) -> Option<u32> {
         match (class, method) {
             ("Ferrite.Debug", "Print") => Some(PRINT),
+            ("Ferrite.Debug", "Log") => Some(LOG),
             _ => None,
         }
     }
 }
 
 impl Host for Console {
-    fn call(&mut self, id: u32, args: &[u32], _heap: &mut Heap) -> Result<u32, Fault> {
+    fn call(&mut self, id: u32, args: &[u32], heap: &mut Heap) -> Result<u32, Fault> {
         match id {
             PRINT => {
                 println!("{}", args[0] as i32);
+                Ok(0)
+            }
+            LOG => {
+                let text = if args[0] == 0 {
+                    Some(String::new())
+                } else {
+                    ferrite_vm::read_str(heap, args[0])
+                };
+                println!("{}", text.ok_or(Fault::BadAccess)?);
                 Ok(0)
             }
             _ => Err(Fault::Native(id)),
