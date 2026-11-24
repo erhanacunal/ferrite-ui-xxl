@@ -1105,3 +1105,91 @@ fn library_values() {
     vm.run_main(&mut host).unwrap();
     assert_eq!(host.log, ["a, b, c", "2.3333333"]);
 }
+
+#[test]
+fn properties() {
+    let out = run("
+        interface IArea { int Area { get; } }
+        abstract class Shape : IArea {
+            public string Name { get; private set; } = \"shape\";
+            public abstract int Area { get; }
+            public virtual int Sides => 0;
+            protected void Rename(string n) { Name = n; }
+        }
+        class Rect : Shape {
+            int w;
+            public int H { get; set; }
+            public int W { get { return w; } set { w = value < 0 ? 0 : value; } }
+            public Rect(int w, int h) { W = w; H = h; Rename(\"rect\"); }
+            public override int Area => W * H;
+            public override int Sides { get { return base.Sides + 4; } }
+        }
+        class Counter {
+            int n;
+            public int Next { get { n++; return n; } }
+            public int Total { set { n += value; } }
+            public static int Zero => 0;
+        }
+        class Program {
+            int Count { get; set; }
+            void Main() {
+                Rect r = new Rect(3, 4);
+                Debug.Print(r.Area); Debug.Print(r.Sides);
+                r.W = -5; Debug.Print(r.W);
+                r.W = 2; r.H += 3; r.H++; ++r.W; Debug.Print(r.W * 100 + r.H);
+                Shape s = r; IArea a = r;
+                Debug.Print(s.Area); Debug.Print(a.Area); Debug.Print(s.Name == \"rect\" ? 1 : 0);
+                Counter c = new Counter();
+                int t = c.Next; c.Total = 10; Debug.Print(c.Next);
+                Debug.Print(Counter.Zero);
+                Count = 5; Count *= 2; Count--; Debug.Print(Count);
+            }
+        }");
+    assert_eq!(out, vec![12, 4, 0, 308, 24, 24, 1, 12, 0, 9]);
+}
+
+#[test]
+fn property_errors() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "class A { public int X => 1; } class Program { void Main() { A a = new A(); a.X = 2; } }",
+            "read-only",
+        ),
+        (
+            "class A { int v; public int X { set { v = value; } } } class Program { void Main() { A a = new A(); int y = a.X; } }",
+            "no getter",
+        ),
+        (
+            "class A { public int X { get; private set; } } class Program { void Main() { A a = new A(); a.X = 2; } }",
+            "private",
+        ),
+        (
+            "class A { public int X { get { return 1; } set; } } class Program { void Main() {} }",
+            "every accessor a body",
+        ),
+        (
+            "class A { public int X { set; } } class Program { void Main() {} }",
+            "needs `get`",
+        ),
+        (
+            "class A { public int X { get { return 1; } } = 3; } class Program { void Main() {} }",
+            "only an auto-property",
+        ),
+        (
+            "interface I { int X { get; } } class A : I { } class Program { void Main() {} }",
+            "doesn't implement `I.get_X`",
+        ),
+        (
+            "class A { public static int X { get; set; } } class Program { void Main() {} }",
+            "static fields are not allowed",
+        ),
+        (
+            "class A { public int X => 1; } class Program { void Main() { int y = A.X; } }",
+            "classes have no static fields",
+        ),
+    ];
+    for (src, want) in cases {
+        let e = error(src);
+        assert!(e.contains(want), "{src}\n  expected `{want}`, got: {e}");
+    }
+}

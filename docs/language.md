@@ -78,6 +78,13 @@ carry no state).
   implements one with a public instance method of the same name and
   signature, its own or inherited (it need not be virtual). Interface types
   are reference types: variables, parameters, calls.
+- **Properties:** `public int X { get; set; }` (auto: a private backing
+  field `<X>`, optional `= init;`), `{ get; private set; }`, accessor bodies
+  (`get { ... }`, `set { ... value ... }`, `get => e;`), `int X => e;`.
+  Accessors are the methods `get_X` / `set_X(value)`, so properties may be
+  static (computed only), `virtual` / `override` / `abstract`, in
+  interfaces (`int X { get; }`), and `base.X` reads the base version. Reads,
+  assignments, compound assignments and `++` / `--` call them.
 - **Type tests:** `e is T` (bool; false for null), `e as T` (null when not a
   `T`), `(T)e` (an upcast is free; a downcast is checked and faults with
   `InvalidCast`, null passes). Casting between unrelated classes is a compile
@@ -110,6 +117,6 @@ carry no state).
   image).
 - `char`, string methods (`Substring`, `IndexOf`, `Split`, formatting),
   `byte[]` packed four per word, `int.Parse`.
-- Delegates / lambdas (event handlers), properties (`get` / `set`).
+- Delegates / lambdas (event handlers).
 - Exceptions (`try` / `catch` / `throw`), then generics.
 - Several compile errors per run, warnings.

@@ -187,7 +187,9 @@ impl Parser {
             }
             let ty = self.ty()?;
             let name = self.ident()?;
-            if self.is("(") {
+            if self.is("{") || self.is("=>") {
+                self.property(&mut c, ty, name, mods, pos)?;
+            } else if self.is("(") {
                 let params = self.params()?;
                 let body = if mods.is_extern || mods.is_abstract || is_interface {
                     self.expect(";")?;
@@ -221,6 +223,175 @@ impl Parser {
             }
         }
         Ok(c)
+    }
+
+    /// A property: its accessors become methods `get_X` / `set_X(value)`; an
+    /// auto-property (`{ get; set; }`) also gets a private backing field
+    /// `<X>`.
+    fn property(
+        &mut self,
+        c: &mut ClassDecl,
+        ty: Type,
+        name: String,
+        mods: Mods,
+        pos: Pos,
+    ) -> R<()> {
+        let no_body = mods.is_abstract || mods.is_extern || c.is_interface;
+        // (present, body, private)
+        let mut get: Option<(Option<Block>, bool)> = None;
+        let mut set: Option<(Option<Block>, bool)> = None;
+        if self.eat("=>") {
+            let e = self.expr()?;
+            self.expect(";")?;
+            get = Some((
+                Some(vec![Stmt::Return {
+                    value: Some(e),
+                    pos,
+                }]),
+                false,
+            ));
+        } else {
+            self.expect("{")?;
+            while !self.eat("}") {
+                let apos = self.pos();
+                let private = self.eat("private");
+                let which = match self.bump() {
+                    Tok::Ident(w) if w == "get" || w == "set" => w,
+                    _ => return Err(Diag::new(apos, "`get` or `set`")),
+                };
+                let is_get = which == "get";
+                let body = if self.eat(";") {
+                    None
+                } else if self.eat("=>") {
+                    let e = self.expr()?;
+                    self.expect(";")?;
+                    Some(if is_get {
+                        vec![Stmt::Return {
+                            value: Some(e),
+                            pos: apos,
+                        }]
+                    } else {
+                        vec![Stmt::Expr(e)]
+                    })
+                } else {
+                    Some(self.block()?)
+                };
+                let slot = if is_get { &mut get } else { &mut set };
+                if slot.is_some() {
+                    return Err(Diag::new(apos, format!("`{which}` twice")));
+                }
+                *slot = Some((body, private));
+            }
+        }
+        if get.is_none() && set.is_none() {
+            return Err(Diag::new(
+                pos,
+                format!("property `{name}` needs `get` or `set`"),
+            ));
+        }
+        let has_body = get.as_ref().is_some_and(|g| g.0.is_some())
+            || set.as_ref().is_some_and(|s| s.0.is_some());
+        let any_empty = get.as_ref().is_some_and(|g| g.0.is_none())
+            || set.as_ref().is_some_and(|s| s.0.is_none());
+        let auto = !no_body && !has_body;
+        if no_body && has_body {
+            return Err(Diag::new(
+                pos,
+                format!("abstract / interface property `{name}` has no bodies"),
+            ));
+        }
+        if !no_body && has_body && any_empty {
+            return Err(Diag::new(
+                pos,
+                format!("property `{name}`: give every accessor a body, or none"),
+            ));
+        }
+        if auto && get.is_none() {
+            return Err(Diag::new(
+                pos,
+                format!("auto-property `{name}` needs `get`"),
+            ));
+        }
+        let init = if self.eat("=") {
+            let e = self.expr()?;
+            self.expect(";")?;
+            Some(e)
+        } else {
+            None
+        };
+        if init.is_some() && !auto {
+            return Err(Diag::new(pos, "only an auto-property has an initializer"));
+        }
+        let backing = format!("<{name}>");
+        let name_expr = |n: &str| Expr {
+            kind: ExprKind::Name(n.to_string()),
+            pos,
+        };
+        if auto {
+            let fmods = Mods {
+                is_private: true,
+                is_static: mods.is_static,
+                ..Mods::default()
+            };
+            c.fields.push(FieldDecl {
+                name: backing.clone(),
+                ty: ty.clone(),
+                init,
+                mods: fmods,
+                pos,
+            });
+        }
+        if let Some((body, private)) = get {
+            let body = match body {
+                _ if auto => Some(vec![Stmt::Return {
+                    value: Some(name_expr(&backing)),
+                    pos,
+                }]),
+                b => b,
+            };
+            c.methods.push(MethodDecl {
+                name: format!("get_{name}"),
+                ret: ty.clone(),
+                params: vec![],
+                body,
+                mods: Mods {
+                    is_private: mods.is_private || private,
+                    ..mods
+                },
+                base_args: None,
+                pos,
+            });
+        }
+        if let Some((body, private)) = set {
+            let body = match body {
+                _ if auto => {
+                    let assign = ExprKind::Assign(
+                        Box::new(name_expr(&backing)),
+                        None,
+                        Box::new(name_expr("value")),
+                    );
+                    Some(vec![Stmt::Expr(Expr { kind: assign, pos })])
+                }
+                b => b,
+            };
+            c.methods.push(MethodDecl {
+                name: format!("set_{name}"),
+                ret: Type::Void,
+                params: vec![Param {
+                    name: "value".into(),
+                    ty,
+                    pos,
+                }],
+                body,
+                mods: Mods {
+                    is_private: mods.is_private || private,
+                    ..mods
+                },
+                base_args: None,
+                pos,
+            });
+        }
+        Ok(())
     }
 
     /// A type: a base type, then `[]` per array dimension.

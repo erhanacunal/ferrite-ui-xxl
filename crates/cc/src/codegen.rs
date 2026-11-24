@@ -408,7 +408,10 @@ impl<'a> Gen<'a> {
         let Some(left) = leftmost(e) else {
             return Ok(None);
         };
-        if fx.find(left).is_some() || self.has_field(fx.class, left) {
+        if fx.find(left).is_some()
+            || self.has_field(fx.class, left)
+            || self.property(fx.class, left).is_some()
+        {
             return Ok(None);
         }
         let Some(p) = path(e) else { return Ok(None) };
@@ -1729,26 +1732,19 @@ impl<'a> Gen<'a> {
                 if fx.is_static {
                     return Err(Diag::new(pos, "no `this` in a static method"));
                 }
-                Ok(Val::fixed(Ty::Class(fx.class), 0))
+                Ok(Val::fixed(Ty::Class(fx.class), fx.this_reg))
             }
             ExprKind::Name(n) => {
                 if let Some(l) = fx.find(n) {
                     return Ok(Val::fixed(l.ty, l.reg));
                 }
-                let (fty, slot) = self.this_field(fx, n, pos)?;
-                let r = fx.temp(fty.is_ref(), pos)?;
-                fx.emit_rrf(op::GETF, r, 0, slot);
-                Ok(Val::temp(fty, r))
+                let p = self.place(fx, e, None)?;
+                self.read(fx, p, pos)
             }
             ExprKind::Field(obj, name) => {
-                if let Some(c) = self.static_class(fx, obj)? {
-                    return Err(Diag::new(
-                        pos,
-                        format!(
-                            "`{}.{name}`: classes have no static fields",
-                            self.classes[c].name
-                        ),
-                    ));
+                if matches!(obj.kind, ExprKind::Base) || self.static_class(fx, obj)?.is_some() {
+                    let p = self.place(fx, e, None)?;
+                    return self.read(fx, p, pos);
                 }
                 let o = self.expr(fx, obj)?;
                 if name == "Length" && matches!(o.ty, Ty::Array(_) | Ty::Str) {
@@ -1758,17 +1754,8 @@ impl<'a> Gen<'a> {
                     fx.emit(&[code, r, o.reg]);
                     return Ok(Val::temp(Ty::Int, r));
                 }
-                let Ty::Class(c) = o.ty else {
-                    return Err(Diag::new(
-                        pos,
-                        format!("`{}` has no fields", self.ty_name(o.ty)),
-                    ));
-                };
-                let (fty, slot) = self.field_of(fx, c, name, pos)?;
-                fx.release(o);
-                let r = fx.temp(fty.is_ref(), pos)?;
-                fx.emit_rrf(op::GETF, r, o.reg, slot);
-                Ok(Val::temp(fty, r))
+                let p = self.member_of(fx, o, name, pos)?;
+                self.read(fx, p, pos)
             }
             ExprKind::Call(callee, args) => self.call(fx, callee, args, pos),
             ExprKind::New(cn, args) => {
@@ -2114,9 +2101,9 @@ impl<'a> Gen<'a> {
                         ),
                     ));
                 }
-                (mi, Some(Val::fixed(Ty::Class(fx.class), 0)))
+                (mi, Some(Val::fixed(Ty::Class(fx.class), fx.this_reg)))
             }
-            Recv::Base => (mi, Some(Val::fixed(Ty::Class(fx.class), 0))),
+            Recv::Base => (mi, Some(Val::fixed(Ty::Class(fx.class), fx.this_reg))),
             Recv::Static => (mi, None),
         };
         if self.methods[mi].private && self.methods[mi].class != fx.class {
@@ -2311,9 +2298,86 @@ impl<'a> Gen<'a> {
     fn place(&mut self, fx: &mut Fx, target: &Expr, next: Option<&Expr>) -> R<Place> {
         match &target.kind {
             ExprKind::Name(n) if fx.find(n).is_some() => Ok(Place::Local(fx.find(n).unwrap())),
-            ExprKind::Name(_) | ExprKind::Field(..) => {
-                let (obj, ty, slot) = self.field_target(fx, target)?;
-                Ok(Place::Field { obj, ty, slot })
+            ExprKind::Name(n) => {
+                if self.has_field(fx.class, n) {
+                    let (ty, slot) = self.this_field(fx, n, target.pos)?;
+                    let obj = Val::fixed(Ty::Class(fx.class), fx.this_reg);
+                    return Ok(Place::Field { obj, ty, slot });
+                }
+                let Some((get, set, ty)) = self.property(fx.class, n) else {
+                    return Err(Diag::new(target.pos, format!("unknown name `{n}`")));
+                };
+                let is_static = self.methods[get.or(set).unwrap()].is_static;
+                if !is_static && fx.is_static {
+                    return Err(Diag::new(
+                        target.pos,
+                        format!("property `{n}` used in a static method"),
+                    ));
+                }
+                let recv = (!is_static).then_some(Val::fixed(Ty::Class(fx.class), fx.this_reg));
+                Ok(Place::Prop {
+                    recv,
+                    get,
+                    set,
+                    ty,
+                    direct: false,
+                })
+            }
+            ExprKind::Field(obj, n) if matches!(obj.kind, ExprKind::Base) => {
+                let base = self.classes[fx.class].base.filter(|_| !fx.is_static);
+                let prop = base.and_then(|b| self.property(b, n));
+                let Some((get, set, ty)) =
+                    prop.filter(|p| !self.methods[p.0.or(p.1).unwrap()].is_static)
+                else {
+                    return Err(Diag::new(
+                        target.pos,
+                        format!("no base class instance property `{n}`"),
+                    ));
+                };
+                if [get, set]
+                    .iter()
+                    .flatten()
+                    .any(|&m| self.methods[m].is_abstract)
+                {
+                    return Err(Diag::new(target.pos, format!("`base.{n}` is abstract")));
+                }
+                let recv = Some(Val::fixed(Ty::Class(fx.class), fx.this_reg));
+                Ok(Place::Prop {
+                    recv,
+                    get,
+                    set,
+                    ty,
+                    direct: true,
+                })
+            }
+            ExprKind::Field(obj, n) => {
+                if let Some(c) = self.static_class(fx, obj)? {
+                    let prop = self
+                        .property(c, n)
+                        .filter(|p| self.methods[p.0.or(p.1).unwrap()].is_static);
+                    let Some((get, set, ty)) = prop else {
+                        return Err(Diag::new(
+                            target.pos,
+                            format!(
+                                "`{}.{n}`: classes have no static fields",
+                                self.classes[c].name
+                            ),
+                        ));
+                    };
+                    return Ok(Place::Prop {
+                        recv: None,
+                        get,
+                        set,
+                        ty,
+                        direct: false,
+                    });
+                }
+                let o = self.expr(fx, obj)?;
+                let o = match next {
+                    Some(nx) => fx.stabilize(o, nx, target.pos)?,
+                    None => o,
+                };
+                self.member_of(fx, o, n, target.pos)
             }
             ExprKind::Index(a, i) => {
                 let arr = self.expr(fx, a)?;
@@ -2342,6 +2406,137 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Member `name` of evaluated object `o`: a field or an instance property.
+    fn member_of(&mut self, fx: &mut Fx, o: Val, name: &str, pos: Pos) -> R<Place> {
+        let Ty::Class(c) = o.ty else {
+            let what = if matches!(o.ty, Ty::Array(_) | Ty::Str) && name == "Length" {
+                "`Length` is read-only".to_string()
+            } else {
+                format!("`{}` has no fields", self.ty_name(o.ty))
+            };
+            return Err(Diag::new(pos, what));
+        };
+        if self.has_field(c, name) {
+            let (ty, slot) = self.field_of(fx, c, name, pos)?;
+            return Ok(Place::Field { obj: o, ty, slot });
+        }
+        match self.property(c, name) {
+            Some((get, set, ty)) if !self.methods[get.or(set).unwrap()].is_static => {
+                Ok(Place::Prop {
+                    recv: Some(o),
+                    get,
+                    set,
+                    ty,
+                    direct: false,
+                })
+            }
+            Some(_) => Err(Diag::new(
+                pos,
+                format!("`{name}` is static: use `{}.{name}`", self.classes[c].name),
+            )),
+            None => Err(Diag::new(
+                pos,
+                format!("`{}` has no field `{name}`", self.classes[c].name),
+            )),
+        }
+    }
+
+    /// Property `name` of class `c`: getter, setter (methods `get_X` /
+    /// `set_X`), type.
+    fn property(&self, c: usize, name: &str) -> Option<(Option<usize>, Option<usize>, Ty)> {
+        let get = self.lookup_method(c, &format!("get_{name}"));
+        let set = self.lookup_method(c, &format!("set_{name}"));
+        let ty = match (get, set) {
+            (Some(g), _) => self.methods[g].ret,
+            (None, Some(s)) => *self.methods[s].params.first()?,
+            (None, None) => return None,
+        };
+        Some((get, set, ty))
+    }
+
+    /// Load `p` and free its parts.
+    fn read(&mut self, fx: &mut Fx, p: Place, pos: Pos) -> R<Val> {
+        let v = self.load(fx, &p, pos)?;
+        self.release_place(fx, p);
+        Ok(v)
+    }
+
+    fn release_place(&mut self, fx: &mut Fx, p: Place) {
+        match p {
+            Place::Local(_) => {}
+            Place::Field { obj, .. } => fx.release(obj),
+            Place::Index { arr, idx, .. } => {
+                fx.release(idx);
+                fx.release(arr);
+            }
+            Place::Prop { recv, .. } => {
+                if let Some(r) = recv {
+                    fx.release(r);
+                }
+            }
+        }
+    }
+
+    /// The call opcode for method `mi`: static / direct, virtual, interface.
+    fn dispatch_op(&self, mi: usize) -> u8 {
+        let m = &self.methods[mi];
+        if m.is_static {
+            op::CALL
+        } else if self.classes[m.class].is_interface {
+            op::CALL_IFACE
+        } else if m.is_virtual {
+            op::CALL_VIRT
+        } else {
+            op::CALL
+        }
+    }
+
+    /// Call method `mi` with values already in registers.
+    fn invoke(
+        &mut self,
+        fx: &mut Fx,
+        mi: usize,
+        recv: Option<u8>,
+        args: &[u8],
+        direct: bool,
+        pos: Pos,
+    ) -> R<Val> {
+        let m = &self.methods[mi];
+        if m.private && m.class != fx.class {
+            let what = m
+                .name
+                .strip_prefix("get_")
+                .or(m.name.strip_prefix("set_"))
+                .unwrap_or(&m.name);
+            return Err(Diag::new(pos, format!("`{what}` is private here")));
+        }
+        let mut kinds: Vec<bool> = recv.iter().map(|_| true).collect();
+        kinds.extend(m.params.iter().map(|t| t.is_ref()));
+        let ret = m.ret;
+        let first = fx.block_regs(&kinds, pos)?;
+        for (i, &r) in recv.iter().chain(args).enumerate() {
+            fx.mov(first + i as u8, r);
+        }
+        let dispatch = if direct {
+            op::CALL
+        } else {
+            self.dispatch_op(mi)
+        };
+        let mop = self.method_local(mi)?;
+        fx.emit_call(dispatch, mop, first, kinds.len() as u8);
+        fx.free_block(first, kinds.len());
+        if ret == Ty::Void {
+            return Ok(Val {
+                ty: Ty::Void,
+                reg: 0,
+                temp: false,
+            });
+        }
+        let r = fx.temp(ret.is_ref(), pos)?;
+        fx.emit(&[op::RESULT, r]);
+        Ok(Val::temp(ret, r))
+    }
+
     /// The current value at `p`.
     fn load(&mut self, fx: &mut Fx, p: &Place, pos: Pos) -> R<Val> {
         Ok(match *p {
@@ -2356,12 +2551,41 @@ impl<'a> Gen<'a> {
                 fx.emit(&[op::AGET, r, arr.reg, idx.reg]);
                 Val::temp(ty, r)
             }
+            Place::Prop {
+                recv,
+                get,
+                set,
+                direct,
+                ..
+            } => {
+                let Some(g) = get else {
+                    let n = &self.methods[set.unwrap()].name[4..];
+                    return Err(Diag::new(pos, format!("property `{n}` has no getter")));
+                };
+                self.invoke(fx, g, recv.map(|r| r.reg), &[], direct, pos)?
+            }
         })
     }
 
     /// Write register `reg` to `p` and free its parts.
-    fn store(&mut self, fx: &mut Fx, p: Place, reg: u8) {
+    fn store(&mut self, fx: &mut Fx, p: Place, reg: u8, pos: Pos) -> R<()> {
         match p {
+            Place::Prop {
+                recv,
+                get,
+                set,
+                direct,
+                ..
+            } => {
+                let Some(st) = set else {
+                    let n = &self.methods[get.unwrap()].name[4..];
+                    return Err(Diag::new(pos, format!("property `{n}` is read-only")));
+                };
+                self.invoke(fx, st, recv.map(|r| r.reg), &[reg], direct, pos)?;
+                if let Some(r) = recv {
+                    fx.release(r);
+                }
+            }
             Place::Local(l) => fx.mov(l.reg, reg),
             Place::Field { obj, slot, .. } => {
                 fx.emit_rrf(op::PUTF, reg, obj.reg, slot);
@@ -2373,6 +2597,7 @@ impl<'a> Gen<'a> {
                 fx.release(arr);
             }
         }
+        Ok(())
     }
 
     fn assign(
@@ -2409,34 +2634,8 @@ impl<'a> Gen<'a> {
             fx.release(v);
             return Ok(Val::fixed(l.ty, l.reg));
         }
-        self.store(fx, p, v.reg);
+        self.store(fx, p, v.reg, pos)?;
         Ok(Val { ty, ..v })
-    }
-
-    /// The object and slot an assignment to a field writes.
-    fn field_target(&mut self, fx: &mut Fx, target: &Expr) -> R<(Val, Ty, u16)> {
-        match &target.kind {
-            ExprKind::Name(n) => {
-                let (t, s) = self.this_field(fx, n, target.pos)?;
-                Ok((Val::fixed(Ty::Class(fx.class), 0), t, s))
-            }
-            ExprKind::Field(obj, n) => {
-                let o = self.expr(fx, obj)?;
-                let Ty::Class(c) = o.ty else {
-                    let what = if matches!(o.ty, Ty::Array(_) | Ty::Str) && n == "Length" {
-                        "`Length` is read-only".to_string()
-                    } else {
-                        format!("`{}` has no fields", self.ty_name(o.ty))
-                    };
-                    return Err(Diag::new(target.pos, what));
-                };
-                let (t, s) = self.field_of(fx, c, n, target.pos)?;
-                // the value is evaluated next: keep the object in a temp
-                let o = fx.copy_to_temp(o, target.pos)?;
-                Ok((o, t, s))
-            }
-            _ => unreachable!(),
-        }
     }
 
     fn inc_dec(&mut self, fx: &mut Fx, target: &Expr, d: i32, prefix: bool, pos: Pos) -> R<Val> {
@@ -2476,7 +2675,7 @@ impl<'a> Gen<'a> {
                 let cur = self.load(fx, &p, pos)?;
                 let newv = fx.temp(false, pos)?;
                 fx.emit(&[add, newv, cur.reg, one]);
-                self.store(fx, p, newv);
+                self.store(fx, p, newv, pos)?;
                 if prefix {
                     fx.release(cur);
                     Val::temp(ty, newv)
@@ -2495,15 +2694,32 @@ impl<'a> Gen<'a> {
 #[derive(Clone, Copy)]
 enum Place {
     Local(Local),
-    Field { obj: Val, ty: Ty, slot: u16 },
-    Index { arr: Val, idx: Val, ty: Ty },
+    Field {
+        obj: Val,
+        ty: Ty,
+        slot: u16,
+    },
+    Index {
+        arr: Val,
+        idx: Val,
+        ty: Ty,
+    },
+    /// a property: its receiver (None = static), accessors
+    /// (`direct`: `base.X`, no dispatch)
+    Prop {
+        recv: Option<Val>,
+        get: Option<usize>,
+        set: Option<usize>,
+        ty: Ty,
+        direct: bool,
+    },
 }
 
 impl Place {
     fn ty(&self) -> Ty {
         match *self {
             Place::Local(l) => l.ty,
-            Place::Field { ty, .. } | Place::Index { ty, .. } => ty,
+            Place::Field { ty, .. } | Place::Index { ty, .. } | Place::Prop { ty, .. } => ty,
         }
     }
 }
@@ -2639,6 +2855,8 @@ struct Fx {
     patches: Vec<(usize, usize)>,
     /// start of the last instruction
     last: usize,
+    /// the register holding `this`
+    this_reg: u8,
 }
 
 impl Fx {
@@ -2656,6 +2874,7 @@ impl Fx {
             labels: vec![],
             patches: vec![],
             last: usize::MAX,
+            this_reg: 0,
         }
     }
 
