@@ -8,6 +8,7 @@
 //! fr install <package> --host H [-L DIR]...         upload it and what it requires to a board
 //! fr run   <package> --host H [-L DIR]...           install, run on the board, print its output
 //! fr stop --host H | fr boot [<id>] --host H | fr packages --host H
+//! fr firmware [ferrite.bin] --host H                save a firmware for uart_boot to boot
 //! ```
 //!
 //! `--host` (or `FERRITE_HOST`) is a board running the firmware with WiFi
@@ -101,6 +102,14 @@ fn run(args: &[String]) -> Result<(), String> {
     match a.cmd.as_str() {
         "stop" => return board::simple(&host()?, "POST", "/api/stop"),
         "packages" => return board::simple(&host()?, "GET", "/api/packages"),
+        "firmware" => {
+            let path = a.inputs.first().cloned().unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../bsp/exynos4412/target/armv7a-ferrite-eabihf/release/ferrite.bin")
+            });
+            let bin = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            return board::firmware(&host()?, &bin);
+        }
         "boot" => {
             let id = a
                 .inputs

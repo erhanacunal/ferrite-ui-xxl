@@ -17,6 +17,7 @@
 //! | `POST /api/boot?app=<id>` | the app to run at boot (`xxl/boot.txt`); empty: the image's |
 //! | `GET /api/log?from=<position>` | the output since then (`out`); headers `X-Next` (the position after it), `X-Runs-Done` |
 //! | `POST /api/restart[?fastboot=1]` | restarts the board |
+//! | `PUT /api/firmware` | a firmware `.bin` saved as `ferrite/ferrite.bin`, which uart_boot boots (the one there before kept as `ferrite/ferrite.old`); optional `X-CRC32` |
 //!
 //! The VM runs on CPU0 ([`Request`], [`take_request`]); this side only
 //! reads and writes storage (its lock) and the shared state here. A lost
@@ -31,7 +32,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
 
 use embassy_net::tcp::TcpSocket;
 use embassy_net::{Config, DhcpConfig, Stack, StackResources};
-use embassy_time::{Duration, with_timeout};
+use embassy_time::{Duration, Timer, with_timeout};
 use exynos_4412_rs::crypto::{self, Hmac};
 use exynos_4412_rs::drivers::bcm4334::{self, Activity, Bcm4334, Error};
 use exynos_4412_rs::drivers::gic::Gic;
@@ -386,6 +387,7 @@ fn cpu3(_core: usize) -> ! {
         spawner.spawn(wifi_task(runner).unwrap());
         spawner.spawn(net_task(net_runner).unwrap());
         spawner.spawn(dhcp_task(stack).unwrap());
+        spawner.spawn(tick_task().unwrap());
         for _ in 0..SERVERS {
             spawner.spawn(http_task(stack).unwrap());
         }
@@ -402,6 +404,15 @@ async fn wifi_task(runner: wifi::Runner<'static>) {
 #[embassy_executor::task]
 async fn net_task(mut runner: embassy_net::Runner<'static, wifi::Device<'static>>) {
     runner.run().await
+}
+
+/// A timer every 50 ms: its MCT interrupt (routed to CPU0) wakes CPU0's
+/// idle loop to look at requests and keys.
+#[embassy_executor::task]
+async fn tick_task() {
+    loop {
+        Timer::after(Duration::from_millis(50)).await;
+    }
 }
 
 #[embassy_executor::task]
@@ -520,7 +531,8 @@ async fn json(socket: &mut TcpSocket<'_>, body: &str) -> TcpResult<()> {
 const USAGE: &str = "ferrite-xxl\n\
 GET /api/status | /api/packages | /api/log?from=N\n\
 PUT /api/packages/<id> (a .frx) | DELETE /api/packages/<id>\n\
-POST /api/run?app=<id> | /api/stop | /api/boot?app=<id> | /api/restart[?fastboot=1]\n";
+POST /api/run?app=<id> | /api/stop | /api/boot?app=<id> | /api/restart[?fastboot=1]\n\
+PUT /api/firmware (a .bin: saved for uart_boot)\n";
 
 async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
     let mut buf = [0u8; HEAD_MAX];
@@ -631,6 +643,16 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
             *REQUEST.lock() = Some(Request::Restart(mode));
             Ok(())
         }
+        ("PUT" | "POST", "/api/firmware") => {
+            let early = buf[head_end..filled].to_vec();
+            let length = header(head, b"content-length")
+                .and_then(|v| core::str::from_utf8(v).ok()?.parse::<usize>().ok());
+            let want = header(head, b"x-crc32")
+                .and_then(|v| u32::from_str_radix(core::str::from_utf8(v).ok()?, 16).ok());
+            let expect =
+                header(head, b"expect").is_some_and(|v| v.eq_ignore_ascii_case(b"100-continue"));
+            firmware(socket, length, want, expect, &early).await
+        }
         ("GET", _) => text(socket, "404 Not Found", USAGE).await,
         _ => text(socket, "405 Method Not Allowed", USAGE).await,
     }
@@ -682,6 +704,106 @@ async fn install(
         Ok(()) => {
             say!("net: installed {id} ({length} bytes)");
             text(socket, "200 OK", "installed\n").await
+        }
+        Err(e) => text(socket, "500 Internal Server Error", &format!("{e}\n")).await,
+    }
+}
+
+/// uart_boot's saved application: `ferrite/ferrite.bin`, a 16-byte header
+/// (`EXYNBOOT`, length, CRC-32) then the image (uart_boot `cache.rs`, keep
+/// in sync); a `.bin` has the zImage magic at 0x24.
+const FIRMWARE_DIR: &str = "ferrite";
+const FIRMWARE_FILE: &str = "ferrite.bin";
+const FIRMWARE_OLD: &str = "ferrite.old";
+const FIRMWARE_MAX: usize = 64 << 20;
+const ZIMAGE_MAGIC_AT: usize = 0x24;
+const ZIMAGE_MAGIC: u32 = 0x016f_2818;
+
+/// CRC-32 as zlib computes it.
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// `PUT /api/firmware`: the body checked (length, CRC if sent, zImage
+/// magic) and saved for uart_boot, the old one kept.
+async fn firmware(
+    socket: &mut TcpSocket<'_>,
+    length: Option<usize>,
+    want: Option<u32>,
+    expect: bool,
+    early: &[u8],
+) -> TcpResult<()> {
+    let Some(length) = length.filter(|&n| n > ZIMAGE_MAGIC_AT + 4 && n <= FIRMWARE_MAX) else {
+        return text(
+            socket,
+            "400 Bad Request",
+            "a .bin with a Content-Length, at most 64 MiB\n",
+        )
+        .await;
+    };
+    if expect {
+        write_all(socket, b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+    }
+    let mut file = alloc::vec![0u8; 16 + length];
+    let image = &mut file[16..];
+    let mut done = early.len().min(length);
+    image[..done].copy_from_slice(&early[..done]);
+    while done < length {
+        let n = socket.read(&mut image[done..]).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        done += n;
+    }
+    let crc = crc32(image);
+    if want.is_some_and(|w| w != crc) {
+        return text(socket, "400 Bad Request", "CRC mismatch\n").await;
+    }
+    let magic = u32::from_le_bytes(
+        image[ZIMAGE_MAGIC_AT..ZIMAGE_MAGIC_AT + 4]
+            .try_into()
+            .unwrap(),
+    );
+    if magic != ZIMAGE_MAGIC {
+        return text(
+            socket,
+            "400 Bad Request",
+            "no zImage magic at 0x24: send a .bin\n",
+        )
+        .await;
+    }
+    file[..8].copy_from_slice(b"EXYNBOOT");
+    file[8..12].copy_from_slice(&(length as u32).to_le_bytes());
+    file[12..16].copy_from_slice(&crc.to_le_bytes());
+    if let Some(old) = storage::read(FIRMWARE_DIR, FIRMWARE_FILE, FIRMWARE_MAX + 16)
+        && let Err(e) = storage::write(FIRMWARE_DIR, FIRMWARE_OLD, &old)
+    {
+        return text(
+            socket,
+            "500 Internal Server Error",
+            &format!("backup: {e}\n"),
+        )
+        .await;
+    }
+    match storage::write(FIRMWARE_DIR, FIRMWARE_FILE, &file) {
+        Ok(()) => {
+            say!(
+                "net: firmware saved ({length} bytes, CRC {crc:08x}); the old one is {FIRMWARE_DIR}/{FIRMWARE_OLD}"
+            );
+            let msg =
+                format!("saved {FIRMWARE_DIR}/{FIRMWARE_FILE}, {length} bytes, CRC {crc:08x}\n");
+            text(socket, "200 OK", &msg).await
         }
         Err(e) => text(socket, "500 Internal Server Error", &format!("{e}\n")).await,
     }

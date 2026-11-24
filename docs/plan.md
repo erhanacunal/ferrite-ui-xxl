@@ -192,8 +192,16 @@ platform port, so the render tree is ported once, onto the new view model.
   `fr install / run --host / stop / boot / packages`. Board: `fr run
   --host` of bench (framework + app uploaded, run, output back) in 2.0 s
   against ~50 s for a firmware over UART; stop, faults, a library app,
-  a rejected upload and the boot app checked. The firmware still runs from
-  RAM: a restart goes back to uart_boot's saved application (xl's).
+  a rejected upload and the boot app checked.
+- 2026-11-24: xxl is the board's firmware. `PUT /api/firmware` (`fr
+  firmware`) saves a `.bin` as `ferrite/ferrite.bin` in uart_boot's format
+  (EXYNBOOT header, CRC-32), the one there before kept as
+  `ferrite/ferrite.old` (ferrite-ui-xl's, from the first install). CPU0
+  idles in `wfi` (CPU3 ticks every 50 ms; the MCT interrupt comes to CPU0)
+  and takes uartboot's restart byte (0x18) besides `r`, also while a
+  program runs, so `uartboot.py --reset` works as with xl. The saved image
+  runs at U-Boot's 1000 MHz (no thermal control yet); measurements still
+  go over UART with `-Mhz 1400`.
 
 ## Next steps
 

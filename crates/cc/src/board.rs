@@ -147,6 +147,13 @@ pub fn run(host: &str, id: &str) -> Result<(), String> {
     }
 }
 
+/// Saves `bin` as the board's firmware (`PUT /api/firmware`).
+pub fn firmware(host: &str, bin: &[u8]) -> Result<(), String> {
+    let r = ok(request(host, "PUT", "/api/firmware", bin)?, "firmware")?;
+    println!("{}", r.text());
+    Ok(())
+}
+
 pub fn simple(host: &str, method: &str, path: &str) -> Result<(), String> {
     let r = ok(request(host, method, path, &[])?, path)?;
     println!("{}", r.text());

@@ -93,21 +93,43 @@ fn main(_args: BootArgs) -> ! {
     loop {
         if let Some(id) = next.take() {
             run_app(&id, mct);
-            if !net::active() {
-                finish(mct);
-            }
+        }
+        if !net::active() {
+            finish(mct);
         }
         match net::take_request() {
             Some(net::Request::Run(id)) => next = Some(id),
             Some(net::Request::Restart(mode)) => restart(mode),
             None => {}
         }
-        match console::uart().try_read_byte() {
-            Some(b'r') => restart(BootMode::Normal),
-            Some(b'f') => restart(BootMode::Fastboot),
-            _ => core::hint::spin_loop(),
+        keys();
+        // until the next interrupt: CPU3's tick (`net`) brings one every
+        // 50 ms at least, the MCT's being routed here
+        if next.is_none() {
+            wfi();
         }
     }
+}
+
+fn wfi() {
+    // SAFETY: suspends the core until an interrupt; no memory access.
+    unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
+}
+
+/// The console's keys: `r` or uartboot's restart byte (0x18, `--reset`)
+/// restarts the board, `f` restarts into fastboot.
+fn keys() {
+    match console::uart().try_read_byte() {
+        Some(b'r' | 0x18) => restart(BootMode::Normal),
+        Some(b'f') => restart(BootMode::Fastboot),
+        _ => {}
+    }
+}
+
+/// `Vm::stop`: also reads the keys, so a restart works while a program runs.
+fn stop_or_keys() -> bool {
+    keys();
+    net::stop_requested()
 }
 
 /// Loads package `id` with what it requires and runs its `Main()`.
@@ -130,7 +152,7 @@ fn run_app(id: &str, mct: Mct) {
             say!("loaded in {} us", us(t));
             let mut vm = Vm::new(prog, Limits::default());
             vm.clock = Some(cpu::read_cycle_counter);
-            vm.stop = Some(net::stop_requested);
+            vm.stop = Some(stop_or_keys);
             #[cfg(feature = "prof")]
             {
                 vm.prof.clock = Some(cpu::read_cycle_counter);
@@ -222,7 +244,7 @@ fn finish(mct: Mct) -> ! {
     let uart = console::uart();
     let mode = loop {
         match uart.try_read_byte() {
-            Some(b'r') => break BootMode::Normal,
+            Some(b'r' | 0x18) => break BootMode::Normal,
             Some(b'f') => break BootMode::Fastboot,
             _ if mct.count() >= end => break BootMode::Normal,
             _ => core::hint::spin_loop(),

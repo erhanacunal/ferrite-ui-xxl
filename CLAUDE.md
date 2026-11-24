@@ -63,7 +63,14 @@ Working branch: `main`.
   installs the package and what it requires (the framework too), runs it
   and prints its output (seconds instead of a firmware over UART); `fr
   stop|packages --host BOARD`, `fr boot [<id>] --host BOARD`
-  (`FERRITE_HOST` instead of `--host`). Board at home: 192.168.88.120. Needs
+  (`FERRITE_HOST` instead of `--host`). Board at home: 192.168.88.120.
+  The board boots xxl (`ferrite/ferrite.bin` on USERDATA, 1000 MHz, the
+  image's app `examples/hello`); `fr firmware --host BOARD [file.bin]`
+  replaces it (default: the last firmware build), keeping the previous one
+  as `ferrite/ferrite.old` (the first was ferrite-ui-xl's; to go back to
+  xl: `uartboot.py --save` its `.bin`). A firmware over UART
+  (`.\exynos4412.ps1 uart`, `uartboot.py --reset`) still runs from RAM
+  until the next restart. Needs
   `git submodule update --init` and rust-objcopy (cargo-binutils).
 
 ## Rules
