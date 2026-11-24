@@ -211,7 +211,7 @@ impl Vm {
             prog,
             heap: Heap::new(limits.heap_initial_words, limits.heap_limit_words),
             regs: Vec::new(),
-            frames: Vec::new(),
+            frames: Vec::with_capacity(limits.max_frames),
             pinned: Vec::new(),
             literals: Vec::new(),
             ret: 0,

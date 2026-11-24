@@ -376,6 +376,30 @@ fn aput(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
     next!(vm, unsafe { pc.add(4) }, r, n)
 }
 
+fn slen(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    let h = op_reg!(r, pc, 2);
+    if vm.heap.class_of(h) != Some(builtin::STRING) {
+        slow!(vm, pc, r, n);
+    }
+    match vm.heap.get(h, 1) {
+        Some(len) => op_reg!(r, pc, 1) = len,
+        None => slow!(vm, pc, r, n),
+    }
+    next!(vm, unsafe { pc.add(3) }, r, n)
+}
+
+fn sat(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    let h = op_reg!(r, pc, 2);
+    if vm.heap.class_of(h) != Some(builtin::STRING) {
+        slow!(vm, pc, r, n);
+    }
+    match vm.char_at(h, op_reg!(r, pc, 3)) {
+        Ok(c) => op_reg!(r, pc, 1) = c,
+        Err(_) => slow!(vm, pc, r, n),
+    }
+    next!(vm, unsafe { pc.add(4) }, r, n)
+}
+
 /// CALL / CALL_VIRT / CALL_IFACE of a bytecode method: push its frame and
 /// continue in it. Natives, null receivers, failed lookups and overflow go
 /// to `step`.
@@ -383,7 +407,8 @@ fn aput(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
 fn call<const KIND: u8>(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
     let method = u16_at!(pc, 1);
     let (first, argc) = (byte!(pc, 3), byte!(pc, 4));
-    let m = &vm.prog.methods[method];
+    // SAFETY: a checked method index (`link::check_code`)
+    let m = unsafe { vm.prog.methods.get_unchecked(method) };
     let recv = reg!(r, first);
     let callee = if KIND == op::CALL {
         if !m.is(flags::STATIC) && recv == 0 {
@@ -411,27 +436,42 @@ fn call<const KIND: u8>(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
             None => slow!(vm, pc, r, n),
         }
     };
-    let cm = &vm.prog.methods[callee];
+    // SAFETY: checked, or from a vtable / itable (the linker's)
+    let cm = unsafe { vm.prog.methods.get_unchecked(callee) };
     if cm.is(flags::NATIVE) {
         slow!(vm, pc, r, n);
     }
     let callee_regs = cm.regs as usize;
     let code = cm.code.as_ptr();
-    // SAFETY: `r` points into `regs`.
+    let depth = vm.frames.len();
+    let next_pc = offset(vm, pc) + 5;
+    // SAFETY: a frame runs; `r` points into `regs`.
+    let top = unsafe { vm.frames.last_mut().unwrap_unchecked() };
     let base = unsafe { r.offset_from(vm.regs.as_ptr()) as usize };
-    let top = vm.frames.last().unwrap();
-    let callee_base = base + vm.prog.methods[top.method as usize].regs as usize;
-    if vm.frames.len() >= vm.limits.max_frames || callee_base + callee_regs > vm.limits.max_regs {
+    let caller_regs = unsafe { vm.prog.methods.get_unchecked(top.method as usize).regs };
+    let callee_base = base + caller_regs as usize;
+    if depth >= vm.limits.max_frames || callee_base + callee_regs > vm.limits.max_regs {
         slow!(vm, pc, r, n);
     }
-    let next_pc = offset(vm, pc) + 5;
-    vm.frames.last_mut().unwrap().pc = next_pc;
+    top.pc = next_pc;
     if vm.regs.len() < callee_base + callee_regs {
-        vm.regs.resize(callee_base + callee_regs, 0);
+        grow_regs(vm, callee_base + callee_regs);
     }
-    let src = base + first;
-    vm.regs.copy_within(src..src + argc, callee_base);
-    vm.regs[callee_base + argc..callee_base + callee_regs].fill(0);
+    // arguments in, the rest zeroed (references null); plain loops, as a
+    // frame is a few registers (volatile: not turned into memmove / memset
+    // calls)
+    // SAFETY: both ranges inside `regs` (grown above), apart (the callee's
+    // frame starts past the caller's).
+    unsafe {
+        let regs = vm.regs.as_mut_ptr();
+        let (src, dst) = (regs.add(base + first), regs.add(callee_base));
+        for i in 0..argc {
+            dst.add(i).write_volatile(*src.add(i));
+        }
+        for i in argc..callee_regs {
+            dst.add(i).write_volatile(0);
+        }
+    }
     vm.frames.push(Frame {
         method: callee as u32,
         pc: 0,
@@ -441,6 +481,11 @@ fn call<const KIND: u8>(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
     // SAFETY: reserved above.
     let r = unsafe { vm.regs.as_mut_ptr().add(callee_base) };
     next!(vm, code, r, n)
+}
+
+#[cold]
+fn grow_regs(vm: &mut Vm, len: usize) {
+    vm.regs.resize(len, 0);
 }
 
 fn call_static(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
@@ -510,5 +555,7 @@ const fn table() -> [Handler; 256] {
     t[op::ALEN as usize] = alen;
     t[op::AGET as usize] = aget;
     t[op::APUT as usize] = aput;
+    t[op::SLEN as usize] = slen;
+    t[op::SAT as usize] = sat;
     t
 }
