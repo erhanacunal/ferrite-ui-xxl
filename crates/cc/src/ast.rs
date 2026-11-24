@@ -16,12 +16,19 @@ pub struct Mods {
     pub is_static: bool,
     pub is_extern: bool,
     pub is_private: bool,
+    pub is_virtual: bool,
+    pub is_override: bool,
+    pub is_abstract: bool,
 }
 
 #[derive(Debug)]
 pub struct ClassDecl {
     pub name: String,
-    pub base: Option<String>,
+    /// `: A, IB, IC` as written: a class may name its base class first, then
+    /// interfaces; an interface names the interfaces it extends
+    pub bases: Vec<String>,
+    pub is_interface: bool,
+    pub is_abstract: bool,
     pub fields: Vec<FieldDecl>,
     pub methods: Vec<MethodDecl>,
     pub ctors: Vec<MethodDecl>,
@@ -49,9 +56,11 @@ pub struct MethodDecl {
     pub name: String,
     pub ret: Type,
     pub params: Vec<Param>,
-    /// None for `extern`
+    /// None for `extern`, `abstract` and interface methods
     pub body: Option<Block>,
     pub mods: Mods,
+    /// a constructor's `: base(args)`
+    pub base_args: Option<Vec<Expr>>,
     pub pos: Pos,
 }
 
@@ -69,12 +78,32 @@ pub type Block = Vec<Stmt>;
 #[derive(Debug)]
 pub enum Stmt {
     /// `T x = e;` or `var x = e;` (`ty` None)
-    Local { name: String, ty: Option<Type>, init: Option<Expr>, pos: Pos },
+    Local {
+        name: String,
+        ty: Option<Type>,
+        init: Option<Expr>,
+        pos: Pos,
+    },
     Expr(Expr),
-    If { cond: Expr, then: Block, els: Option<Block> },
-    While { cond: Expr, body: Block },
-    For { init: Option<Box<Stmt>>, cond: Option<Expr>, step: Option<Expr>, body: Block },
-    Return { value: Option<Expr>, pos: Pos },
+    If {
+        cond: Expr,
+        then: Block,
+        els: Option<Block>,
+    },
+    While {
+        cond: Expr,
+        body: Block,
+    },
+    For {
+        init: Option<Box<Stmt>>,
+        cond: Option<Expr>,
+        step: Option<Expr>,
+        body: Block,
+    },
+    Return {
+        value: Option<Expr>,
+        pos: Pos,
+    },
     Break(Pos),
     Continue(Pos),
     Block(Block),
@@ -135,4 +164,12 @@ pub enum ExprKind {
     /// `++x` / `x++` / `--x` / `x--`: (target, +1 or -1, prefix)
     IncDec(Box<Expr>, i32, bool),
     Cond(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// `base` (only as `base.Method(args)`)
+    Base,
+    /// `e is T`
+    Is(Box<Expr>, Type),
+    /// `e as T`
+    As(Box<Expr>, Type),
+    /// `(T)e`
+    Cast(Type, Box<Expr>),
 }

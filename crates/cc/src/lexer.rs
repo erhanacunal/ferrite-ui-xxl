@@ -12,16 +12,44 @@ pub enum Tok {
 }
 
 const KEYWORDS: &[&str] = &[
-    "class", "static", "extern", "public", "private", "protected", "void", "int", "bool",
-    "var", "new", "return", "if", "else", "while", "for", "true", "false", "null", "this",
-    "break", "continue", "namespace", "using",
+    "class",
+    "static",
+    "extern",
+    "public",
+    "private",
+    "protected",
+    "void",
+    "int",
+    "bool",
+    "var",
+    "new",
+    "return",
+    "if",
+    "else",
+    "while",
+    "for",
+    "true",
+    "false",
+    "null",
+    "this",
+    "break",
+    "continue",
+    "namespace",
+    "using",
+    "interface",
+    "abstract",
+    "virtual",
+    "override",
+    "base",
+    "is",
+    "as",
 ];
 
 // Longest first.
 const PUNCT: &[&str] = &[
-    ">>>=", "<<=", ">>=", ">>>", "&&", "||", "==", "!=", "<=", ">=", "<<", ">>", "++", "--",
-    "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "{", "}", "(", ")", ";", ",", ".", "=",
-    "+", "-", "*", "/", "%", "<", ">", "!", "~", "&", "|", "^", "[", "]", ":", "?",
+    ">>>=", "<<=", ">>=", ">>>", "&&", "||", "==", "!=", "<=", ">=", "<<", ">>", "++", "--", "+=",
+    "-=", "*=", "/=", "%=", "&=", "|=", "^=", "{", "}", "(", ")", ";", ",", ".", "=", "+", "-",
+    "*", "/", "%", "<", ">", "!", "~", "&", "|", "^", "[", "]", ":", "?",
 ];
 
 pub struct Token {
@@ -104,7 +132,10 @@ pub fn lex(file: u16, src: &str) -> Result<Vec<Token>, Diag> {
                 .ok()
                 .filter(|&v| v <= u32::MAX as i64)
                 .ok_or_else(|| Diag::new(p, format!("bad number `{}`", &src[start..i])))?;
-            out.push(Token { tok: Tok::Int(v), pos: p });
+            out.push(Token {
+                tok: Tok::Int(v),
+                pos: p,
+            });
         } else {
             let rest = &src[i..];
             let Some(s) = PUNCT.iter().find(|s| rest.starts_with(**s)) else {
@@ -112,10 +143,16 @@ pub fn lex(file: u16, src: &str) -> Result<Vec<Token>, Diag> {
                 return Err(Diag::new(p, format!("unexpected character `{c}`")));
             };
             i += s.len();
-            out.push(Token { tok: Tok::Sym(s), pos: p });
+            out.push(Token {
+                tok: Tok::Sym(s),
+                pos: p,
+            });
         }
         col += (i - start) as u32;
     }
-    out.push(Token { tok: Tok::Eof, pos: pos(line, col) });
+    out.push(Token {
+        tok: Tok::Eof,
+        pos: pos(line, col),
+    });
     Ok(out)
 }

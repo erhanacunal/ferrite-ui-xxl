@@ -29,8 +29,20 @@ impl Host for Rec {
 
 /// Compile a library from `src` (on top of `libs`).
 fn build_lib(src: &str, libs: &[Module], package: &str) -> Module {
-    let opts = Options { package, version: 1, require_entry: false };
-    compile(&[Source { name: "lib.fr", text: src }], libs, &opts).unwrap_or_else(|d| panic!("lib: {d}"))
+    let opts = Options {
+        package,
+        version: 1,
+        require_entry: false,
+    };
+    compile(
+        &[Source {
+            name: "lib.fr",
+            text: src,
+        }],
+        libs,
+        &opts,
+    )
+    .unwrap_or_else(|d| panic!("lib: {d}"))
 }
 
 fn build_app(src: &str, libs: &[Module]) -> Result<Module, String> {
@@ -39,8 +51,18 @@ fn build_app(src: &str, libs: &[Module]) -> Result<Module, String> {
 
 /// An app of several files (one namespace per file).
 fn build_files(srcs: &[&str], libs: &[Module]) -> Result<Module, String> {
-    let opts = Options { package: "test.app", version: 1, require_entry: true };
-    let sources: Vec<Source> = srcs.iter().map(|t| Source { name: "test.fr", text: t }).collect();
+    let opts = Options {
+        package: "test.app",
+        version: 1,
+        require_entry: true,
+    };
+    let sources: Vec<Source> = srcs
+        .iter()
+        .map(|t| Source {
+            name: "test.fr",
+            text: t,
+        })
+        .collect();
     compile(&sources, libs, &opts).map_err(|d| d.msg)
 }
 
@@ -55,7 +77,8 @@ fn build(src: &str) -> Result<Module, String> {
 /// Run a several-file app against the framework.
 fn run_files(srcs: &[&str]) -> Vec<i32> {
     let fw = framework();
-    let app = build_files(srcs, std::slice::from_ref(&fw)).unwrap_or_else(|e| panic!("compile error: {e}"));
+    let app = build_files(srcs, std::slice::from_ref(&fw))
+        .unwrap_or_else(|e| panic!("compile error: {e}"));
     let mut vm = Vm::new(load(vec![fw, app]).unwrap(), Limits::default());
     let mut host = Rec::default();
     vm.run_main(&mut host).unwrap();
@@ -121,8 +144,10 @@ fn arithmetic_and_precedence() {
 #[test]
 fn int_wraps_and_extremes() {
     assert_eq!(
-        main("int m = -2147483648; Debug.Print(m); Debug.Print(m - 1); Debug.Print(2147483647 + 1);
-              Debug.Print(0xFFFFFFFF); Debug.Print(m / -1);"),
+        main(
+            "int m = -2147483648; Debug.Print(m); Debug.Print(m - 1); Debug.Print(2147483647 + 1);
+              Debug.Print(0xFFFFFFFF); Debug.Print(m / -1);"
+        ),
         vec![i32::MIN, i32::MAX, i32::MIN, -1, i32::MIN]
     );
 }
@@ -130,12 +155,14 @@ fn int_wraps_and_extremes() {
 #[test]
 fn comparisons_and_logic() {
     assert_eq!(
-        main("bool t = 3 < 4; bool f = 4 <= 3;
+        main(
+            "bool t = 3 < 4; bool f = 4 <= 3;
               if (t && !f) Debug.Print(1);
               if (f || t) Debug.Print(2);
               if (!(t && f)) Debug.Print(3);
               if (3 == 3 && 3 != 4 && 5 > 4 && 5 >= 5) Debug.Print(4);
-              bool b = t == f; if (!b) Debug.Print(5);"),
+              bool b = t == f; if (!b) Debug.Print(5);"
+        ),
         vec![1, 2, 3, 4, 5]
     );
 }
@@ -161,14 +188,16 @@ fn short_circuit_skips_side_effects() {
 #[test]
 fn loops_break_continue() {
     assert_eq!(
-        main("int s = 0;
+        main(
+            "int s = 0;
               for (int i = 0; i < 10; i++) { if (i == 7) break; if (i % 2 == 0) continue; s += i; }
               Debug.Print(s);
               int n = 0; while (true) { n++; if (n >= 5) break; } Debug.Print(n);
               int c = 0;
               for (int i = 0; i < 3; i++) for (int j = 0; j < 4; j++) { if (j == 2) break; c++; }
               Debug.Print(c);
-              int k = 10; for (;;) { k--; if (k == 3) break; } Debug.Print(k);"),
+              int k = 10; for (;;) { k--; if (k == 3) break; } Debug.Print(k);"
+        ),
         vec![9, 5, 6, 3]
     );
 }
@@ -176,11 +205,13 @@ fn loops_break_continue() {
 #[test]
 fn ternary_and_compound_assign() {
     assert_eq!(
-        main("int a = 5; int b = a > 3 ? 10 : 20; Debug.Print(b);
+        main(
+            "int a = 5; int b = a > 3 ? 10 : 20; Debug.Print(b);
               a += 2; a *= 3; a -= 1; a /= 4; a <<= 2; a |= 1; Debug.Print(a);
               int x = 1; int y = x++ + ++x; Debug.Print(x); Debug.Print(y);
               int z = 5; z--; --z; Debug.Print(z);
-              int w = 1; int v = w + (w = 10); Debug.Print(v);"),
+              int w = 1; int v = w + (w = 10); Debug.Print(v);"
+        ),
         vec![10, 21, 3, 4, 3, 11]
     );
 }
@@ -188,8 +219,10 @@ fn ternary_and_compound_assign() {
 #[test]
 fn var_inference_and_scopes() {
     assert_eq!(
-        main("var a = 3; var t = a == 3; if (t) { var a2 = a * 2; Debug.Print(a2); }
-              { int q = 1; Debug.Print(q); } { int q = 2; Debug.Print(q); }"),
+        main(
+            "var a = 3; var t = a == 3; if (t) { var a2 = a * 2; Debug.Print(a2); }
+              { int q = 1; Debug.Print(q); } { int q = 2; Debug.Print(q); }"
+        ),
         vec![6, 1, 2]
     );
 }
@@ -283,7 +316,11 @@ fn gc_keeps_reachable_objects() {
             }
         }";
     // a small heap: forces many collections
-    let limits = Limits { heap_initial_words: 256, heap_limit_words: 4096, ..Limits::default() };
+    let limits = Limits {
+        heap_initial_words: 256,
+        heap_limit_words: 4096,
+        ..Limits::default()
+    };
     let (out, r, vm) = exec(src, limits);
     r.unwrap();
     assert_eq!(out, vec![200, 1990000]);
@@ -294,17 +331,24 @@ fn gc_keeps_reachable_objects() {
 
 #[test]
 fn faults() {
-    let null_field = "class P { public int x; } class Program { void Main() { P p = null; p.x = 1; } }";
+    let null_field =
+        "class P { public int x; } class Program { void Main() { P p = null; p.x = 1; } }";
     assert_eq!(fault(null_field, Limits::default()), Fault::NullReference);
-    let null_call = "class P { public void F() {} } class Program { void Main() { P p = null; p.F(); } }";
+    let null_call =
+        "class P { public void F() {} } class Program { void Main() { P p = null; p.F(); } }";
     assert_eq!(fault(null_call, Limits::default()), Fault::NullReference);
     let div = "class Program { void Main() { int z = 0; Debug.Print(1 / z); } }";
     assert_eq!(fault(div, Limits::default()), Fault::DivideByZero);
-    let deep = "class Program { void Main() { Deep(0); } static int Deep(int n) { return Deep(n + 1); } }";
+    let deep =
+        "class Program { void Main() { Deep(0); } static int Deep(int n) { return Deep(n + 1); } }";
     assert_eq!(fault(deep, Limits::default()), Fault::StackOverflow);
     let oom = "class N { public N next; } class Program { N head;
         void Main() { while (true) { N n = new N(); n.next = head; head = n; } } }";
-    let small = Limits { heap_initial_words: 64, heap_limit_words: 1024, ..Limits::default() };
+    let small = Limits {
+        heap_initial_words: 64,
+        heap_limit_words: 1024,
+        ..Limits::default()
+    };
     assert_eq!(fault(oom, small), Fault::OutOfMemory);
 }
 
@@ -314,21 +358,63 @@ fn compile_errors() {
         ("class A {}", "no `class Program`"),
         ("class Program { void Main(int x) {} }", "`void Main()`"),
         ("class Program { static void Main() {} }", "`void Main()`"),
-        ("class Program { static int n; void Main() {} }", "static fields are not allowed"),
-        ("class Program { void Main() { int x = true; } }", "expected `int`, found `bool`"),
-        ("class Program { void Main() { Foo(); } }", "unknown method `Foo`"),
-        ("class Program { void Main() { y = 1; } }", "unknown name `y`"),
-        ("class Program { void Main() {} int F() { } }", "not all code paths return a value"),
+        (
+            "class Program { static int n; void Main() {} }",
+            "static fields are not allowed",
+        ),
+        (
+            "class Program { void Main() { int x = true; } }",
+            "expected `int`, found `bool`",
+        ),
+        (
+            "class Program { void Main() { Foo(); } }",
+            "unknown method `Foo`",
+        ),
+        (
+            "class Program { void Main() { y = 1; } }",
+            "unknown name `y`",
+        ),
+        (
+            "class Program { void Main() {} int F() { } }",
+            "not all code paths return a value",
+        ),
         ("class Program { void Main() { break; } }", "outside a loop"),
-        ("class Program { void Main() { var v = null; } }", "can't infer"),
-        ("class Program { void Main() { int a = 1; int a = 2; } }", "already declared"),
-        ("class Program { void Main() { if (1) {} } }", "expected `bool`, found `int`"),
-        ("class P { private int x; } class Program { void Main() { P p = new P(); p.x = 1; } }", "private"),
-        ("class Program { void Main() { 1 + 2; } }", "can be statements"),
-        ("class A : B {} class B : A {} class Program { void Main() {} }", "inherits from itself"),
-        ("class Program { void Main() { Missing m = null; } }", "unknown type `Missing`"),
-        ("class Program { int x; static void S() { x = 1; } void Main() {} }", "static method"),
-        ("class Program { void Main() { int x = 1 @ 2; } }", "unexpected character"),
+        (
+            "class Program { void Main() { var v = null; } }",
+            "can't infer",
+        ),
+        (
+            "class Program { void Main() { int a = 1; int a = 2; } }",
+            "already declared",
+        ),
+        (
+            "class Program { void Main() { if (1) {} } }",
+            "expected `bool`, found `int`",
+        ),
+        (
+            "class P { private int x; } class Program { void Main() { P p = new P(); p.x = 1; } }",
+            "private",
+        ),
+        (
+            "class Program { void Main() { 1 + 2; } }",
+            "can be statements",
+        ),
+        (
+            "class A : B {} class B : A {} class Program { void Main() {} }",
+            "inherits from itself",
+        ),
+        (
+            "class Program { void Main() { Missing m = null; } }",
+            "unknown type `Missing`",
+        ),
+        (
+            "class Program { int x; static void S() { x = 1; } void Main() {} }",
+            "static method",
+        ),
+        (
+            "class Program { void Main() { int x = 1 @ 2; } }",
+            "unexpected character",
+        ),
     ];
     for (src, want) in cases {
         let got = error(src);
@@ -387,9 +473,19 @@ fn namespace_errors() {
     let e = build_files(&[twice, SHAPES], &fw).unwrap_err();
     assert!(e.contains("`Shapes.Square` is declared twice"), "{e}");
     // an app can't redefine a framework class
-    let e = build_files(&["namespace Ferrite; class Debug {} class Program { void Main() {} }"], &fw).unwrap_err();
+    let e = build_files(
+        &["namespace Ferrite; class Debug {} class Program { void Main() {} }"],
+        &fw,
+    )
+    .unwrap_err();
     assert!(e.contains("declared twice"), "{e}");
-    assert!(build_files(&["using A; namespace B; using C; class Program { void Main() {} }"], &fw).is_ok());
+    assert!(
+        build_files(
+            &["using A; namespace B; using C; class Program { void Main() {} }"],
+            &fw
+        )
+        .is_ok()
+    );
     let e = build_files(&["class Program { void Main() {} } namespace X;"], &fw).unwrap_err();
     assert!(e.contains("go first"), "{e}");
 }
@@ -426,14 +522,18 @@ fn app_extends_a_library_class() {
     let (out, r, vm) = exec_with(vec![fw, widgets], app, Limits::default());
     r.unwrap();
     assert_eq!(out, vec![51, 9, 7, 7]);
-    assert_eq!(vm.prog.packages, ["ferrite.framework", "test.widgets", "test.app"]);
+    assert_eq!(
+        vm.prog.packages,
+        ["ferrite.framework", "test.widgets", "test.app"]
+    );
 }
 
 #[test]
 fn library_private_members_are_hidden() {
     let fw = framework();
     let widgets = build_lib(WIDGETS, std::slice::from_ref(&fw), "test.widgets");
-    let app = "using Widgets; class Program { void Main() { Widget w = new Widget(); w.secret = 1; } }";
+    let app =
+        "using Widgets; class Program { void Main() { Widget w = new Widget(); w.secret = 1; } }";
     let e = build_app(app, &[fw, widgets]).unwrap_err();
     assert!(e.contains("private"), "{e}");
 }
@@ -444,7 +544,8 @@ fn library_private_members_are_hidden() {
 fn linking_survives_layout_changes_and_reports_missing_members() {
     let fw = framework();
     let lib = |src: &str| build_lib(src, std::slice::from_ref(&fw), "test.lib");
-    let v1 = lib("namespace Lib; public class Box { public int a; public int Get() { return a; } }");
+    let v1 =
+        lib("namespace Lib; public class Box { public int a; public int Get() { return a; } }");
     let app = build_app(
         "using Lib; class Program {
             void Main() { Box b = new Box(); b.a = 42; Debug.Print(b.Get()); Debug.Print(b.a); }
@@ -458,7 +559,10 @@ fn linking_survives_layout_changes_and_reports_missing_members() {
         public int Zero() { return 0; }
         public int Get() { return a + pad; }
     }");
-    let mut vm = Vm::new(load(vec![fw.clone(), v2, app.clone()]).unwrap(), Limits::default());
+    let mut vm = Vm::new(
+        load(vec![fw.clone(), v2, app.clone()]).unwrap(),
+        Limits::default(),
+    );
     let mut host = Rec::default();
     vm.run_main(&mut host).unwrap();
     assert_eq!(host.out, vec![42, 42]);
@@ -466,10 +570,14 @@ fn linking_survives_layout_changes_and_reports_missing_members() {
     let no_get = lib("namespace Lib; public class Box { public int a; }");
     let e = load(vec![fw.clone(), no_get, app.clone()]).err().unwrap();
     assert_eq!(e, LoadError::MissingMethod("Lib.Box.Get".into()));
-    let no_a = lib("namespace Lib; public class Box { public int b; public int Get() { return b; } }");
+    let no_a =
+        lib("namespace Lib; public class Box { public int b; public int Get() { return b; } }");
     let e = load(vec![fw.clone(), no_a, app.clone()]).err().unwrap();
     assert_eq!(e, LoadError::MissingField("Lib.Box.a".into()));
-    assert_eq!(load(vec![fw, app]).err().unwrap(), LoadError::MissingClass("Lib.Box".into()));
+    assert_eq!(
+        load(vec![fw, app]).err().unwrap(),
+        LoadError::MissingClass("Lib.Box".into())
+    );
 }
 
 #[test]
@@ -482,17 +590,268 @@ fn failed_load_leaves_the_program_unchanged() {
     }
     let fw = framework();
     let mut bad = Program::new();
-    assert!(matches!(bad.load(fw.clone(), &mut NoNatives), Err(LoadError::MissingNative(_))));
+    assert!(matches!(
+        bad.load(fw.clone(), &mut NoNatives),
+        Err(LoadError::MissingNative(_))
+    ));
     assert_eq!(bad.classes.len(), 0);
     assert!(bad.class("Ferrite.Debug").is_none());
 
-    let app = build_app("class Thing {} class Program { void Main() {} }", std::slice::from_ref(&fw)).unwrap();
+    let app = build_app(
+        "class Thing {} class Program { void Main() {} }",
+        std::slice::from_ref(&fw),
+    )
+    .unwrap();
     let mut prog = Program::new();
     prog.load(fw, &mut Rec::default()).unwrap();
     let n = prog.classes.len();
     prog.load(app.clone(), &mut Rec::default()).unwrap();
     assert_eq!(prog.classes.len(), n + 2);
     // the same app again: duplicate classes, rolled back
-    assert_eq!(prog.load(app, &mut Rec::default()).err(), Some(LoadError::DuplicateClass("Thing".into())));
+    assert_eq!(
+        prog.load(app, &mut Rec::default()).err(),
+        Some(LoadError::DuplicateClass("Thing".into()))
+    );
     assert_eq!(prog.classes.len(), n + 2);
+}
+
+#[test]
+fn virtual_override_and_base_calls() {
+    let out = run("
+        abstract class Shape {
+            public int id;
+            public Shape(int id) { this.id = id; }
+            public abstract int Area();
+            public virtual int Sides() { return 0; }
+            public int Describe() { return id * 1000 + Area() * 10 + Sides(); }
+        }
+        class Rect : Shape {
+            int w; int h;
+            public Rect(int w, int h) : base(1) { this.w = w; this.h = h; }
+            public override int Area() { return w * h; }
+            public override int Sides() { return 4; }
+        }
+        class Square : Rect {
+            public Square(int s) : base(s, s) { id = 2; }
+            public override int Sides() { return base.Sides() + 100; }
+        }
+        class Dot : Shape {
+            public Dot() : base(3) {}
+            public override int Area() { return 0; }
+        }
+        class Program {
+            void Main() {
+                Shape a = new Rect(2, 3);
+                Shape b = new Square(4);
+                Shape c = new Dot();
+                Debug.Print(a.Describe()); Debug.Print(b.Describe()); Debug.Print(c.Describe());
+                Rect r = new Square(5);
+                Debug.Print(r.Area()); Debug.Print(r.Sides());
+            }
+        }");
+    assert_eq!(out, vec![1064, 2264, 3000, 25, 104]);
+}
+
+#[test]
+fn constructor_order_is_initializers_base_body() {
+    let out = run("
+        class A {
+            int a = Log(1);
+            public A() { Log(3); Hook(); }
+            public virtual void Hook() { Log(100); }
+            public int Log(int v) { Debug.Print(v); return v; }
+        }
+        class B : A {
+            int b = Log(0);
+            int seen = 5;
+            public B() { Log(4); }
+            // runs from A's constructor: B's initializers already ran
+            public override void Hook() { Log(200 + seen); }
+        }
+        class Program { void Main() { new B(); } }");
+    assert_eq!(out, vec![0, 1, 3, 205, 4]);
+}
+
+#[test]
+fn interfaces() {
+    let out = run("
+        interface INamed { int Name(); }
+        interface IShape : INamed { int Area(); }
+        interface ICounter { int Next(); }
+        class Base { public int Name() { return 7; } }
+        class Sq : Base, IShape, ICounter {
+            int s; int n;
+            public Sq(int s) { this.s = s; }
+            public int Area() { return s * s; }
+            public int Next() { n++; return n; }
+        }
+        class Circle : IShape {
+            public int Name() { return 9; }
+            public int Area() { return 3; }
+        }
+        class Program {
+            int Total(IShape a, IShape b) { return a.Area() + b.Area(); }
+            void Main() {
+                IShape x = new Sq(3);
+                INamed y = x;
+                ICounter c = (ICounter)x;
+                Debug.Print(Total(x, new Circle()));
+                Debug.Print(y.Name());
+                c.Next(); Debug.Print(c.Next());
+                Debug.Print(new Circle().Name());
+            }
+        }");
+    assert_eq!(out, vec![12, 7, 2, 9]);
+}
+
+#[test]
+fn type_tests_and_casts() {
+    let out = run("
+        interface IFly { int Fly(); }
+        class Animal { }
+        class Bird : Animal, IFly { public int Fly() { return 5; } }
+        class Dog : Animal { public int Bark() { return 3; } }
+        class Program {
+            void Main() {
+                Animal a = new Bird();
+                Animal d = new Dog();
+                Animal n = null;
+                Debug.Print(a is Bird ? 1 : 0); Debug.Print(a is Dog ? 1 : 0);
+                Debug.Print(a is IFly ? 1 : 0); Debug.Print(d is IFly ? 1 : 0);
+                Debug.Print(n is Animal ? 1 : 0);
+                Debug.Print(((Dog)d).Bark());
+                IFly f = a as IFly; Debug.Print(f.Fly());
+                Debug.Print(d as Bird == null ? 1 : 0);
+                Dog z = (Dog)n; Debug.Print(z == null ? 1 : 0);
+                Bird b = (Bird)a; Animal up = (Animal)b; Debug.Print(up == a ? 1 : 0);
+            }
+        }");
+    assert_eq!(out, vec![1, 0, 1, 0, 0, 3, 5, 1, 1, 1]);
+    let bad = "class A {} class B : A {} class C : A {}
+        class Program { void Main() { A a = new B(); C c = (C)a; } }";
+    assert_eq!(fault(bad, Limits::default()), Fault::InvalidCast);
+}
+
+#[test]
+fn class_model_errors() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "abstract class S { public abstract int F(); } class Program { void Main() { new S(); } }",
+            "abstract class: it can't be created",
+        ),
+        (
+            "interface I { int F(); } class Program { void Main() { new I(); } }",
+            "an interface",
+        ),
+        (
+            "abstract class S { public abstract int F(); } class T : S {} class Program { void Main() {} }",
+            "doesn't override abstract `S.F`",
+        ),
+        (
+            "interface I { int F(); } class T : I {} class Program { void Main() {} }",
+            "doesn't implement `I.F`",
+        ),
+        (
+            "interface I { int F(); } class T : I { public bool F() { return true; } } class Program { void Main() {} }",
+            "doesn't match `I.F`",
+        ),
+        (
+            "class A { public int F() { return 1; } } class B : A { public override int F() { return 2; } } class Program { void Main() {} }",
+            "isn't virtual",
+        ),
+        (
+            "class A { public virtual int F() { return 1; } } class B : A { public int F() { return 2; } } class Program { void Main() {} }",
+            "hides an inherited method",
+        ),
+        (
+            "class A { public virtual int F() { return 1; } } class B : A { public override bool F() { return true; } } class Program { void Main() {} }",
+            "different signature",
+        ),
+        (
+            "class A { } class B : A { public override int F() { return 1; } } class Program { void Main() {} }",
+            "no inherited method to override",
+        ),
+        (
+            "class S { public abstract int F(); } class Program { void Main() {} }",
+            "isn't abstract",
+        ),
+        (
+            "interface I { int F(); } class A {} class B : I, A {} class Program { void Main() {} }",
+            "must come first",
+        ),
+        (
+            "class A {} interface I : A {} class Program { void Main() {} }",
+            "extends interfaces only",
+        ),
+        (
+            "interface I { int x; } class Program { void Main() {} }",
+            "methods only",
+        ),
+        (
+            "class A { public A(int x) {} } class B : A { } class Program { void Main() {} }",
+            "`: base(...)`",
+        ),
+        (
+            "class A {} class B {} class Program { void Main() { A a = new A(); B b = (B)a; } }",
+            "never a `B`",
+        ),
+        (
+            "class A {} class Program { void Main() { A a = new A(); int x = (int)a; } }",
+            "can't convert",
+        ),
+        ("class Program { void Main() { base.Main(); } }", "`base.`"),
+        (
+            "class Program { void Main() { int x = 1; bool b = x is Program; } }",
+            "not an object",
+        ),
+        (
+            "abstract class A { public abstract int F(); } class B : A { public override int F() { return base.F(); } } class Program { void Main() {} }",
+            "is abstract",
+        ),
+    ];
+    for (src, want) in cases {
+        let e = error(src);
+        assert!(e.contains(want), "{src}\n  expected `{want}`, got: {e}");
+    }
+}
+
+/// Vtable slots and itables are built at load, so a library may add virtual
+/// methods under a compiled app; an interface gaining a method fails the load.
+#[test]
+fn library_virtuals_and_interfaces_link_by_name() {
+    let fw = framework();
+    let lib = |src: &str| build_lib(src, std::slice::from_ref(&fw), "test.lib");
+    let v1 = lib("namespace Lib;
+        public interface IValue { int Value(); }
+        public class Base { public virtual int Get() { return 1; } public int Call() { return Get(); } }");
+    let app = "using Lib;
+        class Mine : Base, IValue {
+            public override int Get() { return 42; }
+            public int Value() { return 7; }
+        }
+        class Program { void Main() {
+            Base b = new Mine(); IValue v = new Mine();
+            Debug.Print(b.Call()); Debug.Print(b.Get()); Debug.Print(v.Value());
+        } }";
+    let app = build_app(app, &[fw.clone(), v1]).unwrap();
+    // v2: a virtual method in front of `Get`, so `Get` moves to slot 1
+    let v2 = lib("namespace Lib;
+        public interface IValue { int Value(); }
+        public class Base {
+            public virtual int Extra() { return 0; }
+            public virtual int Get() { return 1; }
+            public int Call() { return Extra() + Get(); }
+        }");
+    let mut vm = Vm::new(
+        load(vec![fw.clone(), v2, app.clone()]).unwrap(),
+        Limits::default(),
+    );
+    let mut host = Rec::default();
+    vm.run_main(&mut host).unwrap();
+    assert_eq!(host.out, vec![42, 42, 7]);
+    let v3 = lib("namespace Lib;
+        public interface IValue { int Value(); int More(); }
+        public class Base { public virtual int Get() { return 1; } public int Call() { return Get(); } }");
+    let e = load(vec![fw, v3, app]).err().unwrap();
+    assert_eq!(e, LoadError::Unimplemented("Mine.More".into()));
 }

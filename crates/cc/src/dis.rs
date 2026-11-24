@@ -8,22 +8,51 @@ use ferrite_format::{Kind, Module, TypeRef};
 
 pub fn module(m: &Module) -> String {
     let mut out = String::new();
-    let entry = if m.entry == NONE { "library".to_string() } else { format!("entry {}", m.class_name(m.entry)) };
-    writeln!(out, "module {} v{}  ({entry})", m.str(m.name), m.package_version).unwrap();
+    let entry = if m.entry == NONE {
+        "library".to_string()
+    } else {
+        format!("entry {}", m.class_name(m.entry))
+    };
+    writeln!(
+        out,
+        "module {} v{}  ({entry})",
+        m.str(m.name),
+        m.package_version
+    )
+    .unwrap();
     for &c in &m.import_classes {
         writeln!(out, "import class {}", m.str(c)).unwrap();
     }
     for r in &m.import_methods {
-        writeln!(out, "import method {}.{}", m.class_name(r.class), m.str(r.name)).unwrap();
+        writeln!(
+            out,
+            "import method {}.{}",
+            m.class_name(r.class),
+            m.str(r.name)
+        )
+        .unwrap();
     }
     for (ci, c) in m.classes.iter().enumerate() {
-        let base = if c.super_class == NONE { String::new() } else { format!(" : {}", m.class_name(c.super_class)) };
+        let base = if c.super_class == NONE {
+            String::new()
+        } else {
+            format!(" : {}", m.class_name(c.super_class))
+        };
         writeln!(out, "class {}{base}", m.str(c.name)).unwrap();
         for f in &c.fields {
-            let private = if f.flags & field_flags::PRIVATE != 0 { "private " } else { "" };
+            let private = if f.flags & field_flags::PRIVATE != 0 {
+                "private "
+            } else {
+                ""
+            };
             writeln!(out, "  field {private}{} {}", ty(m, f.ty), m.str(f.name)).unwrap();
         }
-        for (mi, d) in m.methods.iter().enumerate().filter(|(_, d)| d.class == ci as u32) {
+        for (mi, d) in m
+            .methods
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.class == ci as u32)
+        {
             let mut fl = String::new();
             for (bit, name) in [
                 (flags::PRIVATE, "private "),
@@ -36,7 +65,10 @@ pub fn module(m: &Module) -> String {
                 }
             }
             let params: Vec<String> = d.params.iter().map(|&t| ty(m, t)).collect();
-            let refs: Vec<String> = (0..d.regs as usize).filter(|&r| d.is_ref_reg(r)).map(|r| format!("r{r}")).collect();
+            let refs: Vec<String> = (0..d.regs as usize)
+                .filter(|&r| d.is_ref_reg(r))
+                .map(|r| format!("r{r}"))
+                .collect();
             writeln!(
                 out,
                 "  #{mi} {fl}{} {}({})  regs {}  refs [{}]",
@@ -81,14 +113,22 @@ pub fn code(m: &Module, code: &[u8]) -> String {
             Fmt::R => format!("r{}", b[0]),
             Fmt::RR => format!("r{}, r{}", b[0], b[1]),
             Fmt::RRR => format!("r{}, r{}, r{}", b[0], b[1], b[2]),
-            Fmt::RI => format!("r{}, {}", b[0], i32::from_le_bytes([b[1], b[2], b[3], b[4]])),
+            Fmt::RI => format!(
+                "r{}, {}",
+                b[0],
+                i32::from_le_bytes([b[1], b[2], b[3], b[4]])
+            ),
             Fmt::L => format!("{}", u16_at(0)),
             Fmt::RL => format!("r{}, {}", b[0], u16_at(1)),
             Fmt::RC => format!("r{}, {}", b[0], m.class_name(u16_at(1) as u32)),
+            Fmt::RRC => format!("r{}, r{}, {}", b[0], b[1], m.class_name(u16_at(2) as u32)),
             Fmt::RRF => {
-                let field = m.field_refs.get(u16_at(2) as usize).map_or("?".to_string(), |r| {
-                    format!("{}.{}", m.class_name(r.class), m.str(r.name))
-                });
+                let field = m
+                    .field_refs
+                    .get(u16_at(2) as usize)
+                    .map_or("?".to_string(), |r| {
+                        format!("{}.{}", m.class_name(r.class), m.str(r.name))
+                    });
                 format!("r{}, r{}, {field}", b[0], b[1])
             }
             Fmt::Call => {
@@ -98,7 +138,7 @@ pub fn code(m: &Module, code: &[u8]) -> String {
                 format!("{target} r{}..+{}", b[2], b[3])
             }
         };
-        writeln!(out, "    {pc:4}: {name:<8} {args}").unwrap();
+        writeln!(out, "    {pc:4}: {name:<10} {args}").unwrap();
         pc += fmt.size();
     }
     out

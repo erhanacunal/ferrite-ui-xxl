@@ -84,11 +84,15 @@ platform port, so the render tree is ported once, onto the new view model.
   and packages: the framework is its own library module; modules import
   classes / methods / fields by name and the loader links them, so a library
   may change its layout under a compiled app. 24 tests.
+- 2026-11-24: `virtual` / `override` / `abstract`, interfaces, `: base(...)`,
+  `base.F()`, `is` / `as` / casts, C# constructor order; vtables and itables
+  built at load (`call.virt`, `call.iface`), so library virtuals link by
+  name too. 30 tests.
 
 ## Next steps
 
-1. `virtual` / `override` / interfaces, `base(...)`, casts.
-2. `float`, `string`, arrays.
-3. VM on the board: a minimal BSP entry that runs a module from storage and
+1. `float`, `string`, arrays (`foreach`).
+2. VM on the board: a minimal BSP entry that runs a module from storage and
    prints over the console (the start of phase 3).
-4. Package manifest (permissions, required libraries + versions).
+3. Package manifest (permissions, required libraries + versions).
+4. Delegates / lambdas (event handlers), properties.

@@ -25,6 +25,8 @@ pub enum Fault {
     OutOfMemory,
     /// a field slot outside the object, or a handle that isn't an object
     BadAccess,
+    /// `(T)x` on an object that isn't a `T`
+    InvalidCast,
     NoEntry,
     /// raised by a native method (its own code)
     Native(u32),
@@ -100,13 +102,23 @@ impl Vm {
     /// Create the entry class's instance (its constructor runs) and call its
     /// `void Main()`.
     pub fn run_main<H: Host>(&mut self, host: &mut H) -> Result<(), FaultAt> {
-        let at0 = |fault| FaultAt { fault, method: NONE, pc: 0 };
+        let at0 = |fault| FaultAt {
+            fault,
+            method: NONE,
+            pc: 0,
+        };
         let entry = self.prog.entry;
         if entry == NONE {
             return Err(at0(Fault::NoEntry));
         }
-        let ctor = self.prog.find_method(entry, ".ctor").ok_or(at0(Fault::NoEntry))?;
-        let main = self.prog.find_method(entry, "Main").ok_or(at0(Fault::NoEntry))?;
+        let ctor = self
+            .prog
+            .find_method(entry, ".ctor")
+            .ok_or(at0(Fault::NoEntry))?;
+        let main = self
+            .prog
+            .find_method(entry, "Main")
+            .ok_or(at0(Fault::NoEntry))?;
         let ok = |mi: u32| {
             let m = &self.prog.methods[mi as usize];
             !m.is(flags::STATIC) && m.params.len() == 1 && m.class == entry
@@ -134,17 +146,22 @@ impl Vm {
         } else if m.is(flags::NATIVE) {
             host.call(self.prog.natives[mi as usize], args, &mut self.heap)
         } else {
-            self.reserve(base, mi).map(|()| {
-                self.regs[base..base + args.len()].copy_from_slice(args);
-                self.enter(mi, base, args.len());
-            })
-            .and_then(|()| self.run(host, depth))
-            .map(|()| self.ret)
+            self.reserve(base, mi)
+                .map(|()| {
+                    self.regs[base..base + args.len()].copy_from_slice(args);
+                    self.enter(mi, base, args.len());
+                })
+                .and_then(|()| self.run(host, depth))
+                .map(|()| self.ret)
         };
         result.map_err(|fault| {
             let f = self.frames.last().copied();
             self.frames.truncate(depth);
-            FaultAt { fault, method: f.map_or(mi, |f| f.method), pc: f.map_or(0, |f| f.pc) }
+            FaultAt {
+                fault,
+                method: f.map_or(mi, |f| f.method),
+                pc: f.map_or(0, |f| f.pc),
+            }
         })
     }
 
@@ -165,7 +182,11 @@ impl Vm {
     fn enter(&mut self, mi: u32, base: usize, argc: usize) {
         let n = self.prog.methods[mi as usize].regs as usize;
         self.regs[base + argc..base + n].fill(0);
-        self.frames.push(Frame { method: mi, pc: 0, base: base as u32 });
+        self.frames.push(Frame {
+            method: mi,
+            pc: 0,
+            base: base as u32,
+        });
     }
 
     /// Allocate an instance of `class`, collecting / growing as needed.
@@ -183,13 +204,22 @@ impl Vm {
     /// Collect now: roots are the pinned handles and every frame's
     /// reference registers.
     pub fn collect(&mut self) {
-        let Vm { prog, heap, regs, frames, pinned, .. } = self;
+        let Vm {
+            prog,
+            heap,
+            regs,
+            frames,
+            pinned,
+            ..
+        } = self;
         let methods = &prog.methods;
         let regs: &Vec<u32> = regs;
         let frame_refs = frames.iter().flat_map(|f| {
             let m = &methods[f.method as usize];
             let base = f.base as usize;
-            (0..m.regs as usize).filter(|&r| m.is_ref_reg(r)).map(move |r| regs[base + r])
+            (0..m.regs as usize)
+                .filter(|&r| m.is_ref_reg(r))
+                .map(move |r| regs[base + r])
         });
         heap.collect(pinned.iter().copied().chain(frame_refs), &*prog);
     }
@@ -220,7 +250,12 @@ impl Vm {
                 op::NOP => {}
                 op::MOV => self.regs[a()] = self.regs[b()],
                 op::CONST => {
-                    let v = u32::from_le_bytes([code[pc + 2], code[pc + 3], code[pc + 4], code[pc + 5]]);
+                    let v = u32::from_le_bytes([
+                        code[pc + 2],
+                        code[pc + 3],
+                        code[pc + 4],
+                        code[pc + 5],
+                    ]);
                     self.regs[a()] = v;
                 }
                 op::RESULT => self.regs[a()] = self.ret,
@@ -246,7 +281,11 @@ impl Vm {
                     if y == 0 {
                         return Err(Fault::DivideByZero);
                     }
-                    let r = if o == op::DIV { x.wrapping_div(y) } else { x.wrapping_rem(y) };
+                    let r = if o == op::DIV {
+                        x.wrapping_div(y)
+                    } else {
+                        x.wrapping_rem(y)
+                    };
                     self.regs[a()] = r as u32;
                 }
                 op::AND => bin!(|x, y| x & y),
@@ -285,17 +324,62 @@ impl Vm {
                         return Err(Fault::BadAccess);
                     }
                 }
-                op::CALL => {
-                    let callee = u16_at(1) as u32;
+                op::IS | op::AS | op::CAST => {
+                    let (d, obj, class) = (a(), self.regs[b()], u16_at(3) as u32);
+                    let yes = obj != 0 && {
+                        let c = self.heap.class_of(obj).ok_or(Fault::BadAccess)?;
+                        self.prog.is_instance(c, class)
+                    };
+                    self.regs[d] = match o {
+                        op::IS => yes as u32,
+                        op::AS => {
+                            if yes {
+                                obj
+                            } else {
+                                0
+                            }
+                        }
+                        _ if yes || obj == 0 => obj,
+                        _ => return Err(Fault::InvalidCast),
+                    };
+                }
+                op::CALL | op::CALL_VIRT | op::CALL_IFACE => {
+                    let method = u16_at(1) as u32;
                     let (first, argc) = (code[pc + 3] as usize + base, code[pc + 4] as usize);
-                    let cm = &self.prog.methods[callee as usize];
-                    if !cm.is(flags::STATIC) && self.regs[first] == 0 {
+                    let m = &self.prog.methods[method as usize];
+                    let recv = self.regs[first];
+                    if !m.is(flags::STATIC) && recv == 0 {
                         return Err(Fault::NullReference);
                     }
+                    // the receiver's implementation of a virtual / interface method
+                    let callee = match o {
+                        op::CALL => method,
+                        _ => {
+                            let class = self.heap.class_of(recv).ok_or(Fault::BadAccess)?;
+                            let cls = &self.prog.classes[class as usize];
+                            let target = if o == op::CALL_VIRT {
+                                cls.vtable
+                                    .get(self.prog.vslots[method as usize] as usize)
+                                    .copied()
+                            } else {
+                                cls.itable
+                                    .binary_search_by_key(&method, |&(m, _)| m)
+                                    .ok()
+                                    .map(|i| cls.itable[i].1)
+                            };
+                            // without a verifier a receiver may be of an unrelated
+                            // class: keep the frame shape what was checked
+                            target
+                                .filter(|&t| self.prog.methods[t as usize].params.len() == argc)
+                                .ok_or(Fault::BadAccess)?
+                        }
+                    };
+                    let cm = &self.prog.methods[callee as usize];
                     self.frames.last_mut().unwrap().pc = next as u32;
                     if cm.is(flags::NATIVE) {
                         let id = self.prog.natives[callee as usize];
-                        self.ret = host.call(id, &self.regs[first..first + argc], &mut self.heap)?;
+                        self.ret =
+                            host.call(id, &self.regs[first..first + argc], &mut self.heap)?;
                     } else {
                         let callee_base = base + frame_regs;
                         self.reserve(callee_base, callee)?;

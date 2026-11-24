@@ -16,7 +16,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
-use ferrite_format::module::{NONE, flags};
+use ferrite_format::module::{NONE, class_flags, flags};
 use ferrite_format::op::{self, Fmt};
 use ferrite_format::{Kind, MethodDef, Module, TypeRef};
 
@@ -33,15 +33,34 @@ pub enum LoadError {
     /// a class already defined by a loaded module
     DuplicateClass(String),
     /// a superclass that isn't imported or an earlier own class
-    BadSuper { class: u32 },
-    TooManySlots { class: u32 },
-    BadMethod { method: u32 },
+    BadSuper {
+        class: u32,
+    },
+    TooManySlots {
+        class: u32,
+    },
+    BadMethod {
+        method: u32,
+    },
     /// the host has no implementation of a native method
     MissingNative(String),
-    BadCode { method: u32, pc: u32 },
+    BadCode {
+        method: u32,
+        pc: u32,
+    },
     BadEntry,
     /// more than 65535 classes or methods in the program
     TooBig,
+    /// a concrete class without an implementation of `Class.method`
+    Unimplemented(String),
+    /// an override / interface implementation whose parameter or return
+    /// kinds differ: `Class.method`
+    SignatureMismatch(String),
+    /// an interface used as a superclass, a class as an interface, or an
+    /// interface with fields
+    BadInterface {
+        class: u32,
+    },
 }
 
 /// A class after layout.
@@ -57,6 +76,20 @@ pub struct Class {
     pub fields: Vec<(String, u16)>,
     /// own methods: name, global index
     pub methods: Vec<(String, u32)>,
+    pub flags: u8,
+    /// every interface it is an instance of (sorted; an interface includes
+    /// itself)
+    pub interfaces: Vec<u32>,
+    /// virtual methods by slot (most derived)
+    pub vtable: Vec<u32>,
+    /// (interface method, implementation), sorted
+    pub itable: Vec<(u32, u32)>,
+}
+
+impl Class {
+    pub fn is(&self, flag: u8) -> bool {
+        self.flags & flag != 0
+    }
 }
 
 /// Everything loaded: the classes and methods of all modules, linked.
@@ -68,6 +101,8 @@ pub struct Program {
     pub method_names: Vec<String>,
     /// per method: the host's id of a native one
     pub natives: Vec<u32>,
+    /// per method: its vtable slot (NONE when not virtual)
+    pub vslots: Vec<u32>,
     /// the app's `Program` class, NONE until an app is loaded
     pub entry: u32,
     /// package ids of the loaded modules, in load order
@@ -91,7 +126,10 @@ impl Layout for Program {
 
 impl Program {
     pub fn new() -> Program {
-        Program { entry: NONE, ..Program::default() }
+        Program {
+            entry: NONE,
+            ..Program::default()
+        }
     }
 
     /// Load one module (its imports must already be loaded). On error the
@@ -107,6 +145,7 @@ impl Program {
             self.methods.truncate(nm);
             self.method_names.truncate(nm);
             self.natives.truncate(nm);
+            self.vslots.truncate(nm);
             for c in &mut self.classes {
                 c.methods.retain(|&(_, m)| (m as usize) < nm);
             }
@@ -131,6 +170,27 @@ impl Program {
         }
     }
 
+    /// Is an object of class `class` an instance of `target` (the class
+    /// itself, a superclass, or an interface it implements)?
+    pub fn is_instance(&self, mut class: u32, target: u32) -> bool {
+        let Some(t) = self.classes.get(target as usize) else {
+            return false;
+        };
+        if t.is(class_flags::INTERFACE) {
+            return self
+                .classes
+                .get(class as usize)
+                .is_some_and(|c| c.interfaces.binary_search(&target).is_ok());
+        }
+        while let Some(c) = self.classes.get(class as usize) {
+            if class == target {
+                return true;
+            }
+            class = c.super_class;
+        }
+        false
+    }
+
     /// Slot of field `name` of `class` or its superclasses.
     pub fn find_field(&self, mut class: u32, name: &str) -> Option<u16> {
         loop {
@@ -146,7 +206,9 @@ impl Program {
         let m = module;
         let (own_c, own_m) = (m.classes.len(), m.methods.len());
         let (base_c, base_m) = (self.classes.len() as u32, self.methods.len() as u32);
-        if base_c as usize + own_c > u16::MAX as usize || base_m as usize + own_m > u16::MAX as usize {
+        if base_c as usize + own_c > u16::MAX as usize
+            || base_m as usize + own_m > u16::MAX as usize
+        {
             return Err(LoadError::TooBig);
         }
 
@@ -154,12 +216,18 @@ impl Program {
         let mut class_map: Vec<u32> = (0..own_c as u32).map(|i| base_c + i).collect();
         for &name in &m.import_classes {
             let n = m.str(name);
-            class_map.push(self.class(n).ok_or_else(|| LoadError::MissingClass(n.to_string()))?);
+            class_map.push(
+                self.class(n)
+                    .ok_or_else(|| LoadError::MissingClass(n.to_string()))?,
+            );
         }
         let map_class = |c: u32| class_map.get(c as usize).copied();
         let map_type = |t: TypeRef| -> Option<TypeRef> {
             if t.kind == Kind::Ref && t.class != NONE {
-                Some(TypeRef { kind: t.kind, class: map_class(t.class)? })
+                Some(TypeRef {
+                    kind: t.kind,
+                    class: map_class(t.class)?,
+                })
             } else {
                 Some(t)
             }
@@ -177,7 +245,39 @@ impl Program {
             if !super_ok {
                 return Err(LoadError::BadSuper { class: i as u32 });
             }
-            let super_class = if c.super_class == NONE { NONE } else { class_map[c.super_class as usize] };
+            let super_class = if c.super_class == NONE {
+                NONE
+            } else {
+                class_map[c.super_class as usize]
+            };
+            let bad_iface = LoadError::BadInterface { class: i as u32 };
+            let is_iface = c.is(class_flags::INTERFACE);
+            if self
+                .classes
+                .get(super_class as usize)
+                .is_some_and(|s| s.is(class_flags::INTERFACE))
+                || is_iface && (super_class != NONE || !c.fields.is_empty())
+            {
+                return Err(bad_iface);
+            }
+            let mut interfaces: Vec<u32> = match self.classes.get(super_class as usize) {
+                Some(s) => s.interfaces.clone(),
+                None => Vec::new(),
+            };
+            for &li in &c.interfaces {
+                let ok = (li as usize) < i || (li as usize) >= own_c;
+                let gi = map_class(li).filter(|_| ok).ok_or(bad_iface.clone())?;
+                let iface = &self.classes[gi as usize];
+                if !iface.is(class_flags::INTERFACE) {
+                    return Err(bad_iface);
+                }
+                interfaces.extend_from_slice(&iface.interfaces);
+            }
+            if is_iface {
+                interfaces.push(base_c + i as u32);
+            }
+            interfaces.sort_unstable();
+            interfaces.dedup();
             let (mut slots, mut refs) = match self.classes.get(super_class as usize) {
                 Some(s) => (s.slots as usize, s.ref_slots.clone()),
                 None => (0, Vec::new()),
@@ -207,12 +307,18 @@ impl Program {
                 ref_slots: refs,
                 fields,
                 methods: Vec::new(),
+                flags: c.flags,
+                interfaces,
+                vtable: Vec::new(),
+                itable: Vec::new(),
             });
         }
 
         // own methods join their classes (so imports and calls can find them)
         for (i, d) in m.methods.iter().enumerate() {
-            let bad = LoadError::BadMethod { method: base_m + i as u32 };
+            let bad = LoadError::BadMethod {
+                method: base_m + i as u32,
+            };
             if d.class as usize >= own_c {
                 return Err(bad);
             }
@@ -259,7 +365,11 @@ impl Program {
                 .map_err(|pc| LoadError::BadCode { method: gi, pc })?;
             self.method_names.push(m.str(d.name).to_string());
             self.natives.push(0);
+            self.vslots.push(NONE);
             self.methods.push(def);
+        }
+        for c in base_c..base_c + own_c as u32 {
+            self.build_tables(c)?;
         }
         for gi in base_m..base_m + own_m as u32 {
             self.check_method(gi, natives)?;
@@ -275,9 +385,124 @@ impl Program {
         Ok(())
     }
 
+    /// `Class.method` for errors.
+    fn method_path(&self, m: u32) -> String {
+        let c = self.methods[m as usize].class;
+        alloc::format!(
+            "{}.{}",
+            self.classes[c as usize].name,
+            self.method_names[m as usize]
+        )
+    }
+
+    /// Same parameter and return kinds?
+    fn same_signature(&self, a: u32, b: u32) -> bool {
+        let (a, b) = (&self.methods[a as usize], &self.methods[b as usize]);
+        a.ret.kind == b.ret.kind
+            && a.params.len() == b.params.len()
+            && a.params
+                .iter()
+                .zip(&b.params)
+                .all(|(x, y)| x.kind == y.kind)
+    }
+
+    /// The vtable (the superclass's, an override replacing the slot of the
+    /// same name, new virtual methods appended) and the itable of class `c`;
+    /// a concrete class must implement everything.
+    fn build_tables(&mut self, c: u32) -> Result<(), LoadError> {
+        let cls = &self.classes[c as usize];
+        if cls.is(class_flags::INTERFACE) {
+            return Ok(());
+        }
+        let mut vt = match self.classes.get(cls.super_class as usize) {
+            Some(s) => s.vtable.clone(),
+            None => Vec::new(),
+        };
+        let own: Vec<u32> = cls.methods.iter().map(|&(_, m)| m).collect();
+        for m in own {
+            if !self.methods[m as usize].is(flags::VIRTUAL) {
+                continue;
+            }
+            let name = &self.method_names[m as usize];
+            match vt
+                .iter()
+                .position(|&x| self.method_names[x as usize] == *name)
+            {
+                Some(slot) => {
+                    if !self.same_signature(m, vt[slot]) {
+                        return Err(LoadError::SignatureMismatch(self.method_path(m)));
+                    }
+                    vt[slot] = m;
+                    self.vslots[m as usize] = slot as u32;
+                }
+                None => {
+                    self.vslots[m as usize] = vt.len() as u32;
+                    vt.push(m);
+                }
+            }
+        }
+        let concrete = !self.classes[c as usize].is(class_flags::ABSTRACT);
+        if concrete
+            && let Some(&m) = vt
+                .iter()
+                .find(|&&m| self.methods[m as usize].is(flags::ABSTRACT))
+        {
+            let name = alloc::format!(
+                "{}.{}",
+                self.classes[c as usize].name,
+                self.method_names[m as usize]
+            );
+            return Err(LoadError::Unimplemented(name));
+        }
+        let mut itable: Vec<(u32, u32)> = Vec::new();
+        for &i in &self.classes[c as usize].interfaces {
+            for (name, im) in &self.classes[i as usize].methods {
+                let by_slot = vt
+                    .iter()
+                    .copied()
+                    .find(|&x| self.method_names[x as usize] == *name);
+                let found = by_slot.or_else(|| self.find_method(c, name));
+                let usable = |x: u32| {
+                    let d = &self.methods[x as usize];
+                    !d.is(flags::STATIC) && !d.is(flags::ABSTRACT)
+                };
+                match found {
+                    Some(x) if usable(x) => {
+                        if !self.same_signature(x, *im) {
+                            return Err(LoadError::SignatureMismatch(self.method_path(x)));
+                        }
+                        itable.push((*im, x));
+                    }
+                    _ if concrete => {
+                        let name = alloc::format!("{}.{name}", self.classes[c as usize].name);
+                        return Err(LoadError::Unimplemented(name));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        itable.sort_unstable();
+        let cls = &mut self.classes[c as usize];
+        cls.vtable = vt;
+        cls.itable = itable;
+        Ok(())
+    }
+
     fn check_method(&mut self, gi: u32, natives: &mut impl Natives) -> Result<(), LoadError> {
         let m = &self.methods[gi as usize];
         let instance = !m.is(flags::STATIC);
+        let in_iface = self.classes[m.class as usize].is(class_flags::INTERFACE);
+        if (m.is(flags::VIRTUAL) || m.is(flags::ABSTRACT)) && !instance
+            || in_iface && !(m.is(flags::ABSTRACT) && instance)
+        {
+            return Err(LoadError::BadMethod { method: gi });
+        }
+        if m.is(flags::ABSTRACT) {
+            if !m.code.is_empty() || m.is(flags::NATIVE) || !m.is(flags::VIRTUAL) && !in_iface {
+                return Err(LoadError::BadMethod { method: gi });
+            }
+            return Ok(());
+        }
         let kinds_ok = !m.params.iter().any(|p| p.kind == Kind::Void);
         if m.params.len() > m.regs as usize
             || !kinds_ok
@@ -322,6 +547,10 @@ fn relocate(code: &mut [u8], classes: &[u32], methods: &[u32], fields: &[u16]) -
                 let v = classes.get(local(code, pc + 2)).copied();
                 patch(code, pc + 2, v)?;
             }
+            Fmt::RRC => {
+                let v = classes.get(local(code, pc + 3)).copied();
+                patch(code, pc + 3, v)?;
+            }
             Fmt::Call => {
                 let v = methods.get(local(code, pc + 1)).copied();
                 patch(code, pc + 1, v)?;
@@ -340,7 +569,10 @@ fn relocate(code: &mut [u8], classes: &[u32], methods: &[u32], fields: &[u16]) -
 fn check_code(p: &Program, mi: u32) -> Result<(), LoadError> {
     let m = &p.methods[mi as usize];
     let code = &m.code;
-    let bad = |pc: usize| LoadError::BadCode { method: mi, pc: pc as u32 };
+    let bad = |pc: usize| LoadError::BadCode {
+        method: mi,
+        pc: pc as u32,
+    };
     let regs = m.regs as usize;
     let mut starts = vec![false; code.len() + 1];
     let mut targets: Vec<(usize, usize)> = Vec::new();
@@ -362,11 +594,25 @@ fn check_code(p: &Program, mi: u32) -> Result<(), LoadError> {
             Fmt::R | Fmt::RI | Fmt::RL => reg_ok(b[0]),
             Fmt::RR | Fmt::RRF => reg_ok(b[0]) && reg_ok(b[1]),
             Fmt::RRR => reg_ok(b[0]) && reg_ok(b[1]) && reg_ok(b[2]),
-            Fmt::RC => reg_ok(b[0]) && u16_at(1) < p.classes.len(),
+            // only concrete classes are instantiated
+            Fmt::RC => {
+                reg_ok(b[0])
+                    && p.classes.get(u16_at(1)).is_some_and(|c| {
+                        !c.is(class_flags::ABSTRACT) && !c.is(class_flags::INTERFACE)
+                    })
+            }
+            Fmt::RRC => reg_ok(b[0]) && reg_ok(b[1]) && u16_at(2) < p.classes.len(),
             Fmt::Call => {
-                let callee = p.methods.get(u16_at(0));
                 let (first, argc) = (b[2] as usize, b[3] as usize);
-                callee.is_some_and(|c| c.params.len() == argc) && first + argc <= regs
+                p.methods.get(u16_at(0)).is_some_and(|c| {
+                    let iface = p.classes[c.class as usize].is(class_flags::INTERFACE);
+                    let dispatch_ok = match o {
+                        op::CALL => !c.is(flags::ABSTRACT) && !iface,
+                        op::CALL_VIRT => c.is(flags::VIRTUAL) && !iface,
+                        _ => iface, // CALL_IFACE
+                    };
+                    dispatch_ok && c.params.len() == argc
+                }) && first + argc <= regs
             }
         };
         if !ok {

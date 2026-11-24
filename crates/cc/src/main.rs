@@ -40,7 +40,9 @@ struct Args {
 
 fn parse(args: &[String]) -> Result<Args, String> {
     let Some(cmd) = args.first() else {
-        return Err("usage: fr lib|build|run|dis <files>... [-o out.frx] [--package ID] [--lib DIR]".into());
+        return Err(
+            "usage: fr lib|build|run|dis <files>... [-o out.frx] [--package ID] [--lib DIR]".into(),
+        );
     };
     let mut a = Args {
         cmd: cmd.clone(),
@@ -73,11 +75,18 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "build" => {
             let app = app_module(&a, &framework)?;
-            let out = a.out.clone().unwrap_or_else(|| a.inputs[0].with_extension("frx"));
+            let out = a
+                .out
+                .clone()
+                .unwrap_or_else(|| a.inputs[0].with_extension("frx"));
             write(&out, &app)
         }
         "dis" => {
-            let m = if a.framework { framework } else { app_module(&a, &framework)? };
+            let m = if a.framework {
+                framework
+            } else {
+                app_module(&a, &framework)?
+            };
             print!("{}", dis::module(&m));
             Ok(())
         }
@@ -85,17 +94,28 @@ fn run(args: &[String]) -> Result<(), String> {
             let app = app_module(&a, &framework)?;
             let mut host = Console;
             let mut prog = Program::new();
-            prog.load(framework, &mut host).map_err(|e| format!("load {FRAMEWORK}: {e:?}"))?;
-            prog.load(app, &mut host).map_err(|e| format!("load: {e:?}"))?;
+            prog.load(framework, &mut host)
+                .map_err(|e| format!("load {FRAMEWORK}: {e:?}"))?;
+            prog.load(app, &mut host)
+                .map_err(|e| format!("load: {e:?}"))?;
             let mut vm = Vm::new(prog, Limits::default());
             let r = vm.run_main(&mut host);
             let st = vm.heap.stats();
-            eprintln!("[{} steps, {} objects live, {} collections]", vm.steps, st.live_objects, st.collections);
+            eprintln!(
+                "[{} steps, {} objects live, {} collections]",
+                vm.steps, st.live_objects, st.collections
+            );
             r.map_err(|f| {
                 let p = &vm.prog;
-                let at = p.methods.get(f.method as usize).map_or("?".to_string(), |d| {
-                    format!("{}.{}", p.classes[d.class as usize].name, p.method_names[f.method as usize])
-                });
+                let at = p
+                    .methods
+                    .get(f.method as usize)
+                    .map_or("?".to_string(), |d| {
+                        format!(
+                            "{}.{}",
+                            p.classes[d.class as usize].name, p.method_names[f.method as usize]
+                        )
+                    });
                 format!("fault: {:?} in {at} at {}", f.fault, f.pc)
             })
         }
@@ -105,7 +125,13 @@ fn run(args: &[String]) -> Result<(), String> {
 
 fn write(out: &Path, m: &Module) -> Result<(), String> {
     std::fs::write(out, m.write()).map_err(|e| format!("{}: {e}", out.display()))?;
-    println!("{}: {}, {} classes, {} methods", out.display(), m.str(m.name), m.classes.len(), m.methods.len());
+    println!(
+        "{}: {}, {} classes, {} methods",
+        out.display(),
+        m.str(m.name),
+        m.classes.len(),
+        m.methods.len()
+    );
     Ok(())
 }
 
@@ -115,12 +141,19 @@ fn app_module(a: &Args, framework: &Module) -> Result<Module, String> {
         return Err("no input files".into());
     }
     if a.inputs.len() == 1 && a.inputs[0].extension().is_some_and(|e| e == "frx") {
-        let b = std::fs::read(&a.inputs[0]).map_err(|e| format!("{}: {e}", a.inputs[0].display()))?;
+        let b =
+            std::fs::read(&a.inputs[0]).map_err(|e| format!("{}: {e}", a.inputs[0].display()))?;
         return Module::read(&b).map_err(|e| format!("{}: {e:?}", a.inputs[0].display()));
     }
-    let stem = a.inputs[0].file_stem().map_or("app".into(), |s| s.to_string_lossy().to_lowercase());
+    let stem = a.inputs[0]
+        .file_stem()
+        .map_or("app".into(), |s| s.to_string_lossy().to_lowercase());
     let package = a.package.clone().unwrap_or_else(|| format!("app.{stem}"));
-    let opts = Options { package: &package, version: 1, require_entry: a.cmd != "dis" };
+    let opts = Options {
+        package: &package,
+        version: 1,
+        require_entry: a.cmd != "dis",
+    };
     compile_files(&a.inputs, std::slice::from_ref(framework), &opts)
 }
 
@@ -132,7 +165,11 @@ fn build_framework(lib: &Path) -> Result<Module, String> {
         .filter(|p| p.extension().is_some_and(|e| e == "fr"))
         .collect();
     files.sort();
-    let opts = Options { package: FRAMEWORK, version: 1, require_entry: false };
+    let opts = Options {
+        package: FRAMEWORK,
+        version: 1,
+        require_entry: false,
+    };
     compile_files(&files, &[], &opts)
 }
 
@@ -142,7 +179,11 @@ fn compile_files(files: &[PathBuf], libs: &[Module], opts: &Options) -> Result<M
         .map(|f| std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display())))
         .collect::<Result<_, _>>()?;
     let names: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
-    let sources: Vec<Source> = names.iter().zip(&texts).map(|(name, text)| Source { name, text }).collect();
+    let sources: Vec<Source> = names
+        .iter()
+        .zip(&texts)
+        .map(|(name, text)| Source { name, text })
+        .collect();
     compile(&sources, libs, opts).map_err(|d| {
         let names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
         d.render(&names)

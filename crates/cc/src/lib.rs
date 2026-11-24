@@ -30,7 +30,10 @@ pub struct Diag {
 
 impl Diag {
     pub fn new(pos: Pos, msg: impl Into<String>) -> Diag {
-        Diag { pos, msg: msg.into() }
+        Diag {
+            pos,
+            msg: msg.into(),
+        }
     }
 
     /// `file:line:col: message` with the file name from `names`.

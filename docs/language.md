@@ -45,15 +45,33 @@ carry no state).
   `bool`.
 - **Classes:** fields (with initializers), one constructor (`Name(params)`,
   implicit when absent), instance and static methods, single inheritance
-  (`class B : A`): fields and methods are inherited, a subclass is assignable
-  to its base. The base constructor runs first (it must take no parameters),
-  then the class's field initializers, then the constructor body.
+  (`class B : A, IX, IY`: the base class first, then interfaces): fields and
+  methods are inherited, a subclass is assignable to its base and its
+  interfaces. Construction as in C#: the class's field initializers, then
+  the base constructor (`Name(params) : base(args)`; required when the base
+  constructor takes parameters), then the body. A virtual call from a base
+  constructor reaches the override, whose initializers have already run.
   `public` / `protected` are accepted; `private` limits a field / method /
   constructor to its class. `this`.
-- **Methods:** no overloading, no overriding yet (a name is unique along the
-  class chain). Calls: `F()` (own or inherited; static or on `this`),
-  `obj.F()`, `Class.F()` (static). `extern` methods (no body) are natives
-  implemented by the host, resolved by `Class.Method` at load.
+- **Virtual methods:** `virtual` declares one, `override` replaces an
+  inherited virtual / abstract / override method (same parameter and return
+  types), `abstract` (no body) only in an `abstract class`, which can't be
+  created with `new`. Hiding an inherited method is an error (no `new`
+  modifier). `base.F()` calls the base class's version without dispatch. A
+  concrete class must override every abstract method.
+- **Interfaces:** `interface IShape : INamed { int Area(); }`, methods only
+  (no fields, constructors, bodies or modifiers; public). A class
+  implements one with a public instance method of the same name and
+  signature, its own or inherited (it need not be virtual). Interface types
+  are reference types: variables, parameters, calls.
+- **Type tests:** `e is T` (bool; false for null), `e as T` (null when not a
+  `T`), `(T)e` (an upcast is free; a downcast is checked and faults with
+  `InvalidCast`, null passes). Casting between unrelated classes is a compile
+  error.
+- **Methods:** no overloading (a name is unique along the class chain,
+  except overrides). Calls: `F()` (own or inherited; static or on `this`),
+  `obj.F()`, `Class.F()` (static), `base.F()`. `extern` methods (no body) are
+  natives implemented by the host, resolved by `Class.Method` at load.
 - **Statements:** `int x = e;`, `var x = e;`, `T x;` (zero / null),
   assignment and `+= -= *= /= %= &= |= ^= <<= >>= >>>=`, `++` / `--` (prefix,
   postfix), calls, `new`, `if` / `else`, `while`, `for`, `break`, `continue`,
@@ -63,16 +81,14 @@ carry no state).
   `&& || !` (short-circuit), `?:`, field access chains, `new C(args)`.
 - **Memory:** garbage collected (precise mark-compact, per process). No
   `free`.
-- **Faults:** null reference, divide by zero, stack overflow, out of memory
-  end the program (`FaultAt`: method + pc).
+- **Faults:** null reference, divide by zero, invalid cast, stack
+  overflow, out of memory end the program (`FaultAt`: method + pc).
 
 ## Next
 
 - A package manifest (permissions, the libraries an app needs with their
   versions); the framework loaded once and shared by all processes (the boot
   image).
-- `virtual` / `override` / `abstract` (vtables), `base(...)` constructor
-  calls, `base.F()`, interfaces, `is` / `as` / casts.
 - `float`, `string` (immutable, UTF-8), arrays (`int[]`, `T[]`), `foreach`.
 - Delegates / lambdas (event handlers), properties (`get` / `set`).
 - Exceptions (`try` / `catch` / `throw`), then generics.

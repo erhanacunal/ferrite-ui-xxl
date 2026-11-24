@@ -92,8 +92,8 @@ impl Parser {
             if self.is("using") || self.is("namespace") {
                 return Err(self.unexpected("a class (`using` / `namespace` go first)"));
             }
-            self.mods()?;
-            u.classes.push(self.class()?);
+            let mods = self.mods()?;
+            u.classes.push(self.class(mods)?);
         }
         Ok(u)
     }
@@ -119,44 +119,103 @@ impl Parser {
                 m.is_static = true;
             } else if self.eat("extern") {
                 m.is_extern = true;
+            } else if self.eat("virtual") {
+                m.is_virtual = true;
+            } else if self.eat("override") {
+                m.is_override = true;
+            } else if self.eat("abstract") {
+                m.is_abstract = true;
             } else {
                 return Ok(m);
             }
         }
     }
 
-    fn class(&mut self) -> R<ClassDecl> {
+    fn class(&mut self, class_mods: Mods) -> R<ClassDecl> {
         let pos = self.pos();
-        self.expect("class")?;
+        let is_interface = self.eat("interface");
+        if !is_interface {
+            self.expect("class")?;
+        }
         let name = self.ident()?;
-        let base = if self.eat(":") { Some(self.qname()?) } else { None };
+        let mut bases = vec![];
+        if self.eat(":") {
+            bases.push(self.qname()?);
+            while self.eat(",") {
+                bases.push(self.qname()?);
+            }
+        }
         self.expect("{")?;
-        let mut c = ClassDecl { name, base, fields: vec![], methods: vec![], ctors: vec![], pos };
+        let mut c = ClassDecl {
+            name,
+            bases,
+            is_interface,
+            is_abstract: class_mods.is_abstract,
+            fields: vec![],
+            methods: vec![],
+            ctors: vec![],
+            pos,
+        };
         while !self.eat("}") {
             let pos = self.pos();
             let mods = self.mods()?;
-            if matches!(self.peek(), Tok::Ident(n) if *n == c.name) && *self.peek_at(1) == Tok::Sym("(") {
+            if matches!(self.peek(), Tok::Ident(n) if *n == c.name)
+                && *self.peek_at(1) == Tok::Sym("(")
+            {
                 self.bump();
                 let params = self.params()?;
+                let base_args = if self.eat(":") {
+                    self.expect("base")?;
+                    Some(self.args()?)
+                } else {
+                    None
+                };
                 let body = Some(self.block()?);
-                c.ctors.push(MethodDecl { name: ".ctor".into(), ret: Type::Void, params, body, mods, pos });
+                let name = ".ctor".into();
+                c.ctors.push(MethodDecl {
+                    name,
+                    ret: Type::Void,
+                    params,
+                    body,
+                    mods,
+                    base_args,
+                    pos,
+                });
                 continue;
             }
             let ty = self.ty()?;
             let name = self.ident()?;
             if self.is("(") {
                 let params = self.params()?;
-                let body = if mods.is_extern {
+                let body = if mods.is_extern || mods.is_abstract || is_interface {
                     self.expect(";")?;
                     None
                 } else {
                     Some(self.block()?)
                 };
-                c.methods.push(MethodDecl { name, ret: ty, params, body, mods, pos });
+                c.methods.push(MethodDecl {
+                    name,
+                    ret: ty,
+                    params,
+                    body,
+                    mods,
+                    base_args: None,
+                    pos,
+                });
             } else {
-                let init = if self.eat("=") { Some(self.expr()?) } else { None };
+                let init = if self.eat("=") {
+                    Some(self.expr()?)
+                } else {
+                    None
+                };
                 self.expect(";")?;
-                c.fields.push(FieldDecl { name, ty, init, mods, pos });
+                c.fields.push(FieldDecl {
+                    name,
+                    ty,
+                    init,
+                    mods,
+                    pos,
+                });
             }
         }
         Ok(c)
@@ -215,7 +274,9 @@ impl Parser {
             // `T x` or `A.B.T x`
             Tok::Ident(_) => {
                 let mut i = 1;
-                while *self.peek_at(i) == Tok::Sym(".") && matches!(self.peek_at(i + 1), Tok::Ident(_)) {
+                while *self.peek_at(i) == Tok::Sym(".")
+                    && matches!(self.peek_at(i + 1), Tok::Ident(_))
+                {
                     i += 2;
                 }
                 matches!(self.peek_at(i), Tok::Ident(_))
@@ -226,10 +287,23 @@ impl Parser {
 
     fn local(&mut self) -> R<Stmt> {
         let pos = self.pos();
-        let ty = if self.eat("var") { None } else { Some(self.ty()?) };
+        let ty = if self.eat("var") {
+            None
+        } else {
+            Some(self.ty()?)
+        };
         let name = self.ident()?;
-        let init = if self.eat("=") { Some(self.expr()?) } else { None };
-        Ok(Stmt::Local { name, ty, init, pos })
+        let init = if self.eat("=") {
+            Some(self.expr()?)
+        } else {
+            None
+        };
+        Ok(Stmt::Local {
+            name,
+            ty,
+            init,
+            pos,
+        })
     }
 
     fn stmt(&mut self) -> R<Stmt> {
@@ -242,14 +316,21 @@ impl Parser {
             let cond = self.expr()?;
             self.expect(")")?;
             let then = self.body()?;
-            let els = if self.eat("else") { Some(self.body()?) } else { None };
+            let els = if self.eat("else") {
+                Some(self.body()?)
+            } else {
+                None
+            };
             return Ok(Stmt::If { cond, then, els });
         }
         if self.eat("while") {
             self.expect("(")?;
             let cond = self.expr()?;
             self.expect(")")?;
-            return Ok(Stmt::While { cond, body: self.body()? });
+            return Ok(Stmt::While {
+                cond,
+                body: self.body()?,
+            });
         }
         if self.eat("for") {
             self.expect("(")?;
@@ -261,14 +342,31 @@ impl Parser {
                 Some(Box::new(Stmt::Expr(self.expr()?)))
             };
             self.expect(";")?;
-            let cond = if self.is(";") { None } else { Some(self.expr()?) };
+            let cond = if self.is(";") {
+                None
+            } else {
+                Some(self.expr()?)
+            };
             self.expect(";")?;
-            let step = if self.is(")") { None } else { Some(self.expr()?) };
+            let step = if self.is(")") {
+                None
+            } else {
+                Some(self.expr()?)
+            };
             self.expect(")")?;
-            return Ok(Stmt::For { init, cond, step, body: self.body()? });
+            return Ok(Stmt::For {
+                init,
+                cond,
+                step,
+                body: self.body()?,
+            });
         }
         if self.eat("return") {
-            let value = if self.is(";") { None } else { Some(self.expr()?) };
+            let value = if self.is(";") {
+                None
+            } else {
+                Some(self.expr()?)
+            };
             self.expect(";")?;
             return Ok(Stmt::Return { value, pos });
         }
@@ -280,14 +378,22 @@ impl Parser {
             self.expect(";")?;
             return Ok(Stmt::Continue(pos));
         }
-        let s = if self.at_local() { self.local()? } else { Stmt::Expr(self.expr()?) };
+        let s = if self.at_local() {
+            self.local()?
+        } else {
+            Stmt::Expr(self.expr()?)
+        };
         self.expect(";")?;
         Ok(s)
     }
 
     /// A statement as a block (the body of if / while / for).
     fn body(&mut self) -> R<Block> {
-        if self.is("{") { self.block() } else { Ok(vec![self.stmt()?]) }
+        if self.is("{") {
+            self.block()
+        } else {
+            Ok(vec![self.stmt()?])
+        }
     }
 
     pub fn expr(&mut self) -> R<Expr> {
@@ -303,7 +409,10 @@ impl Parser {
         };
         self.bump();
         let rhs = self.expr()?;
-        Ok(Expr { kind: ExprKind::Assign(Box::new(lhs), op, Box::new(rhs)), pos })
+        Ok(Expr {
+            kind: ExprKind::Assign(Box::new(lhs), op, Box::new(rhs)),
+            pos,
+        })
     }
 
     fn cond(&mut self) -> R<Expr> {
@@ -316,12 +425,30 @@ impl Parser {
         let a = self.expr()?;
         self.expect(":")?;
         let b = self.cond()?;
-        Ok(Expr { kind: ExprKind::Cond(Box::new(c), Box::new(a), Box::new(b)), pos })
+        Ok(Expr {
+            kind: ExprKind::Cond(Box::new(c), Box::new(a), Box::new(b)),
+            pos,
+        })
     }
 
     fn binary(&mut self, min: u8) -> R<Expr> {
         let mut lhs = self.unary()?;
         while let Tok::Sym(s) = self.peek() {
+            // `is` / `as` bind like the relational operators, a type follows
+            if (*s == "is" || *s == "as") && REL >= min {
+                let pos = self.pos();
+                let is = *s == "is";
+                self.bump();
+                let t = self.ty()?;
+                let e = Box::new(lhs);
+                let kind = if is {
+                    ExprKind::Is(e, t)
+                } else {
+                    ExprKind::As(e, t)
+                };
+                lhs = Expr { kind, pos };
+                continue;
+            }
             let Some((op, prec)) = binop(s) else { break };
             if prec < min {
                 break;
@@ -329,7 +456,10 @@ impl Parser {
             let pos = self.pos();
             self.bump();
             let rhs = self.binary(prec + 1)?;
-            lhs = Expr { kind: ExprKind::Binary(op, Box::new(lhs), Box::new(rhs)), pos };
+            lhs = Expr {
+                kind: ExprKind::Binary(op, Box::new(lhs), Box::new(rhs)),
+                pos,
+            };
         }
         Ok(lhs)
     }
@@ -348,7 +478,10 @@ impl Parser {
                 let d = if *s == "++" { 1 } else { -1 };
                 self.bump();
                 let e = self.unary()?;
-                return Ok(Expr { kind: ExprKind::IncDec(Box::new(e), d, true), pos });
+                return Ok(Expr {
+                    kind: ExprKind::IncDec(Box::new(e), d, true),
+                    pos,
+                });
             }
             _ => None,
         };
@@ -357,9 +490,15 @@ impl Parser {
             let e = self.unary()?;
             // fold a negative literal so i32::MIN is writable
             if let (UnOp::Neg, ExprKind::Int(v)) = (op, &e.kind) {
-                return Ok(Expr { kind: ExprKind::Int(-v), pos });
+                return Ok(Expr {
+                    kind: ExprKind::Int(-v),
+                    pos,
+                });
             }
-            return Ok(Expr { kind: ExprKind::Unary(op, Box::new(e)), pos });
+            return Ok(Expr {
+                kind: ExprKind::Unary(op, Box::new(e)),
+                pos,
+            });
         }
         self.postfix()
     }
@@ -370,18 +509,53 @@ impl Parser {
             let pos = self.pos();
             if self.eat(".") {
                 let name = self.ident()?;
-                e = Expr { kind: ExprKind::Field(Box::new(e), name), pos };
+                e = Expr {
+                    kind: ExprKind::Field(Box::new(e), name),
+                    pos,
+                };
             } else if self.is("(") {
                 let args = self.args()?;
-                e = Expr { kind: ExprKind::Call(Box::new(e), args), pos };
+                e = Expr {
+                    kind: ExprKind::Call(Box::new(e), args),
+                    pos,
+                };
             } else if self.is("++") || self.is("--") {
                 let d = if self.is("++") { 1 } else { -1 };
                 self.bump();
-                e = Expr { kind: ExprKind::IncDec(Box::new(e), d, false), pos };
+                e = Expr {
+                    kind: ExprKind::IncDec(Box::new(e), d, false),
+                    pos,
+                };
             } else {
                 return Ok(e);
             }
         }
+    }
+
+    /// After a `(`: is this a cast `(T)e`? A type, `)`, then something that
+    /// starts an operand (not `+` / `-`, so `(a) - b` stays a subtraction).
+    fn at_cast(&self) -> bool {
+        let mut i = 0;
+        match self.peek_at(i) {
+            Tok::Sym("int" | "bool") => {}
+            Tok::Ident(_) => {
+                while *self.peek_at(i + 1) == Tok::Sym(".")
+                    && matches!(self.peek_at(i + 2), Tok::Ident(_))
+                {
+                    i += 2;
+                }
+            }
+            _ => return false,
+        }
+        if *self.peek_at(i + 1) != Tok::Sym(")") {
+            return false;
+        }
+        matches!(
+            self.peek_at(i + 2),
+            Tok::Ident(_)
+                | Tok::Int(_)
+                | Tok::Sym("(" | "this" | "base" | "new" | "null" | "true" | "false" | "!" | "~")
+        )
     }
 
     fn args(&mut self) -> R<Vec<Expr>> {
@@ -409,6 +583,13 @@ impl Parser {
             Tok::Sym("false") => ExprKind::Bool(false),
             Tok::Sym("null") => ExprKind::Null,
             Tok::Sym("this") => ExprKind::This,
+            Tok::Sym("base") => ExprKind::Base,
+            Tok::Sym("(") if self.at_cast() => {
+                let t = self.ty()?;
+                self.expect(")")?;
+                let e = self.unary()?;
+                ExprKind::Cast(t, Box::new(e))
+            }
             Tok::Sym("(") => {
                 let e = self.expr()?;
                 self.expect(")")?;
@@ -443,6 +624,9 @@ fn compound(s: &str) -> Option<BinOp> {
         _ => return None,
     })
 }
+
+/// Precedence of the relational operators (and `is` / `as`).
+const REL: u8 = 7;
 
 /// Operator and precedence (higher binds tighter).
 fn binop(s: &str) -> Option<(BinOp, u8)> {

@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use ferrite_format::module::{NONE, field_flags, flags};
+use ferrite_format::module::{NONE, class_flags, field_flags, flags};
 use ferrite_format::op;
 use ferrite_format::{ClassDef, FieldDef, Kind, MemberRef, MethodDef, Module, TypeRef};
 
@@ -59,6 +59,10 @@ struct MethodInfo {
     is_extern: bool,
     is_ctor: bool,
     private: bool,
+    /// has a vtable slot (`virtual`, `override`, `abstract`)
+    is_virtual: bool,
+    /// no body (`abstract`, interface methods)
+    is_abstract: bool,
     pos: Pos,
     /// own method: its index in the module (None = from a library)
     own: Option<u32>,
@@ -77,6 +81,10 @@ struct ClassInfo {
     own: Option<u32>,
     /// own class: index in `decls`
     decl: Option<usize>,
+    is_interface: bool,
+    is_abstract: bool,
+    /// interfaces it declares (an interface: those it extends)
+    interfaces: Vec<usize>,
 }
 
 /// The names a file sees: its namespace and `using`s.
@@ -143,7 +151,10 @@ pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
     };
     for u in units {
         let s = g.scopes.len();
-        g.scopes.push(Scope { namespace: u.namespace.clone(), usings: u.usings.clone() });
+        g.scopes.push(Scope {
+            namespace: u.namespace.clone(),
+            usings: u.usings.clone(),
+        });
         g.decls.extend(u.classes.iter().map(|c| (c, s)));
     }
     for lib in libs {
@@ -162,7 +173,10 @@ pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
             g.classes[*c].own.unwrap()
         }
         [] if opts.require_entry => {
-            return Err(Diag::new(Pos::default(), "no `class Program` (the program's entry)"));
+            return Err(Diag::new(
+                Pos::default(),
+                "no `class Program` (the program's entry)",
+            ));
         }
         [] => NONE,
         [_, c, ..] => {
@@ -265,7 +279,10 @@ impl<'a> Gen<'a> {
 
     fn type_ref(&mut self, t: Ty) -> TypeRef {
         match t {
-            Ty::Class(c) => TypeRef { kind: Kind::Ref, class: self.class_local(c) },
+            Ty::Class(c) => TypeRef {
+                kind: Kind::Ref,
+                class: self.class_local(c),
+            },
             _ => TypeRef::prim(t.kind()),
         }
     }
@@ -290,7 +307,11 @@ impl<'a> Gen<'a> {
             ns = ns.rfind('.').map_or("", |i| &ns[..i]);
         }
         let mut found: Option<usize> = None;
-        let usings = scope.usings.iter().map(String::as_str).chain([CORE_NAMESPACE]);
+        let usings = scope
+            .usings
+            .iter()
+            .map(String::as_str)
+            .chain([CORE_NAMESPACE]);
         for u in usings {
             if let Some(&c) = self.by_name.get(&format!("{u}.{name}")) {
                 if let Some(f) = found
@@ -344,7 +365,9 @@ impl<'a> Gen<'a> {
                 _ => None,
             }
         }
-        let Some(left) = leftmost(e) else { return Ok(None) };
+        let Some(left) = leftmost(e) else {
+            return Ok(None);
+        };
         if fx.find(left).is_some() || self.has_field(fx.class, left) {
             return Ok(None);
         }
@@ -362,16 +385,19 @@ impl<'a> Gen<'a> {
         }
     }
 
-    fn is_subclass(&self, mut c: usize, of: usize) -> bool {
-        loop {
-            if c == of {
+    /// Is every `c` an `of`: the class itself, a base class, or an
+    /// interface it (or a base class, or an interface it extends) implements?
+    fn is_subclass(&self, c: usize, of: usize) -> bool {
+        let mut stack = vec![c];
+        while let Some(x) = stack.pop() {
+            if x == of {
                 return true;
             }
-            match self.classes[c].base {
-                Some(b) => c = b,
-                None => return false,
-            }
+            let info = &self.classes[x];
+            stack.extend(&info.interfaces);
+            stack.extend(info.base);
         }
+        false
     }
 
     /// Can a value of type `from` be stored where `to` is expected?
@@ -387,7 +413,14 @@ impl<'a> Gen<'a> {
         if self.assignable(got, want) {
             Ok(())
         } else {
-            Err(Diag::new(pos, format!("expected `{}`, found `{}`", self.ty_name(want), self.ty_name(got))))
+            Err(Diag::new(
+                pos,
+                format!(
+                    "expected `{}`, found `{}`",
+                    self.ty_name(want),
+                    self.ty_name(got)
+                ),
+            ))
         }
     }
 
@@ -402,7 +435,10 @@ impl<'a> Gen<'a> {
         for c in &lib.classes {
             let name = lib.str(c.name).to_string();
             if self.by_name.contains_key(&name) {
-                return Err(Diag::new(at, format!("class `{name}` is defined twice (library `{pkg}`)")));
+                return Err(Diag::new(
+                    at,
+                    format!("class `{name}` is defined twice (library `{pkg}`)"),
+                ));
             }
             let id = self.classes.len();
             self.by_name.insert(name.clone(), id);
@@ -414,16 +450,21 @@ impl<'a> Gen<'a> {
                 ctor: None,
                 own: None,
                 decl: None,
+                is_interface: c.is(class_flags::INTERFACE),
+                is_abstract: c.is(class_flags::ABSTRACT),
+                interfaces: vec![],
             });
             ids.push(id);
         }
         // a lib-local class index → ours
         let class_of = |g: &Gen, c: u32| -> R<usize> {
             let name = lib.class_name(c);
-            g.by_name
-                .get(name)
-                .copied()
-                .ok_or_else(|| Diag::new(at, format!("library `{pkg}` needs class `{name}`, which isn't loaded")))
+            g.by_name.get(name).copied().ok_or_else(|| {
+                Diag::new(
+                    at,
+                    format!("library `{pkg}` needs class `{name}`, which isn't loaded"),
+                )
+            })
         };
         let ty_of = |g: &Gen, t: TypeRef| -> R<Ty> {
             Ok(match t.kind {
@@ -432,16 +473,30 @@ impl<'a> Gen<'a> {
                 Kind::Bool => Ty::Bool,
                 Kind::Ref => Ty::Class(class_of(g, t.class)?),
                 Kind::Float => {
-                    return Err(Diag::new(at, format!("library `{pkg}` uses `float` (not supported yet)")));
+                    return Err(Diag::new(
+                        at,
+                        format!("library `{pkg}` uses `float` (not supported yet)"),
+                    ));
                 }
             })
         };
         // classes are in base-first order (the loader checks it)
         for (i, c) in lib.classes.iter().enumerate() {
             let id = ids[i];
-            let base = if c.super_class == NONE { None } else { Some(class_of(self, c.super_class)?) };
+            let base = if c.super_class == NONE {
+                None
+            } else {
+                Some(class_of(self, c.super_class)?)
+            };
             let mut fields: Vec<FieldInfo> = match base {
-                Some(b) => self.classes[b].fields.iter().map(|f| FieldInfo { name: f.name.clone(), ..*f }).collect(),
+                Some(b) => self.classes[b]
+                    .fields
+                    .iter()
+                    .map(|f| FieldInfo {
+                        name: f.name.clone(),
+                        ..*f
+                    })
+                    .collect(),
                 None => vec![],
             };
             for f in &c.fields {
@@ -452,14 +507,25 @@ impl<'a> Gen<'a> {
                     private: f.flags & field_flags::PRIVATE != 0,
                 });
             }
+            let interfaces = c
+                .interfaces
+                .iter()
+                .map(|&i| class_of(self, i))
+                .collect::<R<Vec<_>>>()?;
             self.classes[id].base = base;
             self.classes[id].fields = fields;
+            self.classes[id].interfaces = interfaces;
         }
         for m in &lib.methods {
             let class = ids[m.class as usize];
             let is_static = m.is(flags::STATIC);
             let skip = !is_static as usize;
-            let params = m.params.iter().skip(skip).map(|&t| ty_of(self, t)).collect::<R<Vec<_>>>()?;
+            let params = m
+                .params
+                .iter()
+                .skip(skip)
+                .map(|&t| ty_of(self, t))
+                .collect::<R<Vec<_>>>()?;
             let mi = self.methods.len();
             let name = lib.str(m.name).to_string();
             if m.is(flags::CTOR) {
@@ -476,6 +542,8 @@ impl<'a> Gen<'a> {
                 is_extern: m.is(flags::NATIVE),
                 is_ctor: m.is(flags::CTOR),
                 private: m.is(flags::PRIVATE),
+                is_virtual: m.is(flags::VIRTUAL),
+                is_abstract: m.is(flags::ABSTRACT),
                 pos: at,
                 own: None,
             });
@@ -490,9 +558,16 @@ impl<'a> Gen<'a> {
         for d in 0..self.decls.len() {
             let (decl, scope) = self.decls[d];
             let ns = &self.scopes[scope].namespace;
-            let name = if ns.is_empty() { decl.name.clone() } else { format!("{ns}.{}", decl.name) };
+            let name = if ns.is_empty() {
+                decl.name.clone()
+            } else {
+                format!("{ns}.{}", decl.name)
+            };
             if self.by_name.contains_key(&name) {
-                return Err(Diag::new(decl.pos, format!("class `{name}` is declared twice")));
+                return Err(Diag::new(
+                    decl.pos,
+                    format!("class `{name}` is declared twice"),
+                ));
             }
             self.by_name.insert(name.clone(), self.classes.len());
             self.classes.push(ClassInfo {
@@ -503,15 +578,37 @@ impl<'a> Gen<'a> {
                 ctor: None,
                 own: None,
                 decl: Some(d),
+                is_interface: decl.is_interface,
+                is_abstract: decl.is_abstract || decl.is_interface,
+                interfaces: vec![],
             });
         }
-        // bases, resolved in each class's scope
+        // bases, resolved in each class's scope: a class's base class comes
+        // first, the rest are interfaces
         for d in 0..self.decls.len() {
             let (decl, scope) = self.decls[d];
-            if let Some(b) = &decl.base {
-                self.scope = scope;
-                let b = self.resolve_class(b, decl.pos)?;
-                self.classes[first + d].base = Some(b);
+            self.scope = scope;
+            for (k, b) in decl.bases.iter().enumerate() {
+                let bc = self.resolve_class(b, decl.pos)?;
+                if !self.classes[bc].is_interface {
+                    if decl.is_interface {
+                        return Err(Diag::new(
+                            decl.pos,
+                            format!("an interface extends interfaces only: `{b}` is a class"),
+                        ));
+                    }
+                    if k > 0 {
+                        return Err(Diag::new(
+                            decl.pos,
+                            format!("the base class `{b}` must come first (one base class)"),
+                        ));
+                    }
+                    self.classes[first + d].base = Some(bc);
+                } else if self.classes[first + d].interfaces.contains(&bc) {
+                    return Err(Diag::new(decl.pos, format!("`{b}` is listed twice")));
+                } else {
+                    self.classes[first + d].interfaces.push(bc);
+                }
             }
         }
         // base-first order of the own classes (library bases are done)
@@ -534,14 +631,23 @@ impl<'a> Gen<'a> {
                     _ => {}
                 }
                 state[top] = 1;
-                if let Some(b) = self.classes[first + top].base
-                    && b >= first
-                {
+                let c = &self.classes[first + top];
+                let deps: Vec<usize> = c
+                    .base
+                    .iter()
+                    .chain(&c.interfaces)
+                    .copied()
+                    .filter(|&b| b >= first)
+                    .collect();
+                for b in deps {
                     match state[b - first] {
                         0 => stack.push(b - first),
                         1 => {
                             let decl = self.decls[top].0;
-                            return Err(Diag::new(decl.pos, format!("class `{}` inherits from itself", decl.name)));
+                            return Err(Diag::new(
+                                decl.pos,
+                                format!("class `{}` inherits from itself", decl.name),
+                            ));
                         }
                         _ => {}
                     }
@@ -558,9 +664,22 @@ impl<'a> Gen<'a> {
             let c = first + d;
             let base = self.classes[c].base;
             let mut fields: Vec<FieldInfo> = match base {
-                Some(b) => self.classes[b].fields.iter().map(|f| FieldInfo { name: f.name.clone(), ..*f }).collect(),
+                Some(b) => self.classes[b]
+                    .fields
+                    .iter()
+                    .map(|f| FieldInfo {
+                        name: f.name.clone(),
+                        ..*f
+                    })
+                    .collect(),
                 None => vec![],
             };
+            if decl.is_interface && (!decl.fields.is_empty() || !decl.ctors.is_empty()) {
+                return Err(Diag::new(
+                    decl.pos,
+                    "an interface has methods only (no fields or constructors)",
+                ));
+            }
             for f in &decl.fields {
                 if f.mods.is_static {
                     return Err(Diag::new(
@@ -569,18 +688,49 @@ impl<'a> Gen<'a> {
                     ));
                 }
                 if fields.iter().any(|x| x.name == f.name) {
-                    return Err(Diag::new(f.pos, format!("field `{}` is already declared", f.name)));
+                    return Err(Diag::new(
+                        f.pos,
+                        format!("field `{}` is already declared", f.name),
+                    ));
                 }
                 let ty = self.resolve(&f.ty, f.pos)?;
                 if ty == Ty::Void {
                     return Err(Diag::new(f.pos, "a field can't be `void`"));
                 }
-                fields.push(FieldInfo { name: f.name.clone(), ty, owner: c, private: f.mods.is_private });
+                fields.push(FieldInfo {
+                    name: f.name.clone(),
+                    ty,
+                    owner: c,
+                    private: f.mods.is_private,
+                });
             }
             self.classes[c].fields = fields;
-            // constructor (implicit when absent)
+            if !decl.is_interface {
+                self.declare_ctor(d, c)?;
+            }
+            for (k, m) in decl.methods.iter().enumerate() {
+                self.declare_method(d, c, k, m)?;
+            }
+        }
+        for &c in &self.own_classes.clone() {
+            self.check_implemented(c)?;
+        }
+        if self.own_methods.len() > u16::MAX as usize || self.own_classes.len() > u16::MAX as usize
+        {
+            return Err(Diag::new(Pos::default(), "too many classes or methods"));
+        }
+        Ok(())
+    }
+
+    /// The constructor of class `c` (implicit when absent).
+    fn declare_ctor(&mut self, d: usize, c: usize) -> R<()> {
+        let decl = self.decls[d].0;
+        {
             if decl.ctors.len() > 1 {
-                return Err(Diag::new(decl.ctors[1].pos, "only one constructor per class (no overloading yet)"));
+                return Err(Diag::new(
+                    decl.ctors[1].pos,
+                    "only one constructor per class (no overloading yet)",
+                ));
             }
             let (params, pos, private) = match decl.ctors.first() {
                 Some(k) => (self.params(&k.params)?, k.pos, k.mods.is_private),
@@ -595,39 +745,184 @@ impl<'a> Gen<'a> {
                 is_extern: false,
                 is_ctor: true,
                 private,
+                is_virtual: false,
+                is_abstract: false,
                 pos,
                 own: None,
             };
             let mi = self.add_own_method(d, None, ctor);
             self.classes[c].ctor = Some(mi);
-            for (k, m) in decl.methods.iter().enumerate() {
-                if m.mods.is_extern != m.body.is_none() {
-                    return Err(Diag::new(m.pos, "an `extern` method has no body, others need one"));
-                }
-                if self.lookup_method(c, &m.name).is_some() {
-                    return Err(Diag::new(
-                        m.pos,
-                        format!("method `{}` is already declared (no overloading or overriding yet)", m.name),
+        }
+        Ok(())
+    }
+
+    /// Method `k` of class `c`: its signature and the override rules.
+    fn declare_method(&mut self, d: usize, c: usize, k: usize, m: &MethodDecl) -> R<()> {
+        let decl = self.decls[d].0;
+        let err = |msg: String| Err(Diag::new(m.pos, msg));
+        let n = &m.name;
+        let md = m.mods;
+        let in_iface = decl.is_interface;
+        let is_abstract = md.is_abstract || in_iface;
+        if in_iface
+            && (md.is_static || md.is_extern || md.is_virtual || md.is_override || md.is_private)
+        {
+            return err(format!("interface method `{n}` takes no modifiers"));
+        }
+        if md.is_static && (md.is_virtual || md.is_override || md.is_abstract) {
+            return err(format!(
+                "a static method can't be virtual, override or abstract: `{n}`"
+            ));
+        }
+        if md.is_private && (md.is_virtual || md.is_override || md.is_abstract) {
+            return err(format!(
+                "a private method can't be virtual, override or abstract: `{n}`"
+            ));
+        }
+        if md.is_extern && md.is_abstract {
+            return err(format!("`{n}` can't be both extern and abstract"));
+        }
+        if md.is_abstract && !decl.is_abstract {
+            return err(format!(
+                "abstract method `{n}` in a class that isn't abstract"
+            ));
+        }
+        if md.is_virtual as u8 + md.is_override as u8 + md.is_abstract as u8 > 1
+            && !(md.is_abstract && md.is_override)
+        {
+            return err(format!("`{n}`: one of virtual / override / abstract"));
+        }
+        if self.classes[c].methods.contains_key(n) {
+            return err(format!(
+                "method `{n}` is already declared (no overloading yet)"
+            ));
+        }
+        let info = MethodInfo {
+            class: c,
+            name: n.clone(),
+            params: self.params(&m.params)?,
+            ret: self.resolve(&m.ret, m.pos)?,
+            is_static: md.is_static,
+            is_extern: md.is_extern,
+            is_ctor: false,
+            private: md.is_private,
+            is_virtual: (md.is_virtual || md.is_override || md.is_abstract) && !in_iface,
+            is_abstract,
+            pos: m.pos,
+            own: None,
+        };
+        let inherited = self.classes[c].base.and_then(|b| self.lookup_method(b, n));
+        match (inherited, md.is_override) {
+            (Some(b), true) => {
+                let bm = &self.methods[b];
+                if !bm.is_virtual {
+                    return err(format!(
+                        "`{n}` overrides a method that isn't virtual, abstract or override"
                     ));
                 }
-                let info = MethodInfo {
-                    class: c,
-                    name: m.name.clone(),
-                    params: self.params(&m.params)?,
-                    ret: self.resolve(&m.ret, m.pos)?,
-                    is_static: m.mods.is_static,
-                    is_extern: m.mods.is_extern,
-                    is_ctor: false,
-                    private: m.mods.is_private,
-                    pos: m.pos,
-                    own: None,
-                };
-                let mi = self.add_own_method(d, Some(k), info);
-                self.classes[c].methods.insert(m.name.clone(), mi);
+                if bm.params != info.params || bm.ret != info.ret {
+                    return err(format!("`{n}` overrides with a different signature"));
+                }
+            }
+            (None, true) => return err(format!("`{n}`: no inherited method to override")),
+            (Some(_), false) => {
+                return err(format!(
+                    "`{n}` hides an inherited method: override a virtual one with `override` (no hiding)"
+                ));
+            }
+            (None, false) => {}
+        }
+        let mi = self.add_own_method(d, Some(k), info);
+        self.classes[c].methods.insert(n.clone(), mi);
+        Ok(())
+    }
+
+    /// Every interface method a class (or interface) sees, by name.
+    fn interface_methods(&self, c: usize) -> Vec<usize> {
+        let mut out: Vec<usize> = vec![];
+        let mut seen: Vec<usize> = vec![];
+        let mut stack: Vec<usize> = vec![];
+        let mut k = Some(c);
+        while let Some(x) = k {
+            stack.extend(&self.classes[x].interfaces);
+            k = self.classes[x].base;
+        }
+        while let Some(i) = stack.pop() {
+            if seen.contains(&i) {
+                continue;
+            }
+            seen.push(i);
+            out.extend(self.classes[i].methods.values());
+            stack.extend(&self.classes[i].interfaces);
+        }
+        out
+    }
+
+    /// A concrete class implements every abstract and interface method; an
+    /// implementation of an interface method is a public instance method with
+    /// its signature.
+    fn check_implemented(&self, c: usize) -> R<()> {
+        let info = &self.classes[c];
+        if info.is_interface {
+            return Ok(());
+        }
+        let pos = self.decls[info.decl.unwrap()].0.pos;
+        for im in self.interface_methods(c) {
+            let want = &self.methods[im];
+            let iname = &self.classes[want.class].name;
+            match self.lookup_method(c, &want.name).map(|m| &self.methods[m]) {
+                Some(m)
+                    if !m.is_static
+                        && !m.private
+                        && m.params == want.params
+                        && m.ret == want.ret =>
+                {
+                    if m.is_abstract && !info.is_abstract {
+                        return Err(Diag::new(
+                            pos,
+                            format!("`{}` doesn't implement `{iname}.{}`", info.name, want.name),
+                        ));
+                    }
+                }
+                Some(_) => {
+                    return Err(Diag::new(
+                        pos,
+                        format!(
+                            "`{}.{}` doesn't match `{iname}.{}` (a public instance method with the same signature)",
+                            info.name, want.name, want.name
+                        ),
+                    ));
+                }
+                None if info.is_abstract => {}
+                None => {
+                    return Err(Diag::new(
+                        pos,
+                        format!("`{}` doesn't implement `{iname}.{}`", info.name, want.name),
+                    ));
+                }
             }
         }
-        if self.own_methods.len() > u16::MAX as usize || self.own_classes.len() > u16::MAX as usize {
-            return Err(Diag::new(Pos::default(), "too many classes or methods"));
+        if !info.is_abstract {
+            let mut k = Some(c);
+            while let Some(x) = k {
+                for &m in self.classes[x].methods.values() {
+                    let name = &self.methods[m].name;
+                    if self.methods[m].is_abstract
+                        && self
+                            .lookup_method(c, name)
+                            .is_some_and(|d| self.methods[d].is_abstract)
+                    {
+                        return Err(Diag::new(
+                            pos,
+                            format!(
+                                "`{}` doesn't override abstract `{}.{name}`",
+                                info.name, self.classes[x].name
+                            ),
+                        ));
+                    }
+                }
+                k = self.classes[x].base;
+            }
         }
         Ok(())
     }
@@ -645,7 +940,10 @@ impl<'a> Gen<'a> {
         let mut out = vec![];
         for (i, p) in ps.iter().enumerate() {
             if ps[..i].iter().any(|q| q.name == p.name) {
-                return Err(Diag::new(p.pos, format!("parameter `{}` is declared twice", p.name)));
+                return Err(Diag::new(
+                    p.pos,
+                    format!("parameter `{}` is declared twice", p.name),
+                ));
             }
             let t = self.resolve(&p.ty, p.pos)?;
             if t == Ty::Void {
@@ -658,18 +956,47 @@ impl<'a> Gen<'a> {
 
     fn check_entry(&self, c: usize) -> R<()> {
         let pos = self.decls[self.classes[c].decl.unwrap()].0.pos;
-        let main = self.classes[c].methods.get("Main").map(|&m| &self.methods[m]);
+        let main = self.classes[c]
+            .methods
+            .get("Main")
+            .map(|&m| &self.methods[m]);
         match main {
             Some(m) if !m.is_static && m.params.is_empty() && m.ret == Ty::Void => {}
-            _ => return Err(Diag::new(pos, "`Program` needs an instance method `void Main()`")),
+            _ => {
+                return Err(Diag::new(
+                    pos,
+                    "`Program` needs an instance method `void Main()`",
+                ));
+            }
         }
-        if self.classes[c].ctor.is_some_and(|k| !self.methods[k].params.is_empty()) {
-            return Err(Diag::new(pos, "`Program`'s constructor can't take parameters"));
+        if self.classes[c]
+            .ctor
+            .is_some_and(|k| !self.methods[k].params.is_empty())
+        {
+            return Err(Diag::new(
+                pos,
+                "`Program`'s constructor can't take parameters",
+            ));
+        }
+        if self.classes[c].is_abstract {
+            return Err(Diag::new(pos, "`Program` can't be abstract"));
         }
         Ok(())
     }
 
+    /// Method `name` of class `c`: its own or its base classes' (the most
+    /// derived); for an interface, its own or the interfaces it extends.
     fn lookup_method(&self, mut c: usize, name: &str) -> Option<usize> {
+        if self.classes[c].is_interface {
+            let mut stack = vec![c];
+            while let Some(i) = stack.pop() {
+                if let Some(&m) = self.classes[i].methods.get(name) {
+                    return Some(m);
+                }
+                stack.extend(&self.classes[i].interfaces);
+            }
+            return None;
+        }
         loop {
             if let Some(&m) = self.classes[c].methods.get(name) {
                 return Some(m);
@@ -699,7 +1026,25 @@ impl<'a> Gen<'a> {
                 ty: self.type_ref(ty),
             })
             .collect();
-        ClassDef { name, super_class, fields }
+        let ifaces = self.classes[c].interfaces.clone();
+        let interfaces = ifaces.into_iter().map(|i| self.class_local(i)).collect();
+        let info = &self.classes[c];
+        let flags = if info.is_interface {
+            class_flags::INTERFACE
+        } else {
+            0
+        } | if info.is_abstract && !info.is_interface {
+            class_flags::ABSTRACT
+        } else {
+            0
+        };
+        ClassDef {
+            name,
+            super_class,
+            flags,
+            interfaces,
+            fields,
+        }
     }
 
     // --- methods ---
@@ -716,6 +1061,12 @@ impl<'a> Gen<'a> {
         }
         if info.private {
             f |= flags::PRIVATE;
+        }
+        if info.is_virtual {
+            f |= flags::VIRTUAL;
+        }
+        if info.is_abstract {
+            f |= flags::ABSTRACT;
         }
         let name = info.name.clone();
         let param_tys = info.params.clone();
@@ -737,7 +1088,7 @@ impl<'a> Gen<'a> {
             ref_regs: vec![],
             code: vec![],
         };
-        if self.methods[mi].is_extern {
+        if self.methods[mi].is_extern || self.methods[mi].is_abstract {
             let n = def_base.params.len();
             let mut refs = vec![0u8; n.div_ceil(8)];
             for (i, t) in def_base.params.iter().enumerate() {
@@ -745,7 +1096,11 @@ impl<'a> Gen<'a> {
                     refs[i / 8] |= 1 << (i % 8);
                 }
             }
-            return Ok(MethodDef { regs: n as u16, ref_regs: refs, ..def_base });
+            return Ok(MethodDef {
+                regs: n as u16,
+                ref_regs: refs,
+                ..def_base
+            });
         }
         let (d, k) = self.sources[&mi];
         let (decl, scope) = self.decls[d];
@@ -755,7 +1110,10 @@ impl<'a> Gen<'a> {
             fx.alloc(true, Pos::default())?; // this = r0
         }
         let (body, param_decls): (&Block, &[Param]) = match k {
-            Some(k) => (decl.methods[k].body.as_ref().unwrap(), &decl.methods[k].params),
+            Some(k) => (
+                decl.methods[k].body.as_ref().unwrap(),
+                &decl.methods[k].params,
+            ),
             None => match decl.ctors.first() {
                 Some(c) => (c.body.as_ref().unwrap(), &c.params),
                 None => (&EMPTY, &[]),
@@ -764,7 +1122,10 @@ impl<'a> Gen<'a> {
         fx.scopes.push(vec![]);
         for (p, &t) in param_decls.iter().zip(&self.methods[mi].params.clone()) {
             let r = fx.alloc(t.is_ref(), p.pos)?;
-            fx.scopes.last_mut().unwrap().push((p.name.clone(), Local { reg: r, ty: t }));
+            fx.scopes
+                .last_mut()
+                .unwrap()
+                .push((p.name.clone(), Local { reg: r, ty: t }));
         }
         if self.methods[mi].is_ctor {
             self.ctor_prologue(&mut fx, class)?;
@@ -773,7 +1134,10 @@ impl<'a> Gen<'a> {
         if ret == Ty::Void {
             fx.emit(&[op::RET_VOID]);
         } else if !always_returns(body) {
-            return Err(Diag::new(self.methods[mi].pos, "not all code paths return a value"));
+            return Err(Diag::new(
+                self.methods[mi].pos,
+                "not all code paths return a value",
+            ));
         } else if fx.needs_tail() {
             // only reachable by the verifier's eyes: keep code from running off the end
             let r = fx.temp(ret.is_ref(), Pos::default())?;
@@ -788,36 +1152,65 @@ impl<'a> Gen<'a> {
                 ref_regs[r / 8] |= 1 << (r % 8);
             }
         }
-        Ok(MethodDef { regs: regs as u16, ref_regs, code: fx.code, ..def_base })
+        Ok(MethodDef {
+            regs: regs as u16,
+            ref_regs,
+            code: fx.code,
+            ..def_base
+        })
     }
 
-    /// The base class's constructor (no arguments), then this class's field
-    /// initializers.
+    /// As C#: this class's field initializers, then the base class's
+    /// constructor (with the `: base(args)` arguments), then the body.
     fn ctor_prologue(&mut self, fx: &mut Fx, class: usize) -> R<()> {
         let pos = self.methods[self.classes[class].ctor.unwrap()].pos;
-        if let Some(b) = self.classes[class].base {
-            let Some(bc) = self.classes[b].ctor else {
-                return Err(Diag::new(pos, format!("base class `{}` has no constructor", self.classes[b].name)));
-            };
-            if !self.methods[bc].params.is_empty() {
-                return Err(Diag::new(
-                    pos,
-                    format!(
-                        "base class `{}` needs constructor arguments (`: base(...)` comes later)",
-                        self.classes[b].name
-                    ),
-                ));
-            }
-            let li = self.method_local(bc)?;
-            let first = fx.block_regs(&[true], Pos::default())?;
-            fx.emit(&[op::MOV, first, 0]);
-            fx.emit_call(li, first, 1);
-            fx.free_block(first, 1);
-        }
         let decl = self.decls[self.classes[class].decl.unwrap()].0;
+        self.field_initializers(fx, class, decl)?;
+        let base_args = decl.ctors.first().and_then(|k| k.base_args.as_ref());
+        let Some(b) = self.classes[class].base else {
+            if base_args.is_some() {
+                return Err(Diag::new(pos, "`: base(...)` without a base class"));
+            }
+            return Ok(());
+        };
+        let Some(bc) = self.classes[b].ctor else {
+            return Err(Diag::new(
+                pos,
+                format!("base class `{}` has no constructor", self.classes[b].name),
+            ));
+        };
+        if self.methods[bc].private {
+            return Err(Diag::new(
+                pos,
+                format!("`{}`'s constructor is private", self.classes[b].name),
+            ));
+        }
+        let args: &[Expr] = base_args.map_or(&[], |a| a.as_slice());
+        if base_args.is_none() && !self.methods[bc].params.is_empty() {
+            return Err(Diag::new(
+                pos,
+                format!(
+                    "base class `{}` needs constructor arguments: `: base(...)`",
+                    self.classes[b].name
+                ),
+            ));
+        }
+        let first = self.args_block(fx, bc, args, pos, true)?;
+        fx.emit(&[op::MOV, first, 0]);
+        let li = self.method_local(bc)?;
+        fx.emit_call(op::CALL, li, first, 1 + args.len() as u8);
+        fx.free_block(first, 1 + args.len());
+        Ok(())
+    }
+
+    fn field_initializers(&mut self, fx: &mut Fx, class: usize, decl: &ClassDecl) -> R<()> {
         for fd in &decl.fields {
             if let Some(init) = &fd.init {
-                let f = self.classes[class].fields.iter().position(|f| f.name == fd.name).unwrap();
+                let f = self.classes[class]
+                    .fields
+                    .iter()
+                    .position(|f| f.name == fd.name)
+                    .unwrap();
                 let fty = self.classes[class].fields[f].ty;
                 let fr = self.field_ref(class, &fd.name)?;
                 let v = self.expr(fx, init)?;
@@ -844,21 +1237,34 @@ impl<'a> Gen<'a> {
 
     fn stmt(&mut self, fx: &mut Fx, s: &Stmt) -> R<()> {
         match s {
-            Stmt::Local { name, ty, init, pos } => {
+            Stmt::Local {
+                name,
+                ty,
+                init,
+                pos,
+            } => {
                 if fx.find(name).is_some() {
-                    return Err(Diag::new(*pos, format!("`{name}` is already declared here")));
+                    return Err(Diag::new(
+                        *pos,
+                        format!("`{name}` is already declared here"),
+                    ));
                 }
                 let declared = match ty {
                     Some(t) => Some(self.resolve(t, *pos)?),
                     None => None,
                 };
                 let ty = match (declared, init) {
-                    (Some(Ty::Void), _) => return Err(Diag::new(*pos, "a variable can't be `void`")),
+                    (Some(Ty::Void), _) => {
+                        return Err(Diag::new(*pos, "a variable can't be `void`"));
+                    }
                     (Some(t), Some(e)) => {
                         let r = fx.alloc(t.is_ref(), *pos)?;
                         let v = self.expr_to(fx, e, r)?;
                         self.expect_ty(v, t, e.pos)?;
-                        fx.scopes.last_mut().unwrap().push((name.clone(), Local { reg: r, ty: t }));
+                        fx.scopes
+                            .last_mut()
+                            .unwrap()
+                            .push((name.clone(), Local { reg: r, ty: t }));
                         return Ok(());
                     }
                     (Some(t), None) => t,
@@ -870,7 +1276,10 @@ impl<'a> Gen<'a> {
                         let r = fx.alloc(v.ty.is_ref(), *pos)?;
                         fx.mov(r, v.reg);
                         fx.release(v);
-                        fx.scopes.last_mut().unwrap().push((name.clone(), Local { reg: r, ty: v.ty }));
+                        fx.scopes
+                            .last_mut()
+                            .unwrap()
+                            .push((name.clone(), Local { reg: r, ty: v.ty }));
                         return Ok(());
                     }
                     (None, None) => return Err(Diag::new(*pos, "`var` needs an initializer")),
@@ -878,11 +1287,23 @@ impl<'a> Gen<'a> {
                 // declared without initializer: zero / null
                 let r = fx.alloc(ty.is_ref(), *pos)?;
                 fx.emit_ri(op::CONST, r, 0);
-                fx.scopes.last_mut().unwrap().push((name.clone(), Local { reg: r, ty }));
+                fx.scopes
+                    .last_mut()
+                    .unwrap()
+                    .push((name.clone(), Local { reg: r, ty }));
             }
             Stmt::Expr(e) => {
-                if !matches!(e.kind, ExprKind::Assign(..) | ExprKind::Call(..) | ExprKind::IncDec(..) | ExprKind::New(..)) {
-                    return Err(Diag::new(e.pos, "only assignments, calls, `++`/`--` and `new` can be statements"));
+                if !matches!(
+                    e.kind,
+                    ExprKind::Assign(..)
+                        | ExprKind::Call(..)
+                        | ExprKind::IncDec(..)
+                        | ExprKind::New(..)
+                ) {
+                    return Err(Diag::new(
+                        e.pos,
+                        "only assignments, calls, `++`/`--` and `new` can be statements",
+                    ));
                 }
                 let v = self.discarded(fx, e)?;
                 fx.release(v);
@@ -909,13 +1330,21 @@ impl<'a> Gen<'a> {
                 let end = fx.label();
                 fx.bind(top);
                 self.cond_jump(fx, cond, end)?;
-                fx.loops.push(Loop { brk: end, cont: top });
+                fx.loops.push(Loop {
+                    brk: end,
+                    cont: top,
+                });
                 self.block(fx, body)?;
                 fx.loops.pop();
                 fx.jump(op::JMP, None, top);
                 fx.bind(end);
             }
-            Stmt::For { init, cond, step, body } => {
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
                 fx.scopes.push(vec![]);
                 if let Some(i) = init {
                     self.stmt(fx, i)?;
@@ -944,7 +1373,9 @@ impl<'a> Gen<'a> {
             Stmt::Return { value, pos } => match (value, fx.ret) {
                 (None, Ty::Void) => fx.emit(&[op::RET_VOID]),
                 (None, _) => return Err(Diag::new(*pos, "this method must return a value")),
-                (Some(e), Ty::Void) => return Err(Diag::new(e.pos, "a `void` method returns no value")),
+                (Some(e), Ty::Void) => {
+                    return Err(Diag::new(e.pos, "a `void` method returns no value"));
+                }
                 (Some(e), want) => {
                     let v = self.expr(fx, e)?;
                     self.expect_ty(v.ty, want, e.pos)?;
@@ -956,7 +1387,11 @@ impl<'a> Gen<'a> {
                 let Some(l) = fx.loops.last() else {
                     return Err(Diag::new(*pos, "`break` / `continue` outside a loop"));
                 };
-                let target = if matches!(s, Stmt::Break(_)) { l.brk } else { l.cont };
+                let target = if matches!(s, Stmt::Break(_)) {
+                    l.brk
+                } else {
+                    l.cont
+                };
                 fx.jump(op::JMP, None, target);
             }
             Stmt::Block(b) => self.block(fx, b)?,
@@ -1018,7 +1453,10 @@ impl<'a> Gen<'a> {
             return Err(Diag::new(e.pos, "this has no value (`void`)"));
         }
         if v.ty.is_ref() != fx.kinds[dst as usize] {
-            return Err(Diag::new(e.pos, format!("unexpected `{}` here", self.ty_name(v.ty))));
+            return Err(Diag::new(
+                e.pos,
+                format!("unexpected `{}` here", self.ty_name(v.ty)),
+            ));
         }
         if !(v.temp && fx.retarget(v.reg, dst)) {
             fx.mov(dst, v.reg);
@@ -1067,12 +1505,18 @@ impl<'a> Gen<'a> {
                 if let Some(c) = self.static_class(fx, obj)? {
                     return Err(Diag::new(
                         pos,
-                        format!("`{}.{name}`: classes have no static fields", self.classes[c].name),
+                        format!(
+                            "`{}.{name}`: classes have no static fields",
+                            self.classes[c].name
+                        ),
                     ));
                 }
                 let o = self.expr(fx, obj)?;
                 let Ty::Class(c) = o.ty else {
-                    return Err(Diag::new(pos, format!("`{}` has no fields", self.ty_name(o.ty))));
+                    return Err(Diag::new(
+                        pos,
+                        format!("`{}` has no fields", self.ty_name(o.ty)),
+                    ));
                 };
                 let (fty, slot) = self.field_of(fx, c, name, pos)?;
                 fx.release(o);
@@ -1083,6 +1527,17 @@ impl<'a> Gen<'a> {
             ExprKind::Call(callee, args) => self.call(fx, callee, args, pos),
             ExprKind::New(cn, args) => {
                 let c = self.resolve_class(cn, pos)?;
+                if self.classes[c].is_abstract {
+                    let what = if self.classes[c].is_interface {
+                        "an interface"
+                    } else {
+                        "an abstract class"
+                    };
+                    return Err(Diag::new(
+                        pos,
+                        format!("`{cn}` is {what}: it can't be created"),
+                    ));
+                }
                 let Some(ctor) = self.classes[c].ctor else {
                     return Err(Diag::new(pos, format!("`{cn}` has no constructor")));
                 };
@@ -1093,7 +1548,7 @@ impl<'a> Gen<'a> {
                 let (class_op, ctor_op) = (self.class_operand(c, pos)?, self.method_local(ctor)?);
                 fx.emit_rc(op::NEW, first, class_op);
                 let argc = 1 + args.len();
-                fx.emit_call(ctor_op, first, argc as u8);
+                fx.emit_call(op::CALL, ctor_op, first, argc as u8);
                 // keep the instance, free the argument registers
                 fx.free_block(first + 1, argc - 1);
                 Ok(Val::temp(Ty::Class(c), first))
@@ -1131,8 +1586,14 @@ impl<'a> Gen<'a> {
                 } else if self.assignable(va.ty, vb.ty) {
                     vb.ty
                 } else {
-                    return Err(Diag::new(pos, format!(
-                        "`?:` branches differ: `{}` and `{}`", self.ty_name(va.ty), self.ty_name(vb.ty))));
+                    return Err(Diag::new(
+                        pos,
+                        format!(
+                            "`?:` branches differ: `{}` and `{}`",
+                            self.ty_name(va.ty),
+                            self.ty_name(vb.ty)
+                        ),
+                    ));
                 };
                 fx.mov(r, vb.reg);
                 fx.release(vb);
@@ -1141,6 +1602,81 @@ impl<'a> Gen<'a> {
             }
             ExprKind::Assign(target, op_, value) => self.assign(fx, target, *op_, value, pos),
             ExprKind::IncDec(target, d, prefix) => self.inc_dec(fx, target, *d, *prefix, pos),
+            ExprKind::Base => Err(Diag::new(pos, "`base` is used only as `base.Method(...)`")),
+            ExprKind::Is(a, t) | ExprKind::As(a, t) => {
+                let is = matches!(e.kind, ExprKind::Is(..));
+                let target = self.resolve(t, pos)?;
+                let Ty::Class(tc) = target else {
+                    return Err(Diag::new(
+                        pos,
+                        "`is` / `as` test for a class or an interface",
+                    ));
+                };
+                let v = self.expr(fx, a)?;
+                if !v.ty.is_ref() {
+                    return Err(Diag::new(
+                        a.pos,
+                        format!("`{}` is not an object", self.ty_name(v.ty)),
+                    ));
+                }
+                self.check_convertible(v.ty, target, pos)?;
+                let class_op = self.class_operand(tc, pos)?;
+                fx.release(v);
+                let r = fx.temp(!is, pos)?;
+                fx.emit_rrc(if is { op::IS } else { op::AS }, r, v.reg, class_op);
+                Ok(Val::temp(if is { Ty::Bool } else { target }, r))
+            }
+            ExprKind::Cast(t, a) => {
+                let target = self.resolve(t, pos)?;
+                let v = self.expr(fx, a)?;
+                if self.assignable(v.ty, target) {
+                    // an upcast or no conversion: only the static type changes
+                    return Ok(Val { ty: target, ..v });
+                }
+                let Ty::Class(tc) = target else {
+                    return Err(Diag::new(
+                        pos,
+                        format!(
+                            "can't convert `{}` to `{}`",
+                            self.ty_name(v.ty),
+                            self.ty_name(target)
+                        ),
+                    ));
+                };
+                self.check_convertible(v.ty, target, pos)?;
+                let class_op = self.class_operand(tc, pos)?;
+                fx.release(v);
+                let r = fx.temp(true, pos)?;
+                fx.emit_rrc(op::CAST, r, v.reg, class_op);
+                Ok(Val::temp(target, r))
+            }
+        }
+    }
+
+    /// Could a `from` be a `to` at run time? Classes must be related (one a
+    /// base of the other); an interface may be implemented by a subclass.
+    fn check_convertible(&self, from: Ty, to: Ty, pos: Pos) -> R<()> {
+        let ok = match (from, to) {
+            (Ty::Null, Ty::Class(_)) => true,
+            (Ty::Class(a), Ty::Class(b)) => {
+                self.classes[a].is_interface
+                    || self.classes[b].is_interface
+                    || self.is_subclass(a, b)
+                    || self.is_subclass(b, a)
+            }
+            _ => false,
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(Diag::new(
+                pos,
+                format!(
+                    "a `{}` is never a `{}`",
+                    self.ty_name(from),
+                    self.ty_name(to)
+                ),
+            ))
         }
     }
 
@@ -1152,7 +1688,10 @@ impl<'a> Gen<'a> {
     /// and field-ref operand.
     fn field_of(&mut self, fx: &Fx, c: usize, name: &str, pos: Pos) -> R<(Ty, u16)> {
         let Some(f) = self.classes[c].fields.iter().find(|f| f.name == name) else {
-            return Err(Diag::new(pos, format!("`{}` has no field `{name}`", self.classes[c].name)));
+            return Err(Diag::new(
+                pos,
+                format!("`{}` has no field `{name}`", self.classes[c].name),
+            ));
         };
         if f.private && f.owner != fx.class {
             return Err(Diag::new(pos, format!("field `{name}` is private")));
@@ -1167,18 +1706,35 @@ impl<'a> Gen<'a> {
             return Err(Diag::new(pos, format!("unknown name `{n}`")));
         }
         if fx.is_static {
-            return Err(Diag::new(pos, format!("field `{n}` used in a static method")));
+            return Err(Diag::new(
+                pos,
+                format!("field `{n}` used in a static method"),
+            ));
         }
         self.field_of(fx, fx.class, n, pos)
     }
 
     /// Evaluate arguments into a fresh block of registers (the receiver slot
     /// first for instance methods; `receiver_slot` reserves it unfilled).
-    fn args_block(&mut self, fx: &mut Fx, mi: usize, args: &[Expr], pos: Pos, receiver_slot: bool) -> R<u8> {
+    fn args_block(
+        &mut self,
+        fx: &mut Fx,
+        mi: usize,
+        args: &[Expr],
+        pos: Pos,
+        receiver_slot: bool,
+    ) -> R<u8> {
         let m = &self.methods[mi];
         if args.len() != m.params.len() {
-            return Err(Diag::new(pos, format!(
-                "`{}` takes {} argument(s), given {}", m.name, m.params.len(), args.len())));
+            return Err(Diag::new(
+                pos,
+                format!(
+                    "`{}` takes {} argument(s), given {}",
+                    m.name,
+                    m.params.len(),
+                    args.len()
+                ),
+            ));
         }
         let params = m.params.clone();
         let mut kinds: Vec<bool> = vec![];
@@ -1199,24 +1755,61 @@ impl<'a> Gen<'a> {
         // Resolve: (method, receiver expression or None = this / static)
         enum Recv<'e> {
             This,
+            /// `base.M()`: `this`, the base class's method, no dispatch
+            Base,
             Static,
             Expr(&'e Expr),
         }
         let (mi, recv) = match &callee.kind {
+            ExprKind::Field(obj, n) if matches!(obj.kind, ExprKind::Base) => {
+                let base = self.classes[fx.class].base.filter(|_| !fx.is_static);
+                let Some(b) = base else {
+                    return Err(Diag::new(
+                        pos,
+                        "`base.` needs an instance method of a class with a base class",
+                    ));
+                };
+                let Some(mi) = self
+                    .lookup_method(b, n)
+                    .filter(|&m| !self.methods[m].is_static)
+                else {
+                    return Err(Diag::new(
+                        pos,
+                        format!(
+                            "base class `{}` has no instance method `{n}`",
+                            self.classes[b].name
+                        ),
+                    ));
+                };
+                if self.methods[mi].is_abstract {
+                    return Err(Diag::new(pos, format!("`base.{n}` is abstract")));
+                }
+                (mi, Recv::Base)
+            }
             ExprKind::Name(n) => {
                 let Some(mi) = self.lookup_method(fx.class, n) else {
                     return Err(Diag::new(pos, format!("unknown method `{n}`")));
                 };
-                let recv = if self.methods[mi].is_static { Recv::Static } else { Recv::This };
+                let recv = if self.methods[mi].is_static {
+                    Recv::Static
+                } else {
+                    Recv::This
+                };
                 (mi, recv)
             }
             ExprKind::Field(obj, n) => {
                 if let Some(c) = self.static_class(fx, obj)? {
                     let Some(mi) = self.lookup_method(c, n) else {
-                        return Err(Diag::new(pos, format!("`{}` has no method `{n}`", self.classes[c].name)));
+                        return Err(Diag::new(
+                            pos,
+                            format!("`{}` has no method `{n}`", self.classes[c].name),
+                        ));
                     };
                     if !self.methods[mi].is_static {
-                        return Err(Diag::new(pos, format!("`{n}` is an instance method: call it on an object")));
+                        return Err(Diag::new(
+                            pos,
+                            format!("`{n}` is an instance method: call it on an object"),
+                        ));
                     }
                     (mi, Recv::Static)
                 } else {
@@ -1227,34 +1820,67 @@ impl<'a> Gen<'a> {
         };
         let (mi, recv_val) = match recv {
             Recv::Expr(obj) => {
-                let ExprKind::Field(_, n) = &callee.kind else { unreachable!() };
+                let ExprKind::Field(_, n) = &callee.kind else {
+                    unreachable!()
+                };
                 let o = self.expr(fx, obj)?;
                 let Ty::Class(c) = o.ty else {
-                    return Err(Diag::new(pos, format!("`{}` has no methods", self.ty_name(o.ty))));
+                    return Err(Diag::new(
+                        pos,
+                        format!("`{}` has no methods", self.ty_name(o.ty)),
+                    ));
                 };
                 let Some(mi) = self.lookup_method(c, n) else {
-                    return Err(Diag::new(pos, format!("`{}` has no method `{n}`", self.classes[c].name)));
+                    return Err(Diag::new(
+                        pos,
+                        format!("`{}` has no method `{n}`", self.classes[c].name),
+                    ));
                 };
                 if self.methods[mi].is_static {
-                    return Err(Diag::new(pos, format!(
-                        "`{n}` is static: call it as `{}.{n}`", self.classes[self.methods[mi].class].name)));
+                    return Err(Diag::new(
+                        pos,
+                        format!(
+                            "`{n}` is static: call it as `{}.{n}`",
+                            self.classes[self.methods[mi].class].name
+                        ),
+                    ));
                 }
                 (mi, Some(o))
             }
             Recv::This => {
                 if fx.is_static {
-                    return Err(Diag::new(pos, format!("instance method `{}` called from a static method", self.methods[mi].name)));
+                    return Err(Diag::new(
+                        pos,
+                        format!(
+                            "instance method `{}` called from a static method",
+                            self.methods[mi].name
+                        ),
+                    ));
                 }
                 (mi, Some(Val::fixed(Ty::Class(fx.class), 0)))
             }
+            Recv::Base => (mi, Some(Val::fixed(Ty::Class(fx.class), 0))),
             Recv::Static => (mi, None),
         };
         if self.methods[mi].private && self.methods[mi].class != fx.class {
-            return Err(Diag::new(pos, format!("method `{}` is private", self.methods[mi].name)));
+            return Err(Diag::new(
+                pos,
+                format!("method `{}` is private", self.methods[mi].name),
+            ));
         }
         if self.methods[mi].is_ctor {
             return Err(Diag::new(pos, "constructors are called with `new`"));
         }
+        let m = &self.methods[mi];
+        let dispatch = if matches!(recv, Recv::Base) || m.is_static {
+            op::CALL
+        } else if self.classes[m.class].is_interface {
+            op::CALL_IFACE
+        } else if m.is_virtual {
+            op::CALL_VIRT
+        } else {
+            op::CALL
+        };
         let has_recv = recv_val.is_some();
         let first = self.args_block(fx, mi, args, pos, has_recv)?;
         if let Some(o) = recv_val {
@@ -1265,11 +1891,15 @@ impl<'a> Gen<'a> {
         }
         let argc = has_recv as usize + args.len();
         let mop = self.method_local(mi)?;
-        fx.emit_call(mop, first, argc as u8);
+        fx.emit_call(dispatch, mop, first, argc as u8);
         fx.free_block(first, argc);
         let ret = self.methods[mi].ret;
         if ret == Ty::Void {
-            return Ok(Val { ty: Ty::Void, reg: 0, temp: false });
+            return Ok(Val {
+                ty: Ty::Void,
+                reg: 0,
+                temp: false,
+            });
         }
         let r = fx.temp(ret.is_ref(), pos)?;
         fx.emit(&[op::RESULT, r]);
@@ -1282,7 +1912,11 @@ impl<'a> Gen<'a> {
             let end = fx.label();
             let ta = self.expr_to(fx, a, r)?;
             self.expect_ty(ta, Ty::Bool, a.pos)?;
-            fx.jump(if o == BinOp::AndAnd { op::JZ } else { op::JNZ }, Some(r), end);
+            fx.jump(
+                if o == BinOp::AndAnd { op::JZ } else { op::JNZ },
+                Some(r),
+                end,
+            );
             let tb = self.expr_to(fx, b, r)?;
             self.expect_ty(tb, Ty::Bool, b.pos)?;
             fx.bind(end);
@@ -1294,11 +1928,18 @@ impl<'a> Gen<'a> {
         let (code, ty) = match o {
             BinOp::Eq | BinOp::Ne => {
                 let ok = (va.ty == vb.ty && va.ty != Ty::Void)
-                    || (va.ty.is_ref() && vb.ty.is_ref()
+                    || (va.ty.is_ref()
+                        && vb.ty.is_ref()
                         && (self.assignable(va.ty, vb.ty) || self.assignable(vb.ty, va.ty)));
                 if !ok {
-                    return Err(Diag::new(pos, format!(
-                        "can't compare `{}` with `{}`", self.ty_name(va.ty), self.ty_name(vb.ty))));
+                    return Err(Diag::new(
+                        pos,
+                        format!(
+                            "can't compare `{}` with `{}`",
+                            self.ty_name(va.ty),
+                            self.ty_name(vb.ty)
+                        ),
+                    ));
                 }
                 (if o == BinOp::Eq { op::EQ } else { op::NE }, Ty::Bool)
             }
@@ -1315,7 +1956,14 @@ impl<'a> Gen<'a> {
         Ok(Val::temp(ty, r))
     }
 
-    fn assign(&mut self, fx: &mut Fx, target: &Expr, o: Option<BinOp>, value: &Expr, pos: Pos) -> R<Val> {
+    fn assign(
+        &mut self,
+        fx: &mut Fx,
+        target: &Expr,
+        o: Option<BinOp>,
+        value: &Expr,
+        pos: Pos,
+    ) -> R<Val> {
         if let Some(BinOp::AndAnd | BinOp::OrOr) = o {
             unreachable!("not a compound operator");
         }
@@ -1380,7 +2028,10 @@ impl<'a> Gen<'a> {
             ExprKind::Field(obj, n) => {
                 let o = self.expr(fx, obj)?;
                 let Ty::Class(c) = o.ty else {
-                    return Err(Diag::new(target.pos, format!("`{}` has no fields", self.ty_name(o.ty))));
+                    return Err(Diag::new(
+                        target.pos,
+                        format!("`{}` has no fields", self.ty_name(o.ty)),
+                    ));
                 };
                 let (t, s) = self.field_of(fx, c, n, target.pos)?;
                 // the value is evaluated next: keep the object in a temp
@@ -1425,7 +2076,12 @@ impl<'a> Gen<'a> {
                     Val::temp(Ty::Int, cur)
                 }
             }
-            _ => return Err(Diag::new(target.pos, "`++` / `--` need a variable or a field")),
+            _ => {
+                return Err(Diag::new(
+                    target.pos,
+                    "`++` / `--` need a variable or a field",
+                ));
+            }
         };
         fx.free(one);
         Ok(result)
@@ -1460,9 +2116,15 @@ fn always_returns(b: &Block) -> bool {
     b.iter().any(|s| match s {
         Stmt::Return { .. } => true,
         Stmt::Block(b) => always_returns(b),
-        Stmt::If { then, els: Some(els), .. } => always_returns(then) && always_returns(els),
+        Stmt::If {
+            then,
+            els: Some(els),
+            ..
+        } => always_returns(then) && always_returns(els),
         Stmt::While { cond, body } => is_true(cond) && !breaks(body),
-        Stmt::For { cond: None, body, .. } => !breaks(body),
+        Stmt::For {
+            cond: None, body, ..
+        } => !breaks(body),
         _ => false,
     })
 }
@@ -1497,10 +2159,18 @@ struct Val {
 
 impl Val {
     fn temp(ty: Ty, reg: u8) -> Val {
-        Val { ty, reg, temp: true }
+        Val {
+            ty,
+            reg,
+            temp: true,
+        }
     }
     fn fixed(ty: Ty, reg: u8) -> Val {
-        Val { ty, reg, temp: false }
+        Val {
+            ty,
+            reg,
+            temp: false,
+        }
     }
 }
 
@@ -1546,7 +2216,12 @@ impl Fx {
     }
 
     fn find(&self, name: &str) -> Option<Local> {
-        self.scopes.iter().rev().flat_map(|s| s.iter().rev()).find(|(n, _)| n == name).map(|(_, l)| *l)
+        self.scopes
+            .iter()
+            .rev()
+            .flat_map(|s| s.iter().rev())
+            .find(|(n, _)| n == name)
+            .map(|(_, l)| *l)
     }
 
     fn new_reg(&mut self, is_ref: bool, pos: Pos) -> R<u8> {
@@ -1559,7 +2234,11 @@ impl Fx {
 
     /// A register of the given kind (a freed one if any).
     fn alloc(&mut self, is_ref: bool, pos: Pos) -> R<u8> {
-        let pool = if is_ref { &mut self.free_ref } else { &mut self.free_prim };
+        let pool = if is_ref {
+            &mut self.free_ref
+        } else {
+            &mut self.free_prim
+        };
         match pool.pop() {
             Some(r) => Ok(r),
             None => self.new_reg(is_ref, pos),
@@ -1592,7 +2271,11 @@ impl Fx {
             return Ok(self.kinds.len().min(MAX_REGS - 1) as u8);
         }
         let is_free = |fx: &Fx, r: usize| {
-            let pool = if fx.kinds[r] { &fx.free_ref } else { &fx.free_prim };
+            let pool = if fx.kinds[r] {
+                &fx.free_ref
+            } else {
+                &fx.free_prim
+            };
             pool.contains(&(r as u8))
         };
         'start: for s in 0..self.kinds.len().saturating_sub(n - 1) {
@@ -1677,15 +2360,19 @@ impl Fx {
         self.code.extend_from_slice(&class.to_le_bytes());
     }
 
+    fn emit_rrc(&mut self, o: u8, a: u8, b: u8, class: u16) {
+        self.emit_rrf(o, a, b, class);
+    }
+
     fn emit_rrf(&mut self, o: u8, a: u8, b: u8, slot: u16) {
         self.last = self.code.len();
         self.code.extend_from_slice(&[o, a, b]);
         self.code.extend_from_slice(&slot.to_le_bytes());
     }
 
-    fn emit_call(&mut self, method: u16, first: u8, argc: u8) {
+    fn emit_call(&mut self, o: u8, method: u16, first: u8, argc: u8) {
         self.last = self.code.len();
-        self.code.push(op::CALL);
+        self.code.push(o);
         self.code.extend_from_slice(&method.to_le_bytes());
         self.code.extend_from_slice(&[first, argc]);
     }
@@ -1733,7 +2420,10 @@ impl Fx {
 
     fn patch(&mut self) -> R<()> {
         if self.code.len() > u16::MAX as usize {
-            return Err(Diag::new(Pos::default(), "method too large (over 64 KiB of code)"));
+            return Err(Diag::new(
+                Pos::default(),
+                "method too large (over 64 KiB of code)",
+            ));
         }
         for &(at, l) in &self.patches {
             let t = self.labels[l].expect("label bound") as u16;

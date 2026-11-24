@@ -30,6 +30,8 @@ pub enum Fmt {
     RC,
     /// `a b index16` (field slot)
     RRF,
+    /// `a b class16`
+    RRC,
     /// `method16 first argc`
     Call,
 }
@@ -46,7 +48,7 @@ impl Fmt {
             Fmt::L => 3,
             Fmt::RL => 4,
             Fmt::RC => 4,
-            Fmt::RRF => 5,
+            Fmt::RRF | Fmt::RRC => 5,
             Fmt::Call => 5,
         }
     }
@@ -118,8 +120,18 @@ ops! {
     GETF     = 0x31, RRF,  "getf";
     /// `b.slot = a` (null `b` faults)
     PUTF     = 0x32, RRF,  "putf";
+    /// `a = (b is class)` as 0 / 1 (null is no instance)
+    IS       = 0x33, RRC,  "is";
+    /// `a = b` if `b is class`, else null
+    AS       = 0x34, RRC,  "as";
+    /// `a = b` if `b` is null or `b is class`, else an InvalidCast fault
+    CAST     = 0x35, RRC,  "cast";
 
     /// call `method` with `argc` arguments in registers `first..`;
     /// an instance method's receiver is the first (null faults)
     CALL     = 0x38, Call, "call";
+    /// call the receiver's class's override of virtual `method`
+    CALL_VIRT  = 0x39, Call, "call.virt";
+    /// call the receiver's class's implementation of interface `method`
+    CALL_IFACE = 0x3A, Call, "call.iface";
 }

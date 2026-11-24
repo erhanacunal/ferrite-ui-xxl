@@ -5,7 +5,7 @@ it, the VM reads it. This page explains; the code is the reference.
 
 ## Module (`.frx`)
 
-Little-endian. Header `FRX\0`, version (2), flags, package id (string),
+Little-endian. Header `FRX\0`, version (3), flags, package id (string),
 package version, entry class (an own class, `Program`, or `NONE` =
 0xFFFFFFFF for a library). Then the tables:
 
@@ -14,8 +14,10 @@ package version, entry class (an own class, `Program`, or `NONE` =
 - **import methods:** (class, name) of methods of imported classes.
 - **field refs:** (class, name) of every field the code reads or writes.
 - **classes:** full name, superclass (an earlier own class, an imported one,
-  or `NONE`), own fields (name, flags (`PRIVATE`), type).
-- **methods:** class, name, flags (`STATIC`, `NATIVE`, `CTOR`, `PRIVATE`),
+  or `NONE`), flags (`INTERFACE`, `ABSTRACT`), interfaces (implemented; an
+  interface: extended), own fields (name, flags (`PRIVATE`), type).
+- **methods:** class, name, flags (`STATIC`, `NATIVE`, `CTOR`, `PRIVATE`,
+  `VIRTUAL` = has a vtable slot, `ABSTRACT` = no code),
   return type, parameter types (an instance method's first is the receiver),
   register count, reference-register bitmap, code. A constructor is named
   `.ctor`.
@@ -54,7 +56,12 @@ code offsets), immediates four.
 | `eq`…`ge` 20–25 | a b c | a = (b op c) as 0 / 1 (`eq` / `ne` also compare handles) |
 | `new` 30 | a class | a = a new instance, fields zeroed (the constructor is a separate `call`) |
 | `getf` 31 / `putf` 32 | a b field | a = b.field / b.field = a (null b faults) |
-| `call` 38 | method first argc | call with arguments in registers first..; an instance method's receiver is the first (null faults); natives go to the host |
+| `is` 33 | a b class | a = (b is an instance of class / implements the interface) as 0 / 1; null is not |
+| `as` 34 | a b class | a = b if it is one, else null |
+| `cast` 35 | a b class | a = b if it is one or null, else an `InvalidCast` fault |
+| `call` 38 | method first argc | call `method` with arguments in registers first..; an instance method's receiver is the first (null faults); natives go to the host |
+| `call.virt` 39 | method first argc | call the receiver's class's vtable entry at `method`'s slot |
+| `call.iface` 3A | method first argc | call the receiver's class's implementation of interface method `method` (its itable, sorted, binary search) |
 
 ## Linking (`crates/vm/src/link.rs`)
 
@@ -68,11 +75,23 @@ the interpreter never sees a module-local index. Natives are resolved by the
 class's full name and the method name. A failed load leaves the program as
 it was.
 
+Each class gets a vtable: its superclass's, a `VIRTUAL` method of the same
+name as an entry replacing it (an override, same parameter / return kinds),
+others appended. Slots are assigned at load, so a library may add virtual
+methods under a compiled app. Its itable maps every method of every
+interface it implements (directly, via its superclass or via extended
+interfaces) to the public instance method of that name, found in the vtable
+or along the class chain. A concrete class with an abstract vtable entry or
+an unimplemented interface method fails the load (`Unimplemented`).
+
 ## Load-time checks
 
 Every instruction decodes, register operands are inside the frame, branch
 targets are instruction starts, indices are in range, a call passes the
 callee's parameter count, `ret` matches the return kind, code ends in
 `ret` / `ret.void` / `jmp`, superclasses come first, imports and natives
-resolve. Handles are checked on every use, so a bad module can fault but not
+resolve, `new` names a concrete class, `call` targets a method with code,
+`call.virt` a virtual one, `call.iface` an interface method; interfaces
+have only abstract instance methods and no fields. A dispatched call checks
+the target's parameter count. Handles are checked on every use, so a bad module can fault but not
 corrupt memory. A kind-checking verifier comes later.
