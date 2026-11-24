@@ -48,7 +48,12 @@ Working branch: `main`.
   into the image; `main.rs` runs apps as processes (`procs.rs`: a task each
   on CPU1-2's executors, mailboxes for their loopers; CPU0 keys/restarts),
   `display.rs` (CPU0: the panel, two framebuffers, plays the foreground's
-  frame; `GET /api/screen[?scale=N]` a BMP of it), `touch.rs` (CPU0: mXT
+  frame; `GET /api/screen[?scale=N]` a BMP of it), `gpu.rs` (the Mali-400
+  player: a list as `ui_flat` quads, a glyph atlas, image textures, in
+  strips of 1024 tiles; self-tested at start, else the software player;
+  `POST /api/gpu?on=0|1` switches it, the two agree to rounding),
+  `shaders.rs` (generated from `shaders/*.vert|frag` by the HAL's
+  `tools/shaderc` in WSL; `ui_flat` is xl's, copied), `touch.rs` (CPU0: mXT
   touches as messages to the foreground),
   `storage.rs` (USERDATA ext4: `xxl/packages/<id>.frx`, `xxl/boot.txt`;
   `system/` WiFi files shared with uart_boot and ferrite-ui-xl), `net.rs`

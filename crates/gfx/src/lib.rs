@@ -366,18 +366,19 @@ fn image(s: &mut impl Target, img: &Image, x: i32, y: i32, w: i32, h: i32) {
     let (y0, y1) = (clip(y, sh), clip(y + h, sh));
     let (iw, ih) = (img.width as i64, img.height as i64);
     // source columns per target column; (w - 1) steps stay below iw << 16
-    // (iw <= 8192: 2^29)
+    // (iw <= 8192: 2^29). Each pixel takes the source pixel under its
+    // centre, as the GPU's nearest sampling does.
     let step = ((iw << 16) / w) as u32;
     let mut buf = [0u32; SPAN];
     let mut under = [0u32; SPAN];
     for dy in y0..y1 {
-        let sy = ((dy - y) * ih / h) as usize;
+        let sy = ((2 * (dy - y) + 1) * ih / (2 * h)) as usize;
         let src = &img.pixels[sy * iw as usize..][..iw as usize];
         let mut cx = x0;
         while cx < x1 {
             let n = ((x1 - cx) as usize).min(SPAN);
             let row = &mut buf[..n];
-            let mut pos = ((cx - x) as u64 * step as u64) as u32;
+            let mut pos = ((cx - x) as u64 * step as u64 + step as u64 / 2) as u32;
             for p in row.iter_mut() {
                 *p = src[(pos >> 16) as usize];
                 pos = pos.wrapping_add(step);

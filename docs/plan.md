@@ -319,11 +319,27 @@ platform port, so the render tree is ported once, onto the new view model.
   ms, the PNGs 1-4 ms), a frame draws in 27-29 ms (145 ms before the
   stepped scaling: a 64-bit division per pixel is a software call on the
   A9).
+- 2026-11-24: colors are ARGB (`0xAARRGGBB`, Android's color ints):
+  rectangles and text blend by their alpha, a clear is over black. The
+  display plays lists on the Mali-400 (`bsp/exynos4412/src/gpu.rs`, after
+  xl's player): every op is quads of xl's `ui_flat` (texel x premultiplied
+  color); rectangles and text share a glyph atlas (white block + glyphs
+  from `ferrite_text`'s cache), so a run of them is one draw; an image is
+  a premultiplied texture made when first drawn, kept while it lives; the
+  screen goes in 5 strips (1024 tiles each). A self-test at start (texel
+  swap, blend, exact coordinates) or a failed frame falls back to the
+  software player. The CPU scaler now samples pixel centres as the GPU's
+  nearest filter does: the two agree within 2 per channel over the whole
+  `examples/gallery` screen. Board (GPU at 400 MHz): a gallery frame in
+  6.9 ms (PP 6.2 ms) against 27 ms in software; the first one 46 ms (the
+  photo's texture, the atlas).
 
 ## Next steps
 
-1. The display side next: xl's display list ops and GPU player (scaled
-   images filtered there); drawing into a cached buffer (blending reads the
+1. The display side next: the Android Canvas core ops (rounded rects,
+   circles / ovals, arcs, thick lines, paths, linear gradients, clipRect,
+   alpha; anti-aliased as in xl) on both players (2026-11-24: the user's
+   choice); filtered image scaling; drawing into a cached buffer (blending reads the
    uncached framebuffer back) is decided with the views (2026-11-24: the
    user's call), as part of how views cache what they draw; the sim (a host window) for golden tests; then
    phase 5's windows and views (`View.OnDraw(Canvas)`, invalidate). Later

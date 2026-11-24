@@ -336,6 +336,7 @@ dependencies = [
  "ferrite-cc",
  "ferrite-format",
  "ferrite-gfx",
+ "ferrite-text",
  "ferrite-vm",
 ]
 

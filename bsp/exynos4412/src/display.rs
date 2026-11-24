@@ -3,8 +3,8 @@
 //! [`init`] brings the LCD up at boot (FIMD, LVDS, backlight) with two
 //! framebuffers. [`task`] waits for a frame (`procs::FRAME`: a process's
 //! `Screen.Show()`, or the foreground changed), plays the foreground's list
-//! (`ferrite_gfx`) into the buffer not being scanned, writes it out and
-//! switches to it at the next vsync, then waits for the switch (polled
+//! into the buffer not being scanned (by the GPU, `gpu.rs`, or else the
+//! software player, `ferrite_gfx`), and switches to it at the next vsync, then waits for the switch (polled
 //! with timers, so CPU0's other tasks run meanwhile) before that buffer may
 //! be drawn again. A frame is a whole picture, so nothing is copied
 //! between the two.
@@ -12,16 +12,18 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::alloc::Layout;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use embassy_time::{Duration, Instant, Timer};
 use exynos_4412_rs::drivers::display::{
     self, Fimd, Framebuffer, LTN101AL03, LVDS_SETTLE_MS, Timing, rgb,
 };
+use exynos_4412_rs::drivers::max77686::Max77686;
 use exynos_4412_rs::drivers::timer::Mct;
 use exynos_4412_rs::soc;
 use ferrite_gfx::{List, Target};
 
+use crate::gpu;
 use crate::out::say;
 use crate::procs;
 
@@ -36,6 +38,12 @@ const BACKGROUND: u32 = rgb(16, 16, 24);
 /// for [`screenshot`].
 static SCANNED: AtomicUsize = AtomicUsize::new(0);
 
+/// Frames played by the GPU when it is up (else in software); HTTP
+/// `POST /api/gpu?on=0|1` switches it, for A/B screenshots and timing.
+pub static GPU: AtomicBool = AtomicBool::new(true);
+/// Draw the shown frame again (after [`GPU`] changed).
+pub static REDRAW: AtomicBool = AtomicBool::new(false);
+
 /// Longest wait for a buffer switch.
 const SWITCH_TIMEOUT: Duration = Duration::from_millis(100);
 const COUNTS_PER_US: u64 = soc::MCT_CLOCK_HZ as u64 / 1_000_000;
@@ -45,10 +53,11 @@ pub struct Display {
     buffers: [Framebuffer; 2],
     /// the one not scanned: drawn next
     back: usize,
+    gpu: Option<gpu::Player>,
 }
 
 /// The panel on, showing [`BACKGROUND`].
-pub fn init(mct: Mct) -> Result<Display, display::Error> {
+pub fn init(mct: Mct, pmic: Max77686) -> Result<Display, display::Error> {
     let fimd = Fimd::new();
     fimd.power_on()?;
     display::configure_pins();
@@ -75,10 +84,12 @@ pub fn init(mct: Mct) -> Result<Display, display::Error> {
             "cached"
         }
     );
+    let gpu = gpu::start(mct, &buffers[0], pmic);
     Ok(Display {
         fimd,
         buffers,
         back: 1,
+        gpu,
     })
 }
 
@@ -160,6 +171,7 @@ pub async fn task(mut d: Display) {
     let mct = Mct::new();
     let mut shown: Option<Arc<List>> = None;
     let (mut frames, mut busy, mut since) = (0u32, 0u64, Instant::now());
+    let mut told = false;
     loop {
         procs::FRAME.wait().await;
         let frame = procs::foreground_frame();
@@ -167,17 +179,37 @@ pub async fn task(mut d: Display) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,
             _ => false,
-        };
+        } && !REDRAW.swap(false, Ordering::Relaxed);
         if same {
             continue;
         }
         let t = mct.count();
         let fb = &mut d.buffers[d.back];
-        match &frame {
-            Some(list) => list.play(&mut Fb(fb)),
-            None => fb.fill_rect(0, 0, PANEL.width, PANEL.height, BACKGROUND),
+        let on_gpu = match (&frame, d.gpu.as_mut()) {
+            (Some(list), Some(g)) if GPU.load(Ordering::Relaxed) => {
+                // a full atlas is emptied: once more
+                let played = match g.play(list, fb) {
+                    Err(gpu::Fail::AtlasFull) => g.play(list, fb),
+                    r => r,
+                };
+                played
+                    .inspect_err(|e| {
+                        if !told {
+                            say!("display: GPU frame failed ({e:?}), in software");
+                            told = true;
+                        }
+                    })
+                    .is_ok()
+            }
+            _ => false,
+        };
+        if !on_gpu {
+            match &frame {
+                Some(list) => list.play(&mut Fb(fb)),
+                None => fb.fill_rect(0, 0, PANEL.width, PANEL.height, BACKGROUND),
+            }
+            fb.flush();
         }
-        fb.flush();
         busy += mct.count() - t;
         let address = fb.address() as u32;
         if let Err(e) = d.fimd.show(fb) {
@@ -193,9 +225,17 @@ pub async fn task(mut d: Display) {
         shown = frame;
         frames += 1;
         if since.elapsed() >= Duration::from_secs(10) {
+            let t = d
+                .gpu
+                .as_mut()
+                .map(|g| core::mem::take(&mut g.times))
+                .unwrap_or_default();
             say!(
-                "display: {frames} frames in 10 s, {} us each to draw",
-                busy / COUNTS_PER_US / u64::from(frames)
+                "display: {frames} frames in 10 s, {} us each to draw ({} GPU frames: GP {} us, PP {} us)",
+                busy / COUNTS_PER_US / u64::from(frames),
+                t.frames,
+                t.gp_us,
+                t.pp_us
             );
             (frames, busy, since) = (0, 0, Instant::now());
         }

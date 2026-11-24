@@ -29,9 +29,11 @@ extern crate alloc;
 mod apps;
 mod display;
 mod divide;
+mod gpu;
 mod net;
 mod out;
 mod procs;
+mod shaders;
 mod storage;
 mod touch;
 
@@ -98,7 +100,7 @@ fn main(_args: BootArgs) -> ! {
     embassy::init();
     cpu::enable_irq();
     // the screen and touch: CPU0's tasks, apps' frames and input
-    let panel = display::init(mct)
+    let panel = display::init(mct, Max77686::new(pmic_bus))
         .inspect_err(|e| say!("display: {e:?}"))
         .ok();
     let touch = touch::init(Max77686::new(pmic_bus), mct)

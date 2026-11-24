@@ -516,7 +516,8 @@ GET /api/status | /api/packages | /api/log?from=N | /api/screen[?scale=N]\n\
 PUT /api/packages/<id> (a .frx) | DELETE /api/packages/<id>\n\
 POST /api/run?app=<id> | /api/stop[?pid=N] | /api/boot?app=<id> | /api/restart[?fastboot=1]\n\
 POST /api/send[?pid=N&what=N&arg=N] (the body: the text)\n\
-PUT /api/firmware (a .bin: saved for uart_boot)\n";
+PUT /api/firmware (a .bin: saved for uart_boot)\n\
+POST /api/gpu?on=0|1 (frames by the GPU or in software)\n";
 
 async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
     let mut buf = [0u8; HEAD_MAX];
@@ -593,6 +594,13 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
                 Ok(false) => text(socket, "404 Not Found", "not installed\n").await,
                 Err(e) => text(socket, "500 Internal Server Error", &format!("{e}\n")).await,
             }
+        }
+        ("POST", "/api/gpu") => {
+            let on = query(q, "on") != Some("0");
+            crate::display::GPU.store(on, core::sync::atomic::Ordering::Relaxed);
+            crate::display::REDRAW.store(true, core::sync::atomic::Ordering::Relaxed);
+            procs::FRAME.signal(());
+            text(socket, "200 OK", if on { "gpu on\n" } else { "gpu off\n" }).await
         }
         ("POST", "/api/run") => {
             let id = query(q, "app").unwrap_or("").to_string();
