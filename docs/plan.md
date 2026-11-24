@@ -322,9 +322,10 @@ platform port, so the render tree is ported once, onto the new view model.
 
 ## Next steps
 
-1. The display side next: drawing into a cached buffer (blending reads the
-   uncached framebuffer back), then xl's display list ops and GPU player
-   (scaled images filtered there); the sim (a host window) for golden tests; then
+1. The display side next: xl's display list ops and GPU player (scaled
+   images filtered there); drawing into a cached buffer (blending reads the
+   uncached framebuffer back) is decided with the views (2026-11-24: the
+   user's call), as part of how views cache what they draw; the sim (a host window) for golden tests; then
    phase 5's windows and views (`View.OnDraw(Canvas)`, invalidate). Later
    for speed: inlining small methods (constructors and accessors that only
    move fields), a generational collector.
