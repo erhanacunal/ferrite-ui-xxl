@@ -12,6 +12,8 @@
 
 extern crate alloc;
 
+mod divide;
+
 use alloc::format;
 use alloc::string::String;
 

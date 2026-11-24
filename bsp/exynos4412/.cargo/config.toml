@@ -1,7 +1,24 @@
-# The firmware builds for the SoC only. link.x comes from exynos_4412_rs,
-# memory.x from this crate (build.rs puts it on the linker's search path).
+# Build from this directory: cargo build --release
+#
+# The target is armv7a-none-eabihf with "frame-pointer" "may-omit" instead of
+# "always" (`-Cforce-frame-pointers=no` can't lower a built-in target's
+# "always"): the interpreter's handlers don't spend r11 and a `mov r11, sp`
+# on a frame chain. A custom target has no prebuilt core/alloc, hence
+# build-std (rust-src, the pinned nightly); its compiler_builtins has only
+# slow Rust division, src/divide.rs replaces it. The spec is `rustc -Z
+# unstable-options --print target-spec-json --target armv7a-none-eabihf` of
+# the pinned nightly with that field changed; re-check it when the toolchain
+# changes.
 [build]
-target = "armv7a-none-eabihf"
+target = "armv7a-ferrite-eabihf.json"
 
-[target.armv7a-none-eabihf]
-rustflags = ["-Clink-arg=-Tlink.x"]
+[unstable]
+json-target-spec = true
+build-std = ["core", "alloc"]
+build-std-features = ["compiler-builtins-mem"]
+
+# link.x comes from exynos_4412_rs, memory.x from this crate (build.rs puts
+# it on the linker's search path). Cortex-A9 scheduling + NEON (the HAL's
+# startup enables d16-d31).
+[target.armv7a-ferrite-eabihf]
+rustflags = ["-Clink-arg=-Tlink.x", "-Ctarget-cpu=cortex-a9", "-Ctarget-feature=+neon"]

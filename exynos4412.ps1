@@ -6,9 +6,10 @@
 
 .DESCRIPTION
     Compiles bsp/exynos4412 from its own directory (its .cargo/config.toml
-    selects armv7a-none-eabihf), with the app given by -App (a package
-    directory; build.rs compiles it and lib/ into the image), then converts the
-    ELF to the raw image uart_boot loads (rust-objcopy).
+    selects the custom target armv7a-ferrite-eabihf.json, with build-std),
+    with the app given by -App (a package directory; build.rs compiles it and
+    lib/ into the image), then converts the ELF to the raw image uart_boot
+    loads (rust-objcopy).
 
     Upload (the HAL's tools, vendor/exynos_4412_rs/tools), run from RAM:
       uart - uartboot.py over the console UART (115200, ~11 KB/s), with
@@ -69,7 +70,7 @@ $ErrorActionPreference = 'Stop'
 
 $Root   = $PSScriptRoot
 $BspDir = Join-Path $Root 'bsp\exynos4412'
-$Out    = Join-Path $BspDir 'target\armv7a-none-eabihf\release'
+$Out    = Join-Path $BspDir 'target\armv7a-ferrite-eabihf\release'
 $Elf    = Join-Path $Out 'ferrite'
 $Bin    = Join-Path $Out 'ferrite.bin'
 $Tools  = Join-Path $Root 'vendor\exynos_4412_rs\tools'
