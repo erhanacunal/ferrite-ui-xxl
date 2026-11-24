@@ -25,6 +25,10 @@ use ferrite_gfx::{List, Target};
 use crate::out::say;
 use crate::procs;
 
+/// The backlight while developing: 6 % (15 / 255), to spare the battery
+/// (the HAL's default is much brighter).
+const BRIGHTNESS: u8 = 15;
+
 pub const PANEL: Timing = LTN101AL03;
 /// What shows while no process has drawn.
 const BACKGROUND: u32 = rgb(16, 16, 24);
@@ -59,7 +63,7 @@ pub fn init(mct: Mct) -> Result<Display, display::Error> {
     while mct.count() < end {
         core::hint::spin_loop();
     }
-    display::set_backlight(true);
+    display::set_brightness(BRIGHTNESS);
     SCANNED.store(buffers[0].pixels().as_ptr() as usize, Ordering::Release);
     say!(
         "display: {}x{}, {} framebuffers",
