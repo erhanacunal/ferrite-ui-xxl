@@ -1,0 +1,15 @@
+namespace Ferrite;
+
+// The screen, drawn a whole frame at a time: the calls after a Show() record
+// the next frame (in the VM: crates/gfx's display list), Show() hands it to
+// the display, which shows the foreground app's latest one. Colors are
+// 0xRRGGBB; anything off the screen is clipped. (Before windows and views:
+// docs/plan.md, phase 5.)
+public class Screen {
+    public static extern int Width();
+    public static extern int Height();
+    // the whole screen in `color` (what was recorded before it is dropped)
+    public static extern void Clear(int color);
+    public static extern void FillRect(int x, int y, int width, int height, int color);
+    public static extern void Show();
+}

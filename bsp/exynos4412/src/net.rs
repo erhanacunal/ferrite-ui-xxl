@@ -9,6 +9,7 @@
 //! | Request | Does |
 //! |---|---|
 //! | `GET /api/status` | JSON: the processes (running ones, the last ended ones: pid, app, instructions, result) |
+//! | `GET /api/screen[?scale=<n>]` | what the panel shows, a BMP (every `n`th pixel each way) |
 //! | `GET /api/packages` | JSON: installed packages (id, bytes) and the image's |
 //! | `PUT /api/packages/<id>` | installs a module (`.frx`): read, linked with what it requires (as a run would), saved |
 //! | `DELETE /api/packages/<id>` | removes an installed one |
@@ -482,7 +483,7 @@ async fn json(socket: &mut TcpSocket<'_>, body: &str) -> TcpResult<()> {
 const SEND_MAX: usize = 4096;
 
 const USAGE: &str = "ferrite-xxl\n\
-GET /api/status | /api/packages | /api/log?from=N\n\
+GET /api/status | /api/packages | /api/log?from=N | /api/screen[?scale=N]\n\
 PUT /api/packages/<id> (a .frx) | DELETE /api/packages/<id>\n\
 POST /api/run?app=<id> | /api/stop[?pid=N] | /api/boot?app=<id> | /api/restart[?fastboot=1]\n\
 POST /api/send[?pid=N&what=N&arg=N] (the body: the text)\n\
@@ -522,6 +523,13 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
         ("GET", "/") => text(socket, "200 OK", USAGE).await,
         ("GET", "/api/status") => json(socket, &status_json()).await,
         ("GET", "/api/packages") => json(socket, &packages_json()).await,
+        ("GET", "/api/screen") => {
+            let scale = query(q, "scale").and_then(|v| v.parse().ok()).unwrap_or(1);
+            match crate::display::screenshot(scale) {
+                Some(bmp) => answer(socket, "200 OK", "image/bmp", "", &bmp).await,
+                None => text(socket, "404 Not Found", "no display\n").await,
+            }
+        }
         ("GET", "/api/log") => {
             let from = query(q, "from").and_then(|v| v.parse().ok()).unwrap_or(0);
             let (t, next) = out::since(from);

@@ -122,6 +122,9 @@ pub enum Fault {
 /// The framework's delegate posted to the looper.
 const ACTION: &str = "Ferrite.Action";
 
+/// Longest frame a program may record (`Screen`), in words.
+const FRAME_WORDS: usize = 1 << 20;
+
 /// The framework's delegate receiving messages from outside the app.
 const HANDLER: &str = "Ferrite.MessageHandler";
 
@@ -265,6 +268,13 @@ pub struct Vm {
     pub pid: u32,
     /// how `Process.Send` reaches other processes (None: it can't)
     pub send: Option<SendFn>,
+    /// the screen's size in pixels (`Screen.Width()`, `Height()`; the host
+    /// sets it)
+    pub screen: (u32, u32),
+    /// the frame `Screen` calls are recording
+    drawing: ferrite_gfx::List,
+    /// the last frame `Screen.Show()` ended, till the host takes it
+    shown: Option<ferrite_gfx::List>,
     /// frame depth the running `run` returns at
     depth: usize,
     /// the top frame's code while `tc` runs
@@ -354,6 +364,9 @@ impl Vm {
             handler_slot: NONE,
             pid: 1,
             send: None,
+            screen: (1280, 800),
+            drawing: ferrite_gfx::List::new(),
+            shown: None,
             depth: 0,
             code: core::ptr::null(),
             tc_exit: tc::Exit::Done,
@@ -441,6 +454,25 @@ impl Vm {
             },
         });
         true
+    }
+
+    /// The frame `Screen.Show()` last ended, if not taken yet.
+    pub fn take_frame(&mut self) -> Option<ferrite_gfx::List> {
+        self.shown.take()
+    }
+
+    /// The frame being recorded (`Screen`), unless it is too long.
+    pub(crate) fn drawing(&mut self) -> Result<&mut ferrite_gfx::List, Fault> {
+        if self.drawing.words().len() > FRAME_WORDS {
+            return Err(Fault::OutOfMemory);
+        }
+        Ok(&mut self.drawing)
+    }
+
+    /// `Screen.Show()`: the frame recorded so far goes to the host; the next
+    /// one starts empty.
+    pub(crate) fn show(&mut self) {
+        self.shown = Some(core::mem::take(&mut self.drawing));
     }
 
     /// `Process.Send`: to this process itself, else through `send`.

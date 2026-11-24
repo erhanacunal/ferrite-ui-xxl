@@ -19,14 +19,17 @@
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use core::task::Waker;
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
+use embassy_sync::signal::Signal;
 use exynos_4412_rs::drivers::power::BootMode;
 use exynos_4412_rs::smp::SpinLock;
+use ferrite_gfx::List;
 
 /// Instructions per turn: ~5 ms at 1400 MHz.
 pub const SLICE: u64 = 200_000;
@@ -59,6 +62,10 @@ static RESTART: AtomicU8 = AtomicU8::new(0);
 /// process there is due to wake (0: one has a message, MAX: none waits).
 static NEXT_WAKE: [AtomicU64; CORES.len()] = [const { AtomicU64::new(u64::MAX) }; CORES.len()];
 
+/// Something to show may have changed (CPU0's display task waits on it): a
+/// process showed a frame, or one that had one ended.
+pub static FRAME: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
 /// Counts every [`send`]: a process looks at its mailbox only when it moved.
 static SENT: AtomicU32 = AtomicU32::new(0);
 
@@ -78,6 +85,8 @@ struct Mailbox {
     waiting: bool,
     wake_at: u64,
     waker: Option<Waker>,
+    /// the last frame it showed (`Screen.Show()`)
+    frame: Option<Arc<List>>,
 }
 
 #[derive(Clone)]
@@ -105,6 +114,13 @@ struct Shared {
 impl Shared {
     fn mailbox(&mut self, pid: u32) -> Option<&mut Mailbox> {
         self.boxes.iter_mut().find(|b| b.pid == pid)
+    }
+
+    /// The foreground process: the newest one that has shown a frame, else
+    /// the newest one.
+    fn foreground(&self) -> Option<&Mailbox> {
+        let drawn = self.boxes.iter().rev().find(|b| b.frame.is_some());
+        drawn.or(self.boxes.last())
     }
 
     /// `NEXT_WAKE` of core `at` after a change.
@@ -150,6 +166,7 @@ pub fn run(app: &str) -> Option<u32> {
         waiting: false,
         wake_at: u64::MAX,
         waker: None,
+        frame: None,
     });
     s.procs.push(Info {
         pid,
@@ -181,14 +198,14 @@ pub fn kill(pid: Option<u32>) {
     wake.into_iter().for_each(Waker::wake);
 }
 
-/// A message for process `pid`'s looper (None: the newest running one, the
-/// foreground): the pid it went to.
+/// A message for process `pid`'s looper (None: the foreground, the newest
+/// that has shown a frame, else the newest): the pid it went to.
 pub fn send(pid: Option<u32>, msg: Msg) -> Result<u32, &'static str> {
     let (pid, waker) = {
         let mut s = SHARED.lock();
         let pid = match pid {
             Some(p) => p,
-            None => s.boxes.last().ok_or("no process runs")?.pid,
+            None => s.foreground().ok_or("no process runs")?.pid,
         };
         let b = s.mailbox(pid).ok_or("no such process")?;
         if b.msgs.len() >= INBOX {
@@ -204,6 +221,19 @@ pub fn send(pid: Option<u32>, msg: Msg) -> Result<u32, &'static str> {
         w.wake();
     }
     Ok(pid)
+}
+
+/// Process `pid` showed `frame`.
+pub fn show(pid: u32, frame: List) {
+    if let Some(b) = SHARED.lock().mailbox(pid) {
+        b.frame = Some(Arc::new(frame));
+    }
+    FRAME.signal(());
+}
+
+/// What the screen shows: the foreground's last frame.
+pub fn foreground_frame() -> Option<Arc<List>> {
+    SHARED.lock().foreground().and_then(|b| b.frame.clone())
 }
 
 /// The messages for process `pid`, taken, if any was sent since `seen`
@@ -299,8 +329,11 @@ pub fn ended(pid: u32, steps: u64, result: String) {
         p.result = result;
     }
     if let Some(i) = s.boxes.iter().position(|b| b.pid == pid) {
-        let at = s.boxes.remove(i).at;
-        s.rewake(at);
+        let b = s.boxes.remove(i);
+        s.rewake(b.at);
+        if b.frame.is_some() {
+            FRAME.signal(());
+        }
     }
     while s.procs.iter().filter(|p| !p.running).count() > HISTORY {
         let i = s.procs.iter().position(|p| !p.running).unwrap();

@@ -1,0 +1,19 @@
+namespace Ferrite;
+
+// Input as messages to the foreground app's MessageHandler
+// (Looper.SetHandler): a key is what -1, arg its character; a touch is what
+// -2 (a finger down), -3 (it moved) or -4 (it lifted), arg its position and
+// finger packed (X, Y, Finger below take them apart).
+public class Input {
+    public static bool IsKey(int what) { return what == -1; }
+    public static bool IsTouch(int what) { return what <= -2 && what >= -4; }
+    public static bool IsDown(int what) { return what == -2; }
+    public static bool IsMove(int what) { return what == -3; }
+    public static bool IsUp(int what) { return what == -4; }
+    public static int X(int arg) { return arg & 4095; }
+    public static int Y(int arg) { return (arg >> 12) & 4095; }
+    // which finger, from 0 (several may touch at once)
+    public static int Finger(int arg) { return (arg >> 24) & 15; }
+    // a touch's arg (the system makes them; for tests)
+    public static int Touch(int x, int y, int finger) { return (x & 4095) | ((y & 4095) << 12) | ((finger & 15) << 24); }
+}

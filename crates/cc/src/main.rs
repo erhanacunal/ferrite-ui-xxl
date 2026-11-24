@@ -24,7 +24,8 @@
 //! package directory (default: `lib/`). A local `run` passes each line of
 //! stdin to the app's `MessageHandler` (`Looper.SetHandler`) as a message
 //! (what 0, arg 0, the line); an app waiting only for messages ends at the
-//! end of stdin.
+//! end of stdin. `run --screen shot.bmp` writes the last frame it showed
+//! (`Ferrite.Screen`, 1280x800) as an image.
 
 mod board;
 
@@ -59,6 +60,8 @@ struct Args {
     host: Option<String>,
     /// `send`'s `--pid`, `--what`, `--arg` as `key=value`
     msg: Vec<String>,
+    /// `run --screen`: where the last frame goes
+    screen: Option<PathBuf>,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -80,6 +83,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         prof: false,
         host: std::env::var("FERRITE_HOST").ok().filter(|h| !h.is_empty()),
         msg: vec![],
+        screen: None,
     };
     let mut it = args[1..].iter();
     while let Some(x) = it.next() {
@@ -92,6 +96,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--package" => a.package = Some(it.next().ok_or("--package needs an id")?.clone()),
             "--framework" => a.framework = true,
             "--prof" => a.prof = true,
+            "--screen" => a.screen = Some(it.next().ok_or("--screen needs a file")?.into()),
             "--host" => a.host = Some(it.next().ok_or("--host needs a board")?.clone()),
             "--pid" | "--what" | "--arg" => {
                 let v = it.next().and_then(|v| v.parse::<i32>().ok());
@@ -216,6 +221,12 @@ fn run(args: &[String]) -> Result<(), String> {
             if a.prof {
                 print_profile(&vm);
             }
+            if let Some(path) = &a.screen {
+                match vm.take_frame() {
+                    Some(f) => write_bmp(path, &f, vm.screen)?,
+                    None => eprintln!("no frame shown: {} not written", path.display()),
+                }
+            }
             let st = vm.heap.stats();
             eprintln!(
                 "[{} steps, {} objects live, {} collections]",
@@ -280,6 +291,31 @@ fn module(a: &Args, libs: &Libraries) -> Result<(Module, Option<PathBuf>), Strin
     let opts = Options::new(&package, 1, a.cmd != "dis");
     let m = compile_files(&a.inputs, std::slice::from_ref(&libs.framework), &opts)?;
     Ok((m, Some(first.with_extension("frx"))))
+}
+
+/// Frame `f` played on a `size` screen, as a 32-bit BMP.
+fn write_bmp(path: &Path, f: &ferrite_gfx::List, size: (u32, u32)) -> Result<(), String> {
+    let (w, h) = (size.0 as usize, size.1 as usize);
+    let mut px = vec![0u32; w * h];
+    let mut s = ferrite_gfx::Surface::new(&mut px, w, h, w).ok_or("bad screen size")?;
+    f.play(&mut s);
+    let data = (w * h * 4) as u32;
+    let mut out = Vec::with_capacity(54 + data as usize);
+    out.extend_from_slice(b"BM");
+    for v in [54 + data, 0, 54, 40, w as u32] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    // negative height: rows top-down
+    out.extend_from_slice(&(-(h as i32)).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    for v in [0, data, 2835, 2835, 0, 0] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for p in px {
+        out.extend_from_slice(&p.to_le_bytes());
+    }
+    std::fs::write(path, out).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// A nanosecond clock for the profile (wraps).

@@ -269,11 +269,28 @@ platform port, so the render tree is ported once, onto the new view model.
   a 5 ms slice); bench 1644-1650 ms with chunks or without (no cost
   measured; 1627 before is layout noise, per-op times equal). Saved as the
   board's firmware (1000 MHz).
+- 2026-11-24: the display side, first slice. `crates/gfx`: a display list
+  (`List`, `u32` words: clear, fill rect) and its software player into a
+  `Target` (clipped). `Ferrite.Screen` (`Clear`, `FillRect`, `Show`,
+  `Width`, `Height`) are VM intrinsics recording a frame; `Vm::take_frame`
+  gives the host the one `Show()` ended. `Ferrite.Input` (framework code)
+  takes touch messages apart. Board, CPU0 (the system side): the panel at
+  boot (FIMD + LVDS + backlight, two uncached framebuffers from the heap),
+  a display task playing the foreground's latest frame (`procs::FRAME`
+  signal; the foreground is the newest process that has shown a frame,
+  else the newest; keys and touches go to it) and switching buffers at
+  vsync (polled with timers), a touch task (mXT on its CHG interrupt, async
+  I2C) sending -2 / -3 / -4 messages scaled from T9's 4095 ranges.
+  `GET /api/screen` reads the scanned buffer back as a BMP; `fr run
+  --screen` writes the last frame locally. Board (1400 MHz,
+  `examples/paint`): a frame (full clear + rects) draws in 2.2 ms; touches
+  sent over `fr send` are drawn, checked by the screenshot.
 
 ## Next steps
 
-1. Phase 4 next: the platform port's display side (the screen, touch as
-   input messages to the foreground app). Later
+1. The display side next: text (xl's fonts), images, then xl's display
+   list ops and GPU player; the sim (a host window) for golden tests; then
+   phase 5's windows and views (`View.OnDraw(Canvas)`, invalidate). Later
    for speed: inlining small methods (constructors and accessors that only
    move fields), a generational collector.
 2. Packed `byte[]`, string interpolation, `StringBuilder`.

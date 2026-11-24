@@ -14,3 +14,4 @@ prof = []
 
 [dependencies]
 ferrite-format = { path = "../format" }
+ferrite-gfx = { path = "../gfx" }

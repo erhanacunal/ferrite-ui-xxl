@@ -27,11 +27,13 @@
 extern crate alloc;
 
 mod apps;
+mod display;
 mod divide;
 mod net;
 mod out;
 mod procs;
 mod storage;
+mod touch;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -95,6 +97,13 @@ fn main(_args: BootArgs) -> ! {
     Gic::new().init();
     embassy::init();
     cpu::enable_irq();
+    // the screen and touch: CPU0's tasks, apps' frames and input
+    let panel = display::init(mct)
+        .inspect_err(|e| say!("display: {e:?}"))
+        .ok();
+    let touch = touch::init(Max77686::new(pmic_bus), mct)
+        .inspect_err(|e| say!("touch: {e}"))
+        .ok();
     if stored {
         net::start(Max77686::new(pmic_bus), mct);
     }
@@ -109,7 +118,15 @@ fn main(_args: BootArgs) -> ! {
         }
     }
     procs::run(&boot);
-    embassy::run(|spawner| spawner.spawn(keys_task().unwrap()))
+    embassy::run(|spawner| {
+        spawner.spawn(keys_task().unwrap());
+        if let Some(d) = panel {
+            spawner.spawn(display::task(d).unwrap());
+        }
+        if let Some(t) = touch {
+            spawner.spawn(touch::task(t).unwrap());
+        }
+    })
 }
 
 /// CPU1 and CPU2: an executor for processes, the first task the one
@@ -179,6 +196,9 @@ async fn process_task(mut p: Proc, mct: Mct, at: usize) {
         let end = mct.count();
         p.busy += end - t;
         t = end;
+        if let Some(frame) = p.vm.take_frame() {
+            procs::show(p.pid, frame);
+        }
         let wait = match r {
             Ok(Slice::Yield) => None,
             Ok(Slice::Wait(t)) => Some(t),
@@ -289,6 +309,7 @@ fn spawn(pid: u32, app: &str, mct: Mct) -> Result<Proc, String> {
     vm.clock = Some(cpu::read_cycle_counter);
     vm.pid = pid;
     vm.send = Some(send_message);
+    vm.screen = (display::PANEL.width as u32, display::PANEL.height as u32);
     #[cfg(feature = "prof")]
     {
         vm.prof.clock = Some(cpu::read_cycle_counter);

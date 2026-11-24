@@ -16,3 +16,5 @@ path = "src/main.rs"
 ferrite-format = { path = "../format" }
 # `fr run --prof`: the opcode profile
 ferrite-vm = { path = "../vm", features = ["prof"] }
+# `fr run --screen`: the last frame played into an image
+ferrite-gfx = { path = "../gfx" }

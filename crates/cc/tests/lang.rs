@@ -2416,3 +2416,75 @@ fn messages_dropped_and_faults() {
     assert!(!vm.deliver(1, 0, None), "ended");
     assert_eq!(vm.resume(&mut h, u64::MAX).unwrap(), Slice::Done);
 }
+
+/// `Screen`: a frame recorded and handed over by `Show()`, played by the
+/// host (`ferrite_gfx`); a touch message (`Input`) makes the next one.
+#[test]
+fn screen_frames_and_touch() {
+    let fw = framework();
+    let app = build_app(
+        r#"
+        class Program {
+            void Draw(int x, int y) {
+                Screen.Clear(0x101018);
+                Screen.FillRect(x - 2, y - 2, 5, 5, 0xff0000);
+                Screen.FillRect(Screen.Width() - 1, Screen.Height() - 1, 9, 9, 0x00ff00);
+                Screen.Show();
+            }
+            void On(int what, int arg, string text) {
+                if (Input.IsTouch(what)) {
+                    Debug.Print(what);
+                    Debug.Print(Input.X(arg) * 10000 + Input.Y(arg) * 10 + Input.Finger(arg));
+                    if (Input.IsUp(what)) { Looper.Quit(); return; }
+                    Draw(Input.X(arg), Input.Y(arg));
+                }
+            }
+            void Main() {
+                Looper.SetHandler(On);
+                Screen.FillRect(0, 0, 1, 1, 1);
+                Draw(10, 10);
+                Screen.FillRect(0, 0, 1, 1, 2);
+            }
+        }
+        "#,
+        std::slice::from_ref(&fw),
+    )
+    .unwrap();
+    let mut vm = Vm::new(load(vec![fw, app]).unwrap(), Limits::default());
+    vm.screen = (40, 30);
+    let mut h = Rec::default();
+    vm.start().unwrap();
+    assert_eq!(vm.resume(&mut h, u64::MAX).unwrap(), Slice::Wait(u64::MAX));
+    let play = |l: &ferrite_gfx::List| {
+        let mut px = vec![0u32; 40 * 30];
+        let mut s = ferrite_gfx::Surface::new(&mut px, 40, 30, 40).unwrap();
+        l.play(&mut s);
+        px
+    };
+    let f = vm.take_frame().expect("a frame");
+    assert!(vm.take_frame().is_none());
+    let px = play(&f);
+    assert_eq!(
+        (px[0], px[10 * 40 + 10], px[8 * 40 + 8], px[7 * 40 + 7]),
+        (0x101018, 0xff0000, 0xff0000, 0x101018)
+    );
+    assert_eq!(px[29 * 40 + 39], 0x00ff00);
+    // the frame after Show() isn't shown till the next Show()
+    assert!(vm.deliver(-2, ferrite_touch(20, 25, 1), None));
+    assert!(vm.deliver(-4, ferrite_touch(20, 25, 1), None));
+    assert_eq!(vm.resume(&mut h, u64::MAX).unwrap(), Slice::Done);
+    let px = play(&vm.take_frame().unwrap());
+    assert_eq!(
+        (px[0], px[25 * 40 + 20], px[10 * 40 + 10]),
+        (0x101018, 0xff0000, 0x101018)
+    );
+    assert_eq!(
+        h.out,
+        [-2, 20 * 10000 + 25 * 10 + 1, -4, 20 * 10000 + 25 * 10 + 1]
+    );
+}
+
+/// `Input.Touch`'s packing, as the system makes a touch's arg.
+fn ferrite_touch(x: i32, y: i32, finger: i32) -> i32 {
+    x | y << 12 | finger << 24
+}

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/format", "crates/vm", "crates/cc"]
+members = ["crates/format", "crates/gfx", "crates/vm", "crates/cc"]
 # the firmware is its own workspace (it builds for the board only)
 exclude = ["bsp/exynos4412", "vendor"]
 

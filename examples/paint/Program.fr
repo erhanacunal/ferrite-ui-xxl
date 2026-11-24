@@ -1,0 +1,61 @@
+namespace Paint;
+
+using Ferrite;
+
+// Draw with your fingers: each touch leaves a square in its finger's
+// color; a key c clears, q quits. The whole picture is redrawn every frame
+// (Screen keeps no pixels), from the strokes kept here.
+class Program {
+    int[] xs = new int[20000];
+    int[] ys = new int[20000];
+    int[] colors = new int[20000];
+    int count;
+    int[] palette = new int[10];
+    int frames;
+
+    void Draw() {
+        Screen.Clear(0x101018);
+        // a toolbar: the palette
+        for (int i = 0; i < 10; i++) {
+            Screen.FillRect(10 + i * 50, 10, 40, 40, palette[i]);
+        }
+        for (int i = 0; i < count; i++) {
+            Screen.FillRect(xs[i] - 6, ys[i] - 6, 12, 12, colors[i]);
+        }
+        Screen.Show();
+        frames++;
+    }
+
+    void On(int what, int arg, string text) {
+        if (Input.IsKey(what)) {
+            if (arg == 'c') { count = 0; Draw(); }
+            if (arg == 'q') { Debug.Log(frames + " frames, " + count + " dots"); Looper.Quit(); }
+            return;
+        }
+        if (!Input.IsTouch(what) || Input.IsUp(what) || count == xs.Length) {
+            return;
+        }
+        xs[count] = Input.X(arg);
+        ys[count] = Input.Y(arg);
+        colors[count] = palette[Input.Finger(arg) % 10];
+        count++;
+        Draw();
+    }
+
+    void Main() {
+        palette[0] = 0xff4040; palette[1] = 0x40a0ff; palette[2] = 0xffdc00;
+        palette[3] = 0x00e6a0; palette[4] = 0xe650ff; palette[5] = 0xff8c00;
+        palette[6] = 0xa0ff40; palette[7] = 0x00dcff; palette[8] = 0xff80c0;
+        palette[9] = 0xc8c8c8;
+        Looper.SetHandler(On);
+        // a diagonal to see the screen's corners
+        for (int i = 0; i < 40; i++) {
+            xs[count] = i * Screen.Width() / 40;
+            ys[count] = i * Screen.Height() / 40;
+            colors[count] = 0x808080;
+            count++;
+        }
+        Draw();
+        Debug.Log("paint: " + Screen.Width() + "x" + Screen.Height());
+    }
+}

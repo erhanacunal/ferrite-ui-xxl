@@ -154,6 +154,14 @@ carry no state).
   other processes, `fr send` (`POST /api/send`), the board's console keys
   (to the newest process), a local `fr run`'s stdin lines (`what` 0).
   `examples/echo`, `examples/ping`.
+- **The screen (before views):** `Screen.Clear(color)`,
+  `Screen.FillRect(x, y, w, h, color)` (0xRRGGBB, clipped) record a frame,
+  `Screen.Show()` hands it to the display, which shows the foreground app's
+  latest (the newest app that has shown one); `Screen.Width()` /
+  `Height()`. A frame is the whole picture. Touches come to the foreground
+  as messages: `what` -2 down, -3 moved, -4 lifted, `arg` the position and
+  finger (`Input.X(arg)`, `Input.Y(arg)`, `Input.Finger(arg)`;
+  `Input.IsTouch(what)` and the like). `examples/paint`.
 - **Closures:** as C#, a lambda captures variables, not values: captured
   locals and parameters live in an environment object per scope (one per
   loop pass), shared by every lambda that uses them; `this` is captured too.

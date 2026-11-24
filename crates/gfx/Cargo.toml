@@ -1,0 +1,11 @@
+[package]
+name = "ferrite-gfx"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# Display lists and the software player. `no_std` + alloc.
+[lib]
+name = "ferrite_gfx"
+
+[dependencies]

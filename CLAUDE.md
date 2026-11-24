@@ -20,6 +20,9 @@ Working branch: `main`.
 
 - `crates/format` — module format + opcodes (`no_std`). The single
   definition: the compiler and the VM both use it, nothing is duplicated.
+- `crates/gfx` — display lists (`List`: a frame as `u32` words) and the
+  software player into a `Target` (`no_std`). The VM records an app's
+  `Ferrite.Screen` calls into one; the board / `fr run --screen` play it.
 - `crates/vm` — loader / checks (`link.rs`), heap + GC (`heap.rs`),
   interpreter: threaded handlers (`tc.rs`, `become`) for the hot opcodes,
   `Vm::step` (`lib.rs`) for the rest and the reference semantics. `no_std` +
@@ -32,6 +35,9 @@ Working branch: `main`.
   `armv7a-ferrite-eabihf.json`: no frame pointers, build-std, `divide.rs`): `build.rs` compiles `lib/` and the image's app
   into the image; `main.rs` runs apps as processes (`procs.rs`: a task each
   on CPU1-2's executors, mailboxes for their loopers; CPU0 keys/restarts),
+  `display.rs` (CPU0: the panel, two framebuffers, plays the foreground's
+  frame; `GET /api/screen[?scale=N]` a BMP of it), `touch.rs` (CPU0: mXT
+  touches as messages to the foreground),
   `storage.rs` (USERDATA ext4: `xxl/packages/<id>.frx`, `xxl/boot.txt`;
   `system/` WiFi files shared with uart_boot and ferrite-ui-xl), `net.rs`
   (CPU3: WiFi + the HTTP API, table in its header), `apps.rs` (package
@@ -51,7 +57,8 @@ Working branch: `main`.
 - Lint: `cargo clippy --workspace --all-targets` (keep it at zero warnings)
 - VM for the board's target: `cargo build -p ferrite-vm --release --target armv7a-none-eabihf`
 - Run a program: `cargo run -p ferrite-cc --bin fr -- run examples/hello`
-  (a package directory; loose `.fr` files work too; `-L DIR` for libraries)
+  (a package directory; loose `.fr` files work too; `-L DIR` for libraries;
+  `--screen shot.bmp` writes the last frame it showed)
   (`dis` disassembles, `dis --framework` the framework; `build -o x.frx` and
   `lib -o framework.frx` write modules)
 - Firmware: `.\exynos4412.ps1` (build), `.\exynos4412.ps1 uart -Port COMx`

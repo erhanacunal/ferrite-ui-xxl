@@ -319,6 +319,7 @@ name = "ferrite-cc"
 version = "0.1.0"
 dependencies = [
  "ferrite-format",
+ "ferrite-gfx",
  "ferrite-vm",
 ]
 
@@ -334,6 +335,7 @@ dependencies = [
  "exynos_4412_rs",
  "ferrite-cc",
  "ferrite-format",
+ "ferrite-gfx",
  "ferrite-vm",
 ]
 
@@ -342,10 +344,15 @@ name = "ferrite-format"
 version = "0.1.0"
 
 [[package]]
+name = "ferrite-gfx"
+version = "0.1.0"
+
+[[package]]
 name = "ferrite-vm"
 version = "0.1.0"
 dependencies = [
  "ferrite-format",
+ "ferrite-gfx",
 ]
 
 [[package]]
