@@ -1,0 +1,37 @@
+namespace Ferrite;
+
+// The methods of `int`, `float` and `bool`: `int.Parse(s)`, `n.ToString()`.
+public class Int {
+    // decimal, surrounding white space allowed; else a `Format` fault
+    public static extern int Parse(string s);
+
+    public static string ToString(int v) {
+        return "" + v;
+    }
+
+    public static int Abs(int v) {
+        return v < 0 ? -v : v;
+    }
+
+    public static int Min(int a, int b) {
+        return a < b ? a : b;
+    }
+
+    public static int Max(int a, int b) {
+        return a > b ? a : b;
+    }
+}
+
+public class Float {
+    public static extern float Parse(string s);
+
+    public static string ToString(float v) {
+        return "" + v;
+    }
+}
+
+public class Bool {
+    public static string ToString(bool v) {
+        return v ? "true" : "false";
+    }
+}

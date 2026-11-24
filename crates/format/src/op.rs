@@ -175,12 +175,14 @@ ops! {
     SCAT     = 0x55, RRR,  "scat";
     /// `a = (b == c)` by content as 0 / 1 (null equals only null)
     SEQ      = 0x56, RRR,  "seq";
-    /// `a = b.Length` (bytes)
+    /// `a = b.Length` (chars: code points)
     SLEN     = 0x57, RR,   "slen";
-    /// `a = b[c]` (a byte, 0..255)
+    /// `a = b[c]` (char `c`, a code point)
     SAT      = 0x58, RRR,  "sat";
     /// `a = b.ToString()` of an int / float / bool
     I2S      = 0x59, RR,   "i2s";
     F2S      = 0x5A, RR,   "f2s";
     B2S      = 0x5B, RR,   "b2s";
+    /// `a = b.ToString()` of a char
+    C2S      = 0x5C, RR,   "c2s";
 }

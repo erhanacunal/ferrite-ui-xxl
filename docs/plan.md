@@ -102,10 +102,16 @@ platform port, so the render tree is ported once, onto the new view model.
   packages, and natives fault without the app's permission; `fr` builds
   package directories with `-L` library directories (examples `geo` +
   `shapes`). 50 tests.
+- 2026-11-24: `char` (a code point; kind `Char`), strings counted in chars
+  (a char count in the header; ASCII fast path), `c2s`; methods of
+  primitive types as static methods of framework classes (`s.Trim()` =
+  `String.Trim(s)`, `int.Parse`); string / char / parse methods as VM
+  intrinsics with checked signatures; `Format` fault. The tests compile the
+  real `lib/`. 54 tests.
 
 ## Next steps
 
 1. VM on the board: a minimal BSP entry that runs a module from storage and
    prints over the console (the start of phase 3).
-2. String methods, `char`, packed `byte[]`.
+2. Packed `byte[]`, string interpolation, `StringBuilder`.
 3. Multicast delegates / events.

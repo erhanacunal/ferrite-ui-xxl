@@ -7,6 +7,8 @@ pub enum Tok {
     Ident(String),
     Int(i64),
     Float(f32),
+    /// a character literal (a code point)
+    Char(u32),
     /// a string literal's text (escapes resolved)
     Str(String),
     /// a keyword or punctuation, as written
@@ -24,6 +26,7 @@ const KEYWORDS: &[&str] = &[
     "void",
     "int",
     "bool",
+    "char",
     "float",
     "string",
     "var",
@@ -171,7 +174,7 @@ pub fn lex(file: u16, src: &str) -> Result<Vec<Token>, Diag> {
             } else {
                 let mut cs = text.chars();
                 match (cs.next(), cs.next()) {
-                    (Some(c), None) => Tok::Int(c as i64),
+                    (Some(c), None) => Tok::Char(c as u32),
                     _ => return Err(Diag::new(p, "a character literal holds one character")),
                 }
             };

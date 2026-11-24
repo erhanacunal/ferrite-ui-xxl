@@ -9,6 +9,7 @@ pub enum Type {
     Bool,
     Float,
     Str,
+    Char,
     /// a class name as written (`View`, `Ferrite.UI.View`)
     Class(String),
     /// `T[]`
@@ -183,6 +184,8 @@ pub struct Expr {
 pub enum ExprKind {
     Int(i64),
     Float(f32),
+    /// `'a'`: a code point
+    Char(u32),
     Str(String),
     Bool(bool),
     Null,

@@ -618,9 +618,14 @@ impl Program {
             }
             let class = &self.classes[m.class as usize].name;
             let name = &self.method_names[gi as usize];
-            self.natives[gi as usize] = natives
-                .resolve(class, name)
-                .ok_or_else(|| LoadError::MissingNative(alloc::format!("{class}.{name}")))?;
+            // the VM's own natives first (string methods, parsers)
+            self.natives[gi as usize] = match crate::intrinsics::resolve(class, name, m) {
+                Some(Ok(id)) if !instance => Native::open(id),
+                Some(_) => return Err(LoadError::BadMethod { method: gi }),
+                None => natives
+                    .resolve(class, name)
+                    .ok_or_else(|| LoadError::MissingNative(alloc::format!("{class}.{name}")))?,
+            };
             Ok(())
         } else {
             check_code(self, gi)

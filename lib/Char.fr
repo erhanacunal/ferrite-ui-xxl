@@ -1,0 +1,18 @@
+namespace Ferrite;
+
+// The methods of `char` (a Unicode code point): `c.IsDigit()`, `char.IsLetter(c)`.
+public class Char {
+    // '0'..'9'
+    public static extern bool IsDigit(char c);
+    public static extern bool IsLetter(char c);
+    public static extern bool IsWhiteSpace(char c);
+    public static extern bool IsUpper(char c);
+    public static extern bool IsLower(char c);
+    // the case mapping when it is one char, else `c`
+    public static extern char ToUpper(char c);
+    public static extern char ToLower(char c);
+
+    public static string ToString(char c) {
+        return "" + c;
+    }
+}

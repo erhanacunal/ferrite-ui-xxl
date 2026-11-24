@@ -8,6 +8,7 @@
 extern crate alloc;
 
 pub mod heap;
+mod intrinsics;
 pub mod link;
 
 use alloc::string::String;
@@ -24,9 +25,11 @@ pub mod builtin {
     pub const ARRAY_PRIM: u32 = 0xFFFF_FF00;
     /// an array of references
     pub const ARRAY_REF: u32 = 0xFFFF_FF01;
-    /// a string: slot 0 = byte length, then the UTF-8 bytes packed
-    /// little-endian, four per word
+    /// a string: slot 0 = byte length, slot 1 = length in chars (code
+    /// points), then the UTF-8 bytes packed little-endian, four per word
     pub const STRING: u32 = 0xFFFF_FF02;
+    /// words before a string's bytes
+    pub const STRING_HEADER: usize = 2;
 }
 
 /// The bytes of string `h` (None if it isn't a string).
@@ -35,9 +38,10 @@ pub fn str_bytes(heap: &Heap, h: u32) -> Option<Vec<u8>> {
         return None;
     }
     let w = heap.words(h)?;
-    let len = (*w.first()? as usize).min((w.len() - 1) * 4);
+    let body = w.get(builtin::STRING_HEADER..)?;
+    let len = (*w.first()? as usize).min(body.len() * 4);
     let mut out = Vec::with_capacity(len);
-    for word in &w[1..] {
+    for word in body {
         out.extend_from_slice(&word.to_le_bytes());
     }
     out.truncate(len);
@@ -72,6 +76,8 @@ pub enum Fault {
     /// `new T[n]` with `n < 0`
     NegativeSize,
     NoEntry,
+    /// text that isn't a number (`int.Parse`)
+    Format,
     /// a native method needs a permission the app didn't ask for
     PermissionDenied,
     /// raised by a native method (its own code)
@@ -196,6 +202,8 @@ impl Vm {
             let n = self.prog.natives[mi as usize];
             if n.permission & !self.prog.permissions != 0 {
                 Err(Fault::PermissionDenied)
+            } else if n.id & intrinsics::BIT != 0 {
+                self.intrinsic(n.id & !intrinsics::BIT, args)
             } else {
                 host.call(n.id, args, &mut self.heap)
             }
@@ -250,16 +258,43 @@ impl Vm {
     }
 
     /// A string holding `bytes`.
+    /// A new string of UTF-8 `bytes` (invalid sequences are replaced).
     pub fn new_string(&mut self, bytes: &[u8]) -> Result<u32, Fault> {
-        let h = self.alloc(builtin::STRING, 1 + bytes.len().div_ceil(4))?;
+        let text = String::from_utf8_lossy(bytes);
+        let bytes = text.as_bytes();
+        let chars = text.chars().count();
+        let h = self.alloc(
+            builtin::STRING,
+            builtin::STRING_HEADER + bytes.len().div_ceil(4),
+        )?;
         let w = self.heap.words_mut(h).ok_or(Fault::OutOfMemory)?;
         w[0] = bytes.len() as u32;
+        w[1] = chars as u32;
         for (i, chunk) in bytes.chunks(4).enumerate() {
             let mut b = [0u8; 4];
             b[..chunk.len()].copy_from_slice(chunk);
-            w[1 + i] = u32::from_le_bytes(b);
+            w[builtin::STRING_HEADER + i] = u32::from_le_bytes(b);
         }
         Ok(h)
+    }
+
+    /// Char `i` of string `h` (a code point): direct when the string is
+    /// ASCII, else found by decoding.
+    fn char_at(&self, h: u32, i: u32) -> Result<u32, Fault> {
+        let w = self.heap.words(h).ok_or(Fault::BadAccess)?;
+        let (bytes, chars) = (w[0], w[1]);
+        if i >= chars {
+            return Err(Fault::IndexOutOfRange);
+        }
+        if bytes == chars {
+            let word = w[builtin::STRING_HEADER + i as usize / 4];
+            return Ok(word.to_le_bytes()[i as usize % 4] as u32);
+        }
+        let s = read_str(&self.heap, h).ok_or(Fault::BadAccess)?;
+        s.chars()
+            .nth(i as usize)
+            .map(|c| c as u32)
+            .ok_or(Fault::IndexOutOfRange)
     }
 
     /// The bytes of a string register value (null = empty).
@@ -529,19 +564,21 @@ impl Vm {
                     if h == 0 {
                         return Err(Fault::NullReference);
                     }
-                    let s = self.string_arg(h)?;
+                    if self.heap.class_of(h) != Some(builtin::STRING) {
+                        return Err(Fault::BadAccess);
+                    }
                     self.regs[a()] = if o == op::SLEN {
-                        s.len() as u32
+                        self.heap.get(h, 1).ok_or(Fault::BadAccess)?
                     } else {
-                        *s.get(self.regs[c()] as usize)
-                            .ok_or(Fault::IndexOutOfRange)? as u32
+                        self.char_at(h, self.regs[c()])?
                     };
                 }
-                op::I2S | op::F2S | op::B2S => {
+                op::I2S | op::F2S | op::B2S | op::C2S => {
                     let v = self.regs[b()];
                     let text = match o {
                         op::I2S => alloc::format!("{}", v as i32),
                         op::F2S => float_text(f32::from_bits(v)),
+                        op::C2S => String::from(char::from_u32(v).unwrap_or('\u{FFFD}')),
                         _ => String::from(if v != 0 { "true" } else { "false" }),
                     };
                     let d = a();
@@ -593,8 +630,13 @@ impl Vm {
                         if n.permission & !self.prog.permissions != 0 {
                             return Err(Fault::PermissionDenied);
                         }
-                        self.ret =
-                            host.call(n.id, &self.regs[first..first + argc], &mut self.heap)?;
+                        self.ret = if n.id & intrinsics::BIT != 0 {
+                            let mut args = [0u32; 8];
+                            args[..argc].copy_from_slice(&self.regs[first..first + argc]);
+                            self.intrinsic(n.id & !intrinsics::BIT, &args[..argc])?
+                        } else {
+                            host.call(n.id, &self.regs[first..first + argc], &mut self.heap)?
+                        };
                     } else {
                         let callee_base = base + frame_regs;
                         self.reserve(callee_base, callee)?;

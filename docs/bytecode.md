@@ -25,7 +25,7 @@ id string + minimum version). Then the tables:
   `.ctor`.
 
 A type is a kind, for `Ref` a class, and array dimensions (`int[][]` = Int,
-2). Kinds: `Void` 0, `Int` 1, `Bool` 2, `Float` 3, `Ref` 4, `Str` 5. Types
+2). Kinds: `Void` 0, `Int` 1, `Bool` 2, `Float` 3, `Ref` 4, `Str` 5, `Char` 6 (a code point). Types
 carry the class so a compiler can read a library module as its declarations
 (no header files).
 
@@ -44,8 +44,9 @@ is its f32 bits in a word.
 Besides class instances the heap holds built-in objects with reserved class
 ids: arrays of primitives / of references (one word per element; the slot
 count is the length; the collector traces every slot of a reference array)
-and strings (slot 0 = byte length, then the UTF-8 bytes packed four per
-word, little-endian). A string literal is allocated on first use and kept
+and strings (slot 0 = byte length, slot 1 = length in chars (code points),
+then the UTF-8 bytes packed four per word, little-endian; `sat` on an
+ASCII string reads the byte directly, otherwise it decodes). A string literal is allocated on first use and kept
 (one shared, immutable instance).
 
 ## Instructions
@@ -83,8 +84,8 @@ code offsets), immediates four.
 | `sconst` 54 | a string | a = the literal (the loader rewrites the module string index to a program literal) |
 | `scat` 55 | a b c | a = b + c (null = "") |
 | `seq` 56 | a b c | a = (b == c) by content (null equals only null) |
-| `slen` 57 / `sat` 58 | a b / a b c | a = b.Length / a = b[c] (a byte) |
-| `i2s` 59, `f2s` 5A, `b2s` 5B | a b | a = the text of int / float / bool b |
+| `slen` 57 / `sat` 58 | a b / a b c | a = b.Length / a = b[c] (chars: code points) |
+| `i2s` 59, `f2s` 5A, `b2s` 5B, `c2s` 5C | a b | a = the text of int / float / bool / char b |
 
 ## Linking (`crates/vm/src/link.rs`)
 
@@ -95,8 +96,11 @@ which may be in another module), imported methods are looked up by name
 along the class chain, field refs become slots, and the code's operands are
 rewritten to the program's global class / method indices and to slots, so
 the interpreter never sees a module-local index. Natives are resolved by the
-class's full name and the method name. A failed load leaves the program as
-it was.
+class's full name and the method name: first the VM's own (intrinsics: the
+`string` / `char` methods and parsers of `lib/String.fr`, `Char.fr`,
+`Numbers.fr`, each with a fixed signature the loader checks), then the
+host's, which also names the permission a caller's process needs. A failed
+load leaves the program as it was.
 
 Each class gets a vtable: its superclass's, a `VIRTUAL` method of the same
 name as an entry replacing it (an override, same parameter / return kinds),

@@ -119,6 +119,8 @@ pub enum Kind {
     Ref = 4,
     /// a string handle
     Str = 5,
+    /// a Unicode code point (`char`)
+    Char = 6,
 }
 
 impl Kind {
@@ -130,6 +132,7 @@ impl Kind {
             3 => Kind::Float,
             4 => Kind::Ref,
             5 => Kind::Str,
+            6 => Kind::Char,
             _ => return None,
         })
     }

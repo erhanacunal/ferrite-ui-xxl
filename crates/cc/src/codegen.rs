@@ -26,6 +26,8 @@ enum Ty {
     Bool,
     Float,
     Str,
+    /// a Unicode code point; widens to `int` / `float`
+    Char,
     /// the type of `null`
     Null,
     Class(usize),
@@ -459,6 +461,7 @@ impl<'a> Gen<'a> {
             Ty::Bool => (Kind::Bool, NONE),
             Ty::Float => (Kind::Float, NONE),
             Ty::Str => (Kind::Str, NONE),
+            Ty::Char => (Kind::Char, NONE),
             Ty::Class(c) => (Kind::Ref, self.class_local(c)),
             Ty::Null | Ty::Array(_) => unreachable!("no declared type"),
         };
@@ -490,6 +493,9 @@ impl<'a> Gen<'a> {
     /// and its parents, then the `using`s (and `Ferrite`), then the global
     /// namespace. A dotted name is tried as a full name first.
     fn lookup_class(&self, name: &str) -> Result<Option<usize>, String> {
+        if let Some(c) = prim_class_name(name) {
+            return Ok(self.by_name.get(c).copied());
+        }
         if name.contains('.')
             && let Some(&c) = self.by_name.get(name)
         {
@@ -541,6 +547,7 @@ impl<'a> Gen<'a> {
             Type::Void => Ty::Void,
             Type::Int => Ty::Int,
             Type::Bool => Ty::Bool,
+            Type::Char => Ty::Char,
             Type::Float => Ty::Float,
             Type::Str => Ty::Str,
             Type::Class(n) => Ty::Class(self.resolve_class(n, pos)?),
@@ -592,6 +599,7 @@ impl<'a> Gen<'a> {
             Ty::Str => "string".into(),
             Ty::Array(i) => format!("{}[]", self.ty_name(self.arrays.borrow()[i])),
             Ty::Bool => "bool".into(),
+            Ty::Char => "char".into(),
             Ty::Null => "null".into(),
             Ty::Class(c) => self.classes[c].name.clone(),
         }
@@ -624,7 +632,10 @@ impl<'a> Gen<'a> {
     /// `v` as a `want`: an int widens to a float, anything else must be
     /// assignable.
     fn coerce(&self, fx: &mut Fx, v: Val, want: Ty, pos: Pos) -> R<Val> {
-        if v.ty == Ty::Int && want == Ty::Float {
+        if v.ty == Ty::Char && want == Ty::Int {
+            return Ok(Val { ty: Ty::Int, ..v });
+        }
+        if matches!(v.ty, Ty::Int | Ty::Char) && want == Ty::Float {
             fx.release(v);
             let r = fx.temp(false, pos)?;
             fx.emit(&[op::I2F, r, v.reg]);
@@ -639,7 +650,10 @@ impl<'a> Gen<'a> {
 
     /// The value of type `got` just stored in `reg` as a `want` (in place).
     fn coerce_in(&self, fx: &mut Fx, reg: u8, got: Ty, want: Ty, pos: Pos) -> R<()> {
-        if got == Ty::Int && want == Ty::Float {
+        if got == Ty::Char && want == Ty::Int {
+            return Ok(());
+        }
+        if matches!(got, Ty::Int | Ty::Char) && want == Ty::Float {
             fx.emit(&[op::I2F, reg, reg]);
             return Ok(());
         }
@@ -712,6 +726,7 @@ impl<'a> Gen<'a> {
                 Kind::Bool => Ty::Bool,
                 Kind::Float => Ty::Float,
                 Kind::Str => Ty::Str,
+                Kind::Char => Ty::Char,
                 Kind::Ref => Ty::Class(class_of(g, t.class)?),
             };
             for _ in 0..t.dims {
@@ -1778,7 +1793,7 @@ impl<'a> Gen<'a> {
         let v = self.expr(fx, iter)?;
         let (elem, len_op, get_op) = match v.ty {
             Ty::Array(_) => (self.elem_of(v.ty).unwrap(), op::ALEN, op::AGET),
-            Ty::Str => (Ty::Int, op::SLEN, op::SAT),
+            Ty::Str => (Ty::Char, op::SLEN, op::SAT),
             t => {
                 return Err(Diag::new(
                     iter.pos,
@@ -1937,6 +1952,11 @@ impl<'a> Gen<'a> {
                 fx.emit_ri(op::CONST, r, v.to_bits() as i32);
                 Ok(Val::temp(Ty::Float, r))
             }
+            ExprKind::Char(c) => {
+                let r = fx.temp(false, pos)?;
+                fx.emit_ri(op::CONST, r, *c as i32);
+                Ok(Val::temp(Ty::Char, r))
+            }
             ExprKind::Str(text) => {
                 let i = self.intern(text);
                 let i = u16::try_from(i)
@@ -1949,7 +1969,7 @@ impl<'a> Gen<'a> {
                 let v = self.expr(fx, a)?;
                 let v = fx.stabilize(v, i, pos)?;
                 let (code, ty) = match v.ty {
-                    Ty::Str => (op::SAT, Ty::Int),
+                    Ty::Str => (op::SAT, Ty::Char),
                     Ty::Array(_) => (op::AGET, self.elem_of(v.ty).unwrap()),
                     t => {
                         return Err(Diag::new(
@@ -2068,6 +2088,11 @@ impl<'a> Gen<'a> {
             ExprKind::Binary(op_, a, b) => self.binary(fx, *op_, a, b, pos),
             ExprKind::Unary(u, a) => {
                 let v = self.expr(fx, a)?;
+                let v = if v.ty == Ty::Char {
+                    Val { ty: Ty::Int, ..v }
+                } else {
+                    v
+                };
                 let (want, code) = match u {
                     UnOp::Neg if v.ty == Ty::Float => (Ty::Float, op::FNEG),
                     UnOp::Neg => (Ty::Int, op::NEG),
@@ -2147,8 +2172,12 @@ impl<'a> Gen<'a> {
                 let target = self.resolve(t, pos)?;
                 let v = self.expr(fx, a)?;
                 let numeric = match (v.ty, target) {
-                    (Ty::Float, Ty::Int) => Some(op::F2I),
-                    (Ty::Int, Ty::Float) => Some(op::I2F),
+                    (Ty::Float, Ty::Int | Ty::Char) => Some(op::F2I),
+                    (Ty::Int | Ty::Char, Ty::Float) => Some(op::I2F),
+                    // the same word: only the static type changes
+                    (Ty::Int, Ty::Char) | (Ty::Char, Ty::Int) => {
+                        return Ok(Val { ty: target, ..v });
+                    }
                     _ => None,
                 };
                 if let Some(code) = numeric {
@@ -2366,6 +2395,9 @@ impl<'a> Gen<'a> {
                     unreachable!()
                 };
                 let o = self.expr(fx, obj)?;
+                if let Some(name) = self.prim_name(o.ty) {
+                    return self.prim_call(fx, o, name, n, args, pos);
+                }
                 let method = match o.ty {
                     Ty::Class(c) => self.lookup_method(c, n),
                     _ => None,
@@ -2425,6 +2457,70 @@ impl<'a> Gen<'a> {
             return Err(Diag::new(pos, "constructors are called with `new`"));
         }
         self.finish_call(fx, mi, recv_val, args, matches!(recv, Recv::Base), pos)
+    }
+
+    /// The framework class holding a primitive type's methods.
+    fn prim_name(&self, t: Ty) -> Option<&'static str> {
+        prim_class_name(match t {
+            Ty::Int => "int",
+            Ty::Float => "float",
+            Ty::Bool => "bool",
+            Ty::Char => "char",
+            Ty::Str => "string",
+            _ => return None,
+        })
+    }
+
+    /// `x.M(args)` on a primitive `x`: the static `M(x, args)` of its
+    /// framework class (`s.Substring(1, 2)` = `String.Substring(s, 1, 2)`).
+    fn prim_call(
+        &mut self,
+        fx: &mut Fx,
+        o: Val,
+        class: &str,
+        n: &str,
+        args: &[Expr],
+        pos: Pos,
+    ) -> R<Val> {
+        let ty = o.ty;
+        let mi = self
+            .by_name
+            .get(class)
+            .and_then(|&c| self.lookup_method(c, n))
+            .filter(|&m| self.methods[m].is_static && self.methods[m].params.first() == Some(&ty))
+            .ok_or_else(|| Diag::new(pos, format!("`{}` has no method `{n}`", self.ty_name(ty))))?;
+        let params = self.methods[mi].params.clone();
+        if args.len() + 1 != params.len() {
+            return Err(Diag::new(
+                pos,
+                format!(
+                    "`{n}` takes {} argument(s), given {}",
+                    params.len() - 1,
+                    args.len()
+                ),
+            ));
+        }
+        let kinds: Vec<bool> = params.iter().map(|t| t.is_ref()).collect();
+        let first = fx.block_regs(&kinds, pos)?;
+        fx.mov(first, o.reg);
+        fx.release(o);
+        for (i, (a, &t)) in args.iter().zip(&params[1..]).enumerate() {
+            self.value_to(fx, a, first + 1 + i as u8, t)?;
+        }
+        let mop = self.method_local(mi)?;
+        fx.emit_call(op::CALL, mop, first, params.len() as u8);
+        fx.free_block(first, params.len());
+        let ret = self.methods[mi].ret;
+        if ret == Ty::Void {
+            return Ok(Val {
+                ty: Ty::Void,
+                reg: 0,
+                temp: false,
+            });
+        }
+        let r = fx.temp(ret.is_ref(), pos)?;
+        fx.emit(&[op::RESULT, r]);
+        Ok(Val::temp(ret, r))
     }
 
     /// `Invoke` of a delegate value.
@@ -2538,6 +2634,15 @@ impl<'a> Gen<'a> {
             fx.emit(&[op::SCAT, r, sa.reg, sb.reg]);
             return Ok(Val::temp(Ty::Str, r));
         }
+        // chars compute and compare as ints
+        let as_int = |v: Val| {
+            if v.ty == Ty::Char {
+                Val { ty: Ty::Int, ..v }
+            } else {
+                v
+            }
+        };
+        let (va, vb) = (as_int(va), as_int(vb));
         let eq = matches!(o, BinOp::Eq | BinOp::Ne);
         if eq && strs {
             if !matches!((va.ty, vb.ty), (Ty::Str | Ty::Null, Ty::Str | Ty::Null)) {
@@ -2608,6 +2713,7 @@ impl<'a> Gen<'a> {
             Ty::Int => op::I2S,
             Ty::Float => op::F2S,
             Ty::Bool => op::B2S,
+            Ty::Char => op::C2S,
             t => {
                 return Err(Diag::new(
                     pos,
@@ -3247,6 +3353,12 @@ impl<'a> Gen<'a> {
                 let cur = fx.stabilize(cur, value, pos)?;
                 let v = self.expr(fx, value)?;
                 let r = self.operate(fx, o, cur, v, (target.pos, value.pos), pos)?;
+                // as C#, `c += 1` on a char narrows back
+                let r = if ty == Ty::Char && r.ty == Ty::Int {
+                    Val { ty, ..r }
+                } else {
+                    r
+                };
                 self.coerce(fx, r, ty, pos)?
             }
         };
@@ -3275,6 +3387,7 @@ impl<'a> Gen<'a> {
         let ty = p.ty();
         let (add, bits) = match ty {
             Ty::Float => (op::FADD, (d as f32).to_bits() as i32),
+            Ty::Char => (op::ADD, d),
             _ => {
                 self.expect_ty(ty, Ty::Int, target.pos)?;
                 (op::ADD, d)
@@ -3668,7 +3781,7 @@ impl Fx {
         ) || (op::ADD..=op::USHR).contains(&o)
             || (op::EQ..=op::GE).contains(&o)
             || (op::FADD..=op::F2I).contains(&o)
-            || (op::SCONST..=op::B2S).contains(&o);
+            || (op::SCONST..=op::C2S).contains(&o);
         if !writes_a || self.code[self.last + 1] != src {
             return false;
         }
@@ -3928,6 +4041,7 @@ impl Capture {
             }
             ExprKind::Int(_)
             | ExprKind::Float(_)
+            | ExprKind::Char(_)
             | ExprKind::Str(_)
             | ExprKind::Bool(_)
             | ExprKind::Null
@@ -3935,4 +4049,17 @@ impl Capture {
             | ExprKind::Base => {}
         }
     }
+}
+
+/// The framework class of a primitive type's name (`int` → `Ferrite.Int`):
+/// its static methods are the type's (`int.Parse`, `s.Trim()`).
+fn prim_class_name(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "int" => "Ferrite.Int",
+        "float" => "Ferrite.Float",
+        "bool" => "Ferrite.Bool",
+        "char" => "Ferrite.Char",
+        "string" => "Ferrite.String",
+        _ => return None,
+    })
 }

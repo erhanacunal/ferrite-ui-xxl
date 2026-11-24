@@ -6,16 +6,28 @@ use ferrite_format::Module;
 use ferrite_format::permissions;
 use ferrite_vm::{Fault, Heap, Host, Limits, LoadError, Native, Natives, Program, Vm};
 
-/// The framework the tests compile against (a separate library module).
-const LIB: &str = "namespace Ferrite;
-    public class Debug {
-        public static extern void Print(int value);
-        public static extern void Log(string text);
-    }
+/// The framework the tests compile against: the real one (`lib/`), plus a
+/// native that needs a permission.
+const TEST_LIB: &str = "namespace Ferrite;
     public class Net {
         public static extern int Ping();
-    }
-    public delegate void Action();";
+    }";
+
+fn framework_sources() -> Vec<(String, String)> {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../lib");
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "fr"))
+        .collect();
+    files.sort();
+    let mut out: Vec<(String, String)> = files
+        .iter()
+        .map(|p| (p.display().to_string(), std::fs::read_to_string(p).unwrap()))
+        .collect();
+    out.push(("test_lib.fr".into(), TEST_LIB.into()));
+    out
+}
 
 #[derive(Default)]
 struct Rec {
@@ -88,7 +100,13 @@ fn build_files(srcs: &[&str], libs: &[Module]) -> Result<Module, String> {
 }
 
 fn framework() -> Module {
-    build_lib(LIB, &[], "ferrite.framework")
+    let files = framework_sources();
+    let sources: Vec<Source> = files
+        .iter()
+        .map(|(name, text)| Source { name, text })
+        .collect();
+    compile(&sources, &[], &Options::new("ferrite.framework", 1, false))
+        .unwrap_or_else(|d| panic!("framework: {}", d.render(&[])))
 }
 
 fn build(src: &str) -> Result<Module, String> {
@@ -964,7 +982,8 @@ fn strings() {
             string s = \"abc1\"; Debug.Print(s.Length); Debug.Print(s[0]); Debug.Print('c'); Debug.Print(\"é\".Length);
         } }",
     );
-    assert_eq!(nums, vec![4, 97, 99, 2]);
+    // lengths and indices count chars (code points)
+    assert_eq!(nums, vec![4, 97, 99, 1]);
 }
 
 #[test]
@@ -1572,4 +1591,158 @@ fn natives_check_permissions() {
         vm.run_main(&mut Rec::default()).map_err(|f| f.fault),
         Err(Fault::PermissionDenied)
     );
+}
+
+#[test]
+fn chars() {
+    let out = logs(
+        "class Program {
+            char Next(char c) { return (char)(c + 1); }
+            void Main() {
+                char c = 'a';
+                Debug.Log(\"\" + c + Next(c) + 'ğ');   // a char appends as text
+                int code = c;                          // widens to int
+                Debug.Print(code);
+                c++;
+                Debug.Print(c - 'a');                  // arithmetic gives ints
+                Debug.Log(\"\" + (c > 'a') + (c == 'b') + ('z' - 'a' == 25));
+                string s = \"şık\";
+                Debug.Print(s.Length);
+                Debug.Log(\"\" + s[0] + s[2]);
+                string back = \"\";
+                foreach (char x in s) back = x + back;
+                Debug.Log(back);
+                char[] cs = new char[] { 'h', 'é' };
+                Debug.Log(string.FromChars(cs) + \"|\" + string.FromChars(\"ab\".ToChars()));
+                Debug.Log(c.ToString() + 'Z'.ToLower() + char.ToUpper('ç') + 'ß'.ToUpper());
+                Debug.Log(\"\" + '7'.IsDigit() + 'x'.IsDigit() + 'ı'.IsLetter() + ' '.IsWhiteSpace()
+                    + 'A'.IsUpper() + 'a'.IsLower());
+                float f = 'A';
+                Debug.Log(\"\" + f + \" \" + (int)'€' + \" \" + (char)8364);
+            }
+        }",
+    );
+    assert_eq!(
+        out,
+        [
+            "abğ",
+            "truetruetrue",
+            "şk",
+            "kış",
+            "hé|ab",
+            "bzÇß",
+            "truefalsetruetruetruetrue",
+            "65 8364 €",
+        ]
+    );
+    let nums =
+        main("char c = 'a'; Debug.Print(c); c += 2; Debug.Print(c); Debug.Print(\"şık\".Length);");
+    assert_eq!(nums, vec![97, 99, 3]);
+}
+
+#[test]
+fn string_methods() {
+    let out = logs(
+        "class Program {
+            void Main() {
+                string s = \"  Merhaba, dünya  \";
+                string t = s.Trim();
+                Debug.Log(\"[\" + t + \"]\");
+                Debug.Log(t.Substring(0, 7) + \"|\" + t.Substring(9, 5));
+                Debug.Log(\"\" + t.IndexOf(\"dünya\") + \" \" + t.IndexOf(\"x\") + \" \" + \"a.b.c\".LastIndexOf(\".\"));
+                Debug.Log(\"\" + t.Contains(\"aba\") + t.StartsWith(\"Mer\") + t.EndsWith(\"x\"));
+                Debug.Log(t.ToUpper() + \" \" + t.ToLower());
+                Debug.Log(\"a-b-c\".Replace(\"-\", \" + \"));
+                string[] parts = \"x,yy,,z\".Split(',');
+                Debug.Log(\"\" + parts.Length + \":\" + string.Join(\"/\", parts));
+                Debug.Log(\"\" + \"a\".CompareTo(\"b\") + \"b\".CompareTo(\"a\") + \"a\".CompareTo(\"a\"));
+                Debug.Log(\"7\".PadLeft(3, '0') + \"|\" + \"ab\".PadRight(4, '.') + \"|\");
+                Debug.Log(\"\" + string.IsNullOrEmpty(null) + string.IsNullOrEmpty(\"\") + String.IsNullOrEmpty(\"a\"));
+                int n = int.Parse(\" 42 \") + Int.Parse(\"-2\");
+                float f = float.Parse(\"1.5\");
+                Debug.Log(n.ToString() + \" \" + f.ToString() + \" \" + true.ToString() + \" \" + int.Max(3, 9));
+                Debug.Log(\"\" + \"abc\".Substring(1, 2).ToUpper().Length);
+            }
+        }",
+    );
+    assert_eq!(
+        out,
+        [
+            "[Merhaba, dünya]",
+            "Merhaba|dünya",
+            "9 -1 3",
+            "truetruefalse",
+            "MERHABA, DÜNYA merhaba, dünya",
+            "a + b + c",
+            "4:x/yy//z",
+            "-110",
+            "007|ab..|",
+            "truetruefalse",
+            "40 1.5 true 9",
+            "2",
+        ]
+    );
+}
+
+#[test]
+fn string_faults_and_errors() {
+    let limits = Limits::default();
+    let f = |body: &str| {
+        fault(
+            &format!("class Program {{ void Main() {{ {body} }} }}"),
+            limits,
+        )
+    };
+    assert_eq!(
+        f("Debug.Log(\"abc\".Substring(2, 2));"),
+        Fault::IndexOutOfRange
+    );
+    assert_eq!(
+        f("Debug.Log(\"abc\".Substring(-1, 1));"),
+        Fault::IndexOutOfRange
+    );
+    assert_eq!(f("int n = int.Parse(\"12a\");"), Fault::Format);
+    assert_eq!(
+        f("string s = null; Debug.Log(s.Trim());"),
+        Fault::NullReference
+    );
+    assert_eq!(f("Debug.Print(\"şı\"[2]);"), Fault::IndexOutOfRange);
+    let cases: &[(&str, &str)] = &[
+        (
+            "class Program { void Main() { \"a\".Foo(); } }",
+            "`string` has no method `Foo`",
+        ),
+        (
+            "class Program { void Main() { int x = 1; x.Trim(); } }",
+            "`int` has no method `Trim`",
+        ),
+        (
+            "class Program { void Main() { \"a\".Substring(1); } }",
+            "`Substring` takes 2 argument(s), given 1",
+        ),
+        (
+            "class Program { void Main() { char c = 65; } }",
+            "expected `char`, found `int`",
+        ),
+        (
+            "class Program { void Main() { string s = \"a\"; s[0] = 'b'; } }",
+            "",
+        ),
+    ];
+    for (src, want) in cases {
+        let e = error(src);
+        assert!(e.contains(want), "{src}\n  expected `{want}`, got: {e}");
+    }
+}
+
+/// The VM's own natives check their declared signatures.
+#[test]
+fn intrinsic_signatures_are_checked() {
+    let bad = build_lib(
+        "namespace Ferrite; public class String { public static extern int Trim(string s); }",
+        &[],
+        "ferrite.framework",
+    );
+    let e = load(vec![bad]).err().unwrap();
+    assert!(matches!(e, LoadError::BadMethod { .. }), "{e:?}");
 }

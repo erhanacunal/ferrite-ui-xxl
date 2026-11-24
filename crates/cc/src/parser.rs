@@ -55,6 +55,7 @@ impl Parser {
             Tok::Ident(n) => format!("`{n}`"),
             Tok::Int(v) => format!("`{v}`"),
             Tok::Float(v) => format!("`{v}`"),
+            Tok::Char(c) => format!("`'{}'`", char::from_u32(*c).unwrap_or('?')),
             Tok::Str(s) => format!("\"{s}\""),
             Tok::Sym(s) => format!("`{s}`"),
             Tok::Eof => "end of file".to_string(),
@@ -496,6 +497,10 @@ impl Parser {
                 self.bump();
                 Type::Bool
             }
+            Tok::Sym("char") => {
+                self.bump();
+                Type::Char
+            }
             Tok::Ident(_) => Type::Class(self.qname()?),
             _ => return Err(self.unexpected("a type")),
         })
@@ -531,7 +536,11 @@ impl Parser {
     /// Does a local declaration start here?
     fn at_local(&self) -> bool {
         match self.peek() {
-            Tok::Sym("int" | "bool" | "float" | "string" | "var") => true,
+            // `int.Parse(...)` is an expression
+            Tok::Sym("int" | "bool" | "float" | "string" | "char") => {
+                *self.peek_at(1) != Tok::Sym(".")
+            }
+            Tok::Sym("var") => true,
             // `T x`, `A.B.T x`, `T[] x`
             Tok::Ident(_) => {
                 let i = self.skip_type_name(0);
@@ -838,7 +847,7 @@ impl Parser {
     fn at_cast(&self) -> bool {
         // the index after the type
         let i = match self.peek_at(0) {
-            Tok::Sym("int" | "bool" | "float" | "string") => {
+            Tok::Sym("int" | "bool" | "float" | "string" | "char") => {
                 let mut i = 1;
                 while *self.peek_at(i) == Tok::Sym("[") && *self.peek_at(i + 1) == Tok::Sym("]") {
                     i += 2;
@@ -858,7 +867,9 @@ impl Parser {
             Tok::Ident(_)
                 | Tok::Int(_)
                 | Tok::Float(_)
+                | Tok::Char(_)
                 | Tok::Str(_)
+                | Tok::Sym("int" | "bool" | "float" | "string" | "char")
                 | Tok::Sym("(" | "this" | "base" | "new" | "null" | "true" | "false" | "!" | "~")
         ) || keyword && matches!(self.peek_at(i + 1), Tok::Sym("-" | "+"))
     }
@@ -893,7 +904,12 @@ impl Parser {
         let kind = match self.bump() {
             Tok::Int(v) => ExprKind::Int(v),
             Tok::Float(v) => ExprKind::Float(v),
+            Tok::Char(c) => ExprKind::Char(c),
             Tok::Str(s) => ExprKind::Str(s),
+            // `int.Parse(s)`, `string.Join(...)`: the type's framework class
+            Tok::Sym(k @ ("int" | "bool" | "float" | "string" | "char")) if self.is(".") => {
+                ExprKind::Name(k.to_string())
+            }
             Tok::Ident(n) if self.is("=>") => {
                 let params = vec![LambdaParam {
                     name: n,

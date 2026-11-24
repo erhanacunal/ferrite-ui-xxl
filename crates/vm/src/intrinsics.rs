@@ -1,0 +1,272 @@
+//! Natives the VM implements itself: the methods of `string`, `char` and the
+//! parsers (`int.Parse`), declared `extern` in the framework (`lib/String.fr`,
+//! `Char.fr`, `Int.fr`, `Float.fr`) and resolved before the host's natives.
+//! Each has a fixed signature the loader checks, since the code trusts it
+//! (a returned handle must be a reference to the collector).
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use ferrite_format::{Kind, MethodDef, TypeRef};
+
+use crate::{Fault, Vm, builtin, read_str};
+
+/// Set in `Native::id` for an intrinsic (the rest: its index in `TABLE`).
+pub const BIT: u32 = 0x8000_0000;
+
+#[derive(Clone, Copy)]
+enum Op {
+    Substring,
+    IndexOf,
+    LastIndexOf,
+    Contains,
+    StartsWith,
+    EndsWith,
+    ToUpper,
+    ToLower,
+    Trim,
+    Replace,
+    Split,
+    CompareTo,
+    Join,
+    FromChars,
+    ToChars,
+    ParseInt,
+    ParseFloat,
+    IsDigit,
+    IsLetter,
+    IsWhiteSpace,
+    IsUpper,
+    IsLower,
+    CharToUpper,
+    CharToLower,
+}
+
+/// A parameter / return type: kind and array dimensions.
+type T = (Kind, u8);
+const S: T = (Kind::Str, 0);
+const I: T = (Kind::Int, 0);
+const B: T = (Kind::Bool, 0);
+const F: T = (Kind::Float, 0);
+const C: T = (Kind::Char, 0);
+const SS: T = (Kind::Str, 1);
+const CS: T = (Kind::Char, 1);
+
+const STR: &str = "Ferrite.String";
+const CHR: &str = "Ferrite.Char";
+
+/// class, method, op, parameters, return
+const TABLE: &[(&str, &str, Op, &[T], T)] = &[
+    (STR, "Substring", Op::Substring, &[S, I, I], S),
+    (STR, "IndexOf", Op::IndexOf, &[S, S], I),
+    (STR, "LastIndexOf", Op::LastIndexOf, &[S, S], I),
+    (STR, "Contains", Op::Contains, &[S, S], B),
+    (STR, "StartsWith", Op::StartsWith, &[S, S], B),
+    (STR, "EndsWith", Op::EndsWith, &[S, S], B),
+    (STR, "ToUpper", Op::ToUpper, &[S], S),
+    (STR, "ToLower", Op::ToLower, &[S], S),
+    (STR, "Trim", Op::Trim, &[S], S),
+    (STR, "Replace", Op::Replace, &[S, S, S], S),
+    (STR, "Split", Op::Split, &[S, C], SS),
+    (STR, "CompareTo", Op::CompareTo, &[S, S], I),
+    (STR, "Join", Op::Join, &[S, SS], S),
+    (STR, "FromChars", Op::FromChars, &[CS], S),
+    (STR, "ToChars", Op::ToChars, &[S], CS),
+    ("Ferrite.Int", "Parse", Op::ParseInt, &[S], I),
+    ("Ferrite.Float", "Parse", Op::ParseFloat, &[S], F),
+    (CHR, "IsDigit", Op::IsDigit, &[C], B),
+    (CHR, "IsLetter", Op::IsLetter, &[C], B),
+    (CHR, "IsWhiteSpace", Op::IsWhiteSpace, &[C], B),
+    (CHR, "IsUpper", Op::IsUpper, &[C], B),
+    (CHR, "IsLower", Op::IsLower, &[C], B),
+    (CHR, "ToUpper", Op::CharToUpper, &[C], C),
+    (CHR, "ToLower", Op::CharToLower, &[C], C),
+];
+
+/// The intrinsic `class.method`, if `m` (static) has its signature: its id
+/// (with `BIT`); `Some(Err(()))` for the right name but the wrong signature.
+pub fn resolve(class: &str, method: &str, m: &MethodDef) -> Option<Result<u32, ()>> {
+    let k = TABLE
+        .iter()
+        .position(|(c, n, ..)| *c == class && *n == method)?;
+    let (.., params, ret) = TABLE[k];
+    let same = |t: &TypeRef, w: &T| t.kind == w.0 && t.dims == w.1;
+    let ok = m.params.len() == params.len()
+        && m.params.iter().zip(params).all(|(t, w)| same(t, w))
+        && same(&m.ret, &ret);
+    Some(if ok { Ok(BIT | k as u32) } else { Err(()) })
+}
+
+fn ch(c: u32) -> char {
+    char::from_u32(c).unwrap_or('\u{FFFD}')
+}
+
+/// Char index of byte offset `b` in `s`.
+fn char_index(s: &str, b: usize) -> u32 {
+    s[..b].chars().count() as u32
+}
+
+impl Vm {
+    /// Run intrinsic `id` (without `BIT`).
+    pub(crate) fn intrinsic(&mut self, id: u32, args: &[u32]) -> Result<u32, Fault> {
+        let op = TABLE.get(id as usize).ok_or(Fault::BadAccess)?.2;
+        let a = |i: usize| args[i];
+        Ok(match op {
+            Op::Substring => {
+                let s = self.text(a(0))?;
+                let (start, len) = (a(1) as i32, a(2) as i32);
+                let n = s.chars().count() as i64;
+                if start < 0 || len < 0 || start as i64 + len as i64 > n {
+                    return Err(Fault::IndexOutOfRange);
+                }
+                let sub: String = s.chars().skip(start as usize).take(len as usize).collect();
+                self.new_string(sub.as_bytes())?
+            }
+            Op::IndexOf | Op::LastIndexOf => {
+                let (s, v) = (self.text(a(0))?, self.text(a(1))?);
+                let at = if matches!(op, Op::IndexOf) {
+                    s.find(v.as_str())
+                } else {
+                    s.rfind(v.as_str())
+                };
+                at.map_or(-1, |b| char_index(&s, b) as i32) as u32
+            }
+            Op::Contains | Op::StartsWith | Op::EndsWith => {
+                let (s, v) = (self.text(a(0))?, self.text(a(1))?);
+                (match op {
+                    Op::Contains => s.contains(v.as_str()),
+                    Op::StartsWith => s.starts_with(v.as_str()),
+                    _ => s.ends_with(v.as_str()),
+                }) as u32
+            }
+            Op::ToUpper | Op::ToLower | Op::Trim => {
+                let s = self.text(a(0))?;
+                let t = match op {
+                    Op::ToUpper => s.to_uppercase(),
+                    Op::ToLower => s.to_lowercase(),
+                    _ => String::from(s.trim()),
+                };
+                if t == s {
+                    a(0) // unchanged: the same (immutable) string
+                } else {
+                    self.new_string(t.as_bytes())?
+                }
+            }
+            Op::Replace => {
+                let (s, old, new) = (self.text(a(0))?, self.text(a(1))?, self.text(a(2))?);
+                if old.is_empty() || !s.contains(old.as_str()) {
+                    a(0)
+                } else {
+                    let t = s.replace(old.as_str(), &new);
+                    self.new_string(t.as_bytes())?
+                }
+            }
+            Op::Split => {
+                let s = self.text(a(0))?;
+                let parts: Vec<&str> = s.split(ch(a(1))).collect();
+                let arr = self.alloc(builtin::ARRAY_REF, parts.len())?;
+                // the strings' allocations may collect: keep the array
+                self.pinned.push(arr);
+                let mut r = Ok(arr);
+                for (i, p) in parts.iter().enumerate() {
+                    match self.new_string(p.as_bytes()) {
+                        Ok(h) => {
+                            self.heap.set(arr, i, h);
+                        }
+                        Err(f) => {
+                            r = Err(f);
+                            break;
+                        }
+                    }
+                }
+                self.pinned.pop();
+                r?
+            }
+            Op::CompareTo => {
+                let (s, v) = (self.text(a(0))?, self.text(a(1))?);
+                // UTF-8 byte order is code point order
+                match s.as_bytes().cmp(v.as_bytes()) {
+                    core::cmp::Ordering::Less => -1i32 as u32,
+                    core::cmp::Ordering::Equal => 0,
+                    core::cmp::Ordering::Greater => 1,
+                }
+            }
+            Op::Join => {
+                let sep = if a(0) == 0 {
+                    String::new()
+                } else {
+                    self.text(a(0))?
+                };
+                let parts = self.array_words(a(1))?;
+                let mut out = String::new();
+                for (i, &h) in parts.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(&sep);
+                    }
+                    if h != 0 {
+                        out.push_str(&self.text(h)?);
+                    }
+                }
+                self.new_string(out.as_bytes())?
+            }
+            Op::FromChars => {
+                let cs = self.array_words(a(0))?;
+                let s: String = cs.iter().map(|&c| ch(c)).collect();
+                self.new_string(s.as_bytes())?
+            }
+            Op::ToChars => {
+                let s = self.text(a(0))?;
+                let cs: Vec<u32> = s.chars().map(|c| c as u32).collect();
+                let arr = self.alloc(builtin::ARRAY_PRIM, cs.len())?;
+                for (i, c) in cs.into_iter().enumerate() {
+                    self.heap.set(arr, i, c);
+                }
+                arr
+            }
+            Op::ParseInt => {
+                let s = self.text(a(0))?;
+                s.trim().parse::<i32>().map_err(|_| Fault::Format)? as u32
+            }
+            Op::ParseFloat => {
+                let s = self.text(a(0))?;
+                s.trim()
+                    .parse::<f32>()
+                    .map_err(|_| Fault::Format)?
+                    .to_bits()
+            }
+            Op::IsDigit => ch(a(0)).is_ascii_digit() as u32,
+            Op::IsLetter => ch(a(0)).is_alphabetic() as u32,
+            Op::IsWhiteSpace => ch(a(0)).is_whitespace() as u32,
+            Op::IsUpper => ch(a(0)).is_uppercase() as u32,
+            Op::IsLower => ch(a(0)).is_lowercase() as u32,
+            Op::CharToUpper | Op::CharToLower => {
+                let c = ch(a(0));
+                let mut m: Vec<char> = if matches!(op, Op::CharToUpper) {
+                    c.to_uppercase().collect()
+                } else {
+                    c.to_lowercase().collect()
+                };
+                // one char only (`ß` stays `ß`)
+                if m.len() == 1 {
+                    m.pop().unwrap() as u32
+                } else {
+                    a(0)
+                }
+            }
+        })
+    }
+
+    /// String `h` as text (null faults).
+    fn text(&self, h: u32) -> Result<String, Fault> {
+        if h == 0 {
+            return Err(Fault::NullReference);
+        }
+        read_str(&self.heap, h).ok_or(Fault::BadAccess)
+    }
+
+    /// The elements of array `h` (null faults).
+    fn array_words(&self, h: u32) -> Result<Vec<u32>, Fault> {
+        let n = self.array_len(h)?;
+        let w = self.heap.words(h).ok_or(Fault::BadAccess)?;
+        Ok(w[..n].to_vec())
+    }
+}

@@ -1,0 +1,48 @@
+namespace Ferrite;
+
+// The methods of `string`: `s.Substring(1, 2)` calls `String.Substring(s, 1, 2)`,
+// `string.Join(...)` a static one. Indices and lengths count chars (code
+// points). The externs are the VM's own (crates/vm/src/intrinsics.rs).
+public class String {
+    public static extern string Substring(string s, int start, int length);
+    // char index of the first / last `value`, or -1
+    public static extern int IndexOf(string s, string value);
+    public static extern int LastIndexOf(string s, string value);
+    public static extern bool Contains(string s, string value);
+    public static extern bool StartsWith(string s, string value);
+    public static extern bool EndsWith(string s, string value);
+    public static extern string ToUpper(string s);
+    public static extern string ToLower(string s);
+    public static extern string Trim(string s);
+    public static extern string Replace(string s, string old, string value);
+    public static extern string[] Split(string s, char separator);
+    // ordinal: < 0, 0, > 0
+    public static extern int CompareTo(string s, string other);
+    public static extern string Join(string separator, string[] parts);
+    public static extern string FromChars(char[] chars);
+    public static extern char[] ToChars(string s);
+
+    public static bool IsNullOrEmpty(string s) {
+        return s == null || s.Length == 0;
+    }
+
+    public static string PadLeft(string s, int width, char pad) {
+        string p = "";
+        for (int i = s.Length; i < width; i++) {
+            p += pad;
+        }
+        return p + s;
+    }
+
+    public static string PadRight(string s, int width, char pad) {
+        string r = s;
+        for (int i = s.Length; i < width; i++) {
+            r += pad;
+        }
+        return r;
+    }
+
+    public static string ToString(string s) {
+        return s;
+    }
+}

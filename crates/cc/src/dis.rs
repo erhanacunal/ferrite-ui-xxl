@@ -104,6 +104,7 @@ fn ty(m: &Module, t: TypeRef) -> String {
         Kind::Void => "void".into(),
         Kind::Int => "int".into(),
         Kind::Bool => "bool".into(),
+        Kind::Char => "char".into(),
         Kind::Float => "float".into(),
         Kind::Str => "string".into(),
         Kind::Ref if t.class == NONE => "ref".into(),

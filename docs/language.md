@@ -64,19 +64,36 @@ carry no state).
   its layout without recompiling apps. An app may subclass a library class;
   `private` library members are hidden from it.
 - **Types:** `int` (32-bit, wrapping), `float` (32-bit IEEE), `bool`,
-  `string`, `void` (returns only), class and interface types, arrays
+  `char` (a Unicode code point), `string`, `void` (returns only), class and interface types, arrays
   (`int[]`, `Shape[]`, `int[][]`). `null` for any reference type (classes,
   strings, arrays). The one implicit conversion is `int` → `float`
-  (assignments, arguments, returns, array elements, mixed arithmetic);
-  `(int)f` truncates toward zero (saturating, NaN = 0), `(float)i`.
+  (assignments, arguments, returns, array elements, mixed arithmetic), and
+  `char` → `int` / `float`; `(int)f` truncates toward zero (saturating,
+  NaN = 0), `(float)i`, `(char)i`, `(int)c`. Chars compute and compare as
+  ints (`c - 'a'` is an `int`); `c++` and `c += 1` stay chars.
   Conditions are `bool`.
 - **Literals:** `42`, `0xFF`, `1_000`, `1.5`, `1e3`, `2f`, `"text"` (escapes
-  `\n \t \r \0 \\ \" \'`), `'a'` (an `int`: the character's code), `true`,
+  `\n \t \r \0 \\ \" \'`), `'ğ'` (a `char`), `true`,
   `false`, `null`.
 - **Strings:** immutable UTF-8; one shared instance per literal. `+`
-  concatenates (an `int`, `float` or `bool` operand converts; null counts as
-  `""`), `== !=` compare contents, `s.Length` (bytes), `s[i]` (a byte as an
-  `int`; no `char` type yet). `Debug.Log(string)` prints one.
+  concatenates (an `int`, `float`, `bool` or `char` operand converts; null
+  counts as `""`), `== !=` compare contents. Lengths and indices count chars
+  (code points): `s.Length`, `s[i]` (a `char`; direct on ASCII strings,
+  decoded otherwise), `foreach (char c in s)`. Methods: `Substring(start,
+  length)`, `IndexOf` / `LastIndexOf(string)` (-1 when absent), `Contains`,
+  `StartsWith`, `EndsWith`, `ToUpper`, `ToLower`, `Trim`, `Replace(old,
+  new)`, `Split(char)`, `CompareTo` (ordinal), `PadLeft` / `PadRight(width,
+  char)`, `ToChars()`; static `string.Join(sep, parts)`,
+  `string.FromChars(chars)`, `string.IsNullOrEmpty(s)`. `Debug.Log(string)`
+  prints one.
+- **Methods of primitive types:** `x.M(args)` on an `int`, `float`, `bool`,
+  `char` or `string` calls the static `M(x, args)` of its framework class
+  (`Ferrite.Int`, `Float`, `Bool`, `Char`, `String`), and `int.Parse(s)`
+  names that class; so the framework adds methods in `.fr` (or as VM
+  intrinsics). `int.Parse` / `float.Parse` (a bad number faults with
+  `Format`), `ToString()`, `int.Min` / `Max` / `Abs`; `char.IsDigit`,
+  `IsLetter`, `IsWhiteSpace`, `IsUpper`, `IsLower`, `ToUpper`, `ToLower`
+  (also `c.IsDigit()`).
 - **Arrays:** `new int[n]` (zeroed / null elements), `new int[] { 1, 2 }`,
   jagged `new int[n][]`; `a[i]` (outside `0..Length` faults), `a.Length`.
   Invariant: a `Bird[]` is not an `Animal[]`. Elements are one word each.
@@ -150,7 +167,7 @@ carry no state).
 
 - The framework loaded once and shared by all processes (the boot image);
   permissions granted by the user at install, not just declared.
-- `char`, string methods (`Substring`, `IndexOf`, `Split`, formatting),
-  `byte[]` packed four per word, `int.Parse`.
+- `byte[]` packed four per word, string formatting (`$"..."`),
+  `StringBuilder`.
 - Exceptions (`try` / `catch` / `throw`), then generics.
 - Several compile errors per run, warnings.
