@@ -5,9 +5,11 @@ it, the VM reads it. This page explains; the code is the reference.
 
 ## Module (`.frx`)
 
-Little-endian. Header `FRX\0`, version (4), flags, package id (string),
+Little-endian. Header `FRX\0`, version (5), flags, package id (string),
 package version, entry class (an own class, `Program`, or `NONE` =
-0xFFFFFFFF for a library). Then the tables:
+0xFFFFFFFF for a library), label (string or `NONE`), permission bits
+(`permissions::NAMES`; a library: 0), requires (count u16, each a package
+id string + minimum version). Then the tables:
 
 - **strings:** names and string literals. Length u16 + UTF-8.
 - **import classes:** full names of classes defined by modules loaded before.

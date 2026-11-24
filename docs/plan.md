@@ -96,10 +96,16 @@ platform port, so the render tree is ported once, onto the new view model.
   lambdas with C# closures (environment objects per scope), method groups;
   no VM change (delegates are abstract classes, lambdas synthetic
   subclasses). 43 tests.
+- 2026-11-24: package manifests (`package.toml`: id, version, label, kind,
+  permissions, required libraries); module format v5 records them; the
+  loader checks required packages and versions, imports only from required
+  packages, and natives fault without the app's permission; `fr` builds
+  package directories with `-L` library directories (examples `geo` +
+  `shapes`). 50 tests.
 
 ## Next steps
 
 1. VM on the board: a minimal BSP entry that runs a module from storage and
    prints over the console (the start of phase 3).
-2. Package manifest (permissions, required libraries + versions).
-3. String methods, `char`, packed `byte[]`; multicast delegates / events.
+2. String methods, `char`, packed `byte[]`.
+3. Multicast delegates / events.
