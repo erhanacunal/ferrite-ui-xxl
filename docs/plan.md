@@ -80,12 +80,15 @@ platform port, so the render tree is ported once, onto the new view model.
   methods, int / bool, control flow, natives, precise mark-compact GC)
   compiled and run on the host; 18 tests; the VM builds for
   `armv7a-none-eabihf`.
+- 2026-11-24: namespaces (`namespace` / `using`, `Ferrite` always visible)
+  and packages: the framework is its own library module; modules import
+  classes / methods / fields by name and the loader links them, so a library
+  may change its layout under a compiled app. 24 tests.
 
 ## Next steps
 
-1. Namespaces + packages (docs/language.md "Next"): fully qualified names,
-   the framework as a separate library module linked at load.
-2. `virtual` / `override` / interfaces, `base(...)`, casts.
-3. `float`, `string`, arrays.
-4. VM on the board: a minimal BSP entry that runs a module from storage and
+1. `virtual` / `override` / interfaces, `base(...)`, casts.
+2. `float`, `string`, arrays.
+3. VM on the board: a minimal BSP entry that runs a module from storage and
    prints over the console (the start of phase 3).
+4. Package manifest (permissions, required libraries + versions).

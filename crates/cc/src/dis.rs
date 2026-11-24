@@ -1,40 +1,67 @@
-//! Disassembler (`fr dis`).
+//! Disassembler (`fr dis`): a module before linking, with its own names.
 
 use std::fmt::Write;
 
-use ferrite_format::module::{NONE, flags};
+use ferrite_format::module::{NONE, field_flags, flags};
 use ferrite_format::op::{self, Fmt};
-use ferrite_format::{Kind, Module};
+use ferrite_format::{Kind, Module, TypeRef};
 
 pub fn module(m: &Module) -> String {
     let mut out = String::new();
+    let entry = if m.entry == NONE { "library".to_string() } else { format!("entry {}", m.class_name(m.entry)) };
+    writeln!(out, "module {} v{}  ({entry})", m.str(m.name), m.package_version).unwrap();
+    for &c in &m.import_classes {
+        writeln!(out, "import class {}", m.str(c)).unwrap();
+    }
+    for r in &m.import_methods {
+        writeln!(out, "import method {}.{}", m.class_name(r.class), m.str(r.name)).unwrap();
+    }
     for (ci, c) in m.classes.iter().enumerate() {
-        let base = if c.super_class == NONE { String::new() } else {
-            format!(" : {}", m.str(m.classes[c.super_class as usize].name))
-        };
-        let entry = if m.entry == ci as u32 { "  // entry" } else { "" };
-        writeln!(out, "class {}{base}{entry}", m.str(c.name)).unwrap();
+        let base = if c.super_class == NONE { String::new() } else { format!(" : {}", m.class_name(c.super_class)) };
+        writeln!(out, "class {}{base}", m.str(c.name)).unwrap();
         for f in &c.fields {
-            writeln!(out, "  field {} {:?}", m.str(f.name), f.kind).unwrap();
+            let private = if f.flags & field_flags::PRIVATE != 0 { "private " } else { "" };
+            writeln!(out, "  field {private}{} {}", ty(m, f.ty), m.str(f.name)).unwrap();
         }
         for (mi, d) in m.methods.iter().enumerate().filter(|(_, d)| d.class == ci as u32) {
             let mut fl = String::new();
-            for (bit, name) in [(flags::STATIC, "static "), (flags::NATIVE, "native "), (flags::CTOR, "ctor ")] {
+            for (bit, name) in [
+                (flags::PRIVATE, "private "),
+                (flags::STATIC, "static "),
+                (flags::NATIVE, "native "),
+                (flags::CTOR, "ctor "),
+            ] {
                 if d.is(bit) {
                     fl.push_str(name);
                 }
             }
-            let params: Vec<String> = d.params.iter().map(|k| format!("{k:?}")).collect();
-            writeln!(out, "  #{mi} {fl}{}({}) -> {:?}  regs {}  refs [{}]", m.str(d.name), params.join(", "),
-                d.ret, d.regs, refs(d.regs, |r| d.is_ref_reg(r))).unwrap();
+            let params: Vec<String> = d.params.iter().map(|&t| ty(m, t)).collect();
+            let refs: Vec<String> = (0..d.regs as usize).filter(|&r| d.is_ref_reg(r)).map(|r| format!("r{r}")).collect();
+            writeln!(
+                out,
+                "  #{mi} {fl}{} {}({})  regs {}  refs [{}]",
+                ty(m, d.ret),
+                m.str(d.name),
+                params.join(", "),
+                d.regs,
+                refs.join(" ")
+            )
+            .unwrap();
             out.push_str(&code(m, &d.code));
         }
     }
     out
 }
 
-fn refs(n: u16, is_ref: impl Fn(usize) -> bool) -> String {
-    (0..n as usize).filter(|&r| is_ref(r)).map(|r| format!("r{r}")).collect::<Vec<_>>().join(" ")
+fn ty(m: &Module, t: TypeRef) -> String {
+    match t.kind {
+        Kind::Void => "void".into(),
+        Kind::Int => "int".into(),
+        Kind::Bool => "bool".into(),
+        Kind::Float => "float".into(),
+        Kind::Ref if t.class == NONE => "ref".into(),
+        Kind::Ref => m.class_name(t.class).to_string(),
+    }
 }
 
 pub fn code(m: &Module, code: &[u8]) -> String {
@@ -57,13 +84,18 @@ pub fn code(m: &Module, code: &[u8]) -> String {
             Fmt::RI => format!("r{}, {}", b[0], i32::from_le_bytes([b[1], b[2], b[3], b[4]])),
             Fmt::L => format!("{}", u16_at(0)),
             Fmt::RL => format!("r{}, {}", b[0], u16_at(1)),
-            Fmt::RC => format!("r{}, {}", b[0], m.str(m.classes[u16_at(1) as usize].name)),
-            Fmt::RRF => format!("r{}, r{}, [{}]", b[0], b[1], u16_at(2)),
+            Fmt::RC => format!("r{}, {}", b[0], m.class_name(u16_at(1) as u32)),
+            Fmt::RRF => {
+                let field = m.field_refs.get(u16_at(2) as usize).map_or("?".to_string(), |r| {
+                    format!("{}.{}", m.class_name(r.class), m.str(r.name))
+                });
+                format!("r{}, r{}, {field}", b[0], b[1])
+            }
             Fmt::Call => {
-                let t = &m.methods[u16_at(0) as usize];
-                let cls = m.str(m.classes[t.class as usize].name);
-                let ret = if t.ret == Kind::Void { "" } else { " ->" };
-                format!("{cls}.{} r{}..+{}{ret}", m.str(t.name), b[2], b[3])
+                let target = m.method_ref(u16_at(0) as u32).map_or("?".to_string(), |r| {
+                    format!("{}.{}", m.class_name(r.class), m.str(r.name))
+                });
+                format!("{target} r{}..+{}", b[2], b[3])
             }
         };
         writeln!(out, "    {pc:4}: {name:<8} {args}").unwrap();

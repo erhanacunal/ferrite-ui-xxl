@@ -1,7 +1,7 @@
 //! The ferrite compiler: C#-like source → `ferrite_format::Module`.
 //!
-//! All sources of a program (its files plus the framework library in `lib/`)
-//! are compiled together into one module.
+//! A program's sources compile into one module; the framework (`lib/`) is a
+//! separate library module the program imports from, linked at load.
 
 pub mod ast;
 pub mod codegen;
@@ -51,13 +51,15 @@ pub struct Source<'a> {
     pub text: &'a str,
 }
 
-/// Compile `sources` into one module. With `require_entry` a `Program`
-/// class must exist (an app); without, it is optional (a library).
-pub fn compile(sources: &[Source], require_entry: bool) -> Result<Module, Diag> {
-    let mut classes = Vec::new();
+pub use codegen::{CORE_NAMESPACE, Options};
+
+/// Compile `sources` into one module, against the library modules `libs`
+/// (their classes are imported, not copied).
+pub fn compile(sources: &[Source], libs: &[Module], opts: &Options) -> Result<Module, Diag> {
+    let mut units = Vec::new();
     for (i, s) in sources.iter().enumerate() {
         let toks = lexer::lex(i as u16, s.text)?;
-        classes.extend(parser::Parser::new(toks).unit()?);
+        units.push(parser::Parser::new(toks).unit()?);
     }
-    codegen::generate(&classes, require_entry)
+    codegen::generate(&units, libs, opts)
 }

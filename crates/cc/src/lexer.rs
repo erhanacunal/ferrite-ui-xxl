@@ -14,7 +14,7 @@ pub enum Tok {
 const KEYWORDS: &[&str] = &[
     "class", "static", "extern", "public", "private", "protected", "void", "int", "bool",
     "var", "new", "return", "if", "else", "while", "for", "true", "false", "null", "this",
-    "break", "continue",
+    "break", "continue", "namespace", "using",
 ];
 
 // Longest first.

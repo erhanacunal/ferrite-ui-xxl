@@ -6,9 +6,9 @@
 
 use std::collections::HashMap;
 
-use ferrite_format::module::{NONE, flags};
+use ferrite_format::module::{NONE, field_flags, flags};
 use ferrite_format::op;
-use ferrite_format::{ClassDef, FieldDef, Kind, MethodDef, Module};
+use ferrite_format::{ClassDef, FieldDef, Kind, MemberRef, MethodDef, Module, TypeRef};
 
 use crate::ast::*;
 use crate::{Diag, Pos};
@@ -45,7 +45,7 @@ impl Ty {
 struct FieldInfo {
     name: String,
     ty: Ty,
-    slot: u16,
+    /// the class declaring it
     owner: usize,
     private: bool,
 }
@@ -60,56 +60,138 @@ struct MethodInfo {
     is_ctor: bool,
     private: bool,
     pos: Pos,
+    /// own method: its index in the module (None = from a library)
+    own: Option<u32>,
 }
 
 struct ClassInfo {
+    /// full name (`Namespace.Class`)
     name: String,
     base: Option<usize>,
-    /// all fields, inherited first; index = slot
+    /// all fields, inherited first
     fields: Vec<FieldInfo>,
     /// own methods by name
     methods: HashMap<String, usize>,
-    ctor: usize,
+    ctor: Option<usize>,
+    /// own class: its index in the module (None = from a library)
+    own: Option<u32>,
+    /// own class: index in `decls`
+    decl: Option<usize>,
 }
 
+/// The names a file sees: its namespace and `using`s.
+struct Scope {
+    namespace: String,
+    usings: Vec<String>,
+}
+
+/// Compile options.
+pub struct Options<'a> {
+    /// package id written into the module (`com.example.hello`)
+    pub package: &'a str,
+    pub version: u32,
+    /// an app: a `Program` class must exist
+    pub require_entry: bool,
+}
+
+/// Namespace every file sees without a `using` (like `java.lang`).
+pub const CORE_NAMESPACE: &str = "Ferrite";
+
 pub struct Gen<'a> {
-    decls: &'a [ClassDecl],
+    /// own class declarations and the scope (file) of each
+    decls: Vec<(&'a ClassDecl, usize)>,
+    scopes: Vec<Scope>,
     classes: Vec<ClassInfo>,
     by_name: HashMap<String, usize>,
     methods: Vec<MethodInfo>,
-    /// method → (class decl, Some(index in decl.methods) / None = constructor)
-    sources: Vec<(usize, Option<usize>)>,
+    /// own method → (decl index, Some(index in decl.methods) / None = constructor)
+    sources: HashMap<usize, (usize, Option<usize>)>,
+    /// own classes / methods in module order
+    own_classes: Vec<usize>,
+    own_methods: Vec<usize>,
     strings: Vec<String>,
     string_ids: HashMap<String, u32>,
+    import_classes: Vec<u32>,
+    class_imports: HashMap<usize, u32>,
+    import_methods: Vec<MemberRef>,
+    method_imports: HashMap<usize, u32>,
+    field_refs: Vec<MemberRef>,
+    field_ref_ids: HashMap<(u32, String), u32>,
+    /// scope of the code being generated
+    scope: usize,
 }
 
-pub fn generate(decls: &[ClassDecl], require_entry: bool) -> R<Module> {
+pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
     let mut g = Gen {
-        decls,
+        decls: vec![],
+        scopes: vec![],
         classes: vec![],
         by_name: HashMap::new(),
         methods: vec![],
-        sources: vec![],
+        sources: HashMap::new(),
+        own_classes: vec![],
+        own_methods: vec![],
         strings: vec![],
         string_ids: HashMap::new(),
+        import_classes: vec![],
+        class_imports: HashMap::new(),
+        import_methods: vec![],
+        method_imports: HashMap::new(),
+        field_refs: vec![],
+        field_ref_ids: HashMap::new(),
+        scope: 0,
     };
+    for u in units {
+        let s = g.scopes.len();
+        g.scopes.push(Scope { namespace: u.namespace.clone(), usings: u.usings.clone() });
+        g.decls.extend(u.classes.iter().map(|c| (c, s)));
+    }
+    for lib in libs {
+        g.declare_library(lib)?;
+    }
     g.declare()?;
-    let entry = match g.by_name.get("Program") {
-        Some(&c) => {
-            g.check_entry(c)?;
-            c as u32
+    let programs: Vec<usize> = g
+        .own_classes
+        .iter()
+        .copied()
+        .filter(|&c| g.classes[c].name.rsplit('.').next() == Some("Program"))
+        .collect();
+    let entry = match programs.as_slice() {
+        [c] => {
+            g.check_entry(*c)?;
+            g.classes[*c].own.unwrap()
         }
-        None if require_entry => {
+        [] if opts.require_entry => {
             return Err(Diag::new(Pos::default(), "no `class Program` (the program's entry)"));
         }
-        None => NONE,
+        [] => NONE,
+        [_, c, ..] => {
+            let pos = g.decls[g.classes[*c].decl.unwrap()].0.pos;
+            return Err(Diag::new(pos, "more than one `Program` class"));
+        }
     };
-    let mut methods = Vec::with_capacity(g.methods.len());
-    for mi in 0..g.methods.len() {
+    let mut methods = Vec::with_capacity(g.own_methods.len());
+    for k in 0..g.own_methods.len() {
+        let mi = g.own_methods[k];
         methods.push(g.method(mi)?);
     }
-    let classes = (0..g.classes.len()).map(|c| g.class_def(c)).collect();
-    Ok(Module { strings: g.strings, classes, methods, entry })
+    let mut classes = Vec::with_capacity(g.own_classes.len());
+    for k in 0..g.own_classes.len() {
+        let c = g.own_classes[k];
+        classes.push(g.class_def(c));
+    }
+    let name = g.intern(opts.package);
+    Ok(Module {
+        name,
+        package_version: opts.version,
+        strings: g.strings,
+        import_classes: g.import_classes,
+        import_methods: g.import_methods,
+        field_refs: g.field_refs,
+        classes,
+        methods,
+        entry,
+    })
 }
 
 impl<'a> Gen<'a> {
@@ -123,16 +205,151 @@ impl<'a> Gen<'a> {
         i
     }
 
+    // --- module-local indices (imports are added as they are used) ---
+
+    fn class_local(&mut self, c: usize) -> u32 {
+        if let Some(o) = self.classes[c].own {
+            return o;
+        }
+        if let Some(&i) = self.class_imports.get(&c) {
+            return i;
+        }
+        let name = self.classes[c].name.clone();
+        let s = self.intern(&name);
+        let i = (self.own_classes.len() + self.import_classes.len()) as u32;
+        self.import_classes.push(s);
+        self.class_imports.insert(c, i);
+        i
+    }
+
+    fn class_operand(&mut self, c: usize, pos: Pos) -> R<u16> {
+        let i = self.class_local(c);
+        u16::try_from(i).map_err(|_| Diag::new(pos, "too many classes"))
+    }
+
+    fn method_local(&mut self, mi: usize) -> R<u16> {
+        let i = match self.methods[mi].own {
+            Some(o) => o,
+            None => match self.method_imports.get(&mi) {
+                Some(&i) => i,
+                None => {
+                    let class = self.class_local(self.methods[mi].class);
+                    let name = self.methods[mi].name.clone();
+                    let name = self.intern(&name);
+                    let i = (self.own_methods.len() + self.import_methods.len()) as u32;
+                    self.import_methods.push(MemberRef { class, name });
+                    self.method_imports.insert(mi, i);
+                    i
+                }
+            },
+        };
+        u16::try_from(i).map_err(|_| Diag::new(Pos::default(), "too many methods"))
+    }
+
+    /// Field ref of field `name` declared by class `owner`.
+    fn field_ref(&mut self, owner: usize, name: &str) -> R<u16> {
+        let class = self.class_local(owner);
+        let key = (class, name.to_string());
+        let i = match self.field_ref_ids.get(&key) {
+            Some(&i) => i,
+            None => {
+                let n = self.intern(name);
+                let i = self.field_refs.len() as u32;
+                self.field_refs.push(MemberRef { class, name: n });
+                self.field_ref_ids.insert(key, i);
+                i
+            }
+        };
+        u16::try_from(i).map_err(|_| Diag::new(Pos::default(), "too many fields referenced"))
+    }
+
+    fn type_ref(&mut self, t: Ty) -> TypeRef {
+        match t {
+            Ty::Class(c) => TypeRef { kind: Kind::Ref, class: self.class_local(c) },
+            _ => TypeRef::prim(t.kind()),
+        }
+    }
+
+    // --- names ---
+
+    /// A class name as written, seen from the current scope: the namespace
+    /// and its parents, then the `using`s (and `Ferrite`), then the global
+    /// namespace. A dotted name is tried as a full name first.
+    fn lookup_class(&self, name: &str) -> Result<Option<usize>, String> {
+        if name.contains('.')
+            && let Some(&c) = self.by_name.get(name)
+        {
+            return Ok(Some(c));
+        }
+        let scope = &self.scopes[self.scope];
+        let mut ns = scope.namespace.as_str();
+        while !ns.is_empty() {
+            if let Some(&c) = self.by_name.get(&format!("{ns}.{name}")) {
+                return Ok(Some(c));
+            }
+            ns = ns.rfind('.').map_or("", |i| &ns[..i]);
+        }
+        let mut found: Option<usize> = None;
+        let usings = scope.usings.iter().map(String::as_str).chain([CORE_NAMESPACE]);
+        for u in usings {
+            if let Some(&c) = self.by_name.get(&format!("{u}.{name}")) {
+                if let Some(f) = found
+                    && f != c
+                {
+                    return Err(format!(
+                        "`{name}` is ambiguous: `{}` or `{}`",
+                        self.classes[f].name, self.classes[c].name
+                    ));
+                }
+                found = Some(c);
+            }
+        }
+        if found.is_some() {
+            return Ok(found);
+        }
+        Ok(self.by_name.get(name).copied())
+    }
+
+    fn resolve_class(&self, name: &str, pos: Pos) -> R<usize> {
+        match self.lookup_class(name) {
+            Ok(Some(c)) => Ok(c),
+            Ok(None) => Err(Diag::new(pos, format!("unknown type `{name}`"))),
+            Err(m) => Err(Diag::new(pos, m)),
+        }
+    }
+
     fn resolve(&self, t: &Type, pos: Pos) -> R<Ty> {
         Ok(match t {
             Type::Void => Ty::Void,
             Type::Int => Ty::Int,
             Type::Bool => Ty::Bool,
-            Type::Class(n) => match self.by_name.get(n) {
-                Some(&c) => Ty::Class(c),
-                None => return Err(Diag::new(pos, format!("unknown type `{n}`"))),
-            },
+            Type::Class(n) => Ty::Class(self.resolve_class(n, pos)?),
         })
+    }
+
+    /// `A.B.C` written as a name / field chain whose first name is not a
+    /// local or a field: the class it names, if any.
+    fn static_class(&self, fx: &Fx, e: &Expr) -> R<Option<usize>> {
+        fn path(e: &Expr) -> Option<String> {
+            match &e.kind {
+                ExprKind::Name(n) => Some(n.clone()),
+                ExprKind::Field(o, n) => Some(format!("{}.{n}", path(o)?)),
+                _ => None,
+            }
+        }
+        fn leftmost(e: &Expr) -> Option<&str> {
+            match &e.kind {
+                ExprKind::Name(n) => Some(n),
+                ExprKind::Field(o, _) => leftmost(o),
+                _ => None,
+            }
+        }
+        let Some(left) = leftmost(e) else { return Ok(None) };
+        if fx.find(left).is_some() || self.has_field(fx.class, left) {
+            return Ok(None);
+        }
+        let Some(p) = path(e) else { return Ok(None) };
+        self.lookup_class(&p).map_err(|m| Diag::new(e.pos, m))
     }
 
     fn ty_name(&self, t: Ty) -> String {
@@ -176,59 +393,172 @@ impl<'a> Gen<'a> {
 
     // --- declarations ---
 
-    /// Order classes so a base comes before its subclasses, then lay out
-    /// fields and collect method signatures.
+    /// The classes and methods a library module defines, as seen by the code
+    /// being compiled.
+    fn declare_library(&mut self, lib: &Module) -> R<()> {
+        let at = Pos::default();
+        let pkg = lib.str(lib.name).to_string();
+        let mut ids = Vec::with_capacity(lib.classes.len());
+        for c in &lib.classes {
+            let name = lib.str(c.name).to_string();
+            if self.by_name.contains_key(&name) {
+                return Err(Diag::new(at, format!("class `{name}` is defined twice (library `{pkg}`)")));
+            }
+            let id = self.classes.len();
+            self.by_name.insert(name.clone(), id);
+            self.classes.push(ClassInfo {
+                name,
+                base: None,
+                fields: vec![],
+                methods: HashMap::new(),
+                ctor: None,
+                own: None,
+                decl: None,
+            });
+            ids.push(id);
+        }
+        // a lib-local class index → ours
+        let class_of = |g: &Gen, c: u32| -> R<usize> {
+            let name = lib.class_name(c);
+            g.by_name
+                .get(name)
+                .copied()
+                .ok_or_else(|| Diag::new(at, format!("library `{pkg}` needs class `{name}`, which isn't loaded")))
+        };
+        let ty_of = |g: &Gen, t: TypeRef| -> R<Ty> {
+            Ok(match t.kind {
+                Kind::Void => Ty::Void,
+                Kind::Int => Ty::Int,
+                Kind::Bool => Ty::Bool,
+                Kind::Ref => Ty::Class(class_of(g, t.class)?),
+                Kind::Float => {
+                    return Err(Diag::new(at, format!("library `{pkg}` uses `float` (not supported yet)")));
+                }
+            })
+        };
+        // classes are in base-first order (the loader checks it)
+        for (i, c) in lib.classes.iter().enumerate() {
+            let id = ids[i];
+            let base = if c.super_class == NONE { None } else { Some(class_of(self, c.super_class)?) };
+            let mut fields: Vec<FieldInfo> = match base {
+                Some(b) => self.classes[b].fields.iter().map(|f| FieldInfo { name: f.name.clone(), ..*f }).collect(),
+                None => vec![],
+            };
+            for f in &c.fields {
+                fields.push(FieldInfo {
+                    name: lib.str(f.name).to_string(),
+                    ty: ty_of(self, f.ty)?,
+                    owner: id,
+                    private: f.flags & field_flags::PRIVATE != 0,
+                });
+            }
+            self.classes[id].base = base;
+            self.classes[id].fields = fields;
+        }
+        for m in &lib.methods {
+            let class = ids[m.class as usize];
+            let is_static = m.is(flags::STATIC);
+            let skip = !is_static as usize;
+            let params = m.params.iter().skip(skip).map(|&t| ty_of(self, t)).collect::<R<Vec<_>>>()?;
+            let mi = self.methods.len();
+            let name = lib.str(m.name).to_string();
+            if m.is(flags::CTOR) {
+                self.classes[class].ctor = Some(mi);
+            } else {
+                self.classes[class].methods.insert(name.clone(), mi);
+            }
+            self.methods.push(MethodInfo {
+                class,
+                name,
+                params,
+                ret: ty_of(self, m.ret)?,
+                is_static,
+                is_extern: m.is(flags::NATIVE),
+                is_ctor: m.is(flags::CTOR),
+                private: m.is(flags::PRIVATE),
+                pos: at,
+                own: None,
+            });
+        }
+        Ok(())
+    }
+
+    /// Register the own classes, order them base first, then lay out fields
+    /// and collect method signatures.
     fn declare(&mut self) -> R<()> {
-        let mut index: HashMap<&str, usize> = HashMap::new();
-        for (i, d) in self.decls.iter().enumerate() {
-            if index.insert(&d.name, i).is_some() {
-                return Err(Diag::new(d.pos, format!("class `{}` is declared twice", d.name)));
+        let first = self.classes.len();
+        for d in 0..self.decls.len() {
+            let (decl, scope) = self.decls[d];
+            let ns = &self.scopes[scope].namespace;
+            let name = if ns.is_empty() { decl.name.clone() } else { format!("{ns}.{}", decl.name) };
+            if self.by_name.contains_key(&name) {
+                return Err(Diag::new(decl.pos, format!("class `{name}` is declared twice")));
+            }
+            self.by_name.insert(name.clone(), self.classes.len());
+            self.classes.push(ClassInfo {
+                name,
+                base: None,
+                fields: vec![],
+                methods: HashMap::new(),
+                ctor: None,
+                own: None,
+                decl: Some(d),
+            });
+        }
+        // bases, resolved in each class's scope
+        for d in 0..self.decls.len() {
+            let (decl, scope) = self.decls[d];
+            if let Some(b) = &decl.base {
+                self.scope = scope;
+                let b = self.resolve_class(b, decl.pos)?;
+                self.classes[first + d].base = Some(b);
             }
         }
-        // topological order by base
-        let mut order: Vec<usize> = Vec::new();
+        // base-first order of the own classes (library bases are done)
         let mut state = vec![0u8; self.decls.len()]; // 0 new, 1 visiting, 2 done
-        fn visit(
-            i: usize,
-            decls: &[ClassDecl],
-            index: &HashMap<&str, usize>,
-            state: &mut [u8],
-            order: &mut Vec<usize>,
-        ) -> R<()> {
-            match state[i] {
-                2 => return Ok(()),
-                1 => return Err(Diag::new(decls[i].pos, format!("class `{}` inherits from itself", decls[i].name))),
-                _ => {}
+        let mut order: Vec<usize> = Vec::new();
+        for d in 0..self.decls.len() {
+            let mut stack = vec![d];
+            while let Some(&top) = stack.last() {
+                match state[top] {
+                    2 => {
+                        stack.pop();
+                        continue;
+                    }
+                    1 => {
+                        state[top] = 2;
+                        order.push(top);
+                        stack.pop();
+                        continue;
+                    }
+                    _ => {}
+                }
+                state[top] = 1;
+                if let Some(b) = self.classes[first + top].base
+                    && b >= first
+                {
+                    match state[b - first] {
+                        0 => stack.push(b - first),
+                        1 => {
+                            let decl = self.decls[top].0;
+                            return Err(Diag::new(decl.pos, format!("class `{}` inherits from itself", decl.name)));
+                        }
+                        _ => {}
+                    }
+                }
             }
-            state[i] = 1;
-            if let Some(b) = &decls[i].base {
-                let Some(&bi) = index.get(b.as_str()) else {
-                    return Err(Diag::new(decls[i].pos, format!("unknown base class `{b}`")));
-                };
-                visit(bi, decls, index, state, order)?;
-            }
-            state[i] = 2;
-            order.push(i);
-            Ok(())
         }
-        for i in 0..self.decls.len() {
-            visit(i, self.decls, &index, &mut state, &mut order)?;
-        }
-        let mut decl_class = vec![0; self.decls.len()];
-        for (c, &d) in order.iter().enumerate() {
-            decl_class[d] = c;
-            self.by_name.insert(self.decls[d].name.clone(), c);
+        for (k, &d) in order.iter().enumerate() {
+            self.classes[first + d].own = Some(k as u32);
+            self.own_classes.push(first + d);
         }
         for &d in &order {
-            let decl = &self.decls[d];
-            let c = self.classes.len();
-            let base = decl.base.as_ref().map(|b| self.by_name[b]);
+            let (decl, scope) = self.decls[d];
+            self.scope = scope;
+            let c = first + d;
+            let base = self.classes[c].base;
             let mut fields: Vec<FieldInfo> = match base {
-                Some(b) => self.classes[b]
-                    .fields
-                    .iter()
-                    .map(|f| FieldInfo { name: f.name.clone(), ..*f })
-                    .collect(),
+                Some(b) => self.classes[b].fields.iter().map(|f| FieldInfo { name: f.name.clone(), ..*f }).collect(),
                 None => vec![],
             };
             for f in &decl.fields {
@@ -245,16 +575,9 @@ impl<'a> Gen<'a> {
                 if ty == Ty::Void {
                     return Err(Diag::new(f.pos, "a field can't be `void`"));
                 }
-                let slot = fields.len() as u16;
-                fields.push(FieldInfo { name: f.name.clone(), ty, slot, owner: c, private: f.mods.is_private });
+                fields.push(FieldInfo { name: f.name.clone(), ty, owner: c, private: f.mods.is_private });
             }
-            self.classes.push(ClassInfo {
-                name: decl.name.clone(),
-                base,
-                fields,
-                methods: HashMap::new(),
-                ctor: 0,
-            });
+            self.classes[c].fields = fields;
             // constructor (implicit when absent)
             if decl.ctors.len() > 1 {
                 return Err(Diag::new(decl.ctors[1].pos, "only one constructor per class (no overloading yet)"));
@@ -263,9 +586,7 @@ impl<'a> Gen<'a> {
                 Some(k) => (self.params(&k.params)?, k.pos, k.mods.is_private),
                 None => (vec![], decl.pos, false),
             };
-            self.classes[c].ctor = self.methods.len();
-            self.sources.push((d, None));
-            self.methods.push(MethodInfo {
+            let ctor = MethodInfo {
                 class: c,
                 name: ".ctor".into(),
                 params,
@@ -275,7 +596,10 @@ impl<'a> Gen<'a> {
                 is_ctor: true,
                 private,
                 pos,
-            });
+                own: None,
+            };
+            let mi = self.add_own_method(d, None, ctor);
+            self.classes[c].ctor = Some(mi);
             for (k, m) in decl.methods.iter().enumerate() {
                 if m.mods.is_extern != m.body.is_none() {
                     return Err(Diag::new(m.pos, "an `extern` method has no body, others need one"));
@@ -286,29 +610,35 @@ impl<'a> Gen<'a> {
                         format!("method `{}` is already declared (no overloading or overriding yet)", m.name),
                     ));
                 }
-                let mi = self.methods.len();
-                self.classes[c].methods.insert(m.name.clone(), mi);
-                self.sources.push((d, Some(k)));
-                let params = self.params(&m.params)?;
-                let ret = self.resolve(&m.ret, m.pos)?;
-                self.methods.push(MethodInfo {
+                let info = MethodInfo {
                     class: c,
                     name: m.name.clone(),
-                    params,
-                    ret,
+                    params: self.params(&m.params)?,
+                    ret: self.resolve(&m.ret, m.pos)?,
                     is_static: m.mods.is_static,
                     is_extern: m.mods.is_extern,
                     is_ctor: false,
                     private: m.mods.is_private,
                     pos: m.pos,
-                });
+                    own: None,
+                };
+                let mi = self.add_own_method(d, Some(k), info);
+                self.classes[c].methods.insert(m.name.clone(), mi);
             }
         }
-        let _ = decl_class;
-        if self.methods.len() > u16::MAX as usize || self.classes.len() > u16::MAX as usize {
+        if self.own_methods.len() > u16::MAX as usize || self.own_classes.len() > u16::MAX as usize {
             return Err(Diag::new(Pos::default(), "too many classes or methods"));
         }
         Ok(())
+    }
+
+    fn add_own_method(&mut self, decl: usize, k: Option<usize>, mut m: MethodInfo) -> usize {
+        let mi = self.methods.len();
+        m.own = Some(self.own_methods.len() as u32);
+        self.own_methods.push(mi);
+        self.sources.insert(mi, (decl, k));
+        self.methods.push(m);
+        mi
     }
 
     fn params(&self, ps: &[Param]) -> R<Vec<Ty>> {
@@ -327,13 +657,13 @@ impl<'a> Gen<'a> {
     }
 
     fn check_entry(&self, c: usize) -> R<()> {
-        let pos = self.decls.iter().find(|d| d.name == "Program").unwrap().pos;
+        let pos = self.decls[self.classes[c].decl.unwrap()].0.pos;
         let main = self.classes[c].methods.get("Main").map(|&m| &self.methods[m]);
         match main {
             Some(m) if !m.is_static && m.params.is_empty() && m.ret == Ty::Void => {}
             _ => return Err(Diag::new(pos, "`Program` needs an instance method `void Main()`")),
         }
-        if !self.methods[self.classes[c].ctor].params.is_empty() {
+        if self.classes[c].ctor.is_some_and(|k| !self.methods[k].params.is_empty()) {
             return Err(Diag::new(pos, "`Program`'s constructor can't take parameters"));
         }
         Ok(())
@@ -351,19 +681,22 @@ impl<'a> Gen<'a> {
     fn class_def(&mut self, c: usize) -> ClassDef {
         let name = self.classes[c].name.clone();
         let name = self.intern(&name);
-        let info = &self.classes[c];
-        let super_class = info.base.map_or(NONE, |b| b as u32);
-        let own: Vec<(String, Ty)> =
-            info.fields.iter().filter(|f| f.owner == c).map(|f| (f.name.clone(), f.ty)).collect();
+        let super_class = match self.classes[c].base {
+            Some(b) => self.class_local(b),
+            None => NONE,
+        };
+        let own: Vec<(String, Ty, bool)> = self.classes[c]
+            .fields
+            .iter()
+            .filter(|f| f.owner == c)
+            .map(|f| (f.name.clone(), f.ty, f.private))
+            .collect();
         let fields = own
             .into_iter()
-            .map(|(n, ty)| FieldDef {
+            .map(|(n, ty, private)| FieldDef {
                 name: self.intern(&n),
-                kind: ty.kind(),
-                class: match ty {
-                    Ty::Class(k) => k as u32,
-                    _ => NONE,
-                },
+                flags: if private { field_flags::PRIVATE } else { 0 },
+                ty: self.type_ref(ty),
             })
             .collect();
         ClassDef { name, super_class, fields }
@@ -374,11 +707,6 @@ impl<'a> Gen<'a> {
     fn method(&mut self, mi: usize) -> R<MethodDef> {
         let info = &self.methods[mi];
         let (class, is_static, ret) = (info.class, info.is_static, info.ret);
-        let mut params: Vec<Kind> = vec![];
-        if !is_static {
-            params.push(Kind::Ref);
-        }
-        params.extend(info.params.iter().map(|t| t.kind()));
         let mut f = flags::STATIC * is_static as u16;
         if info.is_extern {
             f |= flags::NATIVE;
@@ -386,12 +714,24 @@ impl<'a> Gen<'a> {
         if info.is_ctor {
             f |= flags::CTOR;
         }
+        if info.private {
+            f |= flags::PRIVATE;
+        }
         let name = info.name.clone();
+        let param_tys = info.params.clone();
+        let mut params: Vec<TypeRef> = vec![];
+        if !is_static {
+            params.push(self.type_ref(Ty::Class(class)));
+        }
+        for t in param_tys {
+            let r = self.type_ref(t);
+            params.push(r);
+        }
         let def_base = MethodDef {
-            class: class as u32,
+            class: self.classes[class].own.unwrap(),
             name: self.intern(&name),
             flags: f,
-            ret: ret.kind(),
+            ret: self.type_ref(ret),
             params,
             regs: 0,
             ref_regs: vec![],
@@ -400,15 +740,16 @@ impl<'a> Gen<'a> {
         if self.methods[mi].is_extern {
             let n = def_base.params.len();
             let mut refs = vec![0u8; n.div_ceil(8)];
-            for (i, k) in def_base.params.iter().enumerate() {
-                if *k == Kind::Ref {
+            for (i, t) in def_base.params.iter().enumerate() {
+                if t.kind == Kind::Ref {
                     refs[i / 8] |= 1 << (i % 8);
                 }
             }
             return Ok(MethodDef { regs: n as u16, ref_regs: refs, ..def_base });
         }
-        let (d, k) = self.sources[mi];
-        let decl = &self.decls[d];
+        let (d, k) = self.sources[&mi];
+        let (decl, scope) = self.decls[d];
+        self.scope = scope;
         let mut fx = Fx::new(class, is_static, ret);
         if !is_static {
             fx.alloc(true, Pos::default())?; // this = r0
@@ -453,27 +794,35 @@ impl<'a> Gen<'a> {
     /// The base class's constructor (no arguments), then this class's field
     /// initializers.
     fn ctor_prologue(&mut self, fx: &mut Fx, class: usize) -> R<()> {
+        let pos = self.methods[self.classes[class].ctor.unwrap()].pos;
         if let Some(b) = self.classes[class].base {
-            let bc = self.classes[b].ctor;
+            let Some(bc) = self.classes[b].ctor else {
+                return Err(Diag::new(pos, format!("base class `{}` has no constructor", self.classes[b].name)));
+            };
             if !self.methods[bc].params.is_empty() {
                 return Err(Diag::new(
-                    self.methods[self.classes[class].ctor].pos,
-                    format!("base class `{}` needs constructor arguments (`: base(...)` comes later)", self.classes[b].name),
+                    pos,
+                    format!(
+                        "base class `{}` needs constructor arguments (`: base(...)` comes later)",
+                        self.classes[b].name
+                    ),
                 ));
             }
+            let li = self.method_local(bc)?;
             let first = fx.block_regs(&[true], Pos::default())?;
             fx.emit(&[op::MOV, first, 0]);
-            fx.emit_call(bc, first, 1);
+            fx.emit_call(li, first, 1);
             fx.free_block(first, 1);
         }
-        let decl = self.decls.iter().find(|d| d.name == self.classes[class].name).unwrap();
+        let decl = self.decls[self.classes[class].decl.unwrap()].0;
         for fd in &decl.fields {
             if let Some(init) = &fd.init {
                 let f = self.classes[class].fields.iter().position(|f| f.name == fd.name).unwrap();
-                let (fty, slot) = (self.classes[class].fields[f].ty, self.classes[class].fields[f].slot);
+                let fty = self.classes[class].fields[f].ty;
+                let fr = self.field_ref(class, &fd.name)?;
                 let v = self.expr(fx, init)?;
                 self.expect_ty(v.ty, fty, init.pos)?;
-                fx.emit_rrf(op::PUTF, v.reg, 0, slot);
+                fx.emit_rrf(op::PUTF, v.reg, 0, fr);
                 fx.release(v);
             }
         }
@@ -715,12 +1064,11 @@ impl<'a> Gen<'a> {
                 Ok(Val::temp(fty, r))
             }
             ExprKind::Field(obj, name) => {
-                if let ExprKind::Name(cn) = &obj.kind
-                    && fx.find(cn).is_none()
-                    && self.by_name.contains_key(cn)
-                    && !self.has_field(fx.class, cn)
-                {
-                    return Err(Diag::new(pos, format!("`{cn}.{name}`: classes have no static fields")));
+                if let Some(c) = self.static_class(fx, obj)? {
+                    return Err(Diag::new(
+                        pos,
+                        format!("`{}.{name}`: classes have no static fields", self.classes[c].name),
+                    ));
                 }
                 let o = self.expr(fx, obj)?;
                 let Ty::Class(c) = o.ty else {
@@ -734,17 +1082,18 @@ impl<'a> Gen<'a> {
             }
             ExprKind::Call(callee, args) => self.call(fx, callee, args, pos),
             ExprKind::New(cn, args) => {
-                let Some(&c) = self.by_name.get(cn) else {
-                    return Err(Diag::new(pos, format!("unknown class `{cn}`")));
+                let c = self.resolve_class(cn, pos)?;
+                let Some(ctor) = self.classes[c].ctor else {
+                    return Err(Diag::new(pos, format!("`{cn}` has no constructor")));
                 };
-                let ctor = self.classes[c].ctor;
                 if self.methods[ctor].private && fx.class != c {
                     return Err(Diag::new(pos, format!("`{cn}`'s constructor is private")));
                 }
                 let first = self.args_block(fx, ctor, args, pos, true)?;
-                fx.emit_rc(op::NEW, first, c as u16);
+                let (class_op, ctor_op) = (self.class_operand(c, pos)?, self.method_local(ctor)?);
+                fx.emit_rc(op::NEW, first, class_op);
                 let argc = 1 + args.len();
-                fx.emit_call(ctor, first, argc as u8);
+                fx.emit_call(ctor_op, first, argc as u8);
                 // keep the instance, free the argument registers
                 fx.free_block(first + 1, argc - 1);
                 Ok(Val::temp(Ty::Class(c), first))
@@ -799,19 +1148,21 @@ impl<'a> Gen<'a> {
         self.classes[c].fields.iter().any(|f| f.name == name)
     }
 
-    /// Field `name` of class `c` as seen from the current method.
-    fn field_of(&self, fx: &Fx, c: usize, name: &str, pos: Pos) -> R<(Ty, u16)> {
+    /// Field `name` of class `c` as seen from the current method: its type
+    /// and field-ref operand.
+    fn field_of(&mut self, fx: &Fx, c: usize, name: &str, pos: Pos) -> R<(Ty, u16)> {
         let Some(f) = self.classes[c].fields.iter().find(|f| f.name == name) else {
             return Err(Diag::new(pos, format!("`{}` has no field `{name}`", self.classes[c].name)));
         };
         if f.private && f.owner != fx.class {
             return Err(Diag::new(pos, format!("field `{name}` is private")));
         }
-        Ok((f.ty, f.slot))
+        let (ty, owner) = (f.ty, f.owner);
+        Ok((ty, self.field_ref(owner, name)?))
     }
 
     /// A bare name that isn't a local: a field of `this`.
-    fn this_field(&self, fx: &Fx, n: &str, pos: Pos) -> R<(Ty, u16)> {
+    fn this_field(&mut self, fx: &Fx, n: &str, pos: Pos) -> R<(Ty, u16)> {
         if !self.has_field(fx.class, n) {
             return Err(Diag::new(pos, format!("unknown name `{n}`")));
         }
@@ -860,13 +1211,7 @@ impl<'a> Gen<'a> {
                 (mi, recv)
             }
             ExprKind::Field(obj, n) => {
-                let static_class = match &obj.kind {
-                    ExprKind::Name(cn) if fx.find(cn).is_none() && !self.has_field(fx.class, cn) => {
-                        self.by_name.get(cn).copied()
-                    }
-                    _ => None,
-                };
-                if let Some(c) = static_class {
+                if let Some(c) = self.static_class(fx, obj)? {
                     let Some(mi) = self.lookup_method(c, n) else {
                         return Err(Diag::new(pos, format!("`{}` has no method `{n}`", self.classes[c].name)));
                     };
@@ -919,7 +1264,8 @@ impl<'a> Gen<'a> {
             fx.release(o);
         }
         let argc = has_recv as usize + args.len();
-        fx.emit_call(mi, first, argc as u8);
+        let mop = self.method_local(mi)?;
+        fx.emit_call(mop, first, argc as u8);
         fx.free_block(first, argc);
         let ret = self.methods[mi].ret;
         if ret == Ty::Void {
@@ -993,12 +1339,20 @@ impl<'a> Gen<'a> {
             }
             ExprKind::Name(_) | ExprKind::Field(..) => {
                 let (obj, fty, slot) = self.field_target(fx, target)?;
+                if o.is_none() {
+                    // store the value's register as it is (a local needs no copy)
+                    let v = self.expr(fx, value)?;
+                    if v.ty == Ty::Void {
+                        return Err(Diag::new(value.pos, "this has no value (`void`)"));
+                    }
+                    self.expect_ty(v.ty, fty, value.pos)?;
+                    fx.emit_rrf(op::PUTF, v.reg, obj.reg, slot);
+                    fx.release(obj);
+                    return Ok(Val { ty: fty, ..v });
+                }
                 let r = fx.temp(fty.is_ref(), pos)?;
                 match o {
-                    None => {
-                        let t = self.expr_to(fx, value, r)?;
-                        self.expect_ty(t, fty, value.pos)?;
-                    }
+                    None => unreachable!(),
                     Some(o) => {
                         self.expect_ty(fty, Ty::Int, target.pos)?;
                         fx.emit_rrf(op::GETF, r, obj.reg, slot);
@@ -1329,10 +1683,10 @@ impl Fx {
         self.code.extend_from_slice(&slot.to_le_bytes());
     }
 
-    fn emit_call(&mut self, mi: usize, first: u8, argc: u8) {
+    fn emit_call(&mut self, method: u16, first: u8, argc: u8) {
         self.last = self.code.len();
         self.code.push(op::CALL);
-        self.code.extend_from_slice(&(mi as u16).to_le_bytes());
+        self.code.extend_from_slice(&method.to_le_bytes());
         self.code.extend_from_slice(&[first, argc]);
     }
 

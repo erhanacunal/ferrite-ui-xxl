@@ -1,3 +1,5 @@
+namespace Hello;
+
 // The first program: classes, fields, constructors, loops, the GC.
 class Counter {
     private int count;

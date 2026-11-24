@@ -1,4 +1,8 @@
-//! Loading: checks a module and lays out its classes.
+//! Loading and linking: modules are added one at a time (libraries first,
+//! then the app). Each one's imports are resolved by name against what is
+//! already loaded, its classes are laid out after their superclasses, and its
+//! code is rewritten to the program's global indices (field operands to
+//! slots), so the interpreter never sees a module-local index.
 //!
 //! The checks make the interpreter memory-safe without trusting the
 //! compiler: every instruction decodes, register operands are inside the
@@ -8,44 +12,70 @@
 //! register can only fault, not corrupt. Kind checking (a full verifier) is
 //! a later step.
 
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use ferrite_format::module::{NONE, flags};
 use ferrite_format::op::{self, Fmt};
-use ferrite_format::{Kind, Module};
+use ferrite_format::{Kind, MethodDef, Module, TypeRef};
 
 use crate::heap::Layout;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadError {
     Read(ferrite_format::ReadError),
-    /// a superclass index out of range or not before its subclass
+    /// an imported class no loaded module defines
+    MissingClass(String),
+    /// `Class.method` / `Class.field` not found along the class chain
+    MissingMethod(String),
+    MissingField(String),
+    /// a class already defined by a loaded module
+    DuplicateClass(String),
+    /// a superclass that isn't imported or an earlier own class
     BadSuper { class: u32 },
     TooManySlots { class: u32 },
     BadMethod { method: u32 },
     /// the host has no implementation of a native method
-    MissingNative { method: u32 },
+    MissingNative(String),
     BadCode { method: u32, pc: u32 },
     BadEntry,
+    /// more than 65535 classes or methods in the program
+    TooBig,
 }
 
 /// A class after layout.
 pub struct Class {
+    /// full name
+    pub name: String,
+    pub super_class: u32,
     /// slots including the superclass's
     pub slots: u16,
     /// bit per slot: holds a reference
     pub ref_slots: Vec<u8>,
+    /// own fields: name, slot
+    pub fields: Vec<(String, u16)>,
+    /// own methods: name, global index
+    pub methods: Vec<(String, u32)>,
 }
 
-/// A loaded module.
+/// Everything loaded: the classes and methods of all modules, linked.
+#[derive(Default)]
 pub struct Program {
-    pub module: Module,
     pub classes: Vec<Class>,
+    /// code rewritten to global indices; `class` is global
+    pub methods: Vec<MethodDef>,
+    pub method_names: Vec<String>,
     /// per method: the host's id of a native one
     pub natives: Vec<u32>,
+    /// the app's `Program` class, NONE until an app is loaded
+    pub entry: u32,
+    /// package ids of the loaded modules, in load order
+    pub packages: Vec<String>,
+    by_name: BTreeMap<String, u32>,
 }
 
-/// Resolves native methods (`Class.Method`) at load time.
+/// Resolves native methods (class full name + method name) at load time.
 pub trait Natives {
     fn resolve(&mut self, class: &str, method: &str) -> Option<u32>;
 }
@@ -60,75 +90,255 @@ impl Layout for Program {
 }
 
 impl Program {
-    pub fn load(module: Module, natives: &mut impl Natives) -> Result<Program, LoadError> {
-        let mut classes: Vec<Class> = Vec::with_capacity(module.classes.len());
-        for (i, c) in module.classes.iter().enumerate() {
-            let (mut slots, mut refs) = if c.super_class == NONE {
-                (0usize, Vec::new())
-            } else if (c.super_class as usize) < i {
-                let s = &classes[c.super_class as usize];
-                (s.slots as usize, s.ref_slots.clone())
+    pub fn new() -> Program {
+        Program { entry: NONE, ..Program::default() }
+    }
+
+    /// Load one module (its imports must already be loaded). On error the
+    /// program is left as it was.
+    pub fn load(&mut self, module: Module, natives: &mut impl Natives) -> Result<(), LoadError> {
+        let (nc, nm) = (self.classes.len(), self.methods.len());
+        let entry = self.entry;
+        let r = self.link(module, natives);
+        if r.is_err() {
+            for c in self.classes.drain(nc..) {
+                self.by_name.remove(&c.name);
+            }
+            self.methods.truncate(nm);
+            self.method_names.truncate(nm);
+            self.natives.truncate(nm);
+            for c in &mut self.classes {
+                c.methods.retain(|&(_, m)| (m as usize) < nm);
+            }
+            self.entry = entry;
+        }
+        r
+    }
+
+    /// Class by full name.
+    pub fn class(&self, name: &str) -> Option<u32> {
+        self.by_name.get(name).copied()
+    }
+
+    /// Method `name` of `class` or its superclasses.
+    pub fn find_method(&self, mut class: u32, name: &str) -> Option<u32> {
+        loop {
+            let c = self.classes.get(class as usize)?;
+            if let Some(&(_, m)) = c.methods.iter().find(|(n, _)| n == name) {
+                return Some(m);
+            }
+            class = c.super_class;
+        }
+    }
+
+    /// Slot of field `name` of `class` or its superclasses.
+    pub fn find_field(&self, mut class: u32, name: &str) -> Option<u16> {
+        loop {
+            let c = self.classes.get(class as usize)?;
+            if let Some(&(_, s)) = c.fields.iter().find(|(n, _)| n == name) {
+                return Some(s);
+            }
+            class = c.super_class;
+        }
+    }
+
+    fn link(&mut self, module: Module, natives: &mut impl Natives) -> Result<(), LoadError> {
+        let m = module;
+        let (own_c, own_m) = (m.classes.len(), m.methods.len());
+        let (base_c, base_m) = (self.classes.len() as u32, self.methods.len() as u32);
+        if base_c as usize + own_c > u16::MAX as usize || base_m as usize + own_m > u16::MAX as usize {
+            return Err(LoadError::TooBig);
+        }
+
+        // local class index → global
+        let mut class_map: Vec<u32> = (0..own_c as u32).map(|i| base_c + i).collect();
+        for &name in &m.import_classes {
+            let n = m.str(name);
+            class_map.push(self.class(n).ok_or_else(|| LoadError::MissingClass(n.to_string()))?);
+        }
+        let map_class = |c: u32| class_map.get(c as usize).copied();
+        let map_type = |t: TypeRef| -> Option<TypeRef> {
+            if t.kind == Kind::Ref && t.class != NONE {
+                Some(TypeRef { kind: t.kind, class: map_class(t.class)? })
             } else {
+                Some(t)
+            }
+        };
+
+        // own classes, after their superclasses
+        for (i, c) in m.classes.iter().enumerate() {
+            let name = m.str(c.name).to_string();
+            if self.by_name.contains_key(&name) {
+                return Err(LoadError::DuplicateClass(name));
+            }
+            let super_ok = c.super_class == NONE
+                || (c.super_class as usize) < i
+                || (c.super_class as usize) >= own_c && map_class(c.super_class).is_some();
+            if !super_ok {
                 return Err(LoadError::BadSuper { class: i as u32 });
+            }
+            let super_class = if c.super_class == NONE { NONE } else { class_map[c.super_class as usize] };
+            let (mut slots, mut refs) = match self.classes.get(super_class as usize) {
+                Some(s) => (s.slots as usize, s.ref_slots.clone()),
+                None => (0, Vec::new()),
             };
+            let mut fields = Vec::new();
             for f in &c.fields {
+                if map_type(f.ty).is_none() || f.ty.kind == Kind::Void {
+                    return Err(LoadError::BadSuper { class: i as u32 });
+                }
                 if refs.len() * 8 <= slots {
                     refs.push(0);
                 }
-                if f.kind == Kind::Ref {
+                if f.ty.kind == Kind::Ref {
                     refs[slots / 8] |= 1 << (slots % 8);
                 }
+                fields.push((m.str(f.name).to_string(), slots as u16));
                 slots += 1;
             }
             if slots > u16::MAX as usize {
                 return Err(LoadError::TooManySlots { class: i as u32 });
             }
-            classes.push(Class { slots: slots as u16, ref_slots: refs });
+            self.by_name.insert(name.clone(), base_c + i as u32);
+            self.classes.push(Class {
+                name,
+                super_class,
+                slots: slots as u16,
+                ref_slots: refs,
+                fields,
+                methods: Vec::new(),
+            });
         }
 
-        let mut native_ids = vec![0; module.methods.len()];
-        for (i, m) in module.methods.iter().enumerate() {
-            let mi = i as u32;
-            let instance = !m.is(flags::STATIC);
-            if m.class as usize >= classes.len()
-                || m.params.len() > m.regs as usize
-                || m.params.contains(&Kind::Void)
-                || (instance && m.params.first() != Some(&Kind::Ref))
-                || m.ref_regs.len() != (m.regs as usize).div_ceil(8)
-            {
-                return Err(LoadError::BadMethod { method: mi });
+        // own methods join their classes (so imports and calls can find them)
+        for (i, d) in m.methods.iter().enumerate() {
+            let bad = LoadError::BadMethod { method: base_m + i as u32 };
+            if d.class as usize >= own_c {
+                return Err(bad);
             }
-            if m.is(flags::NATIVE) {
-                if !m.code.is_empty() {
-                    return Err(LoadError::BadMethod { method: mi });
-                }
-                let class = module.str(module.classes[m.class as usize].name);
-                native_ids[i] = natives
-                    .resolve(class, module.str(m.name))
-                    .ok_or(LoadError::MissingNative { method: mi })?;
-            } else {
-                check_code(&module, &classes, mi)?;
+            let name = m.str(d.name).to_string();
+            let cls = &mut self.classes[class_map[d.class as usize] as usize];
+            if cls.methods.iter().any(|(n, _)| *n == name) {
+                return Err(bad);
             }
+            cls.methods.push((name, base_m + i as u32));
         }
 
-        if module.entry != NONE && module.entry as usize >= classes.len() {
-            return Err(LoadError::BadEntry);
+        // local method index → global
+        let mut method_map: Vec<u32> = (0..own_m as u32).map(|i| base_m + i).collect();
+        for r in &m.import_methods {
+            let n = m.str(r.name);
+            let c = map_class(r.class).ok_or(LoadError::BadMethod { method: NONE })?;
+            let found = self.find_method(c, n).filter(|&g| g < base_m);
+            method_map.push(found.ok_or_else(|| {
+                LoadError::MissingMethod(alloc::format!("{}.{n}", self.classes[c as usize].name))
+            })?);
         }
-        Ok(Program { module, classes, natives: native_ids })
+        // field ref → slot
+        let mut field_map: Vec<u16> = Vec::with_capacity(m.field_refs.len());
+        for r in &m.field_refs {
+            let n = m.str(r.name);
+            let c = map_class(r.class).ok_or(LoadError::BadMethod { method: NONE })?;
+            field_map.push(self.find_field(c, n).ok_or_else(|| {
+                LoadError::MissingField(alloc::format!("{}.{n}", self.classes[c as usize].name))
+            })?);
+        }
+
+        // methods: types and code to global indices
+        for (i, d) in m.methods.iter().enumerate() {
+            let gi = base_m + i as u32;
+            let bad = LoadError::BadMethod { method: gi };
+            let params: Option<Vec<TypeRef>> = d.params.iter().map(|&t| map_type(t)).collect();
+            let mut def = MethodDef {
+                class: class_map[d.class as usize],
+                ret: map_type(d.ret).ok_or(bad.clone())?,
+                params: params.ok_or(bad.clone())?,
+                ..d.clone()
+            };
+            relocate(&mut def.code, &class_map, &method_map, &field_map)
+                .map_err(|pc| LoadError::BadCode { method: gi, pc })?;
+            self.method_names.push(m.str(d.name).to_string());
+            self.natives.push(0);
+            self.methods.push(def);
+        }
+        for gi in base_m..base_m + own_m as u32 {
+            self.check_method(gi, natives)?;
+        }
+
+        if m.entry != NONE {
+            if m.entry as usize >= own_c {
+                return Err(LoadError::BadEntry);
+            }
+            self.entry = class_map[m.entry as usize];
+        }
+        self.packages.push(m.str(m.name).to_string());
+        Ok(())
     }
 
-    /// Method `name` declared in `class` (not inherited).
-    pub fn find_method(&self, class: u32, name: &str) -> Option<u32> {
-        let m = &self.module;
-        m.methods
-            .iter()
-            .position(|d| d.class == class && m.str(d.name) == name)
-            .map(|i| i as u32)
+    fn check_method(&mut self, gi: u32, natives: &mut impl Natives) -> Result<(), LoadError> {
+        let m = &self.methods[gi as usize];
+        let instance = !m.is(flags::STATIC);
+        let kinds_ok = !m.params.iter().any(|p| p.kind == Kind::Void);
+        if m.params.len() > m.regs as usize
+            || !kinds_ok
+            || (instance && m.params.first().map(|p| p.kind) != Some(Kind::Ref))
+            || m.ref_regs.len() != (m.regs as usize).div_ceil(8)
+        {
+            return Err(LoadError::BadMethod { method: gi });
+        }
+        if m.is(flags::NATIVE) {
+            if !m.code.is_empty() {
+                return Err(LoadError::BadMethod { method: gi });
+            }
+            let class = &self.classes[m.class as usize].name;
+            let name = &self.method_names[gi as usize];
+            self.natives[gi as usize] = natives
+                .resolve(class, name)
+                .ok_or_else(|| LoadError::MissingNative(alloc::format!("{class}.{name}")))?;
+            Ok(())
+        } else {
+            check_code(self, gi)
+        }
     }
 }
 
-fn check_code(module: &Module, classes: &[Class], mi: u32) -> Result<(), LoadError> {
-    let m = &module.methods[mi as usize];
+/// Rewrite a method's module-local operands to global ones. Err(pc) on an
+/// undecodable instruction or an index out of range.
+fn relocate(code: &mut [u8], classes: &[u32], methods: &[u32], fields: &[u16]) -> Result<(), u32> {
+    let mut pc = 0;
+    while pc < code.len() {
+        let (fmt, _) = op::info(code[pc]).ok_or(pc as u32)?;
+        if pc + fmt.size() > code.len() {
+            return Err(pc as u32);
+        }
+        let patch = |code: &mut [u8], i: usize, v: Option<u32>| -> Result<(), u32> {
+            let v = v.filter(|&v| v <= u16::MAX as u32).ok_or(pc as u32)?;
+            code[i..i + 2].copy_from_slice(&(v as u16).to_le_bytes());
+            Ok(())
+        };
+        let local = |code: &[u8], i: usize| u16::from_le_bytes([code[i], code[i + 1]]) as usize;
+        match fmt {
+            Fmt::RC => {
+                let v = classes.get(local(code, pc + 2)).copied();
+                patch(code, pc + 2, v)?;
+            }
+            Fmt::Call => {
+                let v = methods.get(local(code, pc + 1)).copied();
+                patch(code, pc + 1, v)?;
+            }
+            Fmt::RRF => {
+                let v = fields.get(local(code, pc + 3)).map(|&s| s as u32);
+                patch(code, pc + 3, v)?;
+            }
+            _ => {}
+        }
+        pc += fmt.size();
+    }
+    Ok(())
+}
+
+fn check_code(p: &Program, mi: u32) -> Result<(), LoadError> {
+    let m = &p.methods[mi as usize];
     let code = &m.code;
     let bad = |pc: usize| LoadError::BadCode { method: mi, pc: pc as u32 };
     let regs = m.regs as usize;
@@ -152,9 +362,9 @@ fn check_code(module: &Module, classes: &[Class], mi: u32) -> Result<(), LoadErr
             Fmt::R | Fmt::RI | Fmt::RL => reg_ok(b[0]),
             Fmt::RR | Fmt::RRF => reg_ok(b[0]) && reg_ok(b[1]),
             Fmt::RRR => reg_ok(b[0]) && reg_ok(b[1]) && reg_ok(b[2]),
-            Fmt::RC => reg_ok(b[0]) && u16_at(1) < classes.len(),
+            Fmt::RC => reg_ok(b[0]) && u16_at(1) < p.classes.len(),
             Fmt::Call => {
-                let callee = module.methods.get(u16_at(0));
+                let callee = p.methods.get(u16_at(0));
                 let (first, argc) = (b[2] as usize, b[3] as usize);
                 callee.is_some_and(|c| c.params.len() == argc) && first + argc <= regs
             }
@@ -167,7 +377,8 @@ fn check_code(module: &Module, classes: &[Class], mi: u32) -> Result<(), LoadErr
             Fmt::RL => targets.push((pc, u16_at(1))),
             _ => {}
         }
-        if o == op::RET && m.ret == Kind::Void || o == op::RET_VOID && m.ret != Kind::Void {
+        let void = m.ret.kind == Kind::Void;
+        if o == op::RET && void || o == op::RET_VOID && !void {
             return Err(bad(pc));
         }
         last = o;

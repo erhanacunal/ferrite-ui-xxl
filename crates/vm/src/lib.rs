@@ -101,15 +101,15 @@ impl Vm {
     /// `void Main()`.
     pub fn run_main<H: Host>(&mut self, host: &mut H) -> Result<(), FaultAt> {
         let at0 = |fault| FaultAt { fault, method: NONE, pc: 0 };
-        let entry = self.prog.module.entry;
+        let entry = self.prog.entry;
         if entry == NONE {
             return Err(at0(Fault::NoEntry));
         }
         let ctor = self.prog.find_method(entry, ".ctor").ok_or(at0(Fault::NoEntry))?;
         let main = self.prog.find_method(entry, "Main").ok_or(at0(Fault::NoEntry))?;
         let ok = |mi: u32| {
-            let m = &self.prog.module.methods[mi as usize];
-            !m.is(flags::STATIC) && m.params.len() == 1
+            let m = &self.prog.methods[mi as usize];
+            !m.is(flags::STATIC) && m.params.len() == 1 && m.class == entry
         };
         if !ok(ctor) || !ok(main) {
             return Err(at0(Fault::NoEntry));
@@ -126,9 +126,9 @@ impl Vm {
     pub fn invoke<H: Host>(&mut self, host: &mut H, mi: u32, args: &[u32]) -> Result<u32, FaultAt> {
         let depth = self.frames.len();
         let base = self.frames.last().map_or(0, |f| {
-            f.base as usize + self.prog.module.methods[f.method as usize].regs as usize
+            f.base as usize + self.prog.methods[f.method as usize].regs as usize
         });
-        let m = &self.prog.module.methods[mi as usize];
+        let m = &self.prog.methods[mi as usize];
         let result = if args.len() != m.params.len() {
             Err(Fault::BadAccess)
         } else if m.is(flags::NATIVE) {
@@ -150,7 +150,7 @@ impl Vm {
 
     /// Make room for method `mi`'s frame at `base`.
     fn reserve(&mut self, base: usize, mi: u32) -> Result<(), Fault> {
-        let n = self.prog.module.methods[mi as usize].regs as usize;
+        let n = self.prog.methods[mi as usize].regs as usize;
         if self.frames.len() >= self.limits.max_frames || base + n > self.limits.max_regs {
             return Err(Fault::StackOverflow);
         }
@@ -163,7 +163,7 @@ impl Vm {
     /// Push method `mi`'s frame at `base`; its first `argc` registers hold the
     /// arguments, the rest are zeroed (references null).
     fn enter(&mut self, mi: u32, base: usize, argc: usize) {
-        let n = self.prog.module.methods[mi as usize].regs as usize;
+        let n = self.prog.methods[mi as usize].regs as usize;
         self.regs[base + argc..base + n].fill(0);
         self.frames.push(Frame { method: mi, pc: 0, base: base as u32 });
     }
@@ -184,7 +184,7 @@ impl Vm {
     /// reference registers.
     pub fn collect(&mut self) {
         let Vm { prog, heap, regs, frames, pinned, .. } = self;
-        let methods = &prog.module.methods;
+        let methods = &prog.methods;
         let regs: &Vec<u32> = regs;
         let frame_refs = frames.iter().flat_map(|f| {
             let m = &methods[f.method as usize];
@@ -200,7 +200,7 @@ impl Vm {
             let f = *self.frames.last().unwrap();
             let base = f.base as usize;
             let pc = f.pc as usize;
-            let method = &self.prog.module.methods[f.method as usize];
+            let method = &self.prog.methods[f.method as usize];
             let frame_regs = method.regs as usize;
             let code = &method.code;
             let o = code[pc];
@@ -288,7 +288,7 @@ impl Vm {
                 op::CALL => {
                     let callee = u16_at(1) as u32;
                     let (first, argc) = (code[pc + 3] as usize + base, code[pc + 4] as usize);
-                    let cm = &self.prog.module.methods[callee as usize];
+                    let cm = &self.prog.methods[callee as usize];
                     if !cm.is(flags::STATIC) && self.regs[first] == 0 {
                         return Err(Fault::NullReference);
                     }

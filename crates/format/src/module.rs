@@ -1,33 +1,56 @@
 //! The module container: what one compilation produces and the VM loads.
 //!
+//! A module is an app (it has an entry class, `Program`) or a library. It
+//! defines its own classes and methods and imports others by name from the
+//! modules loaded before it; the loader resolves the imports and rewrites the
+//! code to the loaded program's global indices (docs/bytecode.md "Linking").
+//!
+//! Index spaces local to a module:
+//! - class `i`: own class `i` if `i < classes.len()`, else imported class
+//!   `i - classes.len()` (`import_classes`);
+//! - method `i`: own method `i` if `i < methods.len()`, else
+//!   `import_methods[i - methods.len()]`;
+//! - field operands index `field_refs` (class + name, resolved to a slot).
+//!
 //! Layout (little-endian):
 //!
 //! ```text
-//! magic "FRX\0"  version u16  flags u16  entry u32 (class index or NONE)
-//! strings: count u32, each: len u16 + UTF-8 bytes
-//! classes: count u32, each: name u32, super u32,
-//!          fields: count u16, each: name u32, kind u8, class u32
-//! methods: count u32, each: class u32, name u32, flags u16, ret u8,
-//!          params: count u8 + kinds, regs u16, ref map ((regs + 7) / 8 bytes),
-//!          code: len u32 + bytes
+//! magic "FRX\0"  version u16  flags u16
+//! name u32 (string: package id)  package version u32  entry u32 (own class or NONE)
+//! strings:        count u32, each: len u16 + UTF-8 bytes
+//! import classes: count u32, each: full name u32
+//! import methods: count u32, each: class u32, name u32
+//! field refs:     count u32, each: class u32, name u32
+//! classes:        count u32, each: full name u32, super u32,
+//!                 fields: count u16, each: name u32, flags u8, type
+//! methods:        count u32, each: class u32, name u32, flags u16, ret type,
+//!                 params: count u8 + types, regs u16,
+//!                 ref map ((regs + 7) / 8 bytes), code: len u32 + bytes
+//! type = kind u8 + class u32 (a Ref's class, else NONE)
 //! ```
 //!
 //! Names are string indices. `NONE` marks "no class" (no superclass, no entry,
-//! a field of primitive kind).
+//! a primitive type).
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const MAGIC: [u8; 4] = *b"FRX\0";
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 pub const NONE: u32 = u32::MAX;
 
 /// Method flags.
 pub mod flags {
     pub const STATIC: u16 = 1 << 0;
-    /// implemented by the host (`Class.Method`), no code
+    /// implemented by the host (`Namespace.Class` + method name), no code
     pub const NATIVE: u16 = 1 << 1;
     pub const CTOR: u16 = 1 << 2;
+    pub const PRIVATE: u16 = 1 << 3;
+}
+
+/// Field flags.
+pub mod field_flags {
+    pub const PRIVATE: u8 = 1 << 0;
 }
 
 /// Kind of a value: what a register, field, parameter or return holds.
@@ -55,30 +78,54 @@ impl Kind {
     }
 }
 
+/// A declared type: its kind and, for a reference, its class (local index).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TypeRef {
+    pub kind: Kind,
+    pub class: u32,
+}
+
+impl TypeRef {
+    pub const VOID: TypeRef = TypeRef { kind: Kind::Void, class: NONE };
+
+    pub fn prim(kind: Kind) -> TypeRef {
+        TypeRef { kind, class: NONE }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FieldDef {
     pub name: u32,
-    pub kind: Kind,
-    /// class of a `Ref` field, else NONE
-    pub class: u32,
+    pub flags: u8,
+    pub ty: TypeRef,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClassDef {
+    /// full name (`Namespace.Class`)
     pub name: u32,
+    /// local class index or NONE
     pub super_class: u32,
     /// own fields; slots continue after the superclass's
     pub fields: Vec<FieldDef>,
 }
 
+/// A reference to a method or field of a (local) class, by name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemberRef {
+    pub class: u32,
+    pub name: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MethodDef {
+    /// own class (local index)
     pub class: u32,
     pub name: u32,
     pub flags: u16,
-    pub ret: Kind,
-    /// parameter kinds; an instance method's first is its receiver (`Ref`)
-    pub params: Vec<Kind>,
+    pub ret: TypeRef,
+    /// an instance method's first parameter is its receiver
+    pub params: Vec<TypeRef>,
     /// registers the frame needs (the parameters are the first ones)
     pub regs: u16,
     /// bit `r` set = register `r` holds a reference
@@ -98,10 +145,17 @@ impl MethodDef {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Module {
+    /// package id (`com.example.hello`, `ferrite.framework`)
+    pub name: u32,
+    pub package_version: u32,
     pub strings: Vec<String>,
+    /// full names of classes defined by earlier modules
+    pub import_classes: Vec<u32>,
+    pub import_methods: Vec<MemberRef>,
+    pub field_refs: Vec<MemberRef>,
     pub classes: Vec<ClassDef>,
     pub methods: Vec<MethodDef>,
-    /// the `Program` class, or NONE for a library
+    /// the `Program` class (own), or NONE for a library
     pub entry: u32,
 }
 
@@ -121,16 +175,47 @@ impl Module {
         self.strings.get(i as usize).map_or("?", |s| s.as_str())
     }
 
+    /// Full name of local class `c` (own or imported).
+    pub fn class_name(&self, c: u32) -> &str {
+        let n = self.classes.len();
+        match c as usize {
+            i if i < n => self.str(self.classes[i].name),
+            i => self.import_classes.get(i - n).map_or("?", |&s| self.str(s)),
+        }
+    }
+
+    /// Class and name of local method `m` (own or imported).
+    pub fn method_ref(&self, m: u32) -> Option<MemberRef> {
+        let n = self.methods.len();
+        match m as usize {
+            i if i < n => Some(MemberRef { class: self.methods[i].class, name: self.methods[i].name }),
+            i => self.import_methods.get(i - n).copied(),
+        }
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let mut w = Vec::new();
         w.extend_from_slice(&MAGIC);
         put16(&mut w, VERSION);
         put16(&mut w, 0);
+        put32(&mut w, self.name);
+        put32(&mut w, self.package_version);
         put32(&mut w, self.entry);
         put32(&mut w, self.strings.len() as u32);
         for s in &self.strings {
             put16(&mut w, s.len() as u16);
             w.extend_from_slice(s.as_bytes());
+        }
+        put32(&mut w, self.import_classes.len() as u32);
+        for &c in &self.import_classes {
+            put32(&mut w, c);
+        }
+        for refs in [&self.import_methods, &self.field_refs] {
+            put32(&mut w, refs.len() as u32);
+            for r in refs.iter() {
+                put32(&mut w, r.class);
+                put32(&mut w, r.name);
+            }
         }
         put32(&mut w, self.classes.len() as u32);
         for c in &self.classes {
@@ -139,8 +224,8 @@ impl Module {
             put16(&mut w, c.fields.len() as u16);
             for f in &c.fields {
                 put32(&mut w, f.name);
-                w.push(f.kind as u8);
-                put32(&mut w, f.class);
+                w.push(f.flags);
+                put_type(&mut w, f.ty);
             }
         }
         put32(&mut w, self.methods.len() as u32);
@@ -148,9 +233,11 @@ impl Module {
             put32(&mut w, m.class);
             put32(&mut w, m.name);
             put16(&mut w, m.flags);
-            w.push(m.ret as u8);
+            put_type(&mut w, m.ret);
             w.push(m.params.len() as u8);
-            w.extend(m.params.iter().map(|&k| k as u8));
+            for &p in &m.params {
+                put_type(&mut w, p);
+            }
             put16(&mut w, m.regs);
             w.extend_from_slice(&m.ref_regs);
             put32(&mut w, m.code.len() as u32);
@@ -168,19 +255,27 @@ impl Module {
             return Err(ReadError::Version);
         }
         r.u16()?;
-        let entry = r.u32()?;
-        let mut m = Module { entry, ..Module::default() };
+        let mut m = Module { name: r.u32()?, package_version: r.u32()?, entry: r.u32()?, ..Module::default() };
         for _ in 0..r.u32()? {
             let n = r.u16()? as usize;
             let s = core::str::from_utf8(r.bytes(n)?).map_err(|_| ReadError::Utf8)?;
             m.strings.push(String::from(s));
         }
         for _ in 0..r.u32()? {
+            m.import_classes.push(r.u32()?);
+        }
+        for _ in 0..r.u32()? {
+            m.import_methods.push(MemberRef { class: r.u32()?, name: r.u32()? });
+        }
+        for _ in 0..r.u32()? {
+            m.field_refs.push(MemberRef { class: r.u32()?, name: r.u32()? });
+        }
+        for _ in 0..r.u32()? {
             let name = r.u32()?;
             let super_class = r.u32()?;
             let mut fields = Vec::new();
             for _ in 0..r.u16()? {
-                fields.push(FieldDef { name: r.u32()?, kind: r.kind()?, class: r.u32()? });
+                fields.push(FieldDef { name: r.u32()?, flags: r.u8()?, ty: r.ty()? });
             }
             m.classes.push(ClassDef { name, super_class, fields });
         }
@@ -188,10 +283,10 @@ impl Module {
             let class = r.u32()?;
             let name = r.u32()?;
             let flags = r.u16()?;
-            let ret = r.kind()?;
+            let ret = r.ty()?;
             let mut params = Vec::new();
             for _ in 0..r.u8()? {
-                params.push(r.kind()?);
+                params.push(r.ty()?);
             }
             let regs = r.u16()?;
             let ref_regs = r.bytes(regs.div_ceil(8) as usize)?.to_vec();
@@ -212,6 +307,11 @@ fn put16(w: &mut Vec<u8>, v: u16) {
 
 fn put32(w: &mut Vec<u8>, v: u32) {
     w.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_type(w: &mut Vec<u8>, t: TypeRef) {
+    w.push(t.kind as u8);
+    put32(w, t.class);
 }
 
 struct Reader<'a> {
@@ -236,8 +336,9 @@ impl<'a> Reader<'a> {
         let s = self.bytes(4)?;
         Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
     }
-    fn kind(&mut self) -> Result<Kind, ReadError> {
-        Kind::from_u8(self.u8()?).ok_or(ReadError::Kind)
+    fn ty(&mut self) -> Result<TypeRef, ReadError> {
+        let kind = Kind::from_u8(self.u8()?).ok_or(ReadError::Kind)?;
+        Ok(TypeRef { kind, class: self.u32()? })
     }
 }
 
@@ -249,24 +350,31 @@ mod tests {
     #[test]
     fn round_trip() {
         let m = Module {
-            strings: vec!["Program".into(), "Main".into(), "x".into()],
+            name: 3,
+            package_version: 7,
+            strings: vec!["App.Program".into(), "Main".into(), "x".into(), "com.example".into(), "Ferrite.Debug".into()],
+            import_classes: vec![4],
+            import_methods: vec![MemberRef { class: 1, name: 1 }],
+            field_refs: vec![MemberRef { class: 0, name: 2 }],
             classes: vec![ClassDef {
                 name: 0,
                 super_class: NONE,
-                fields: vec![FieldDef { name: 2, kind: Kind::Int, class: NONE }],
+                fields: vec![FieldDef { name: 2, flags: field_flags::PRIVATE, ty: TypeRef { kind: Kind::Ref, class: 1 } }],
             }],
             methods: vec![MethodDef {
                 class: 0,
                 name: 1,
                 flags: 0,
-                ret: Kind::Void,
-                params: vec![Kind::Ref],
+                ret: TypeRef::VOID,
+                params: vec![TypeRef { kind: Kind::Ref, class: 0 }],
                 regs: 9,
                 ref_regs: vec![1, 0],
                 code: vec![crate::op::RET_VOID],
             }],
             entry: 0,
         };
-        assert_eq!(Module::read(&m.write()), Ok(m));
+        assert_eq!(Module::read(&m.write()), Ok(m.clone()));
+        assert_eq!(m.class_name(1), "Ferrite.Debug");
+        assert_eq!(m.method_ref(1), Some(MemberRef { class: 1, name: 1 }));
     }
 }

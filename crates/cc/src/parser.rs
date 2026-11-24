@@ -69,13 +69,44 @@ impl Parser {
         }
     }
 
-    pub fn unit(&mut self) -> R<Vec<ClassDecl>> {
-        let mut classes = Vec::new();
-        while *self.peek() != Tok::Eof {
-            self.mods()?;
-            classes.push(self.class()?);
+    /// A file: `using`s, an optional file-scoped `namespace`, classes.
+    pub fn unit(&mut self) -> R<Unit> {
+        let mut u = Unit::default();
+        loop {
+            if self.eat("using") {
+                u.usings.push(self.qname()?);
+                self.expect(";")?;
+            } else if self.is("namespace") {
+                let pos = self.pos();
+                self.bump();
+                if !u.namespace.is_empty() {
+                    return Err(Diag::new(pos, "one `namespace` per file"));
+                }
+                u.namespace = self.qname()?;
+                self.expect(";")?;
+            } else {
+                break;
+            }
         }
-        Ok(classes)
+        while *self.peek() != Tok::Eof {
+            if self.is("using") || self.is("namespace") {
+                return Err(self.unexpected("a class (`using` / `namespace` go first)"));
+            }
+            self.mods()?;
+            u.classes.push(self.class()?);
+        }
+        Ok(u)
+    }
+
+    /// `A.B.C`
+    fn qname(&mut self) -> R<String> {
+        let mut n = self.ident()?;
+        while self.is(".") && matches!(self.peek_at(1), Tok::Ident(_)) {
+            self.bump();
+            n.push('.');
+            n.push_str(&self.ident()?);
+        }
+        Ok(n)
     }
 
     fn mods(&mut self) -> R<Mods> {
@@ -98,7 +129,7 @@ impl Parser {
         let pos = self.pos();
         self.expect("class")?;
         let name = self.ident()?;
-        let base = if self.eat(":") { Some(self.ident()?) } else { None };
+        let base = if self.eat(":") { Some(self.qname()?) } else { None };
         self.expect("{")?;
         let mut c = ClassDecl { name, base, fields: vec![], methods: vec![], ctors: vec![], pos };
         while !self.eat("}") {
@@ -145,10 +176,7 @@ impl Parser {
                 self.bump();
                 Type::Bool
             }
-            Tok::Ident(n) => {
-                self.bump();
-                Type::Class(n)
-            }
+            Tok::Ident(_) => Type::Class(self.qname()?),
             _ => return Err(self.unexpected("a type")),
         })
     }
@@ -184,7 +212,14 @@ impl Parser {
     fn at_local(&self) -> bool {
         match self.peek() {
             Tok::Sym("int" | "bool" | "var") => true,
-            Tok::Ident(_) => matches!(self.peek_at(1), Tok::Ident(_)),
+            // `T x` or `A.B.T x`
+            Tok::Ident(_) => {
+                let mut i = 1;
+                while *self.peek_at(i) == Tok::Sym(".") && matches!(self.peek_at(i + 1), Tok::Ident(_)) {
+                    i += 2;
+                }
+                matches!(self.peek_at(i), Tok::Ident(_))
+            }
             _ => false,
         }
     }
@@ -380,7 +415,7 @@ impl Parser {
                 return Ok(e);
             }
             Tok::Sym("new") => {
-                let name = self.ident()?;
+                let name = self.qname()?;
                 ExprKind::New(name, self.args()?)
             }
             _ => {

@@ -7,6 +7,7 @@ pub enum Type {
     Void,
     Int,
     Bool,
+    /// a class name as written (`View`, `Ferrite.UI.View`)
     Class(String),
 }
 
@@ -52,6 +53,15 @@ pub struct MethodDecl {
     pub body: Option<Block>,
     pub mods: Mods,
     pub pos: Pos,
+}
+
+/// One source file: its namespace, `using`s and classes.
+#[derive(Debug, Default)]
+pub struct Unit {
+    /// `namespace A.B;` (empty = the global namespace)
+    pub namespace: String,
+    pub usings: Vec<String>,
+    pub classes: Vec<ClassDecl>,
 }
 
 pub type Block = Vec<Stmt>;
@@ -116,6 +126,7 @@ pub enum ExprKind {
     Field(Box<Expr>, String),
     /// `callee(args)`: callee is a `Name` or a `Field`
     Call(Box<Expr>, Vec<Expr>),
+    /// `new A.B(args)`: the class name as written
     New(String, Vec<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
     Unary(UnOp, Box<Expr>),

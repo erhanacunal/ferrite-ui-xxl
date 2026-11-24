@@ -1,11 +1,13 @@
 //! Language tests: compile a program, run it on the VM, check what it
 //! printed (`Debug.Print`), the fault it raised, or the compile error.
 
-use ferrite_cc::{Source, compile};
+use ferrite_cc::{Options, Source, compile};
 use ferrite_format::Module;
-use ferrite_vm::{Fault, Heap, Host, Limits, Natives, Program, Vm};
+use ferrite_vm::{Fault, Heap, Host, Limits, LoadError, Natives, Program, Vm};
 
-const LIB: &str = "class Debug { public static extern void Print(int value); }";
+/// The framework the tests compile against (a separate library module).
+const LIB: &str = "namespace Ferrite;
+    public class Debug { public static extern void Print(int value); }";
 
 #[derive(Default)]
 struct Rec {
@@ -14,7 +16,7 @@ struct Rec {
 
 impl Natives for Rec {
     fn resolve(&mut self, class: &str, method: &str) -> Option<u32> {
-        (class == "Debug" && method == "Print").then_some(1)
+        (class == "Ferrite.Debug" && method == "Print").then_some(1)
     }
 }
 
@@ -25,20 +27,65 @@ impl Host for Rec {
     }
 }
 
+/// Compile a library from `src` (on top of `libs`).
+fn build_lib(src: &str, libs: &[Module], package: &str) -> Module {
+    let opts = Options { package, version: 1, require_entry: false };
+    compile(&[Source { name: "lib.fr", text: src }], libs, &opts).unwrap_or_else(|d| panic!("lib: {d}"))
+}
+
+fn build_app(src: &str, libs: &[Module]) -> Result<Module, String> {
+    build_files(&[src], libs)
+}
+
+/// An app of several files (one namespace per file).
+fn build_files(srcs: &[&str], libs: &[Module]) -> Result<Module, String> {
+    let opts = Options { package: "test.app", version: 1, require_entry: true };
+    let sources: Vec<Source> = srcs.iter().map(|t| Source { name: "test.fr", text: t }).collect();
+    compile(&sources, libs, &opts).map_err(|d| d.msg)
+}
+
+fn framework() -> Module {
+    build_lib(LIB, &[], "ferrite.framework")
+}
+
 fn build(src: &str) -> Result<Module, String> {
-    let sources = [Source { name: "test.fr", text: src }, Source { name: "lib.fr", text: LIB }];
-    compile(&sources, true).map_err(|d| d.msg)
+    build_app(src, &[framework()])
+}
+
+/// Run a several-file app against the framework.
+fn run_files(srcs: &[&str]) -> Vec<i32> {
+    let fw = framework();
+    let app = build_files(srcs, std::slice::from_ref(&fw)).unwrap_or_else(|e| panic!("compile error: {e}"));
+    let mut vm = Vm::new(load(vec![fw, app]).unwrap(), Limits::default());
+    let mut host = Rec::default();
+    vm.run_main(&mut host).unwrap();
+    host.out
+}
+
+/// Load `modules` in order (each through the file format, as the board
+/// will read them).
+fn load(modules: Vec<Module>) -> Result<Program, LoadError> {
+    let mut prog = Program::new();
+    for m in modules {
+        let m = Module::read(&m.write()).unwrap();
+        prog.load(m, &mut Rec::default())?;
+    }
+    Ok(prog)
+}
+
+fn exec_with(libs: Vec<Module>, src: &str, limits: Limits) -> (Vec<i32>, Result<(), Fault>, Vm) {
+    let app = build_app(src, &libs).unwrap_or_else(|e| panic!("compile error: {e}"));
+    let mut modules = libs;
+    modules.push(app);
+    let prog = load(modules).unwrap();
+    let mut vm = Vm::new(prog, limits);
+    let mut host = Rec::default();
+    let r = vm.run_main(&mut host).map_err(|f| f.fault);
+    (host.out, r, vm)
 }
 
 fn exec(src: &str, limits: Limits) -> (Vec<i32>, Result<(), Fault>, Vm) {
-    let module = build(src).unwrap_or_else(|e| panic!("compile error: {e}"));
-    // through the file format, as the board will load it
-    let module = Module::read(&module.write()).unwrap();
-    let mut host = Rec::default();
-    let prog = Program::load(module, &mut host).unwrap();
-    let mut vm = Vm::new(prog, limits);
-    let r = vm.run_main(&mut host).map_err(|f| f.fault);
-    (host.out, r, vm)
+    exec_with(vec![framework()], src, limits)
 }
 
 /// Run a program; it must not fault.
@@ -287,4 +334,165 @@ fn compile_errors() {
         let got = error(src);
         assert!(got.contains(want), "{src}\n  got: {got}\n  want: {want}");
     }
+}
+
+const SHAPES: &str = "namespace Shapes;
+    public class Square {
+        public int side;
+        public Square(int s) { side = s; }
+        public int Area() { return side * side; }
+    }";
+
+const GEO: &str = "namespace Geo;
+    public class Square {
+        int s;
+        public Square(int x) { s = x; }
+        public int Side() { return s; }
+    }";
+
+const HELPER: &str = "namespace App;
+    public class Helper { public static int Twice(int v) { return v * 2; } }";
+
+#[test]
+fn namespaces_and_usings() {
+    let program = "
+        namespace App.Ui;
+        using Shapes;
+        class Program {
+            void Main() {
+                Square s = new Square(3);                // via `using Shapes`
+                Debug.Print(s.Area());                   // Ferrite.Debug: implicit
+                Ferrite.Debug.Print(Helper.Twice(4));    // App.Helper: a parent namespace
+                Geo.Square g = new Geo.Square(2);        // qualified, no using
+                Debug.Print(g.Side());
+                Shapes.Square t = s;
+                Debug.Print(t.side);
+            }
+        }";
+    assert_eq!(run_files(&[program, SHAPES, GEO, HELPER]), vec![9, 8, 2, 3]);
+}
+
+#[test]
+fn namespace_errors() {
+    let fw = [framework()];
+    let ambiguous = "using Shapes; using Geo; class Program { void Main() { Square s = null; } }";
+    let e = build_files(&[ambiguous, SHAPES, GEO], &fw).unwrap_err();
+    assert!(e.contains("ambiguous"), "{e}");
+    // without a `using` the class isn't visible
+    let unseen = "class Program { void Main() { Square s = null; } }";
+    let e = build_files(&[unseen, SHAPES], &fw).unwrap_err();
+    assert!(e.contains("unknown type `Square`"), "{e}");
+    // the same full name twice (the same simple name in two namespaces is fine)
+    let twice = "namespace Shapes; class Square {} class Program { void Main() {} }";
+    let e = build_files(&[twice, SHAPES], &fw).unwrap_err();
+    assert!(e.contains("`Shapes.Square` is declared twice"), "{e}");
+    // an app can't redefine a framework class
+    let e = build_files(&["namespace Ferrite; class Debug {} class Program { void Main() {} }"], &fw).unwrap_err();
+    assert!(e.contains("declared twice"), "{e}");
+    assert!(build_files(&["using A; namespace B; using C; class Program { void Main() {} }"], &fw).is_ok());
+    let e = build_files(&["class Program { void Main() {} } namespace X;"], &fw).unwrap_err();
+    assert!(e.contains("go first"), "{e}");
+}
+
+/// A library of the tests' own, between the framework and the app.
+const WIDGETS: &str = "namespace Widgets;
+    public class Widget {
+        public int x = 5;
+        private int secret = 9;
+        public int Secret() { return secret; }
+        public int X() { return x; }
+    }";
+
+#[test]
+fn app_extends_a_library_class() {
+    let fw = framework();
+    let widgets = build_lib(WIDGETS, std::slice::from_ref(&fw), "test.widgets");
+    let app = "using Widgets;
+        class Button : Widget {
+            public int pressed = 1;
+            public int Both() { return x * 10 + pressed; }
+        }
+        class Program {
+            void Main() {
+                Button b = new Button();
+                Debug.Print(b.Both());        // library field + own field
+                Debug.Print(b.Secret());      // a library method on its private field
+                b.x = 7;
+                Debug.Print(b.X());
+                Widget w = b;
+                Debug.Print(w.x);
+            }
+        }";
+    let (out, r, vm) = exec_with(vec![fw, widgets], app, Limits::default());
+    r.unwrap();
+    assert_eq!(out, vec![51, 9, 7, 7]);
+    assert_eq!(vm.prog.packages, ["ferrite.framework", "test.widgets", "test.app"]);
+}
+
+#[test]
+fn library_private_members_are_hidden() {
+    let fw = framework();
+    let widgets = build_lib(WIDGETS, std::slice::from_ref(&fw), "test.widgets");
+    let app = "using Widgets; class Program { void Main() { Widget w = new Widget(); w.secret = 1; } }";
+    let e = build_app(app, &[fw, widgets]).unwrap_err();
+    assert!(e.contains("private"), "{e}");
+}
+
+/// Field accesses are linked by name, so a library may change its layout
+/// under a compiled app; a missing member is a load error, not a crash.
+#[test]
+fn linking_survives_layout_changes_and_reports_missing_members() {
+    let fw = framework();
+    let lib = |src: &str| build_lib(src, std::slice::from_ref(&fw), "test.lib");
+    let v1 = lib("namespace Lib; public class Box { public int a; public int Get() { return a; } }");
+    let app = build_app(
+        "using Lib; class Program {
+            void Main() { Box b = new Box(); b.a = 42; Debug.Print(b.Get()); Debug.Print(b.a); }
+        }",
+        &[fw.clone(), v1],
+    )
+    .unwrap();
+    // v2: a field in front of `a`, a new method first
+    let v2 = lib("namespace Lib; public class Box {
+        public int pad; public int a;
+        public int Zero() { return 0; }
+        public int Get() { return a + pad; }
+    }");
+    let mut vm = Vm::new(load(vec![fw.clone(), v2, app.clone()]).unwrap(), Limits::default());
+    let mut host = Rec::default();
+    vm.run_main(&mut host).unwrap();
+    assert_eq!(host.out, vec![42, 42]);
+
+    let no_get = lib("namespace Lib; public class Box { public int a; }");
+    let e = load(vec![fw.clone(), no_get, app.clone()]).err().unwrap();
+    assert_eq!(e, LoadError::MissingMethod("Lib.Box.Get".into()));
+    let no_a = lib("namespace Lib; public class Box { public int b; public int Get() { return b; } }");
+    let e = load(vec![fw.clone(), no_a, app.clone()]).err().unwrap();
+    assert_eq!(e, LoadError::MissingField("Lib.Box.a".into()));
+    assert_eq!(load(vec![fw, app]).err().unwrap(), LoadError::MissingClass("Lib.Box".into()));
+}
+
+#[test]
+fn failed_load_leaves_the_program_unchanged() {
+    struct NoNatives;
+    impl Natives for NoNatives {
+        fn resolve(&mut self, _: &str, _: &str) -> Option<u32> {
+            None
+        }
+    }
+    let fw = framework();
+    let mut bad = Program::new();
+    assert!(matches!(bad.load(fw.clone(), &mut NoNatives), Err(LoadError::MissingNative(_))));
+    assert_eq!(bad.classes.len(), 0);
+    assert!(bad.class("Ferrite.Debug").is_none());
+
+    let app = build_app("class Thing {} class Program { void Main() {} }", std::slice::from_ref(&fw)).unwrap();
+    let mut prog = Program::new();
+    prog.load(fw, &mut Rec::default()).unwrap();
+    let n = prog.classes.len();
+    prog.load(app.clone(), &mut Rec::default()).unwrap();
+    assert_eq!(prog.classes.len(), n + 2);
+    // the same app again: duplicate classes, rolled back
+    assert_eq!(prog.load(app, &mut Rec::default()).err(), Some(LoadError::DuplicateClass("Thing".into())));
+    assert_eq!(prog.classes.len(), n + 2);
 }

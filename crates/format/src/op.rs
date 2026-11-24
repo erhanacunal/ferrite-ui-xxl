@@ -113,7 +113,8 @@ ops! {
 
     /// `a = new class` (fields zeroed; the constructor is a separate CALL)
     NEW      = 0x30, RC,   "new";
-    /// `a = b.slot` (null `b` faults)
+    /// `a = b.field` (null `b` faults); `index16` names a field ref, the
+    /// loader rewrites it to the slot
     GETF     = 0x31, RRF,  "getf";
     /// `b.slot = a` (null `b` faults)
     PUTF     = 0x32, RRF,  "putf";

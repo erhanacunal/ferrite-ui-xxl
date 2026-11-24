@@ -5,18 +5,27 @@ it, the VM reads it. This page explains; the code is the reference.
 
 ## Module (`.frx`)
 
-Little-endian. Header `FRX\0`, version (1), flags, entry class (`Program`, or
-`NONE` = 0xFFFFFFFF for a library). Then three tables:
+Little-endian. Header `FRX\0`, version (2), flags, package id (string),
+package version, entry class (an own class, `Program`, or `NONE` =
+0xFFFFFFFF for a library). Then the tables:
 
-- **strings:** names (classes, fields, methods). Length u16 + UTF-8.
-- **classes:** name, superclass (an index lower than the class's own, or
-  `NONE`), own fields (name, kind, class of a reference field). A field's slot
-  = the superclass's slot count + its position.
-- **methods:** class, name, flags (`STATIC`, `NATIVE`, `CTOR`), return kind,
-  parameter kinds (an instance method's first is the receiver), register
-  count, reference-register bitmap, code. A constructor is named `.ctor`.
+- **strings:** names. Length u16 + UTF-8.
+- **import classes:** full names of classes defined by modules loaded before.
+- **import methods:** (class, name) of methods of imported classes.
+- **field refs:** (class, name) of every field the code reads or writes.
+- **classes:** full name, superclass (an earlier own class, an imported one,
+  or `NONE`), own fields (name, flags (`PRIVATE`), type).
+- **methods:** class, name, flags (`STATIC`, `NATIVE`, `CTOR`, `PRIVATE`),
+  return type, parameter types (an instance method's first is the receiver),
+  register count, reference-register bitmap, code. A constructor is named
+  `.ctor`.
 
-Kinds: `Void` 0, `Int` 1, `Bool` 2, `Float` 3, `Ref` 4.
+A type is a kind plus, for `Ref`, a class. Kinds: `Void` 0, `Int` 1, `Bool`
+2, `Float` 3, `Ref` 4. Types carry the class so a compiler can read a library
+module as its declarations (no header files).
+
+Local indices: class `i` is own class `i` below the own count, else import
+`i - own`; methods the same; a field operand indexes the field refs.
 
 ## Execution model
 
@@ -29,8 +38,8 @@ bitmap. References are handles into the heap's table (0 = null).
 ## Instructions
 
 An opcode byte, then operands: registers one byte (≤ 256 per method), class /
-field-slot / method indices and branch targets two bytes (targets are
-absolute code offsets), immediates four.
+field / method indices and branch targets two bytes (targets are absolute
+code offsets), immediates four.
 
 | op | operands | meaning |
 |---|---|---|
@@ -44,14 +53,26 @@ absolute code offsets), immediates four.
 | `neg` 1B, `not` 1C, `inv` 1D | a b | a = -b / (b == 0) / ~b |
 | `eq`…`ge` 20–25 | a b c | a = (b op c) as 0 / 1 (`eq` / `ne` also compare handles) |
 | `new` 30 | a class | a = a new instance, fields zeroed (the constructor is a separate `call`) |
-| `getf` 31 / `putf` 32 | a b slot | a = b.slot / b.slot = a (null b faults) |
+| `getf` 31 / `putf` 32 | a b field | a = b.field / b.field = a (null b faults) |
 | `call` 38 | method first argc | call with arguments in registers first..; an instance method's receiver is the first (null faults); natives go to the host |
 
-## Load-time checks (`crates/vm/src/link.rs`)
+## Linking (`crates/vm/src/link.rs`)
+
+`Program::load` adds modules one at a time: the framework, other libraries,
+then the app. For each: imported classes are found by full name, own classes
+are laid out after their superclasses (slots continue the superclass's,
+which may be in another module), imported methods are looked up by name
+along the class chain, field refs become slots, and the code's operands are
+rewritten to the program's global class / method indices and to slots, so
+the interpreter never sees a module-local index. Natives are resolved by the
+class's full name and the method name. A failed load leaves the program as
+it was.
+
+## Load-time checks
 
 Every instruction decodes, register operands are inside the frame, branch
 targets are instruction starts, indices are in range, a call passes the
 callee's parameter count, `ret` matches the return kind, code ends in
-`ret` / `ret.void` / `jmp`, superclasses come first, natives resolve. Handles
-are checked on every use, so a bad module can fault but not corrupt memory.
-A kind-checking verifier comes later.
+`ret` / `ret.void` / `jmp`, superclasses come first, imports and natives
+resolve. Handles are checked on every use, so a bad module can fault but not
+corrupt memory. A kind-checking verifier comes later.
