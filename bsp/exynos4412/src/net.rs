@@ -32,7 +32,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 
 use embassy_net::tcp::TcpSocket;
 use embassy_net::{Config, DhcpConfig, Stack, StackResources};
-use embassy_time::{Duration, Timer, with_timeout};
+use embassy_time::{Duration, with_timeout};
 use exynos_4412_rs::crypto::{self, Hmac};
 use exynos_4412_rs::drivers::bcm4334::{self, Activity, Bcm4334, Error};
 use exynos_4412_rs::drivers::gic::Gic;
@@ -346,7 +346,6 @@ fn cpu3(_core: usize) -> ! {
         spawner.spawn(wifi_task(runner).unwrap());
         spawner.spawn(net_task(net_runner).unwrap());
         spawner.spawn(dhcp_task(stack).unwrap());
-        spawner.spawn(tick_task().unwrap());
         for _ in 0..SERVERS {
             spawner.spawn(http_task(stack).unwrap());
         }
@@ -363,15 +362,6 @@ async fn wifi_task(runner: wifi::Runner<'static>) {
 #[embassy_executor::task]
 async fn net_task(mut runner: embassy_net::Runner<'static, wifi::Device<'static>>) {
     runner.run().await
-}
-
-/// A timer every 50 ms: its MCT interrupt (routed to CPU0) wakes CPU0's
-/// idle loop to look at requests and keys.
-#[embassy_executor::task]
-async fn tick_task() {
-    loop {
-        Timer::after(Duration::from_millis(50)).await;
-    }
 }
 
 #[embassy_executor::task]

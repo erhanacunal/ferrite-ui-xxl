@@ -2,7 +2,8 @@
 //!
 //! CPU0 mounts USERDATA (`storage`), starts the network on CPU3 (`net`:
 //! WiFi + the HTTP API) and runs apps as processes (`procs`): each its own
-//! VM, in turns of a slice of instructions ([`schedule`]), with
+//! VM in a task of CPU0's embassy executor ([`process_task`]), which runs
+//! a slice of instructions then yields to the others, with
 //! `Debug.Print` / `Debug.Log` on the console and in the log ring (`out`;
 //! lines tagged `[pid]` while several run). At boot it starts the app
 //! `xxl/boot.txt` names, else the image's (build.rs); then whatever
@@ -29,8 +30,11 @@ mod storage;
 
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use core::task::Poll;
 
+use embassy_executor::Spawner;
+use embassy_time::{Duration, Instant, Timer};
 use exynos_4412_rs::cpufreq;
 use exynos_4412_rs::drivers::gic::Gic;
 use exynos_4412_rs::drivers::i2c::{Bus, I2c};
@@ -94,7 +98,10 @@ fn main(_args: BootArgs) -> ! {
         .filter(|id| apps::valid_id(id))
         .unwrap_or_else(apps::default_app);
     procs::run(&boot);
-    schedule(mct)
+    embassy::run(|spawner| {
+        spawner.spawn(control_task(spawner, mct).unwrap());
+        spawner.spawn(keys_task().unwrap());
+    })
 }
 
 /// A running app: its own VM (program, heap, frames).
@@ -106,65 +113,96 @@ struct Proc {
     busy: u64,
 }
 
-/// CPU0's loop: the requests (`procs`), then a slice of the next process in
-/// turn; idle (`wfi`) when none runs.
-fn schedule(mct: Mct) -> ! {
-    let mut run: Vec<Proc> = Vec::new();
-    let mut turn = 0usize;
+/// Processes whose task runs (for the `[pid]` tags).
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// CPU3's requests (`procs::REQUESTS`): a process loaded and its task
+/// spawned, a restart.
+#[embassy_executor::task]
+async fn control_task(spawner: Spawner, mct: Mct) {
     loop {
-        for r in procs::take() {
-            match r {
-                procs::Request::Run { pid, app } => match spawn(pid, &app, mct) {
-                    Ok(p) => run.push(p),
+        match procs::REQUESTS.receive().await {
+            procs::Request::Run { pid, app } => {
+                let r = spawn(pid, &app, mct).and_then(|p| {
+                    process_task(p, mct).map_err(|_| String::from("too many processes"))
+                });
+                match r {
+                    Ok(token) => {
+                        RUNNING.fetch_add(1, Ordering::Relaxed);
+                        spawner.spawn(token);
+                    }
                     Err(e) => {
                         say!("[{pid}] {e}");
                         procs::ended(pid, 0, e);
                     }
-                },
-                procs::Request::Kill(which) => {
-                    run.retain_mut(|p| {
-                        if which.is_some_and(|w| w != p.pid) {
-                            return true;
-                        }
-                        report(p, mct, "killed");
-                        false
-                    });
                 }
-                procs::Request::Restart(mode) => restart(mode),
             }
+            procs::Request::Restart(mode) => restart(mode),
         }
-        keys();
-        if run.is_empty() {
-            if !net::active() {
-                finish(mct);
-            }
-            // until the next interrupt: CPU3's tick (`net`) brings one every
-            // 50 ms at least, the MCT's being routed here
-            wfi();
-            continue;
-        }
-        turn %= run.len();
-        let tagged = run.len() > 1;
-        let p = &mut run[turn];
+    }
+}
+
+/// A process: a slice of instructions, then the others' turn (`yield_now`
+/// puts it at the end of the executor's queue), until it returns, faults
+/// or is killed.
+#[embassy_executor::task(pool_size = 16)]
+async fn process_task(mut p: Proc, mct: Mct) {
+    const _: () = assert!(procs::MAX == 16);
+    let result = loop {
+        let tagged = RUNNING.load(Ordering::Relaxed) > 1;
         let t = mct.count();
         let r =
             p.vm.resume(&mut Console { pid: p.pid, tagged }, procs::SLICE);
         p.busy += mct.count() - t;
         match r {
-            Ok(Slice::Yield) => {
-                procs::progress(p.pid, p.vm.steps);
-                turn += 1;
-            }
-            Ok(Slice::Done) => {
-                report(p, mct, "ok");
-                run.remove(turn);
-            }
-            Err(f) => {
-                let text = fault_text(&p.vm, f);
-                report(p, mct, &text);
-                run.remove(turn);
-            }
+            Ok(Slice::Yield) => {}
+            Ok(Slice::Done) => break String::from("ok"),
+            Err(f) => break fault_text(&p.vm, f),
         }
+        if procs::progress(p.pid, p.vm.steps) {
+            break String::from("killed");
+        }
+        yield_now().await;
+    };
+    RUNNING.fetch_sub(1, Ordering::Relaxed);
+    report(&p, &result);
+}
+
+/// Wakes itself once: the task goes to the end of the run queue.
+async fn yield_now() {
+    let mut yielded = false;
+    core::future::poll_fn(|cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+/// The console's keys every 50 ms; without the network, a restart 15 s
+/// after the last process has ended (uart_boot then boots its saved
+/// application).
+#[embassy_executor::task]
+async fn keys_task() {
+    let mut idle_since: Option<Instant> = None;
+    loop {
+        keys();
+        if !net::active() && procs::running() == 0 {
+            let since = *idle_since.get_or_insert_with(|| {
+                say!("r: restart, f: fastboot (restart in 15 s)");
+                Instant::now()
+            });
+            if since.elapsed() >= Duration::from_secs(15) {
+                restart(BootMode::Normal);
+            }
+        } else {
+            idle_since = None;
+        }
+        Timer::after(Duration::from_millis(50)).await;
     }
 }
 
@@ -203,7 +241,7 @@ fn fault_text(vm: &Vm, f: FaultAt) -> String {
 }
 
 /// Process `p` has ended with `result`: its numbers printed, the table told.
-fn report(p: &Proc, _mct: Mct, result: &str) {
+fn report(p: &Proc, result: &str) {
     let (vm, pid) = (&p.vm, p.pid);
     let us = (p.busy / COUNTS_PER_US).max(1);
     let st = vm.heap.stats();
@@ -225,11 +263,6 @@ fn report(p: &Proc, _mct: Mct, result: &str) {
     #[cfg(feature = "prof")]
     print_profile(vm);
     procs::ended(pid, vm.steps, result.into());
-}
-
-fn wfi() {
-    // SAFETY: suspends the core until an interrupt; no memory access.
-    unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
 }
 
 /// The console's keys: `r` or uartboot's restart byte (0x18, `--reset`)
@@ -277,21 +310,6 @@ fn print_profile(vm: &Vm) {
 
 /// No network: `r` restarts, `f` restarts into fastboot, and after 15 s it
 /// restarts anyway, so the board goes back to its saved application.
-fn finish(mct: Mct) -> ! {
-    say!("r: restart, f: fastboot (restart in 15 s)");
-    let end = mct.count() + 15_000_000 * COUNTS_PER_US;
-    let uart = console::uart();
-    let mode = loop {
-        match uart.try_read_byte() {
-            Some(b'r' | 0x18) => break BootMode::Normal,
-            Some(b'f') => break BootMode::Fastboot,
-            _ if mct.count() >= end => break BootMode::Normal,
-            _ => core::hint::spin_loop(),
-        }
-    };
-    restart(mode)
-}
-
 fn restart(mode: BootMode) -> ! {
     say!("restarting");
     console::flush();

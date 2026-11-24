@@ -25,6 +25,7 @@ exynos_4412_ext4 = { path = "../../vendor/exynos_4412_rs/exynos_4412_ext4" }
 # The network on CPU3 (`net.rs`); the HAL provides the executor and time driver.
 embassy-executor = "0.10"
 embassy-time = "0.5"
+embassy-sync = "0.8"
 embassy-net = { version = "0.9", features = ["medium-ethernet", "proto-ipv4", "dhcpv4", "dhcpv4-hostname", "tcp"] }
 
 # The app and the framework are compiled on the host by the build script.

@@ -215,11 +215,21 @@ platform port, so the render tree is ported once, onto the new view model.
   `[pid]` while several run. Board: `app.spin` (endless) running while
   `fr run` of bench completes (its wall-clock timings about double), then
   `fr stop 2` ends only the spin.
+- 2026-11-24: CPU0 runs an embassy executor (the HAL's, one per core,
+  `WFE` / `SEV`): a task per process (`process_task`, pool of 16: a slice,
+  then `yield_now` to the end of the run queue), a control task receiving
+  CPU3's requests from an `embassy-sync` channel (a send wakes CPU0), a
+  keys task (50 ms; without the network the restart 15 s after the last
+  process). `kill` is a flag in the table the task reads after each slice.
+  CPU3's 50 ms tick and CPU0's `wfi` loop are gone. Board: bench's own
+  time is the same alone and beside two spinning processes (1628 ms), so
+  switching costs nothing measurable; stop by pid / all and uartboot's
+  reset work. This is where the looper's waits (messages, timers) go.
 
 ## Next steps
 
-1. Phase 4 next: processes on CPU1-2 (a scheduler per core, a process
-   staying on its core: its heap isn't shared), a looper per app (a message
+1. Phase 4 next: processes on CPU1-2 (an executor per core, a process
+   created and staying on its core: its heap isn't shared), a looper per app (a message
    queue, `Main` returning without ending the app), then the platform port's display side. Then the platform port's display side. Later
    for speed: inlining small methods (constructors and accessors that only
    move fields), a generational collector.

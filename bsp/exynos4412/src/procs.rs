@@ -1,21 +1,24 @@
-//! Processes (docs/plan.md, phase 4a): what CPU0's scheduler (`main.rs`)
-//! runs and what CPU3 (`net.rs`) asks of it, shared behind a spin lock.
+//! Processes (docs/plan.md, phase 4): what CPU0 runs (`main.rs`: a task
+//! per process on its embassy executor) and what CPU3 (`net.rs`) asks of
+//! it: requests through a channel (a send wakes CPU0's executor: `SEV`),
+//! the process table behind a spin lock.
 //!
-//! A process is an app's own VM (program, heap, frames); CPU0 gives each
-//! running one a slice of [`SLICE`] instructions in turn (`Vm::resume`), so
-//! an endless loop doesn't keep the others from running, and a fault ends
-//! only the process that made it. Ids (pids) count from 1 since boot.
+//! A process is an app's own VM (program, heap, frames); its task runs a
+//! slice of [`SLICE`] instructions (`Vm::resume`), then yields to the
+//! others, so an endless loop doesn't keep them from running, and a fault
+//! ends only the process that made it. Ids (pids) count from 1 since boot.
 
-use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::channel::Channel;
 use exynos_4412_rs::drivers::power::BootMode;
 use exynos_4412_rs::smp::SpinLock;
 
 /// Instructions per turn: ~5 ms at 1400 MHz.
 pub const SLICE: u64 = 200_000;
-/// Processes running at once, at most.
+/// Processes running at once, at most (the task pool in `main.rs`).
 pub const MAX: usize = 16;
 /// Ended processes kept for `/api/status`.
 const HISTORY: usize = 16;
@@ -26,10 +29,11 @@ pub enum Request {
         pid: u32,
         app: String,
     },
-    /// end process `pid` (None: every one)
-    Kill(Option<u32>),
     Restart(BootMode),
 }
+
+/// CPU3 sends, CPU0's control task receives.
+pub static REQUESTS: Channel<CriticalSectionRawMutex, Request, 8> = Channel::new();
 
 #[derive(Clone)]
 pub struct Info {
@@ -39,60 +43,72 @@ pub struct Info {
     pub steps: u64,
     /// "" while it runs; then "ok", "killed", a fault or a load error
     pub result: String,
+    /// asked to end: its task ends after the slice it is in
+    kill: bool,
 }
 
 struct Shared {
-    requests: VecDeque<Request>,
     /// running ones, then the last ended ones
     procs: Vec<Info>,
     last_pid: u32,
 }
 
 static SHARED: SpinLock<Shared> = SpinLock::new(Shared {
-    requests: VecDeque::new(),
     procs: Vec::new(),
     last_pid: 0,
 });
 
-/// Asks for package `app` to run: its pid, or None when [`MAX`] run.
+/// Asks for package `app` to run: its pid, or None when [`MAX`] run or
+/// the requests are full.
 pub fn run(app: &str) -> Option<u32> {
     let mut s = SHARED.lock();
     if s.procs.iter().filter(|p| p.running).count() >= MAX {
         return None;
     }
-    s.last_pid += 1;
-    let pid = s.last_pid;
+    let pid = s.last_pid + 1;
+    REQUESTS
+        .try_send(Request::Run {
+            pid,
+            app: app.into(),
+        })
+        .ok()?;
+    s.last_pid = pid;
     s.procs.push(Info {
         pid,
         app: app.into(),
         running: true,
         steps: 0,
         result: String::new(),
-    });
-    s.requests.push_back(Request::Run {
-        pid,
-        app: app.into(),
+        kill: false,
     });
     Some(pid)
 }
 
+/// Ends process `pid` (None: every one) after its current slice.
 pub fn kill(pid: Option<u32>) {
-    SHARED.lock().requests.push_back(Request::Kill(pid));
+    for p in SHARED.lock().procs.iter_mut() {
+        if p.running && pid.is_none_or(|w| w == p.pid) {
+            p.kill = true;
+        }
+    }
 }
 
 pub fn restart(mode: BootMode) {
-    SHARED.lock().requests.push_back(Request::Restart(mode));
+    // full: a restart is already among them, or runs are; either way the
+    // request isn't lost for long, and a restart can be asked again
+    let _ = REQUESTS.try_send(Request::Restart(mode));
 }
 
-/// CPU0: the requests waiting.
-pub fn take() -> Vec<Request> {
-    SHARED.lock().requests.drain(..).collect()
-}
-
-/// CPU0: process `pid` has run `steps` instructions so far.
-pub fn progress(pid: u32, steps: u64) {
-    if let Some(p) = SHARED.lock().procs.iter_mut().find(|p| p.pid == pid) {
-        p.steps = steps;
+/// CPU0: process `pid` has run `steps` instructions so far; whether it is
+/// to end.
+pub fn progress(pid: u32, steps: u64) -> bool {
+    let mut s = SHARED.lock();
+    match s.procs.iter_mut().find(|p| p.pid == pid) {
+        Some(p) => {
+            p.steps = steps;
+            p.kill
+        }
+        None => true,
     }
 }
 
@@ -108,6 +124,11 @@ pub fn ended(pid: u32, steps: u64, result: String) {
         let i = s.procs.iter().position(|p| !p.running).unwrap();
         s.procs.remove(i);
     }
+}
+
+/// Running processes (asked for or started).
+pub fn running() -> usize {
+    SHARED.lock().procs.iter().filter(|p| p.running).count()
 }
 
 /// Every process known: running ones and the last ended ones.
