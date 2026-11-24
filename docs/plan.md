@@ -180,11 +180,26 @@ platform port, so the render tree is ported once, onto the new view model.
   What's left in `new`: the constructor call (~100 ns, a call's cost) and
   ~50 cycles of collection per object (the sliding pass visits every
   block, dead ones too).
+- 2026-11-24: modules from storage and HTTP. Firmware: USERDATA's ext4
+  (`storage.rs`, shared by CPU0 and CPU3 behind a spin lock; packages in
+  `xxl/packages/<id>.frx`, the boot app in `xxl/boot.txt`), WiFi +
+  embassy-net + an HTTP API on CPU3 (`net.rs`: join as uart_boot, settings
+  and chip firmware from `system/`), CPU0 a loop that runs one app at a
+  time on request (`apps.rs`: a package is the installed module, else the
+  image's, dependencies first; an upload is linked before it is saved).
+  Output goes to the console and a ring `GET /api/log` reads (`out.rs`).
+  VM: `Vm::stop`, asked every ~million instructions (`Fault::Stopped`).
+  `fr install / run --host / stop / boot / packages`. Board: `fr run
+  --host` of bench (framework + app uploaded, run, output back) in 2.0 s
+  against ~50 s for a firmware over UART; stop, faults, a library app,
+  a rejected upload and the boot app checked. The firmware still runs from
+  RAM: a restart goes back to uart_boot's saved application (xl's).
 
 ## Next steps
 
-1. Modules from storage / HTTP. Later for speed: inlining small methods
-   (constructors and accessors that only move fields), a generational
-   collector (a young area so dead objects cost nothing).
+1. Phase 4: processes (VM + heap + looper per app), several at once, the
+   scheduler across cores. Then the platform port's display side. Later
+   for speed: inlining small methods (constructors and accessors that only
+   move fields), a generational collector.
 2. Packed `byte[]`, string interpolation, `StringBuilder`.
 3. Multicast delegates / events.

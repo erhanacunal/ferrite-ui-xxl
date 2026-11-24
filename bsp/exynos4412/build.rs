@@ -23,7 +23,12 @@ fn main() {
     let lib = root.join("lib");
     let app = env::var_os("FERRITE_APP").map_or_else(|| root.join("examples/hello"), PathBuf::from);
     let dirs: Vec<PathBuf> = env::var("FERRITE_LIBS")
-        .map(|v| v.split(';').filter(|s| !s.is_empty()).map(PathBuf::from).collect())
+        .map(|v| {
+            v.split(';')
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect()
+        })
         .unwrap_or_default();
     println!("cargo:rerun-if-env-changed=FERRITE_APP");
     println!("cargo:rerun-if-env-changed=FERRITE_LIBS");
@@ -39,7 +44,11 @@ fn main() {
     };
     let (app_mod, man) = build_package(&app, Some(&libs)).unwrap_or_else(|e| fail(e));
     if man.library {
-        fail(format!("{}: `{}` is a library, not an app", app.display(), man.id));
+        fail(format!(
+            "{}: `{}` is a library, not an app",
+            app.display(),
+            man.id
+        ));
     }
     let mut modules = libs
         .closure(&requires_ids(&app_mod))

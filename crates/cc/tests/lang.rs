@@ -2077,3 +2077,29 @@ fn constructor_arguments() {
          }");
     assert_eq!(out, [3, 2, 1, 1, 2, 5, 5, 6, 5, 8, 2]);
 }
+
+/// `Vm::stop` ends an endless program with `Stopped`, threaded or not.
+#[test]
+fn stop_from_outside() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static ASKED: AtomicU32 = AtomicU32::new(0);
+    fn stop() -> bool {
+        ASKED.fetch_add(1, Ordering::Relaxed) >= 3
+    }
+    for threaded in [true, false] {
+        ASKED.store(0, Ordering::Relaxed);
+        let fw = framework();
+        let app = build_app(
+            "class Program { void Main() { int i = 0; while (true) { i++; } } }",
+            std::slice::from_ref(&fw),
+        )
+        .unwrap();
+        let mut vm = Vm::new(load(vec![fw, app]).unwrap(), Limits::default());
+        vm.threaded = threaded;
+        vm.stop = Some(stop);
+        let r = vm.run_main(&mut Rec::default());
+        assert_eq!(r.unwrap_err().fault, Fault::Stopped);
+        assert_eq!(ASKED.load(Ordering::Relaxed), 4);
+        assert!(vm.steps >= 3 << 20);
+    }
+}

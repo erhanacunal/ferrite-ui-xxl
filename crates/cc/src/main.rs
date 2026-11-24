@@ -5,7 +5,13 @@
 //! fr build <package> [-o out.frx] [-L DIR]...       compile an app or a library
 //! fr run   <package> | <app.frx> [-L DIR]...        build if needed, load, run Main()
 //! fr dis   <package> | <module.frx> [-L DIR]...     disassemble (`fr dis --framework`)
+//! fr install <package> --host H [-L DIR]...         upload it and what it requires to a board
+//! fr run   <package> --host H [-L DIR]...           install, run on the board, print its output
+//! fr stop --host H | fr boot [<id>] --host H | fr packages --host H
 //! ```
+//!
+//! `--host` (or `FERRITE_HOST`) is a board running the firmware with WiFi
+//! (`name` or `address[:port]`; see `board.rs`).
 //!
 //! A package is a directory (or its `package.toml`): the manifest and every
 //! `.fr` below it (docs/language.md "Packages"). Loose `.fr` files also work:
@@ -14,6 +20,8 @@
 //! `<id>.frx` in the `-L` directories. `run --prof` prints the opcode
 //! profile (counts and time per opcode). `--lib DIR` sets the framework's
 //! package directory (default: `lib/`).
+
+mod board;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -43,6 +51,7 @@ struct Args {
     package: Option<String>,
     framework: bool,
     prof: bool,
+    host: Option<String>,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -62,6 +71,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         package: None,
         framework: false,
         prof: false,
+        host: std::env::var("FERRITE_HOST").ok().filter(|h| !h.is_empty()),
     };
     let mut it = args[1..].iter();
     while let Some(x) = it.next() {
@@ -74,6 +84,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--package" => a.package = Some(it.next().ok_or("--package needs an id")?.clone()),
             "--framework" => a.framework = true,
             "--prof" => a.prof = true,
+            "--host" => a.host = Some(it.next().ok_or("--host needs a board")?.clone()),
             _ => a.inputs.push(PathBuf::from(x)),
         }
     }
@@ -82,6 +93,23 @@ fn parse(args: &[String]) -> Result<Args, String> {
 
 fn run(args: &[String]) -> Result<(), String> {
     let a = parse(args)?;
+    let host = || {
+        a.host
+            .clone()
+            .ok_or("give `--host BOARD` (or FERRITE_HOST)")
+    };
+    match a.cmd.as_str() {
+        "stop" => return board::simple(&host()?, "POST", "/api/stop"),
+        "packages" => return board::simple(&host()?, "GET", "/api/packages"),
+        "boot" => {
+            let id = a
+                .inputs
+                .first()
+                .map_or(String::new(), |p| p.display().to_string());
+            return board::simple(&host()?, "POST", &format!("/api/boot?app={id}"));
+        }
+        _ => {}
+    }
     let (framework, man) = build_package(&a.lib, None)?;
     if man.id != FRAMEWORK {
         return Err(format!(
@@ -111,6 +139,24 @@ fn run(args: &[String]) -> Result<(), String> {
             };
             print!("{}", dis::module(&m));
             Ok(())
+        }
+        "install" => {
+            let m = module(&a, &libs)?.0;
+            let mut mods = libs.closure(&requires_ids(&m))?;
+            mods.push(m);
+            board::install(&host()?, &mods)
+        }
+        "run" if a.host.is_some() => {
+            let m = module(&a, &libs)?.0;
+            if m.entry == NONE {
+                return Err(format!("`{}` is a library: nothing to run", m.str(m.name)));
+            }
+            let id = m.str(m.name).to_string();
+            let mut mods = libs.closure(&requires_ids(&m))?;
+            mods.push(m);
+            let h = host()?;
+            board::install(&h, &mods)?;
+            board::run(&h, &id)
         }
         "run" => {
             let app = module(&a, &libs)?.0;

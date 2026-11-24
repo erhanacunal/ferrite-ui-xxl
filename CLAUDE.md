@@ -29,8 +29,15 @@ Working branch: `main`.
   `manifest.rs`, `package.rs`) and the `fr` command (`lib`, `build`, `run`,
   `dis`). Host only.
 - `bsp/exynos4412` — the firmware (its own cargo workspace, custom target
-  `armv7a-ferrite-eabihf.json`: no frame pointers, build-std, `divide.rs`): `build.rs` compiles `lib/` and the app into the
-  image, `main.rs` runs it on the VM with `Debug` on UART2.
+  `armv7a-ferrite-eabihf.json`: no frame pointers, build-std, `divide.rs`): `build.rs` compiles `lib/` and the image's app
+  into the image; `main.rs` (CPU0) runs apps on the VM one at a time,
+  `storage.rs` (USERDATA ext4: `xxl/packages/<id>.frx`, `xxl/boot.txt`;
+  `system/` WiFi files shared with uart_boot and ferrite-ui-xl), `net.rs`
+  (CPU3: WiFi + the HTTP API, table in its header), `apps.rs` (package
+  resolution: installed, else the image's), `out.rs` (console + log ring).
+  Code on both cores shares state only through `smp::SpinLock` / atomics;
+  nothing may take a `SpinLock` or allocate before `mmu::enable` and
+  `heap::init`.
 - `vendor/exynos_4412_rs` — the HAL (git submodule, MIT; same commit as
   ferrite-ui-xl's). Its `jpeg` / `mfc` crates are GPL: never depend on them.
 - `lib/*.fr` — the framework (namespace `Ferrite`), its own library module
@@ -52,7 +59,11 @@ Working branch: `main`.
   after the app ends (uart_boot then boots the saved application). `-Mhz
   1400` sets the CPU clock first, `-Prof` prints the opcode profile;
   `examples/bench` times the basic operations (compare on the board at 1400
-  MHz). Needs
+  MHz). Once that firmware runs with WiFi: `fr run --host BOARD <package>`
+  installs the package and what it requires (the framework too), runs it
+  and prints its output (seconds instead of a firmware over UART); `fr
+  stop|packages --host BOARD`, `fr boot [<id>] --host BOARD`
+  (`FERRITE_HOST` instead of `--host`). Board at home: 192.168.88.120. Needs
   `git submodule update --init` and rust-objcopy (cargo-binutils).
 
 ## Rules

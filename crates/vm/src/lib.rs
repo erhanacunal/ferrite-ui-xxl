@@ -57,6 +57,10 @@ pub fn read_str(heap: &Heap, h: u32) -> Option<String> {
     str_bytes(heap, h).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
+/// `step` alone asks `Vm::stop` when the instruction count has these bits
+/// clear (the threaded loop at the end of each budget).
+const STOP_CHECK: u64 = (1 << 20) - 1;
+
 /// Char `v` (a code point; an invalid one is U+FFFD).
 fn char_of(v: u32) -> char {
     char::from_u32(v).unwrap_or('\u{FFFD}')
@@ -111,6 +115,8 @@ pub enum Fault {
     PermissionDenied,
     /// raised by a native method (its own code)
     Native(u32),
+    /// `Vm::stop` asked for it (the program was stopped from outside)
+    Stopped,
 }
 
 /// Where a fault happened (innermost frame).
@@ -178,6 +184,9 @@ pub struct Vm {
     pub clock: Option<fn() -> u32>,
     /// the clock's ticks spent collecting
     pub gc_ticks: u64,
+    /// asked about every ~million instructions: true stops the program with
+    /// `Fault::Stopped`
+    pub stop: Option<fn() -> bool>,
     /// frame depth the running `run` returns at
     depth: usize,
     /// the top frame's code while `tc` runs
@@ -255,6 +264,7 @@ impl Vm {
             threaded: true,
             clock: None,
             gc_ticks: 0,
+            stop: None,
             depth: 0,
             code: core::ptr::null(),
             tc_exit: tc::Exit::Done,
@@ -689,12 +699,18 @@ impl Vm {
             if self.use_threaded() {
                 match tc::run(self) {
                     tc::Exit::Done => return Ok(()),
+                    tc::Exit::Budget if self.stop.is_some_and(|f| f()) => {
+                        return Err(Fault::Stopped);
+                    }
                     tc::Exit::Budget => continue,
                     tc::Exit::Slow => {}
                 }
             }
             if self.step(host, depth)? {
                 return Ok(());
+            }
+            if self.steps & STOP_CHECK == 0 && self.stop.is_some_and(|f| f()) {
+                return Err(Fault::Stopped);
             }
         }
     }
