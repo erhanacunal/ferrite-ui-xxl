@@ -4,8 +4,8 @@ using Ferrite;
 
 // Android Canvas shapes, anti-aliased: a gradient background, cards (round
 // rects), a pie chart and a progress ring (arcs), a line chart (round-capped
-// lines), translucent circles, outlines and hairlines, and a clipped
-// stripe. It animates (the ring and the pie turn); a touch pauses it, key q
+// lines), translucent circles, outlines and hairlines, paths (an even-odd
+// star, cubic curves, a ring with a hole) and a clipped stripe. It animates (the ring and the pie turn); a touch pauses it, key q
 // quits.
 class Program {
     int phase;
@@ -75,27 +75,72 @@ class Program {
         Screen.DrawOval(1020, 300, 1200, 360, p);
 
         // line chart
-        Card(40, 410, 790, 350, "Lines (round caps), hairline grid, gradient fill");
+        Card(40, 410, 380, 350, "Lines, hairlines, gradient");
         p.Style = Paint.Stroke;
         p.StrokeWidth = 0;
         p.Color = 0xffcfd8dc;
         for (int g = 0; g < 5; g++) {
             float gy = 500.5f + g * 50;
-            Screen.DrawLine(80, gy, 800, gy, p);
+            Screen.DrawLine(70, gy, 390, gy, p);
         }
         Paint fill = new Paint();
         fill.Shader = new LinearGradient(0, 500, 0, 700, new int[] { 0xff7e57c2, 0x007e57c2 }, null);
-        float step = 700f / (values.Length - 1);
+        float step = 290f / (values.Length - 1);
         for (int i = 0; i < values.Length; i++) {
-            float x = 90 + i * step;
-            Screen.DrawRect(x - 14, 700 - values[i], x + 14, 700, fill);
+            float x = 85 + i * step;
+            Screen.DrawRect(x - 8, 700 - values[i], x + 8, 700, fill);
         }
-        p.StrokeWidth = 5;
+        p.StrokeWidth = 4;
         p.Color = 0xff5e35b1;
         for (int i = 0; i + 1 < values.Length; i++) {
-            float x = 90 + i * step;
+            float x = 85 + i * step;
             Screen.DrawLine(x, 700 - values[i], x + step, 700 - values[i + 1], p);
         }
+
+        // paths
+        Card(450, 410, 380, 350, "Paths");
+        Path star = new Path();
+        star.FillType = Path.EvenOdd;
+        star.MoveTo(560, 480);
+        star.LineTo(600, 600);
+        star.LineTo(495, 525);
+        star.LineTo(625, 525);
+        star.LineTo(520, 600);
+        star.Close();
+        Paint sp = new Paint();
+        sp.Shader = new LinearGradient(495, 480, 625, 600, new int[] { 0xffffb300, 0xffe64a19 }, null);
+        Screen.DrawPath(star, sp);
+        p.Style = Paint.Stroke;
+        p.StrokeWidth = 2;
+        p.StrokeCap = Paint.CapButt;
+        p.Color = 0xff5d4037;
+        Screen.DrawPath(star, p);
+        Path heart = new Path();
+        float hb = 610 + (phase % 60) / 6f;
+        heart.MoveTo(730, hb);
+        heart.CubicTo(650, hb - 50, 680, 470, 730, 510);
+        heart.CubicTo(780, 470, 810, hb - 50, 730, hb);
+        heart.Close();
+        p.Style = Paint.Fill;
+        p.Color = 0xffe53935;
+        Screen.DrawPath(heart, p);
+        Path ring = new Path();
+        ring.AddCircle(530, 690, 40, Path.CW);
+        ring.AddCircle(545, 690, 18, Path.CCW);
+        p.Color = 0xff00897b;
+        Screen.DrawPath(ring, p);
+        Path wave = new Path();
+        wave.MoveTo(600, 700);
+        for (int i = 0; i < 5; i++) {
+            float x = 600 + i * 40;
+            wave.QuadTo(x + 10, 660, x + 20, 700);
+            wave.QuadTo(x + 30, 740, x + 40, 700);
+        }
+        p.Style = Paint.Stroke;
+        p.StrokeWidth = 4;
+        p.StrokeCap = Paint.CapRound;
+        p.Color = 0xff3949ab;
+        Screen.DrawPath(wave, p);
 
         // clipped stripes
         Card(860, 410, 380, 350, "ClipRect");

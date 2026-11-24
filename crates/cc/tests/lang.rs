@@ -2606,6 +2606,88 @@ fn canvas_shapes() {
     assert!(at(21, 30) >> 16 & 255 > 200 && at(38, 30) & 255 > 200);
 }
 
+#[test]
+fn canvas_paths() {
+    let fw = framework();
+    let app = build_app(
+        r#"
+        class Program {
+            void Star(Path p, float cx, float cy) {
+                // a pentagram: its middle winds twice
+                p.MoveTo(cx, cy - 18);
+                p.LineTo(cx + 11, cy + 15);
+                p.LineTo(cx - 17, cy - 6);
+                p.LineTo(cx + 17, cy - 6);
+                p.LineTo(cx - 11, cy + 15);
+                p.Close();
+            }
+
+            void Main() {
+                Paint red = new Paint();
+                red.Color = 0xffff0000;
+                Path a = new Path();
+                Star(a, 20, 20);
+                Screen.DrawPath(a, red);
+                Path b = new Path();
+                Star(b, 60, 20);
+                b.FillType = Path.EvenOdd;
+                Screen.DrawPath(b, red);
+                // a ring: a circle with a hole the other way round
+                Path ring = new Path();
+                ring.AddCircle(20, 60, 15, Path.CW);
+                ring.AddCircle(20, 60, 7, Path.CCW);
+                Screen.DrawPath(ring, red);
+                // convex: a triangle; a stroked curve; many verbs (growing)
+                Path t = new Path();
+                t.MoveTo(45, 45);
+                t.LineTo(75, 45);
+                t.LineTo(60, 75);
+                Screen.DrawPath(t, red);
+                Paint line = new Paint();
+                line.Color = 0xff00ff00;
+                line.Style = Paint.Stroke;
+                line.StrokeWidth = 2;
+                Path c = new Path();
+                c.MoveTo(0, 78);
+                for (int i = 0; i < 40; i++) {
+                    c.QuadTo(i * 2 + 1, 74, i * 2 + 2, 78);
+                }
+                Screen.DrawPath(c, line);
+                Debug.Print(c.VerbCount);
+                Screen.Show();
+            }
+        }
+        "#,
+        std::slice::from_ref(&fw),
+    )
+    .unwrap();
+    let mut vm = Vm::new(load(vec![fw, app]).unwrap(), Limits::default());
+    vm.screen = (80, 80);
+    let mut h = Rec::default();
+    vm.start().unwrap();
+    assert_eq!(vm.resume(&mut h, u64::MAX).unwrap(), Slice::Done);
+    assert_eq!(h.out, [41]);
+    let f = vm.take_frame().unwrap();
+    let mut px = vec![0u32; 80 * 80];
+    f.play(&mut ferrite_gfx::Surface::new(&mut px, 80, 80, 80).unwrap());
+    let at = |x: usize, y: usize| px[y * 80 + x];
+    // the star's middle: filled when non-zero, empty when even-odd; a
+    // point both fill
+    assert_eq!((at(20, 21), at(60, 21)), (0xff0000, 0));
+    assert_eq!((at(20, 6), at(60, 6)), (0xff0000, 0xff0000));
+    // the ring: red, its hole black
+    assert_eq!((at(20, 49), at(20, 60)), (0xff0000, 0));
+    assert_eq!(at(60, 50), 0xff0000);
+    // the green wave along the bottom
+    assert!(
+        px[76 * 80..80 * 80]
+            .iter()
+            .filter(|&&p| p == 0x00ff00)
+            .count()
+            > 30
+    );
+}
+
 /// `Input.Touch`'s packing, as the system makes a touch's arg.
 fn ferrite_touch(x: i32, y: i32, finger: i32) -> i32 {
     x | y << 12 | finger << 24

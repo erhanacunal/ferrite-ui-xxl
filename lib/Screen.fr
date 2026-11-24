@@ -9,7 +9,7 @@ namespace Ferrite;
 //
 // Shapes as Android's Canvas draws them (anti-aliased, float pixels:
 // (0, 0) is the top left pixel's corner): DrawRect, DrawRoundRect,
-// DrawCircle, DrawOval, DrawArc, DrawLine with a Paint (color, fill /
+// DrawCircle, DrawOval, DrawArc, DrawLine, DrawPath with a Paint (color, fill /
 // stroke, stroke width and cap, a LinearGradient); ClipRect cuts what the
 // calls after it draw, Save / Restore take the clip back.
 public class Screen {
@@ -70,6 +70,13 @@ public class Screen {
         Line(startX, startY, stopX, stopY);
     }
 
+    // `path` filled and / or stroked as `paint` says (its fill by the
+    // path's FillType)
+    public static void DrawPath(Path path, Paint paint) {
+        Use(paint);
+        PathData(path.Verbs, path.VerbCount, path.Points, path.PointCount, path.FillType);
+    }
+
     // what is drawn from here on is cut to left, top, right, bottom (inside
     // the clip there is: rounded to pixels)
     public static extern void ClipRect(float left, float top, float right, float bottom);
@@ -95,4 +102,5 @@ public class Screen {
     private static extern void Oval(float left, float top, float right, float bottom);
     private static extern void Arc(float left, float top, float right, float bottom, float start, float sweep, bool center);
     private static extern void Line(float x0, float y0, float x1, float y1);
+    private static extern void PathData(int[] verbs, int verbCount, float[] points, int pointCount, int fillType);
 }

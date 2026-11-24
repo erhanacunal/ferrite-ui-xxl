@@ -81,6 +81,40 @@ pub fn tris(s: &mut impl Target, tris: &[Vtx], fill: &Fill) {
     }
 }
 
+/// `r`'s pixels (inside the target) covered by `cov` (`r`'s width a row),
+/// filled with `fill`.
+pub fn mask(s: &mut impl Target, r: crate::IRect, cov: &[u8], fill: &Fill) {
+    let w = (r.x1 - r.x0) as usize;
+    let mut scaled = [0u8; SPAN];
+    let mut px = [0u32; SPAN];
+    for (row, line) in cov.chunks_exact(w).enumerate() {
+        let y = r.y0 as usize + row;
+        for (i, part) in line.chunks(SPAN).enumerate() {
+            let x = r.x0 as usize + i * SPAN;
+            match fill {
+                Fill::Solid(color) => {
+                    let k = alpha(*color) as u32;
+                    let out = &mut scaled[..part.len()];
+                    for (o, &c) in out.iter_mut().zip(part) {
+                        *o = ((c as u32 * k + 127) / 255) as u8;
+                    }
+                    s.blend(x, y, out, *color);
+                }
+                Fill::Gradient(g) => {
+                    let out = &mut px[..part.len()];
+                    s.read(x, y, out);
+                    let yc = y as f32 + 0.5;
+                    for (k, (p, &c)) in out.iter_mut().zip(part).enumerate() {
+                        let xc = (x + k) as f32 + 0.5;
+                        *p = over(*p, g.sample(g.t(xc, yc)), c as f32 / 255.0);
+                    }
+                    s.write(x, y, out);
+                }
+            }
+        }
+    }
+}
+
 /// `src` (premultiplied ARGB) at coverage `c` over the opaque `dst`.
 fn over(dst: u32, src: u32, c: f32) -> u32 {
     let k = (c * 256.0) as u32;

@@ -350,13 +350,27 @@ platform port, so the render tree is ported once, onto the new view model.
   16.2 ms a frame (GP 1.5 + PP 7.3 ms, the rest building on the CPU), 58
   frames a second; the software player 598 ms (gradient pixels blended
   through the uncached framebuffer).
+- 2026-11-24: paths. `Path` (move / line / quad / cubic / close,
+  `AddRect`, `AddCircle`) and a PATH op (verbs and points, the fill rule).
+  Curves are flattened to 0.05 px; a fill of one convex contour is
+  triangles as the shapes', any other is exact coverage (signed areas
+  accumulated along the rows, font-rs's way, folded by the non-zero or
+  even-odd rule) over its box in the clip: blended by the software player,
+  a texture of the frame for the GPU (white or the gradient x coverage);
+  strokes are triangles along each contour. The board: GPU and software
+  still within 3 per channel over the whole `examples/canvas` (now with
+  an even-odd star, a heart of cubics, a ring with a hole, a wave); the
+  display takes 23.8 ms a frame (PP 7.8 ms, the rest on the CPU: masks,
+  their textures, flattening), over one vsync, so the example runs at 29
+  frames a second (58 before the paths).
 
 ## Next steps
 
-1. The display side next: paths (`Path`: moveTo / lineTo / quadTo /
-   cubicTo / close, filled with non-zero winding, stroked with joins),
-   the rest of the Android Canvas core; filtered image scaling; less CPU
-   building a GPU frame (~7 ms of the canvas example's 16); drawing into a cached buffer (blending reads the
+1. The display side next: less CPU building a GPU frame (~14 ms of the
+   canvas example's 24: profile; cache masks / tessellations of unchanged
+   shapes, keep vertex data per strip); stroke joins (round / bevel) and
+   transforms (translate / scale / rotate) of the Canvas; filtered image
+   scaling; drawing into a cached buffer (blending reads the
    uncached framebuffer back) is decided with the views (2026-11-24: the
    user's call), as part of how views cache what they draw; the sim (a host window) for golden tests; then
    phase 5's windows and views (`View.OnDraw(Canvas)`, invalidate). Later

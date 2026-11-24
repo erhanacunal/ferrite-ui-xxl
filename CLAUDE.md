@@ -26,7 +26,10 @@ Working branch: `main`.
   `List::render` works out the state (clip stack, paint, gradient) and
   turns shapes into anti-aliased triangles (`tess.rs`: a 1 px coverage
   fringe, area-true curves) for both players: the software one fills them
-  (`raster.rs`), the GPU draws them, so the two agree to rounding.
+  (`raster.rs`), the GPU draws them, so the two agree to rounding. A
+  path's fill (unless one convex contour) is exact coverage (`mask.rs`,
+  font-rs's accumulation, non-zero / even-odd): blended in software, a
+  texture of the frame on the GPU.
 - `crates/text` — text: FreeType (`vendor/freetype`, 2.13.3, FTL) built by
   its build.rs with `cc` (TrueType, sfnt, autofit, smooth only; our
   `c/ftsystem.c`: memory from Rust's allocator, no files; on the board

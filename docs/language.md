@@ -183,7 +183,11 @@ carry no state).
   x1, y1, colors, positions or null)`, clamped, times the paint's alpha).
   `Screen.ClipRect(l, t, r, b)` cuts what follows (rounded to pixels),
   `Save()` / `Restore()` take the clip back; a `Clear` under a clip fills
-  the clip (`examples/canvas`). Touches come to the foreground
+  the clip. `Screen.DrawPath(path, paint)`: a `Path` of `MoveTo`,
+  `LineTo`, `QuadTo`, `CubicTo`, `Close` (and `AddRect` / `AddCircle(...,
+  Path.CW | Path.CCW)`, `Reset`), filled by its `FillType`
+  (`Path.Winding`, the default, or `Path.EvenOdd`), any outline, holes
+  included (`examples/canvas`). Touches come to the foreground
   as messages: `what` -2 down, -3 moved, -4 lifted, `arg` the position and
   finger (`Input.X(arg)`, `Input.Y(arg)`, `Input.Finger(arg)`;
   `Input.IsTouch(what)` and the like). `examples/paint`.

@@ -72,6 +72,7 @@ enum Op {
     ClipRect,
     Save,
     Restore,
+    PathData,
 }
 
 /// A parameter / return type: kind and array dimensions.
@@ -167,6 +168,7 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (SCREEN, "Line", Op::ShapeLine, &[F, F, F, F], V),
     (SCREEN, "ClipRect", Op::ClipRect, &[F, F, F, F], V),
     (SCREEN, "Save", Op::Save, &[], V),
+    (SCREEN, "PathData", Op::PathData, &[IS, I, FS, I, I], V),
     (SCREEN, "Restore", Op::Restore, &[], V),
     (IMAGE, "Decode", Op::ImageDecode, &[R, S], B),
     (IMAGE, "WidthOf", Op::ImageWidth, &[R], I),
@@ -452,6 +454,18 @@ impl Vm {
                 let f = |k: usize| f32::from_bits(a(k));
                 self.drawing()?
                     .arc(f(0), f(1), f(2), f(3), f(4), f(5), a(6) != 0);
+                0
+            }
+            Op::PathData => {
+                if a(0) == 0 || a(2) == 0 {
+                    return Err(Fault::NullReference);
+                }
+                let mut verbs = self.array_words(a(0))?;
+                verbs.truncate(a(1) as usize);
+                let mut pts = self.array_words(a(2))?;
+                pts.truncate(a(3) as usize);
+                let pts: Vec<f32> = pts.into_iter().map(f32::from_bits).collect();
+                self.drawing()?.path(a(4) == 1, &verbs, &pts);
                 0
             }
             Op::Save => {

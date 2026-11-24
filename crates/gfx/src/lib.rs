@@ -34,6 +34,7 @@
 //! | [`op::OVAL`] | left, top, right, bottom (f32) |
 //! | [`op::ARC`] | left, top, right, bottom, start, sweep (f32, degrees clockwise from 3 o'clock), use center (0 / 1) |
 //! | [`op::LINE`] | x0, y0, x1, y1 (f32; always stroked) |
+//! | [`op::PATH`] | flags (1: even-odd, else non-zero), word count n, n words of verbs: [`verb`] then its points (f32) |
 //!
 //! Shapes are anti-aliased triangles ([`tess`]) both players draw: the
 //! GPU, and the software one ([`raster`]); [`List::render`] works out the
@@ -52,6 +53,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use libm::floorf;
 
+mod mask;
 pub mod paint;
 mod raster;
 pub mod tess;
@@ -75,6 +77,32 @@ pub mod op {
     pub const OVAL: u32 = 12;
     pub const ARC: u32 = 13;
     pub const LINE: u32 = 14;
+    pub const PATH: u32 = 15;
+}
+
+/// A PATH's verbs (each followed by its points' coordinates, f32).
+pub mod verb {
+    /// x, y: a new contour from there
+    pub const MOVE: u32 = 0;
+    /// x, y
+    pub const LINE: u32 = 1;
+    /// control x, y; end x, y
+    pub const QUAD: u32 = 2;
+    /// two controls, the end (6 floats)
+    pub const CUBIC: u32 = 3;
+    /// back to the contour's start (no points)
+    pub const CLOSE: u32 = 4;
+
+    /// The coordinates `v` takes; None if it isn't a verb.
+    pub fn floats(v: u32) -> Option<usize> {
+        Some(match v {
+            MOVE | LINE => 2,
+            QUAD => 4,
+            CUBIC => 6,
+            CLOSE => 0,
+            _ => return None,
+        })
+    }
 }
 
 /// Decoded pixels, `width` a row: `0xAARRGGBB`, straight (not
@@ -288,6 +316,30 @@ impl List {
         self.floats(op::LINE, &[x0, y0, x1, y1]);
     }
 
+    /// A path: `verbs` ([`verb`]) taking their points from `pts` in turn,
+    /// filled by the even-odd rule or the non-zero one. It ends at a verb
+    /// that isn't one, or lacks points, or has one that isn't finite.
+    pub fn path(&mut self, even_odd: bool, verbs: &[u32], pts: &[f32]) {
+        let mut body = Vec::new();
+        let mut at = 0;
+        for &v in verbs {
+            let Some(n) = verb::floats(v) else { break };
+            let Some(p) = pts.get(at..at + n) else { break };
+            if p.iter().any(|v| !v.is_finite()) {
+                break;
+            }
+            body.push(v);
+            body.extend(p.iter().map(|v| v.to_bits()));
+            at += n;
+        }
+        if body.is_empty() {
+            return;
+        }
+        self.words
+            .extend_from_slice(&[op::PATH, even_odd as u32, body.len() as u32]);
+        self.words.extend_from_slice(&body);
+    }
+
     pub fn fill_rect(&mut self, x: i32, y: i32, width: i32, height: i32, color: u32) {
         if width <= 0 || height <= 0 {
             return;
@@ -375,6 +427,7 @@ impl List {
                 clip,
             } => image(s, clip, img, x, y, w, h),
             Draw::Tris { tris, fill } => raster::tris(s, tris, &fill),
+            Draw::Mask { rect, cov, fill } => raster::mask(s, rect, cov, &fill),
         });
     }
 
@@ -515,6 +568,11 @@ impl List {
                     sc.contour.extend_from_slice(&[(p[0], p[1]), (p[2], p[3])]);
                     line = true;
                 }
+                Op::Path { even_odd, words } => {
+                    if !clip.is_empty() {
+                        draw_path(sc, clip, &paint, &shader, even_odd, words, &mut f);
+                    }
+                }
             }
             if shape.is_none() && !line {
                 continue;
@@ -547,40 +605,208 @@ impl List {
                     }
                 },
             }
-            sc.clipped.clear();
-            if clip.is_empty() {
-                continue;
-            }
-            tess::clip(
-                &sc.mesh.tris,
-                clip.x0 as f32,
-                clip.y0 as f32,
-                clip.x1 as f32,
-                clip.y1 as f32,
-                &mut sc.clipped,
-            );
-            if sc.clipped.is_empty() {
-                continue;
-            }
-            let fill = match &shader {
-                Some(g) => {
-                    let key = (g.stops.as_ptr() as usize, alpha(paint.color));
-                    if sc.baked.as_ref().is_none_or(|b| (b.0, b.1) != key) {
-                        sc.baked = Some((key.0, key.1, Baked::new(g, key.1)));
-                    }
-                    match &sc.baked {
-                        Some((_, _, b)) => Fill::Gradient(b),
-                        None => continue,
-                    }
-                }
-                None if alpha(paint.color) == 0 => continue,
-                None => Fill::Solid(paint.color),
-            };
-            f(Draw::Tris {
-                tris: &sc.clipped,
-                fill,
-            });
+            emit_mesh(sc, clip, &paint, &shader, &mut f);
         }
+    }
+}
+
+/// What the paint fills with: its color, or its gradient (baked into
+/// `baked` unless it is already); None if that draws nothing.
+fn fill_of<'s>(
+    paint: &Paint,
+    shader: &Option<Gradient>,
+    baked: &'s mut Option<(usize, u8, Baked)>,
+) -> Option<Fill<'s>> {
+    match shader {
+        Some(g) => {
+            let key = (g.stops.as_ptr() as usize, alpha(paint.color));
+            if baked.as_ref().is_none_or(|b| (b.0, b.1) != key) {
+                *baked = Some((key.0, key.1, Baked::new(g, key.1)));
+            }
+            baked.as_ref().map(|(_, _, b)| Fill::Gradient(b))
+        }
+        None if alpha(paint.color) == 0 => None,
+        None => Some(Fill::Solid(paint.color)),
+    }
+}
+
+/// `sc.mesh`'s triangles cut to `clip`, drawn with the paint.
+fn emit_mesh(
+    sc: &mut Scratch,
+    clip: IRect,
+    paint: &Paint,
+    shader: &Option<Gradient>,
+    f: &mut impl FnMut(Draw<'_>),
+) {
+    sc.clipped.clear();
+    if clip.is_empty() {
+        return;
+    }
+    tess::clip(
+        &sc.mesh.tris,
+        clip.x0 as f32,
+        clip.y0 as f32,
+        clip.x1 as f32,
+        clip.y1 as f32,
+        &mut sc.clipped,
+    );
+    if sc.clipped.is_empty() {
+        return;
+    }
+    if let Some(fill) = fill_of(paint, shader, &mut sc.baked) {
+        f(Draw::Tris {
+            tris: &sc.clipped,
+            fill,
+        });
+    }
+}
+
+/// A PATH's contours into `pts`, each `ranges` entry one (start, end,
+/// closed). Lines before any move start at the last point (at first
+/// (0, 0)); after a close, at the closed contour's start.
+fn flatten(words: &[u32], pts: &mut Vec<tess::P>, ranges: &mut Vec<(usize, usize, bool)>) {
+    pts.clear();
+    ranges.clear();
+    let (mut start, mut cur, mut first) = (None::<usize>, (0.0, 0.0), (0.0, 0.0));
+    let mut i = 0;
+    while i < words.len() {
+        let v = words[i];
+        let Some(n) = verb::floats(v) else { break };
+        let Some(c) = words.get(i + 1..i + 1 + n) else {
+            break;
+        };
+        let p = |k: usize| (f32::from_bits(c[2 * k]), f32::from_bits(c[2 * k + 1]));
+        i += 1 + n;
+        if v == verb::MOVE {
+            if let Some(s) = start.take() {
+                ranges.push((s, pts.len(), false));
+            }
+            start = Some(pts.len());
+            cur = p(0);
+            first = cur;
+            pts.push(cur);
+            continue;
+        }
+        if v == verb::CLOSE {
+            if let Some(s) = start.take() {
+                ranges.push((s, pts.len(), true));
+            }
+            cur = first;
+            continue;
+        }
+        if start.is_none() {
+            start = Some(pts.len());
+            first = cur;
+            pts.push(cur);
+        }
+        match v {
+            verb::LINE => pts.push(p(0)),
+            verb::QUAD => mask::quad(pts, cur, p(0), p(1)),
+            _ => mask::cubic(pts, cur, p(0), p(1), p(2)),
+        }
+        cur = *pts.last().unwrap_or(&cur);
+    }
+    if let Some(s) = start {
+        ranges.push((s, pts.len(), false));
+    }
+}
+
+/// Whether `c` (closed) is convex and goes round once: its turns all one
+/// way, its x direction changing at most twice.
+fn convex(c: &[tess::P]) -> bool {
+    let n = c.len();
+    if n < 3 {
+        return false;
+    }
+    let (mut sign, mut flips, mut last_dx) = (0.0f32, 0, 0.0f32);
+    for i in 0..n {
+        let (a, b, d) = (c[i], c[(i + 1) % n], c[(i + 2) % n]);
+        let cross = (b.0 - a.0) * (d.1 - b.1) - (b.1 - a.1) * (d.0 - b.0);
+        if cross.abs() > 1e-6 {
+            if sign != 0.0 && cross.signum() != sign {
+                return false;
+            }
+            sign = cross.signum();
+        }
+        let dx = b.0 - a.0;
+        if dx != 0.0 {
+            if last_dx != 0.0 && dx.signum() != last_dx.signum() {
+                flips += 1;
+            }
+            last_dx = dx;
+        }
+    }
+    // the last edge's direction against the first's
+    let dx0 = c
+        .iter()
+        .zip(c.iter().skip(1))
+        .map(|(a, b)| b.0 - a.0)
+        .find(|d| *d != 0.0);
+    if let Some(d0) = dx0
+        && last_dx != 0.0
+        && d0.signum() != last_dx.signum()
+    {
+        flips += 1;
+    }
+    sign != 0.0 && flips <= 2
+}
+
+/// A PATH filled and / or stroked as the paint says: a convex contour's
+/// fill as triangles, any other as coverage ([`mask`]); strokes as
+/// triangles along each contour.
+#[allow(clippy::too_many_arguments)]
+fn draw_path(
+    sc: &mut Scratch,
+    clip: IRect,
+    paint: &Paint,
+    shader: &Option<Gradient>,
+    even_odd: bool,
+    words: &[u32],
+    f: &mut impl FnMut(Draw<'_>),
+) {
+    flatten(words, &mut sc.contour, &mut sc.ranges);
+    if matches!(paint.style, Style::Fill | Style::FillAndStroke) {
+        let fills: Vec<&[tess::P]> = sc
+            .ranges
+            .iter()
+            .map(|&(a, b, _)| &sc.contour[a..b])
+            .filter(|c| c.len() >= 3)
+            .collect();
+        if fills.len() == 1 && convex(fills[0]) {
+            sc.mesh.clear();
+            sc.mesh.fill_convex(fills[0]);
+            emit_mesh(sc, clip, paint, shader, f);
+        } else if !fills.is_empty() {
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for p in fills.iter().flat_map(|c| c.iter()) {
+                (x0, y0, x1, y1) = (x0.min(p.0), y0.min(p.1), x1.max(p.0), y1.max(p.1));
+            }
+            let r = IRect::of(
+                floorf(x0) as i64,
+                floorf(y0) as i64,
+                libm::ceilf(x1) as i64,
+                libm::ceilf(y1) as i64,
+            )
+            .meet(clip);
+            if !r.is_empty() {
+                mask::coverage(&fills, r, even_odd, &mut sc.acc, &mut sc.mask);
+                if let Some(fill) = fill_of(paint, shader, &mut sc.baked) {
+                    f(Draw::Mask {
+                        rect: r,
+                        cov: &sc.mask,
+                        fill,
+                    });
+                }
+            }
+        }
+    }
+    if matches!(paint.style, Style::Stroke | Style::FillAndStroke) {
+        let width = if paint.width > 0.0 { paint.width } else { 1.0 };
+        sc.mesh.clear();
+        for &(a, b, closed) in &sc.ranges {
+            sc.mesh.stroke(&sc.contour[a..b], width, closed, paint.cap);
+        }
+        emit_mesh(sc, clip, paint, shader, f);
     }
 }
 
@@ -657,6 +883,13 @@ pub enum Draw<'a> {
     },
     /// a shape: triangles (three [`Vtx`] each, inside the clip)
     Tris { tris: &'a [Vtx], fill: Fill<'a> },
+    /// a path's fill: `rect`'s pixels covered by `cov` (its width a row,
+    /// 0..=255; inside the clip)
+    Mask {
+        rect: IRect,
+        cov: &'a [u8],
+        fill: Fill<'a>,
+    },
 }
 
 /// What [`List::render`] works in, kept between frames.
@@ -669,6 +902,9 @@ pub struct Scratch {
     /// the last gradient baked: (its stops' address, the paint's alpha)
     baked: Option<(usize, u8, Baked)>,
     stack: Vec<IRect>,
+    ranges: Vec<(usize, usize, bool)>,
+    acc: Vec<f32>,
+    mask: Vec<u8>,
 }
 
 /// A decoded op of a [`List`] (the table in the module's header).
@@ -713,6 +949,11 @@ pub enum Op<'a> {
     },
     /// x0, y0, x1, y1
     Line([f32; 4]),
+    /// its verbs and points ([`verb`])
+    Path {
+        even_odd: bool,
+        words: &'a [u32],
+    },
 }
 
 /// [`List::ops`].
@@ -812,6 +1053,17 @@ impl<'a> Iterator for Ops<'a> {
                 8,
             ),
             op::LINE => (Op::Line(fs(1)?), 5),
+            op::PATH => {
+                let n = arg(2)? as usize;
+                let words = w.get(i + 3..i + 3 + n)?;
+                (
+                    Op::Path {
+                        even_odd: arg(1)? & 1 != 0,
+                        words,
+                    },
+                    3 + n,
+                )
+            }
             _ => return None,
         };
         self.at += len;

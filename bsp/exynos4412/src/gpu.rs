@@ -191,6 +191,17 @@ enum Tex {
     Image(usize),
     /// a gradient's texture of this frame, by its index in `gradients`
     Gradient(usize),
+    /// a path's coverage of this frame, by its index in `masks`
+    Mask(usize),
+}
+
+/// A path's coverage as a texture: premultiplied white (or gradient) x
+/// coverage, `w` x `h`, lines `stride` bytes apart.
+struct MaskTex {
+    texels: Buffer,
+    w: usize,
+    h: usize,
+    stride: usize,
 }
 
 /// A vertex as `ui_flat` takes it: pixels from the screen's top left, the
@@ -230,6 +241,9 @@ pub struct Player {
     /// this frame's gradients (kept for the next ones' to reuse)
     gradients: Vec<Buffer>,
     used_gradients: usize,
+    /// this frame's path coverages (the blocks kept for the next ones)
+    masks: Vec<MaskTex>,
+    used_masks: usize,
     verts: Vec<Vert>,
     runs: Vec<Run>,
     scratch: Scratch,
@@ -285,6 +299,8 @@ pub fn start(mct: Mct, first: &Framebuffer, pmic: Max77686) -> Option<Player> {
         textures: BTreeMap::new(),
         gradients: Vec::new(),
         used_gradients: 0,
+        masks: Vec::new(),
+        used_masks: 0,
         verts: Vec::new(),
         runs: Vec::new(),
         scratch: Scratch::default(),
@@ -382,6 +398,7 @@ impl Player {
         self.verts.clear();
         self.runs.clear();
         self.used_gradients = 0;
+        self.used_masks = 0;
         let screen = IRect {
             x0: 0,
             y0: 0,
@@ -470,6 +487,24 @@ impl Player {
                     clip,
                 );
             }
+            Draw::Mask { rect, cov, fill } => {
+                let k = self.mask(rect, cov, &fill)?;
+                let color = match fill {
+                    Fill::Solid(c) => premultiplied(c),
+                    Fill::Gradient(_) => [1.0; 4],
+                };
+                let r = [
+                    rect.x0 as f32,
+                    rect.y0 as f32,
+                    rect.x1 as f32,
+                    rect.y1 as f32,
+                ];
+                let (w, h) = ((rect.x1 - rect.x0) as f32, (rect.y1 - rect.y0) as f32);
+                // the texels' centres on the pixels'
+                let m = &self.masks[k];
+                let uv = [0.0, 0.0, w / m.w as f32, h / m.h as f32];
+                self.quad(r, uv, color, Tex::Mask(k), screen);
+            }
             Draw::Tris { tris, fill } => {
                 let white = WHITE as f32 / 2.0 / ATLAS as f32;
                 match fill {
@@ -497,6 +532,57 @@ impl Player {
             }
         }
         Ok(())
+    }
+
+    /// A path's coverage `cov` over `r` as this frame's texture: white x
+    /// coverage (the quad's colour then the paint's), or the gradient's
+    /// texel at each pixel's centre x coverage. Its index.
+    fn mask(&mut self, r: IRect, cov: &[u8], fill: &Fill) -> Result<usize, Fail> {
+        let (w, h) = ((r.x1 - r.x0) as usize, (r.y1 - r.y0) as usize);
+        if w > 4096 || h > 4096 {
+            return Err(Fail::TooLarge);
+        }
+        let stride = (w * 4).div_ceil(64) * 64;
+        let k = self.used_masks;
+        if k == self.masks.len() || self.masks[k].texels.layout.size() < stride * h {
+            let texels = Buffer::new(stride * h).ok_or(Fail::NoMemory)?;
+            let m = MaskTex {
+                texels,
+                w,
+                h,
+                stride,
+            };
+            if k == self.masks.len() {
+                self.masks.push(m);
+            } else {
+                self.masks[k] = m;
+            }
+        }
+        let m = &mut self.masks[k];
+        (m.w, m.h, m.stride) = (w, h, stride);
+        let words = m.texels.words();
+        for (row, line) in cov.chunks_exact(w).enumerate() {
+            let out = &mut words[row * stride / 4..row * stride / 4 + w];
+            match fill {
+                Fill::Solid(_) => {
+                    for (t, &c) in out.iter_mut().zip(line) {
+                        *t = c as u32 * 0x0101_0101;
+                    }
+                }
+                Fill::Gradient(g) => {
+                    let yc = (r.y0 as usize + row) as f32 + 0.5;
+                    for (i, (t, &c)) in out.iter_mut().zip(line).enumerate() {
+                        let xc = (r.x0 as usize + i) as f32 + 0.5;
+                        let s = g.sample(g.t(xc, yc));
+                        let ch = |sh: u32| (((s >> sh & 255) * c as u32 + 127) / 255) << sh;
+                        *t = ch(24) | ch(16) | ch(8) | ch(0);
+                    }
+                }
+            }
+        }
+        mmu::clean_dcache_range(m.texels.addr(), stride * h);
+        self.used_masks += 1;
+        Ok(k)
     }
 
     /// `r` in `color` (straight ARGB): the atlas's white block times it.
@@ -677,6 +763,10 @@ impl Player {
                         t.stride,
                         Filter::Nearest,
                     )
+                }
+                Tex::Mask(k) => {
+                    let m = &self.masks[k];
+                    (m.texels.addr(), m.w, m.h, m.stride, Filter::Nearest)
                 }
                 Tex::Gradient(k) => (
                     self.gradients[k].addr(),
