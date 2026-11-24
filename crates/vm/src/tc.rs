@@ -1,0 +1,514 @@
+//! Threaded dispatch (`explicit_tail_calls`).
+//!
+//! Each hot opcode has a handler that ends by tail-calling the next
+//! instruction's handler (`become`): no shared dispatch point, so each
+//! handler's indirect branch is predicted on its own, and the code pointer,
+//! the frame's registers and the budget left travel in argument registers
+//! (r1..r3 on ARM) instead of the frame's fields. They are written back only
+//! when `run` returns.
+//!
+//! Anything unusual goes to `Vm::step` instead (`slow`: the pc is saved and
+//! `run` returns `Exit::Slow`, `step` runs that one instruction): every
+//! opcode without a handler (strings, natives, casts, ...), and every case
+//! of a handler's opcode that would fault (null, a zero divisor, an index
+//! out of range, too deep a call) or isn't the common one (a native callee,
+//! a collection that can't make room). So `step` alone decides faults, and
+//! a handler only does what `step` does on its happy path.
+//!
+//! Code and register reads are unchecked: the loader checked every
+//! instruction (`link::check_code`: whole inside the code, register operands
+//! below the method's register count, branch targets at instruction starts,
+//! the last one a return or a jump), and a frame's registers are reserved
+//! before it's entered.
+
+use super::*;
+
+/// How `run` ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Exit {
+    /// the instruction at the top frame's pc is for `step`
+    Slow,
+    /// the budget is spent (the pc is the next instruction)
+    Budget,
+    /// a return reached `Vm::depth`
+    Done,
+}
+
+/// Instructions per `run` before it comes back (a scheduler's time slice
+/// later; for now how often `steps` is brought up to date).
+const BUDGET: u32 = 1 << 20;
+
+/// A handler: the VM, the instruction's opcode, the running frame's
+/// registers, the budget left (this instruction already counted).
+type Handler = fn(&mut Vm, *const u8, *mut u32, u32);
+
+/// Run from the top frame until an `Exit`.
+pub(crate) fn run(vm: &mut Vm) -> Exit {
+    let f = *vm.frames.last().unwrap();
+    vm.code = vm.prog.methods[f.method as usize].code.as_ptr();
+    // SAFETY: the frame's pc is an instruction start in its code, its
+    // registers are reserved (`Vm::reserve`).
+    let (pc, r) = unsafe {
+        (
+            vm.code.add(f.pc as usize),
+            vm.regs.as_mut_ptr().add(f.base as usize),
+        )
+    };
+    dispatch(vm, pc, r, BUDGET);
+    vm.steps += (BUDGET - vm.tc_left) as u64;
+    vm.tc_exit
+}
+
+/// Start the handler chain (a plain call: `run` isn't a handler).
+fn dispatch(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    // SAFETY: `pc` is an instruction start (see `run`).
+    TABLE[unsafe { *pc } as usize](vm, pc, r, n - 1)
+}
+
+// --- Building blocks ---
+
+/// Run the instruction at `$pc` (`$n`: the budget left).
+macro_rules! next {
+    ($vm:ident, $pc:expr, $r:expr, $n:ident) => {{
+        let pc: *const u8 = $pc;
+        if $n == 0 {
+            become out_budget($vm, pc, $r, 0)
+        }
+        // SAFETY: an instruction start (module docs).
+        let o = unsafe { *pc };
+        become TABLE[o as usize]($vm, pc, $r, $n - 1)
+    }};
+}
+
+/// Operand byte `$i` of the instruction at `$pc`.
+macro_rules! byte {
+    ($pc:ident, $i:expr) => {
+        // SAFETY: inside the instruction (module docs).
+        unsafe { *$pc.add($i) as usize }
+    };
+}
+
+/// The u16 operand at byte `$i`.
+macro_rules! u16_at {
+    ($pc:ident, $i:expr) => {
+        // SAFETY: inside the instruction (module docs).
+        unsafe { u16::from_le_bytes([*$pc.add($i), *$pc.add($i + 1)]) as usize }
+    };
+}
+
+/// Register `$i` of the frame (a place).
+macro_rules! reg {
+    ($r:ident, $i:expr) => {
+        *slot($r, $i)
+    };
+}
+
+/// Register `i` of the frame at `r`.
+#[inline(always)]
+fn slot<'a>(r: *mut u32, i: usize) -> &'a mut u32 {
+    // SAFETY: below the method's register count (module docs); no other
+    // reference to a register lives across this one's use.
+    unsafe { &mut *r.add(i) }
+}
+
+/// The register named by operand byte `$i`.
+macro_rules! op_reg {
+    ($r:ident, $pc:ident, $i:expr) => {
+        reg!($r, byte!($pc, $i))
+    };
+}
+
+/// Leave the instruction at `$pc` to `step`.
+macro_rules! slow {
+    ($vm:ident, $pc:ident, $r:ident, $n:ident) => {
+        become out_slow($vm, $pc, $r, $n)
+    };
+}
+
+/// `a = b op c` on ints.
+macro_rules! bin {
+    ($name:ident, $f:expr) => {
+        fn $name(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+            let (x, y) = (op_reg!(r, pc, 2) as i32, op_reg!(r, pc, 3) as i32);
+            op_reg!(r, pc, 1) = $f(x, y) as u32;
+            next!(vm, unsafe { pc.add(4) }, r, n)
+        }
+    };
+}
+
+/// `a = b op c` on floats.
+macro_rules! fbin {
+    ($name:ident, $f:expr) => {
+        fn $name(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+            let x = f32::from_bits(op_reg!(r, pc, 2));
+            let y = f32::from_bits(op_reg!(r, pc, 3));
+            op_reg!(r, pc, 1) = $f(x, y) as u32;
+            next!(vm, unsafe { pc.add(4) }, r, n)
+        }
+    };
+}
+
+/// `a = f(b)`.
+macro_rules! unary {
+    ($name:ident, $f:expr) => {
+        fn $name(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+            op_reg!(r, pc, 1) = $f(op_reg!(r, pc, 2));
+            next!(vm, unsafe { pc.add(3) }, r, n)
+        }
+    };
+}
+
+/// The instruction at code offset `t` (a branch target, checked).
+#[inline(always)]
+fn target(vm: &Vm, t: usize) -> *const u8 {
+    // SAFETY: inside the running method's code.
+    unsafe { vm.code.add(t) }
+}
+
+// --- Exits ---
+
+/// The code offset of `pc` in the running method.
+fn offset(vm: &Vm, pc: *const u8) -> u32 {
+    // SAFETY: both in the running method's code.
+    unsafe { pc.offset_from(vm.code) as u32 }
+}
+
+#[cold]
+fn out_slow(vm: &mut Vm, pc: *const u8, _r: *mut u32, n: u32) {
+    vm.frames.last_mut().unwrap().pc = offset(vm, pc);
+    // `step` counts it
+    vm.tc_left = n + 1;
+    vm.tc_exit = Exit::Slow;
+}
+
+#[cold]
+fn out_budget(vm: &mut Vm, pc: *const u8, _r: *mut u32, n: u32) {
+    vm.frames.last_mut().unwrap().pc = offset(vm, pc);
+    vm.tc_left = n;
+    vm.tc_exit = Exit::Budget;
+}
+
+// --- Handlers ---
+
+fn nop(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    next!(vm, unsafe { pc.add(1) }, r, n)
+}
+
+fn mov(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    op_reg!(r, pc, 1) = op_reg!(r, pc, 2);
+    next!(vm, unsafe { pc.add(3) }, r, n)
+}
+
+fn konst(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    // SAFETY: inside the instruction.
+    let v = unsafe { u32::from_le_bytes([*pc.add(2), *pc.add(3), *pc.add(4), *pc.add(5)]) };
+    op_reg!(r, pc, 1) = v;
+    next!(vm, unsafe { pc.add(6) }, r, n)
+}
+
+fn result(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    op_reg!(r, pc, 1) = vm.ret;
+    next!(vm, unsafe { pc.add(2) }, r, n)
+}
+
+fn ret(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    vm.ret = op_reg!(r, pc, 1);
+    become leave(vm, pc, r, n)
+}
+
+fn ret_void(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    vm.ret = 0;
+    become leave(vm, pc, r, n)
+}
+
+/// Pop the frame (its result in `ret`), continue in the caller.
+fn leave(vm: &mut Vm, _pc: *const u8, _r: *mut u32, n: u32) {
+    vm.frames.pop();
+    if vm.frames.len() == vm.depth {
+        vm.tc_left = n;
+        vm.tc_exit = Exit::Done;
+        return;
+    }
+    let f = *vm.frames.last().unwrap();
+    vm.code = vm.prog.methods[f.method as usize].code.as_ptr();
+    // SAFETY: the caller's pc is past its call, an instruction start (a call
+    // isn't last); its registers are still reserved.
+    let (pc, r) = unsafe {
+        (
+            vm.code.add(f.pc as usize),
+            vm.regs.as_mut_ptr().add(f.base as usize),
+        )
+    };
+    next!(vm, pc, r, n)
+}
+
+fn jmp(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    next!(vm, target(vm, u16_at!(pc, 1)), r, n)
+}
+
+fn jz(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    let to = if op_reg!(r, pc, 1) == 0 {
+        target(vm, u16_at!(pc, 2))
+    } else {
+        unsafe { pc.add(4) }
+    };
+    next!(vm, to, r, n)
+}
+
+fn jnz(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    let to = if op_reg!(r, pc, 1) != 0 {
+        target(vm, u16_at!(pc, 2))
+    } else {
+        unsafe { pc.add(4) }
+    };
+    next!(vm, to, r, n)
+}
+
+bin!(add, i32::wrapping_add);
+bin!(sub, i32::wrapping_sub);
+bin!(mul, i32::wrapping_mul);
+bin!(and, |x, y| x & y);
+bin!(or, |x, y| x | y);
+bin!(xor, |x, y| x ^ y);
+bin!(shl, |x: i32, y: i32| x.wrapping_shl(y as u32));
+bin!(shr, |x: i32, y: i32| x.wrapping_shr(y as u32));
+bin!(ushr, |x: i32, y: i32| (x as u32).wrapping_shr(y as u32));
+bin!(eq, |x, y| x == y);
+bin!(ne, |x, y| x != y);
+bin!(lt, |x, y| x < y);
+bin!(le, |x, y| x <= y);
+bin!(gt, |x, y| x > y);
+bin!(ge, |x, y| x >= y);
+
+fn div(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    let (x, y) = (op_reg!(r, pc, 2) as i32, op_reg!(r, pc, 3) as i32);
+    if y == 0 {
+        slow!(vm, pc, r, n);
+    }
+    op_reg!(r, pc, 1) = x.wrapping_div(y) as u32;
+    next!(vm, unsafe { pc.add(4) }, r, n)
+}
+
+fn rem(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    let (x, y) = (op_reg!(r, pc, 2) as i32, op_reg!(r, pc, 3) as i32);
+    if y == 0 {
+        slow!(vm, pc, r, n);
+    }
+    op_reg!(r, pc, 1) = x.wrapping_rem(y) as u32;
+    next!(vm, unsafe { pc.add(4) }, r, n)
+}
+
+unary!(neg, |x: u32| (x as i32).wrapping_neg() as u32);
+unary!(not, |x: u32| (x == 0) as u32);
+unary!(inv, |x: u32| !x);
+
+fbin!(fadd, |x: f32, y: f32| (x + y).to_bits());
+fbin!(fsub, |x: f32, y: f32| (x - y).to_bits());
+fbin!(fmul, |x: f32, y: f32| (x * y).to_bits());
+fbin!(fdiv, |x: f32, y: f32| (x / y).to_bits());
+fbin!(feq, |x, y| x == y);
+fbin!(fne, |x, y| x != y);
+fbin!(flt, |x, y| x < y);
+fbin!(fle, |x, y| x <= y);
+fbin!(fgt, |x, y| x > y);
+fbin!(fge, |x, y| x >= y);
+unary!(fneg, |x: u32| (-f32::from_bits(x)).to_bits());
+unary!(i2f, |x: u32| (x as i32 as f32).to_bits());
+unary!(f2i, |x: u32| f32::from_bits(x) as i32 as u32);
+
+fn new(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    // only when it fits: a collection (or growing) is `step`'s, so it
+    // happens at the same instruction either way
+    let class = u16_at!(pc, 2);
+    let slots = vm.prog.classes[class].slots as usize;
+    match vm.heap.alloc(class as u32, slots) {
+        Some(h) => op_reg!(r, pc, 1) = h,
+        None => slow!(vm, pc, r, n),
+    }
+    next!(vm, unsafe { pc.add(4) }, r, n)
+}
+
+fn getf(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    let obj = op_reg!(r, pc, 2);
+    match vm.heap.get(obj, u16_at!(pc, 3)) {
+        // handle 0 is never live: null goes to `step`
+        Some(v) => op_reg!(r, pc, 1) = v,
+        None => slow!(vm, pc, r, n),
+    }
+    next!(vm, unsafe { pc.add(5) }, r, n)
+}
+
+fn putf(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    let (obj, v) = (op_reg!(r, pc, 2), op_reg!(r, pc, 1));
+    if !vm.heap.set(obj, u16_at!(pc, 3), v) {
+        slow!(vm, pc, r, n);
+    }
+    next!(vm, unsafe { pc.add(5) }, r, n)
+}
+
+fn alen(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    match vm.array_len(op_reg!(r, pc, 2)) {
+        Ok(len) => op_reg!(r, pc, 1) = len as u32,
+        Err(_) => slow!(vm, pc, r, n),
+    }
+    next!(vm, unsafe { pc.add(3) }, r, n)
+}
+
+fn aget(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    let h = op_reg!(r, pc, 2);
+    match vm
+        .element(h, op_reg!(r, pc, 3))
+        .ok()
+        .and_then(|i| vm.heap.get(h, i))
+    {
+        Some(v) => op_reg!(r, pc, 1) = v,
+        None => slow!(vm, pc, r, n),
+    }
+    next!(vm, unsafe { pc.add(4) }, r, n)
+}
+
+fn aput(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    let h = op_reg!(r, pc, 2);
+    let Ok(i) = vm.element(h, op_reg!(r, pc, 3)) else {
+        slow!(vm, pc, r, n)
+    };
+    vm.heap.set(h, i, op_reg!(r, pc, 1));
+    next!(vm, unsafe { pc.add(4) }, r, n)
+}
+
+/// CALL / CALL_VIRT / CALL_IFACE of a bytecode method: push its frame and
+/// continue in it. Natives, null receivers, failed lookups and overflow go
+/// to `step`.
+#[inline(always)]
+fn call<const KIND: u8>(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    let method = u16_at!(pc, 1);
+    let (first, argc) = (byte!(pc, 3), byte!(pc, 4));
+    let m = &vm.prog.methods[method];
+    let recv = reg!(r, first);
+    let callee = if KIND == op::CALL {
+        if !m.is(flags::STATIC) && recv == 0 {
+            slow!(vm, pc, r, n);
+        }
+        method
+    } else {
+        let target = vm
+            .heap
+            .class_of(recv)
+            .and_then(|c| vm.prog.classes.get(c as usize))
+            .and_then(|cls| {
+                if KIND == op::CALL_VIRT {
+                    cls.vtable.get(vm.prog.vslots[method] as usize).copied()
+                } else {
+                    cls.itable
+                        .binary_search_by_key(&(method as u32), |&(m, _)| m)
+                        .ok()
+                        .map(|i| cls.itable[i].1)
+                }
+            })
+            .filter(|&t| vm.prog.methods[t as usize].params.len() == argc);
+        match target {
+            Some(t) => t as usize,
+            None => slow!(vm, pc, r, n),
+        }
+    };
+    let cm = &vm.prog.methods[callee];
+    if cm.is(flags::NATIVE) {
+        slow!(vm, pc, r, n);
+    }
+    let callee_regs = cm.regs as usize;
+    let code = cm.code.as_ptr();
+    // SAFETY: `r` points into `regs`.
+    let base = unsafe { r.offset_from(vm.regs.as_ptr()) as usize };
+    let top = vm.frames.last().unwrap();
+    let callee_base = base + vm.prog.methods[top.method as usize].regs as usize;
+    if vm.frames.len() >= vm.limits.max_frames || callee_base + callee_regs > vm.limits.max_regs {
+        slow!(vm, pc, r, n);
+    }
+    let next_pc = offset(vm, pc) + 5;
+    vm.frames.last_mut().unwrap().pc = next_pc;
+    if vm.regs.len() < callee_base + callee_regs {
+        vm.regs.resize(callee_base + callee_regs, 0);
+    }
+    let src = base + first;
+    vm.regs.copy_within(src..src + argc, callee_base);
+    vm.regs[callee_base + argc..callee_base + callee_regs].fill(0);
+    vm.frames.push(Frame {
+        method: callee as u32,
+        pc: 0,
+        base: callee_base as u32,
+    });
+    vm.code = code;
+    // SAFETY: reserved above.
+    let r = unsafe { vm.regs.as_mut_ptr().add(callee_base) };
+    next!(vm, code, r, n)
+}
+
+fn call_static(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    become call::<{ op::CALL }>(vm, pc, r, n)
+}
+
+fn call_virt(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    become call::<{ op::CALL_VIRT }>(vm, pc, r, n)
+}
+
+fn call_iface(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    become call::<{ op::CALL_IFACE }>(vm, pc, r, n)
+}
+
+static TABLE: [Handler; 256] = table();
+
+const fn table() -> [Handler; 256] {
+    let mut t: [Handler; 256] = [out_slow as Handler; 256];
+    t[op::NOP as usize] = nop;
+    t[op::MOV as usize] = mov;
+    t[op::CONST as usize] = konst;
+    t[op::RESULT as usize] = result;
+    t[op::RET as usize] = ret;
+    t[op::RET_VOID as usize] = ret_void;
+    t[op::JMP as usize] = jmp;
+    t[op::JZ as usize] = jz;
+    t[op::JNZ as usize] = jnz;
+    t[op::ADD as usize] = add;
+    t[op::SUB as usize] = sub;
+    t[op::MUL as usize] = mul;
+    t[op::DIV as usize] = div;
+    t[op::REM as usize] = rem;
+    t[op::AND as usize] = and;
+    t[op::OR as usize] = or;
+    t[op::XOR as usize] = xor;
+    t[op::SHL as usize] = shl;
+    t[op::SHR as usize] = shr;
+    t[op::USHR as usize] = ushr;
+    t[op::NEG as usize] = neg;
+    t[op::NOT as usize] = not;
+    t[op::INV as usize] = inv;
+    t[op::EQ as usize] = eq;
+    t[op::NE as usize] = ne;
+    t[op::LT as usize] = lt;
+    t[op::LE as usize] = le;
+    t[op::GT as usize] = gt;
+    t[op::GE as usize] = ge;
+    t[op::NEW as usize] = new;
+    t[op::GETF as usize] = getf;
+    t[op::PUTF as usize] = putf;
+    t[op::CALL as usize] = call_static;
+    t[op::CALL_VIRT as usize] = call_virt;
+    t[op::CALL_IFACE as usize] = call_iface;
+    t[op::FADD as usize] = fadd;
+    t[op::FSUB as usize] = fsub;
+    t[op::FMUL as usize] = fmul;
+    t[op::FDIV as usize] = fdiv;
+    t[op::FNEG as usize] = fneg;
+    t[op::FEQ as usize] = feq;
+    t[op::FNE as usize] = fne;
+    t[op::FLT as usize] = flt;
+    t[op::FLE as usize] = fle;
+    t[op::FGT as usize] = fgt;
+    t[op::FGE as usize] = fge;
+    t[op::I2F as usize] = i2f;
+    t[op::F2I as usize] = f2i;
+    t[op::ALEN as usize] = alen;
+    t[op::AGET as usize] = aget;
+    t[op::APUT as usize] = aput;
+    t
+}

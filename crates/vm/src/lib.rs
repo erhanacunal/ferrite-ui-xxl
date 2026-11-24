@@ -5,11 +5,15 @@
 //! registers. References are heap handles; the collector finds them through
 //! each method's reference-register bitmap (precise GC).
 #![cfg_attr(not(test), no_std)]
+// `become` (threaded dispatch, `tc`): what ferrite-ui-xl runs on the board
+#![feature(explicit_tail_calls)]
+#![allow(incomplete_features)]
 extern crate alloc;
 
 pub mod heap;
 mod intrinsics;
 pub mod link;
+mod tc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -137,6 +141,15 @@ pub struct Vm {
     limits: Limits,
     /// instructions executed
     pub steps: u64,
+    /// run with threaded dispatch (`tc`); off: every instruction in `step`
+    pub threaded: bool,
+    /// frame depth the running `run` returns at
+    depth: usize,
+    /// the top frame's code while `tc` runs
+    code: *const u8,
+    /// how `tc::run` ended, and the budget it left
+    tc_exit: tc::Exit,
+    tc_left: u32,
     /// per-opcode counts and time, when a clock is set
     #[cfg(feature = "prof")]
     pub prof: Prof,
@@ -204,6 +217,11 @@ impl Vm {
             ret: 0,
             limits,
             steps: 0,
+            threaded: true,
+            depth: 0,
+            code: core::ptr::null(),
+            tc_exit: tc::Exit::Done,
+            tc_left: 0,
             #[cfg(feature = "prof")]
             prof: Prof::new(),
         }
@@ -422,291 +440,319 @@ impl Vm {
         );
     }
 
-    /// Run until the frame stack is back to `depth`.
+    /// Run until the frame stack is back to `depth`: threaded (`tc`), each
+    /// instruction it leaves to `step`, or all of them in `step` (`threaded`
+    /// off, or profiling).
     fn run<H: Host>(&mut self, host: &mut H, depth: usize) -> Result<(), Fault> {
+        let outer = core::mem::replace(&mut self.depth, depth);
+        let r = self.run_to(host, depth);
+        self.depth = outer;
+        r
+    }
+
+    fn run_to<H: Host>(&mut self, host: &mut H, depth: usize) -> Result<(), Fault> {
         loop {
-            let f = *self.frames.last().unwrap();
-            let base = f.base as usize;
-            let pc = f.pc as usize;
-            let method = &self.prog.methods[f.method as usize];
-            let frame_regs = method.regs as usize;
-            let code = &method.code;
-            let o = code[pc];
-            let a = || code[pc + 1] as usize + base;
-            let b = || code[pc + 2] as usize + base;
-            let c = || code[pc + 3] as usize + base;
-            let u16_at = |i: usize| u16::from_le_bytes([code[pc + i], code[pc + i + 1]]) as usize;
-            self.steps += 1;
-            #[cfg(feature = "prof")]
-            self.prof.tick(Some(o));
-            let mut next = pc + op::info(o).map_or(1, |(fmt, _)| fmt.size());
-            macro_rules! bin {
-                ($f:expr) => {{
-                    let (x, y) = (self.regs[b()] as i32, self.regs[c()] as i32);
-                    self.regs[a()] = $f(x, y) as u32;
-                }};
+            if self.use_threaded() {
+                match tc::run(self) {
+                    tc::Exit::Done => return Ok(()),
+                    tc::Exit::Budget => continue,
+                    tc::Exit::Slow => {}
+                }
             }
-            macro_rules! fbin {
-                ($f:expr) => {{
-                    let x = f32::from_bits(self.regs[b()]);
-                    let y = f32::from_bits(self.regs[c()]);
-                    self.regs[a()] = $f(x, y);
-                }};
+            if self.step(host, depth)? {
+                return Ok(());
             }
-            match o {
-                op::NOP => {}
-                op::MOV => self.regs[a()] = self.regs[b()],
-                op::CONST => {
-                    let v = u32::from_le_bytes([
-                        code[pc + 2],
-                        code[pc + 3],
-                        code[pc + 4],
-                        code[pc + 5],
-                    ]);
-                    self.regs[a()] = v;
-                }
-                op::RESULT => self.regs[a()] = self.ret,
-                op::RET | op::RET_VOID => {
-                    self.ret = if o == op::RET { self.regs[a()] } else { 0 };
-                    self.frames.pop();
-                    if self.frames.len() == depth {
-                        #[cfg(feature = "prof")]
-                        self.prof.tick(None);
-                        return Ok(());
-                    }
-                    continue;
-                }
-                op::JMP => next = u16_at(1),
-                op::JZ | op::JNZ => {
-                    if (self.regs[a()] == 0) == (o == op::JZ) {
-                        next = u16_at(2);
-                    }
-                }
-                op::ADD => bin!(i32::wrapping_add),
-                op::SUB => bin!(i32::wrapping_sub),
-                op::MUL => bin!(i32::wrapping_mul),
-                op::DIV | op::REM => {
-                    let (x, y) = (self.regs[b()] as i32, self.regs[c()] as i32);
-                    if y == 0 {
-                        return Err(Fault::DivideByZero);
-                    }
-                    let r = if o == op::DIV {
-                        x.wrapping_div(y)
-                    } else {
-                        x.wrapping_rem(y)
-                    };
-                    self.regs[a()] = r as u32;
-                }
-                op::AND => bin!(|x, y| x & y),
-                op::OR => bin!(|x, y| x | y),
-                op::XOR => bin!(|x, y| x ^ y),
-                op::SHL => bin!(|x: i32, y: i32| x.wrapping_shl(y as u32)),
-                op::SHR => bin!(|x: i32, y: i32| x.wrapping_shr(y as u32)),
-                op::USHR => bin!(|x: i32, y: i32| (x as u32).wrapping_shr(y as u32)),
-                op::NEG => self.regs[a()] = (self.regs[b()] as i32).wrapping_neg() as u32,
-                op::NOT => self.regs[a()] = (self.regs[b()] == 0) as u32,
-                op::INV => self.regs[a()] = !self.regs[b()],
-                op::EQ => bin!(|x, y| x == y),
-                op::NE => bin!(|x, y| x != y),
-                op::LT => bin!(|x, y| x < y),
-                op::LE => bin!(|x, y| x <= y),
-                op::GT => bin!(|x, y| x > y),
-                op::GE => bin!(|x, y| x >= y),
-                op::NEW => {
-                    let (d, class) = (a(), u16_at(2) as u32);
-                    let h = self.new_object(class)?;
-                    self.regs[d] = h;
-                }
-                op::GETF => {
-                    let (d, obj, slot) = (a(), self.regs[b()], u16_at(3));
-                    if obj == 0 {
-                        return Err(Fault::NullReference);
-                    }
-                    self.regs[d] = self.heap.get(obj, slot).ok_or(Fault::BadAccess)?;
-                }
-                op::PUTF => {
-                    let (obj, v) = (self.regs[b()], self.regs[a()]);
-                    if obj == 0 {
-                        return Err(Fault::NullReference);
-                    }
-                    if !self.heap.set(obj, u16_at(3), v) {
-                        return Err(Fault::BadAccess);
-                    }
-                }
-                op::IS | op::AS | op::CAST => {
-                    let (d, obj, class) = (a(), self.regs[b()], u16_at(3) as u32);
-                    let yes = obj != 0 && {
-                        let c = self.heap.class_of(obj).ok_or(Fault::BadAccess)?;
-                        self.prog.is_instance(c, class)
-                    };
-                    self.regs[d] = match o {
-                        op::IS => yes as u32,
-                        op::AS => {
-                            if yes {
-                                obj
-                            } else {
-                                0
-                            }
-                        }
-                        _ if yes || obj == 0 => obj,
-                        _ => return Err(Fault::InvalidCast),
-                    };
-                }
-                op::FADD => fbin!(|x: f32, y: f32| (x + y).to_bits()),
-                op::FSUB => fbin!(|x: f32, y: f32| (x - y).to_bits()),
-                op::FMUL => fbin!(|x: f32, y: f32| (x * y).to_bits()),
-                op::FDIV => fbin!(|x: f32, y: f32| (x / y).to_bits()),
-                op::FREM => fbin!(|x: f32, y: f32| (x % y).to_bits()),
-                op::FNEG => self.regs[a()] = (-f32::from_bits(self.regs[b()])).to_bits(),
-                op::FEQ => fbin!(|x, y| (x == y) as u32),
-                op::FNE => fbin!(|x, y| (x != y) as u32),
-                op::FLT => fbin!(|x, y| (x < y) as u32),
-                op::FLE => fbin!(|x, y| (x <= y) as u32),
-                op::FGT => fbin!(|x, y| (x > y) as u32),
-                op::FGE => fbin!(|x, y| (x >= y) as u32),
-                op::I2F => self.regs[a()] = (self.regs[b()] as i32 as f32).to_bits(),
-                op::F2I => self.regs[a()] = f32::from_bits(self.regs[b()]) as i32 as u32,
-                op::NEWARR => {
-                    let n = self.regs[b()] as i32;
-                    if n < 0 {
-                        return Err(Fault::NegativeSize);
-                    }
-                    let class = if code[pc + 3] != 0 {
-                        builtin::ARRAY_REF
-                    } else {
-                        builtin::ARRAY_PRIM
-                    };
-                    let d = a();
-                    self.regs[d] = self.alloc(class, n as usize)?;
-                }
-                op::ALEN => {
-                    let h = self.regs[b()];
-                    self.regs[a()] = self.array_len(h)? as u32;
-                }
-                op::AGET => {
-                    let h = self.regs[b()];
-                    let i = self.element(h, self.regs[c()])?;
-                    self.regs[a()] = self.heap.get(h, i).ok_or(Fault::BadAccess)?;
-                }
-                op::APUT => {
-                    let h = self.regs[b()];
-                    let i = self.element(h, self.regs[c()])?;
-                    self.heap.set(h, i, self.regs[a()]);
-                }
-                op::SCONST => {
-                    let (d, lit) = (a(), u16_at(2));
-                    if self.literals.len() < self.prog.literals.len() {
-                        self.literals.resize(self.prog.literals.len(), 0);
-                    }
-                    if self.literals[lit] == 0 {
-                        let bytes = core::mem::take(&mut self.prog.literals[lit]);
-                        let h = self.new_string(&bytes);
-                        self.prog.literals[lit] = bytes;
-                        self.literals[lit] = h?;
-                    }
-                    self.regs[d] = self.literals[lit];
-                }
-                op::SCAT => {
-                    let mut s = self.string_arg(self.regs[b()])?;
-                    s.extend_from_slice(&self.string_arg(self.regs[c()])?);
-                    let d = a();
-                    self.regs[d] = self.new_string(&s)?;
-                }
-                op::SEQ => {
-                    let (x, y) = (self.regs[b()], self.regs[c()]);
-                    let eq =
-                        x == y || x != 0 && y != 0 && self.string_arg(x)? == self.string_arg(y)?;
-                    self.regs[a()] = eq as u32;
-                }
-                op::SLEN | op::SAT => {
-                    let h = self.regs[b()];
-                    if h == 0 {
-                        return Err(Fault::NullReference);
-                    }
-                    if self.heap.class_of(h) != Some(builtin::STRING) {
-                        return Err(Fault::BadAccess);
-                    }
-                    self.regs[a()] = if o == op::SLEN {
-                        self.heap.get(h, 1).ok_or(Fault::BadAccess)?
-                    } else {
-                        self.char_at(h, self.regs[c()])?
-                    };
-                }
-                op::I2S | op::F2S | op::B2S | op::C2S => {
-                    let v = self.regs[b()];
-                    let text = match o {
-                        op::I2S => alloc::format!("{}", v as i32),
-                        op::F2S => float_text(f32::from_bits(v)),
-                        op::C2S => String::from(char::from_u32(v).unwrap_or('\u{FFFD}')),
-                        _ => String::from(if v != 0 { "true" } else { "false" }),
-                    };
-                    let d = a();
-                    self.regs[d] = self.new_string(text.as_bytes())?;
-                }
-                op::CALL | op::CALL_VIRT | op::CALL_IFACE => {
-                    let method = u16_at(1) as u32;
-                    let (first, argc) = (code[pc + 3] as usize + base, code[pc + 4] as usize);
-                    let m = &self.prog.methods[method as usize];
-                    let recv = if m.is(flags::STATIC) {
-                        0
-                    } else {
-                        self.regs[first]
-                    };
-                    if !m.is(flags::STATIC) && recv == 0 {
-                        return Err(Fault::NullReference);
-                    }
-                    // the receiver's implementation of a virtual / interface method
-                    let callee = match o {
-                        op::CALL => method,
-                        _ => {
-                            let class = self.heap.class_of(recv).ok_or(Fault::BadAccess)?;
-                            let cls = self
-                                .prog
-                                .classes
-                                .get(class as usize)
-                                .ok_or(Fault::BadAccess)?;
-                            let target = if o == op::CALL_VIRT {
-                                cls.vtable
-                                    .get(self.prog.vslots[method as usize] as usize)
-                                    .copied()
-                            } else {
-                                cls.itable
-                                    .binary_search_by_key(&method, |&(m, _)| m)
-                                    .ok()
-                                    .map(|i| cls.itable[i].1)
-                            };
-                            // without a verifier a receiver may be of an unrelated
-                            // class: keep the frame shape what was checked
-                            target
-                                .filter(|&t| self.prog.methods[t as usize].params.len() == argc)
-                                .ok_or(Fault::BadAccess)?
-                        }
-                    };
-                    let cm = &self.prog.methods[callee as usize];
-                    self.frames.last_mut().unwrap().pc = next as u32;
-                    if cm.is(flags::NATIVE) {
-                        let n = self.prog.natives[callee as usize];
-                        if n.permission & !self.prog.permissions != 0 {
-                            return Err(Fault::PermissionDenied);
-                        }
-                        self.ret = if n.id & intrinsics::BIT != 0 {
-                            let mut args = [0u32; 8];
-                            args[..argc].copy_from_slice(&self.regs[first..first + argc]);
-                            self.intrinsic(n.id & !intrinsics::BIT, &args[..argc])?
-                        } else {
-                            host.call(n.id, &self.regs[first..first + argc], &mut self.heap)?
-                        };
-                    } else {
-                        let callee_base = base + frame_regs;
-                        self.reserve(callee_base, callee)?;
-                        self.regs.copy_within(first..first + argc, callee_base);
-                        self.enter(callee, callee_base, argc);
-                    }
-                    continue;
-                }
-                _ => unreachable!("opcode checked at load"),
-            }
-            self.frames.last_mut().unwrap().pc = next as u32;
         }
+    }
+
+    fn use_threaded(&self) -> bool {
+        #[cfg(feature = "prof")]
+        if self.prof.clock.is_some() {
+            return false;
+        }
+        self.threaded
+    }
+
+    /// Run the instruction at the top frame's pc (the reference semantics:
+    /// `tc`'s handlers do what this does). True when it returned to `depth`.
+    fn step<H: Host>(&mut self, host: &mut H, depth: usize) -> Result<bool, Fault> {
+        let f = *self.frames.last().unwrap();
+        let base = f.base as usize;
+        let pc = f.pc as usize;
+        let method = &self.prog.methods[f.method as usize];
+        let frame_regs = method.regs as usize;
+        let code = &method.code;
+        let o = code[pc];
+        let a = || code[pc + 1] as usize + base;
+        let b = || code[pc + 2] as usize + base;
+        let c = || code[pc + 3] as usize + base;
+        let u16_at = |i: usize| u16::from_le_bytes([code[pc + i], code[pc + i + 1]]) as usize;
+        self.steps += 1;
+        #[cfg(feature = "prof")]
+        self.prof.tick(Some(o));
+        let mut next = pc + op::info(o).map_or(1, |(fmt, _)| fmt.size());
+        macro_rules! bin {
+            ($f:expr) => {{
+                let (x, y) = (self.regs[b()] as i32, self.regs[c()] as i32);
+                self.regs[a()] = $f(x, y) as u32;
+            }};
+        }
+        macro_rules! fbin {
+            ($f:expr) => {{
+                let x = f32::from_bits(self.regs[b()]);
+                let y = f32::from_bits(self.regs[c()]);
+                self.regs[a()] = $f(x, y);
+            }};
+        }
+        match o {
+            op::NOP => {}
+            op::MOV => self.regs[a()] = self.regs[b()],
+            op::CONST => {
+                let v =
+                    u32::from_le_bytes([code[pc + 2], code[pc + 3], code[pc + 4], code[pc + 5]]);
+                self.regs[a()] = v;
+            }
+            op::RESULT => self.regs[a()] = self.ret,
+            op::RET | op::RET_VOID => {
+                self.ret = if o == op::RET { self.regs[a()] } else { 0 };
+                self.frames.pop();
+                if self.frames.len() == depth {
+                    #[cfg(feature = "prof")]
+                    self.prof.tick(None);
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            op::JMP => next = u16_at(1),
+            op::JZ | op::JNZ => {
+                if (self.regs[a()] == 0) == (o == op::JZ) {
+                    next = u16_at(2);
+                }
+            }
+            op::ADD => bin!(i32::wrapping_add),
+            op::SUB => bin!(i32::wrapping_sub),
+            op::MUL => bin!(i32::wrapping_mul),
+            op::DIV | op::REM => {
+                let (x, y) = (self.regs[b()] as i32, self.regs[c()] as i32);
+                if y == 0 {
+                    return Err(Fault::DivideByZero);
+                }
+                let r = if o == op::DIV {
+                    x.wrapping_div(y)
+                } else {
+                    x.wrapping_rem(y)
+                };
+                self.regs[a()] = r as u32;
+            }
+            op::AND => bin!(|x, y| x & y),
+            op::OR => bin!(|x, y| x | y),
+            op::XOR => bin!(|x, y| x ^ y),
+            op::SHL => bin!(|x: i32, y: i32| x.wrapping_shl(y as u32)),
+            op::SHR => bin!(|x: i32, y: i32| x.wrapping_shr(y as u32)),
+            op::USHR => bin!(|x: i32, y: i32| (x as u32).wrapping_shr(y as u32)),
+            op::NEG => self.regs[a()] = (self.regs[b()] as i32).wrapping_neg() as u32,
+            op::NOT => self.regs[a()] = (self.regs[b()] == 0) as u32,
+            op::INV => self.regs[a()] = !self.regs[b()],
+            op::EQ => bin!(|x, y| x == y),
+            op::NE => bin!(|x, y| x != y),
+            op::LT => bin!(|x, y| x < y),
+            op::LE => bin!(|x, y| x <= y),
+            op::GT => bin!(|x, y| x > y),
+            op::GE => bin!(|x, y| x >= y),
+            op::NEW => {
+                let (d, class) = (a(), u16_at(2) as u32);
+                let h = self.new_object(class)?;
+                self.regs[d] = h;
+            }
+            op::GETF => {
+                let (d, obj, slot) = (a(), self.regs[b()], u16_at(3));
+                if obj == 0 {
+                    return Err(Fault::NullReference);
+                }
+                self.regs[d] = self.heap.get(obj, slot).ok_or(Fault::BadAccess)?;
+            }
+            op::PUTF => {
+                let (obj, v) = (self.regs[b()], self.regs[a()]);
+                if obj == 0 {
+                    return Err(Fault::NullReference);
+                }
+                if !self.heap.set(obj, u16_at(3), v) {
+                    return Err(Fault::BadAccess);
+                }
+            }
+            op::IS | op::AS | op::CAST => {
+                let (d, obj, class) = (a(), self.regs[b()], u16_at(3) as u32);
+                let yes = obj != 0 && {
+                    let c = self.heap.class_of(obj).ok_or(Fault::BadAccess)?;
+                    self.prog.is_instance(c, class)
+                };
+                self.regs[d] = match o {
+                    op::IS => yes as u32,
+                    op::AS => {
+                        if yes {
+                            obj
+                        } else {
+                            0
+                        }
+                    }
+                    _ if yes || obj == 0 => obj,
+                    _ => return Err(Fault::InvalidCast),
+                };
+            }
+            op::FADD => fbin!(|x: f32, y: f32| (x + y).to_bits()),
+            op::FSUB => fbin!(|x: f32, y: f32| (x - y).to_bits()),
+            op::FMUL => fbin!(|x: f32, y: f32| (x * y).to_bits()),
+            op::FDIV => fbin!(|x: f32, y: f32| (x / y).to_bits()),
+            op::FREM => fbin!(|x: f32, y: f32| (x % y).to_bits()),
+            op::FNEG => self.regs[a()] = (-f32::from_bits(self.regs[b()])).to_bits(),
+            op::FEQ => fbin!(|x, y| (x == y) as u32),
+            op::FNE => fbin!(|x, y| (x != y) as u32),
+            op::FLT => fbin!(|x, y| (x < y) as u32),
+            op::FLE => fbin!(|x, y| (x <= y) as u32),
+            op::FGT => fbin!(|x, y| (x > y) as u32),
+            op::FGE => fbin!(|x, y| (x >= y) as u32),
+            op::I2F => self.regs[a()] = (self.regs[b()] as i32 as f32).to_bits(),
+            op::F2I => self.regs[a()] = f32::from_bits(self.regs[b()]) as i32 as u32,
+            op::NEWARR => {
+                let n = self.regs[b()] as i32;
+                if n < 0 {
+                    return Err(Fault::NegativeSize);
+                }
+                let class = if code[pc + 3] != 0 {
+                    builtin::ARRAY_REF
+                } else {
+                    builtin::ARRAY_PRIM
+                };
+                let d = a();
+                self.regs[d] = self.alloc(class, n as usize)?;
+            }
+            op::ALEN => {
+                let h = self.regs[b()];
+                self.regs[a()] = self.array_len(h)? as u32;
+            }
+            op::AGET => {
+                let h = self.regs[b()];
+                let i = self.element(h, self.regs[c()])?;
+                self.regs[a()] = self.heap.get(h, i).ok_or(Fault::BadAccess)?;
+            }
+            op::APUT => {
+                let h = self.regs[b()];
+                let i = self.element(h, self.regs[c()])?;
+                self.heap.set(h, i, self.regs[a()]);
+            }
+            op::SCONST => {
+                let (d, lit) = (a(), u16_at(2));
+                if self.literals.len() < self.prog.literals.len() {
+                    self.literals.resize(self.prog.literals.len(), 0);
+                }
+                if self.literals[lit] == 0 {
+                    let bytes = core::mem::take(&mut self.prog.literals[lit]);
+                    let h = self.new_string(&bytes);
+                    self.prog.literals[lit] = bytes;
+                    self.literals[lit] = h?;
+                }
+                self.regs[d] = self.literals[lit];
+            }
+            op::SCAT => {
+                let mut s = self.string_arg(self.regs[b()])?;
+                s.extend_from_slice(&self.string_arg(self.regs[c()])?);
+                let d = a();
+                self.regs[d] = self.new_string(&s)?;
+            }
+            op::SEQ => {
+                let (x, y) = (self.regs[b()], self.regs[c()]);
+                let eq = x == y || x != 0 && y != 0 && self.string_arg(x)? == self.string_arg(y)?;
+                self.regs[a()] = eq as u32;
+            }
+            op::SLEN | op::SAT => {
+                let h = self.regs[b()];
+                if h == 0 {
+                    return Err(Fault::NullReference);
+                }
+                if self.heap.class_of(h) != Some(builtin::STRING) {
+                    return Err(Fault::BadAccess);
+                }
+                self.regs[a()] = if o == op::SLEN {
+                    self.heap.get(h, 1).ok_or(Fault::BadAccess)?
+                } else {
+                    self.char_at(h, self.regs[c()])?
+                };
+            }
+            op::I2S | op::F2S | op::B2S | op::C2S => {
+                let v = self.regs[b()];
+                let text = match o {
+                    op::I2S => alloc::format!("{}", v as i32),
+                    op::F2S => float_text(f32::from_bits(v)),
+                    op::C2S => String::from(char::from_u32(v).unwrap_or('\u{FFFD}')),
+                    _ => String::from(if v != 0 { "true" } else { "false" }),
+                };
+                let d = a();
+                self.regs[d] = self.new_string(text.as_bytes())?;
+            }
+            op::CALL | op::CALL_VIRT | op::CALL_IFACE => {
+                let method = u16_at(1) as u32;
+                let (first, argc) = (code[pc + 3] as usize + base, code[pc + 4] as usize);
+                let m = &self.prog.methods[method as usize];
+                let recv = if m.is(flags::STATIC) {
+                    0
+                } else {
+                    self.regs[first]
+                };
+                if !m.is(flags::STATIC) && recv == 0 {
+                    return Err(Fault::NullReference);
+                }
+                // the receiver's implementation of a virtual / interface method
+                let callee = match o {
+                    op::CALL => method,
+                    _ => {
+                        let class = self.heap.class_of(recv).ok_or(Fault::BadAccess)?;
+                        let cls = self
+                            .prog
+                            .classes
+                            .get(class as usize)
+                            .ok_or(Fault::BadAccess)?;
+                        let target = if o == op::CALL_VIRT {
+                            cls.vtable
+                                .get(self.prog.vslots[method as usize] as usize)
+                                .copied()
+                        } else {
+                            cls.itable
+                                .binary_search_by_key(&method, |&(m, _)| m)
+                                .ok()
+                                .map(|i| cls.itable[i].1)
+                        };
+                        // without a verifier a receiver may be of an unrelated
+                        // class: keep the frame shape what was checked
+                        target
+                            .filter(|&t| self.prog.methods[t as usize].params.len() == argc)
+                            .ok_or(Fault::BadAccess)?
+                    }
+                };
+                let cm = &self.prog.methods[callee as usize];
+                self.frames.last_mut().unwrap().pc = next as u32;
+                if cm.is(flags::NATIVE) {
+                    let n = self.prog.natives[callee as usize];
+                    if n.permission & !self.prog.permissions != 0 {
+                        return Err(Fault::PermissionDenied);
+                    }
+                    self.ret = if n.id & intrinsics::BIT != 0 {
+                        let mut args = [0u32; 8];
+                        args[..argc].copy_from_slice(&self.regs[first..first + argc]);
+                        self.intrinsic(n.id & !intrinsics::BIT, &args[..argc])?
+                    } else {
+                        host.call(n.id, &self.regs[first..first + argc], &mut self.heap)?
+                    };
+                } else {
+                    let callee_base = base + frame_regs;
+                    self.reserve(callee_base, callee)?;
+                    self.regs.copy_within(first..first + argc, callee_base);
+                    self.enter(callee, callee_base, argc);
+                }
+                return Ok(false);
+            }
+            _ => unreachable!("opcode checked at load"),
+        }
+        self.frames.last_mut().unwrap().pc = next as u32;
+        Ok(false)
     }
 }

@@ -4,7 +4,7 @@
 use ferrite_cc::{Options, Source, compile};
 use ferrite_format::Module;
 use ferrite_format::permissions;
-use ferrite_vm::{Fault, Heap, Host, Limits, LoadError, Native, Natives, Program, Vm};
+use ferrite_vm::{Fault, FaultAt, Heap, Host, Limits, LoadError, Native, Natives, Program, Vm};
 
 /// The framework the tests compile against: the real one (`lib/`), plus a
 /// native that needs a permission.
@@ -122,9 +122,8 @@ fn run_files(srcs: &[&str]) -> Vec<i32> {
     let fw = framework();
     let app = build_files(srcs, std::slice::from_ref(&fw))
         .unwrap_or_else(|e| panic!("compile error: {e}"));
-    let mut vm = Vm::new(load(vec![fw, app]).unwrap(), Limits::default());
-    let mut host = Rec::default();
-    vm.run_main(&mut host).unwrap();
+    let (host, r, _) = run_both(vec![fw, app], Limits::default());
+    r.unwrap();
     host.out
 }
 
@@ -139,15 +138,38 @@ fn load(modules: Vec<Module>) -> Result<Program, LoadError> {
     Ok(prog)
 }
 
+/// Run `modules` both ways: threaded dispatch and every instruction in
+/// `Vm::step` (the reference) must agree on the output, the fault and where,
+/// the instruction count and the heap. The threaded run is returned.
+fn run_both(modules: Vec<Module>, limits: Limits) -> (Rec, Result<(), FaultAt>, Vm) {
+    let bytes: Vec<Vec<u8>> = modules.iter().map(|m| m.write()).collect();
+    let go = |threaded: bool| {
+        let mut prog = Program::new();
+        for b in &bytes {
+            prog.load(Module::read(b).unwrap(), &mut Rec::default())
+                .unwrap();
+        }
+        let mut vm = Vm::new(prog, limits);
+        vm.threaded = threaded;
+        let mut host = Rec::default();
+        let r = vm.run_main(&mut host);
+        (host, r, vm)
+    };
+    let (h0, r0, v0) = go(false);
+    let (h1, r1, v1) = go(true);
+    assert_eq!((&h0.out, &h0.log), (&h1.out, &h1.log), "output");
+    assert_eq!(r0, r1, "fault");
+    assert_eq!(v0.steps, v1.steps, "instructions");
+    assert_eq!(v0.heap.stats(), v1.heap.stats(), "heap");
+    (h1, r1, v1)
+}
+
 fn exec_with(libs: Vec<Module>, src: &str, limits: Limits) -> (Vec<i32>, Result<(), Fault>, Vm) {
     let app = build_app(src, &libs).unwrap_or_else(|e| panic!("compile error: {e}"));
     let mut modules = libs;
     modules.push(app);
-    let prog = load(modules).unwrap();
-    let mut vm = Vm::new(prog, limits);
-    let mut host = Rec::default();
-    let r = vm.run_main(&mut host).map_err(|f| f.fault);
-    (host.out, r, vm)
+    let (host, r, vm) = run_both(modules, limits);
+    (host.out, r.map_err(|f| f.fault), vm)
 }
 
 fn exec(src: &str, limits: Limits) -> (Vec<i32>, Result<(), Fault>, Vm) {
