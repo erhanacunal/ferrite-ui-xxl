@@ -20,7 +20,7 @@ use ferrite_format::module::{NONE, class_flags, flags};
 use ferrite_format::op::{self, Fmt};
 use ferrite_format::{Kind, MethodDef, Module, TypeRef, permissions};
 
-use crate::heap::Layout;
+use crate::heap::{Layout, Refs};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadError {
@@ -162,14 +162,14 @@ pub trait Natives {
 }
 
 impl Layout for Program {
-    fn is_ref_slot(&self, class: u32, slot: usize) -> bool {
+    fn refs(&self, class: u32) -> Refs<'_> {
         if class == crate::builtin::ARRAY_REF {
-            return true;
+            return Refs::All;
         }
-        self.classes
-            .get(class as usize)
-            .and_then(|c| c.ref_slots.get(slot / 8))
-            .is_some_and(|b| b & (1 << (slot % 8)) != 0)
+        match self.classes.get(class as usize) {
+            Some(c) if !c.ref_slots.is_empty() => Refs::Bits(&c.ref_slots),
+            _ => Refs::None,
+        }
     }
 }
 

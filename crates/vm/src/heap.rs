@@ -20,10 +20,17 @@ const FREE: u32 = u32::MAX;
 #[cfg(not(target_endian = "little"))]
 compile_error!("the heap reads string text in place: little-endian only");
 
+/// Which slots of an object hold references.
+pub enum Refs<'a> {
+    None,
+    All,
+    /// a bit per slot (bits past the object's slots are ignored)
+    Bits(&'a [u8]),
+}
+
 /// What the collector needs to know about a class.
 pub trait Layout {
-    /// Is slot `slot` of an object of class `class` a reference?
-    fn is_ref_slot(&self, class: u32, slot: usize) -> bool;
+    fn refs(&self, class: u32) -> Refs<'_>;
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -42,6 +49,8 @@ pub struct Heap {
     free: Vec<u32>,
     limit_words: usize,
     marks: Vec<u64>,
+    /// the mark stack, kept between collections
+    work: Vec<u32>,
     live: usize,
     collections: u32,
 }
@@ -56,6 +65,7 @@ impl Heap {
             free: Vec::new(),
             limit_words,
             marks: Vec::new(),
+            work: Vec::new(),
             live: 0,
             collections: 0,
         }
@@ -73,6 +83,14 @@ impl Heap {
     /// Room for an object of `slots` words without collecting?
     pub fn fits(&self, slots: usize) -> bool {
         self.top + HDR + slots <= self.arena.len()
+    }
+
+    /// Would an object of `slots` words leave the arena more than a
+    /// quarter full? After a collection that's live data: marking it again
+    /// costs as much per collection, so the arena grows to keep at least
+    /// three times as much room as the live data takes.
+    pub fn tight(&self, slots: usize) -> bool {
+        (self.top + HDR + slots) * 4 > self.arena.len()
     }
 
     /// Grow the arena so `slots` fit; false at the limit.
@@ -100,10 +118,14 @@ impl Heap {
             }
         };
         let at = self.top;
-        self.arena[at] = h;
-        self.arena[at + 1] = class;
-        self.arena[at + 2] = slots as u32;
-        self.arena[at + HDR..at + HDR + slots].fill(0);
+        // SAFETY: `fits`: the block ends inside the arena.
+        unsafe {
+            let p = self.arena.as_mut_ptr().add(at);
+            *p = h;
+            *p.add(1) = class;
+            *p.add(2) = slots as u32;
+            core::ptr::write_bytes(p.add(HDR), 0, slots);
+        }
         self.top += HDR + slots;
         self.table[h as usize] = at as u32;
         self.live += 1;
@@ -215,7 +237,7 @@ impl Heap {
         self.collections += 1;
         self.marks.clear();
         self.marks.resize(self.table.len().div_ceil(64), 0);
-        let mut work: Vec<u32> = Vec::new();
+        let mut work = core::mem::take(&mut self.work);
         for r in roots {
             self.mark(r, &mut work);
         }
@@ -223,32 +245,46 @@ impl Heap {
             let at = self.table[h as usize] as usize;
             let class = self.arena[at + 1];
             let slots = self.arena[at + 2] as usize;
-            for s in 0..slots {
-                if layout.is_ref_slot(class, s) {
-                    let v = self.arena[at + HDR + s];
-                    self.mark(v, &mut work);
+            match layout.refs(class) {
+                Refs::None => {}
+                Refs::All => {
+                    for s in 0..slots {
+                        let v = self.arena[at + HDR + s];
+                        self.mark(v, &mut work);
+                    }
+                }
+                Refs::Bits(bits) => {
+                    for (i, &b) in bits.iter().enumerate() {
+                        let mut b = b;
+                        while b != 0 {
+                            let s = i * 8 + b.trailing_zeros() as usize;
+                            b &= b - 1;
+                            if s < slots {
+                                let v = self.arena[at + HDR + s];
+                                self.mark(v, &mut work);
+                            }
+                        }
+                    }
                 }
             }
         }
-        // Free unmarked handles.
-        for h in 1..self.table.len() {
-            if self.table[h] != FREE && !self.marked(h as u32) {
-                self.table[h] = FREE;
-                self.free.push(h as u32);
-                self.live -= 1;
-            }
-        }
-        // Slide live blocks down.
+        self.work = work;
+        // Every block belongs to a live handle: slide the marked ones down,
+        // free the others' handles.
         let (mut read, mut write) = (0, 0);
         while read < self.top {
             let h = self.arena[read];
             let n = HDR + self.arena[read + 2] as usize;
-            if self.table[h as usize] == read as u32 {
+            if self.marked(h) {
                 if read != write {
                     self.arena.copy_within(read..read + n, write);
                     self.table[h as usize] = write as u32;
                 }
                 write += n;
+            } else {
+                self.table[h as usize] = FREE;
+                self.free.push(h);
+                self.live -= 1;
             }
             read += n;
         }
@@ -274,8 +310,8 @@ mod tests {
     /// Class 0: slot 0 is a reference, slot 1 an int.
     struct L;
     impl Layout for L {
-        fn is_ref_slot(&self, _class: u32, slot: usize) -> bool {
-            slot == 0
+        fn refs(&self, _class: u32) -> Refs<'_> {
+            Refs::Bits(&[1])
         }
     }
 

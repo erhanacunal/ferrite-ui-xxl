@@ -74,6 +74,7 @@ fn main(_args: BootArgs) -> ! {
     );
 
     let mut vm = Vm::new(prog, Limits::default());
+    vm.clock = Some(cpu::read_cycle_counter);
     #[cfg(feature = "prof")]
     {
         vm.prof.clock = Some(cpu::read_cycle_counter);
@@ -89,6 +90,12 @@ fn main(_args: BootArgs) -> ! {
         vm.steps / run_us,
         st.live_objects,
         st.collections
+    );
+    println!(
+        "[collections: {} Mcycles, {} cycles each; arena {} words]",
+        vm.gc_ticks / 1_000_000,
+        vm.gc_ticks / (st.collections.max(1) as u64),
+        st.arena_words
     );
     #[cfg(feature = "prof")]
     print_profile(&vm);

@@ -163,12 +163,28 @@ platform port, so the render tree is ported once, onto the new view model.
   adds first. Bench's report line: 9 instructions and 5 intermediate
   strings -> one. Board: `"item " + i` 706 -> 639 ns (one allocation
   left: the cost is the allocation itself, next).
+- 2026-11-24: allocation. Measured first (firmware prints the cycles
+  spent collecting; bench `new[2]` = allocation alone): 754 collections of
+  ~203 K cycles, 6 % of the bench; `newarr` had no `tc` handler. Now:
+  `newarr` handler; `Heap::alloc` writes the block unchecked after `fits`;
+  the collector takes a class's reference map once per object
+  (`Layout::refs`: none / all / bitmap; strings and primitive arrays aren't
+  scanned) and frees dead handles in the sliding pass (no table sweep);
+  after a collection the arena grows while live data fills over a quarter
+  of it. Compiler: constructor arguments where they are (`arg_vals`, no
+  argument block), the instance straight into its destination (`retarget`
+  moves `new` + the call's receiver, not when an argument reads it),
+  `concat` retargets too. Board at 1400 MHz: `new[2]` 216 -> 98 ns,
+  `new Node(i, null)` 330 -> 281, a collection 203 K -> 159 K cycles,
+  bench 1.55 -> 1.62 s with the new `new[2]` case (was 1.79 with it).
+  What's left in `new`: the constructor call (~100 ns, a call's cost) and
+  ~50 cycles of collection per object (the sliding pass visits every
+  block, dead ones too).
 
 ## Next steps
 
-1. Allocation: `new` is ~330 ns at 1400 MHz (allocation, zeroing, the
-   collections it causes); a chain `a + b + c` makes a string per `+`
-   (an n-ary concatenation taking ints / chars directly would make one).
-   Then modules from storage / HTTP.
+1. Modules from storage / HTTP. Later for speed: inlining small methods
+   (constructors and accessors that only move fields), a generational
+   collector (a young area so dead objects cost nothing).
 2. Packed `byte[]`, string interpolation, `StringBuilder`.
 3. Multicast delegates / events.

@@ -99,6 +99,10 @@ class Program {
         }
         Report("new", n, t);
 
+        t = Debug.Micros();
+        for (int i = 0; i < n; i++) { int[] g = new int[2]; }
+        Report("new[2]", n, t);
+
         int m = 100000;
         string s = "";
         t = Debug.Micros();

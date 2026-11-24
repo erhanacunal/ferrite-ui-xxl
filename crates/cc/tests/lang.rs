@@ -2047,3 +2047,33 @@ fn concatenation_chains() {
             .contains("can't add a `P` to a string")
     );
 }
+
+/// `new C(args)`: arguments before the instance, in order; the instance
+/// goes straight to its destination unless an argument reads it; base
+/// constructor arguments; `s = a + b` straight into `s`.
+#[test]
+fn constructor_arguments() {
+    let out = run("class N { public int v; public N next;
+             public N(int v, N next) { this.v = v; this.next = next; } }
+         class B { public int a; public int b; public B(int a, int b) { this.a = a; this.b = b; } }
+         class D : B { public D(int x) : base(x + 1, x * 2) {} }
+         class Program {
+             int k = 0;
+             int Next() { k++; return k; }
+             void Main() {
+                 N x = new N(1, null);
+                 x = new N(2, x);
+                 x = new N(x.v + 1, x);
+                 Debug.Print(x.v); Debug.Print(x.next.v); Debug.Print(x.next.next.v);
+                 N y = new N(Next(), new N(Next(), null));
+                 Debug.Print(y.v); Debug.Print(y.next.v);
+                 int i = 5;
+                 N z = new N(i, new N(i++, null));
+                 Debug.Print(z.v); Debug.Print(z.next.v); Debug.Print(i);
+                 D d = new D(4);
+                 Debug.Print(d.a); Debug.Print(d.b);
+                 string s = \"a\"; s = s + i; Debug.Print(s.Length);
+             }
+         }");
+    assert_eq!(out, [3, 2, 1, 1, 2, 5, 5, 6, 5, 8, 2]);
+}

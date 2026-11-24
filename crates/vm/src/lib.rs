@@ -174,6 +174,10 @@ pub struct Vm {
     pub steps: u64,
     /// run with threaded dispatch (`tc`); off: every instruction in `step`
     pub threaded: bool,
+    /// a free-running counter (cycles, ns; wraps) to time collections with
+    pub clock: Option<fn() -> u32>,
+    /// the clock's ticks spent collecting
+    pub gc_ticks: u64,
     /// frame depth the running `run` returns at
     depth: usize,
     /// the top frame's code while `tc` runs
@@ -249,6 +253,8 @@ impl Vm {
             limits,
             steps: 0,
             threaded: true,
+            clock: None,
+            gc_ticks: 0,
             depth: 0,
             code: core::ptr::null(),
             tc_exit: tc::Exit::Done,
@@ -623,7 +629,9 @@ impl Vm {
     fn alloc(&mut self, class: u32, slots: usize) -> Result<u32, Fault> {
         if !self.heap.fits(slots) {
             self.collect();
-            if !self.heap.fits(slots) && !self.heap.grow_for(slots) {
+            // a quarter full of live data: grow (at the limit, use what
+            // fits)
+            if self.heap.tight(slots) && !self.heap.grow_for(slots) && !self.heap.fits(slots) {
                 return Err(Fault::OutOfMemory);
             }
         }
@@ -633,6 +641,14 @@ impl Vm {
     /// Collect now: roots are the pinned handles and every frame's
     /// reference registers.
     pub fn collect(&mut self) {
+        let t = self.clock.map(|c| c());
+        self.collect_now();
+        if let (Some(c), Some(t)) = (self.clock, t) {
+            self.gc_ticks += c().wrapping_sub(t) as u64;
+        }
+    }
+
+    fn collect_now(&mut self) {
         let Vm {
             prog,
             heap,

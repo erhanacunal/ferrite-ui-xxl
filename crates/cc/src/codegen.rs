@@ -1510,11 +1510,15 @@ impl<'a> Gen<'a> {
                 ),
             ));
         }
-        let first = self.args_block(fx, bc, args, pos, true)?;
-        fx.emit(&[op::MOV, first, 0]);
-        let li = self.method_local(bc)?;
-        fx.emit_call(op::CALL, li, &block(first, 1 + args.len()));
-        fx.free_block(first, 1 + args.len());
+        self.check_argc(bc, args, pos)?;
+        let params = self.methods[bc].params.clone();
+        let this = Val {
+            ty: Ty::Class(fx.class),
+            reg: 0,
+            temp: false,
+        };
+        let vals = self.arg_vals(fx, Some(this), args, &params)?;
+        self.call_with(fx, op::CALL, bc, &vals, pos)?;
         Ok(())
     }
 
@@ -2138,14 +2142,23 @@ impl<'a> Gen<'a> {
                 if self.methods[ctor].private && fx.class != c {
                     return Err(Diag::new(pos, format!("`{cn}`'s constructor is private")));
                 }
-                let first = self.args_block(fx, ctor, args, pos, true)?;
+                // the arguments, then the instance (as C#'s `newobj`)
+                self.check_argc(ctor, args, pos)?;
+                let params = self.methods[ctor].params.clone();
+                let vals = self.arg_vals(fx, None, args, &params)?;
                 let (class_op, ctor_op) = (self.class_operand(c, pos)?, self.method_local(ctor)?);
-                fx.emit_rc(op::NEW, first, class_op);
-                let argc = 1 + args.len();
-                fx.emit_call(op::CALL, ctor_op, &block(first, argc));
-                // keep the instance, free the argument registers
-                fx.free_block(first + 1, argc - 1);
-                Ok(Val::temp(Ty::Class(c), first))
+                let r = fx.temp(true, pos)?;
+                fx.emit_rc(op::NEW, r, class_op);
+                let new_at = fx.last;
+                let regs: Vec<u8> = core::iter::once(r)
+                    .chain(vals.iter().map(|v| v.reg))
+                    .collect();
+                fx.emit_call(op::CALL, ctor_op, &regs);
+                fx.ctor = Some((fx.last, new_at));
+                for &v in vals.iter().rev() {
+                    fx.release(v);
+                }
+                Ok(Val::temp(Ty::Class(c), r))
             }
             ExprKind::Binary(op_, a, b) => self.binary(fx, *op_, a, b, pos),
             ExprKind::Unary(u, a) => {
@@ -2350,31 +2363,6 @@ impl<'a> Gen<'a> {
             ));
         }
         Ok(())
-    }
-
-    /// The arguments of constructor `mi` in a block of registers, the first
-    /// left for the instance (`receiver_slot`).
-    fn args_block(
-        &mut self,
-        fx: &mut Fx,
-        mi: usize,
-        args: &[Expr],
-        pos: Pos,
-        receiver_slot: bool,
-    ) -> R<u8> {
-        self.check_argc(mi, args, pos)?;
-        let params = self.methods[mi].params.clone();
-        let mut kinds: Vec<bool> = vec![];
-        if receiver_slot {
-            kinds.push(true);
-        }
-        kinds.extend(params.iter().map(|t| t.is_ref()));
-        let first = fx.block_regs(&kinds, pos)?;
-        let skip = receiver_slot as u8;
-        for (i, (a, &t)) in args.iter().zip(&params).enumerate() {
-            self.value_to(fx, a, first + skip + i as u8, t)?;
-        }
-        Ok(first)
     }
 
     fn call(&mut self, fx: &mut Fx, callee: &Expr, args: &[Expr], pos: Pos) -> R<Val> {
@@ -3777,6 +3765,9 @@ struct Fx {
     patches: Vec<(usize, usize)>,
     /// start of the last instruction
     last: usize,
+    /// (constructor call, its `new`) of the last `new C(...)`: `retarget`
+    /// moves both to the destination
+    ctor: Option<(usize, usize)>,
     /// the register holding `this`
     this_reg: u8,
 }
@@ -3796,6 +3787,7 @@ impl Fx {
             labels: vec![],
             patches: vec![],
             last: usize::MAX,
+            ctor: None,
             this_reg: 0,
         }
     }
@@ -3865,47 +3857,6 @@ impl Fx {
         }
     }
 
-    /// Consecutive registers of the given kinds (a call's arguments): a run of
-    /// free ones if there is one, else new ones at the end.
-    fn block_regs(&mut self, kinds: &[bool], pos: Pos) -> R<u8> {
-        let n = kinds.len();
-        if n == 0 {
-            return Ok(self.kinds.len().min(MAX_REGS - 1) as u8);
-        }
-        let is_free = |fx: &Fx, r: usize| {
-            let pool = if fx.kinds[r] {
-                &fx.free_ref
-            } else {
-                &fx.free_prim
-            };
-            pool.contains(&(r as u8))
-        };
-        'start: for s in 0..self.kinds.len().saturating_sub(n - 1) {
-            for (i, &k) in kinds.iter().enumerate() {
-                if self.kinds[s + i] != k || !is_free(self, s + i) {
-                    continue 'start;
-                }
-            }
-            for i in 0..n {
-                let r = (s + i) as u8;
-                self.free_ref.retain(|&x| x != r);
-                self.free_prim.retain(|&x| x != r);
-            }
-            return Ok(s as u8);
-        }
-        let first = self.kinds.len();
-        for &k in kinds {
-            self.new_reg(k, pos)?;
-        }
-        Ok(first as u8)
-    }
-
-    fn free_block(&mut self, first: u8, n: usize) {
-        for r in first as usize..first as usize + n {
-            self.free(r as u8);
-        }
-    }
-
     /// Copy a fixed value (a local) into a temp when evaluating `next` could
     /// change it (`x + (x = 1)`).
     fn stabilize(&mut self, v: Val, next: &Expr, pos: Pos) -> R<Val> {
@@ -3938,6 +3889,20 @@ impl Fx {
             return false;
         }
         let o = self.code[self.last];
+        // `new` + its constructor call: the instance is `new`'s `a` and the
+        // call's first argument; not when another argument reads `dst`
+        if let Some((call, new_at)) = self.ctor
+            && call == self.last
+        {
+            let argc = self.code[call + 4] as usize;
+            let args = &self.code[call + 5..call + 5 + argc];
+            if self.code[new_at + 1] != src || args[0] != src || args[1..].contains(&dst) {
+                return false;
+            }
+            self.code[new_at + 1] = dst;
+            self.code[call + 5] = dst;
+            return true;
+        }
         let writes_a = matches!(
             o,
             op::MOV
@@ -3957,7 +3922,7 @@ impl Fx {
             || (op::ADDI..=op::USHRI).contains(&o)
             || (op::EQ..=op::GE).contains(&o)
             || (op::FADD..=op::F2I).contains(&o)
-            || (op::SCONST..=op::C2S).contains(&o);
+            || (op::SCONST..=op::CONCAT).contains(&o);
         // a call writes its `dst` when it returns
         let at = if (op::CALL..=op::CALL_IFACE).contains(&o) {
             self.last + 3
@@ -4302,9 +4267,4 @@ fn prim_class_name(name: &str) -> Option<&'static str> {
         "string" => "Ferrite.String",
         _ => return None,
     })
-}
-
-/// Registers `first..first + n`.
-fn block(first: u8, n: usize) -> Vec<u8> {
-    (first..first + n as u8).collect()
 }

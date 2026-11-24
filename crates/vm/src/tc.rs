@@ -403,6 +403,24 @@ unary!(fneg, |x: u32| (-f32::from_bits(x)).to_bits());
 unary!(i2f, |x: u32| (x as i32 as f32).to_bits());
 unary!(f2i, |x: u32| f32::from_bits(x) as i32 as u32);
 
+fn newarr(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    // as `new`: only when it fits; a negative length faults in `step`
+    let len = op_reg!(r, pc, 2) as i32;
+    let class = if byte!(pc, 3) != 0 {
+        crate::builtin::ARRAY_REF
+    } else {
+        crate::builtin::ARRAY_PRIM
+    };
+    match (len >= 0)
+        .then(|| vm.heap.alloc(class, len as usize))
+        .flatten()
+    {
+        Some(h) => op_reg!(r, pc, 1) = h,
+        None => slow!(vm, pc, r, n),
+    }
+    next!(vm, unsafe { pc.add(4) }, r, n)
+}
+
 fn new(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
     // only when it fits: a collection (or growing) is `step`'s, so it
     // happens at the same instruction either way
@@ -668,6 +686,7 @@ const fn table() -> [Handler; 256] {
     t[op::GT as usize] = gt;
     t[op::GE as usize] = ge;
     t[op::NEW as usize] = new;
+    t[op::NEWARR as usize] = newarr;
     t[op::GETF as usize] = getf;
     t[op::PUTF as usize] = putf;
     t[op::CALL as usize] = call_static;
