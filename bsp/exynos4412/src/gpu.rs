@@ -2,14 +2,17 @@
 //! (`ferrite_gfx::List`) drawn by the GPU straight into the back
 //! framebuffer, as xl's GPU player does.
 //!
-//! Every op is textured quads of one program (`ui_flat`: texel x a
-//! premultiplied vertex colour, blended "over"): rectangles sample a white
+//! The list as `List::render` gives it (the software player's state and
+//! shapes) is triangles of one program (`ui_flat`: texel x a premultiplied
+//! vertex colour, blended "over"): rectangles and shapes sample a white
 //! block and text the glyphs, both in one atlas (premultiplied white x
 //! coverage, filled from `ferrite_text`'s cache as glyphs are first drawn),
-//! so a run of them is one draw; an image is a premultiplied copy of its
-//! pixels, made the first time it is drawn and kept while the image lives.
-//! The screen goes in full-width strips of at most [`FRAME_TILES`] tiles,
-//! one GPU frame each, the quads clipped to the strip by the CPU.
+//! so a run of them is one draw; a shape's anti-aliasing is its vertices'
+//! coverage (gfx `tess`) times their colour; a gradient is a 256-texel
+//! texture of the frame, sampled bilinear; an image is a premultiplied copy
+//! of its pixels, made the first time it is drawn and kept while the image
+//! lives. The screen goes in full-width strips of at most [`FRAME_TILES`]
+//! tiles, one GPU frame each, the triangles whole (the GPU clips them).
 //!
 //! [`start`] brings the GPU up (the heap mapped: the framebuffers, textures
 //! and atlas are heap memory; the clock raised to 400 MHz) and runs a
@@ -26,7 +29,7 @@ use exynos_4412_rs::drivers::max77686::{self, Max77686};
 use exynos_4412_rs::drivers::timer::Mct;
 use exynos_4412_rs::gpu::{self, Area, Blend, Gpu, Shaders, Target};
 use exynos_4412_rs::{heap, mmu};
-use ferrite_gfx::{Image, List, Op, alpha, blend};
+use ferrite_gfx::{Baked, Draw, Fill, IRect, Image, List, Scratch, alpha};
 
 use crate::out::say;
 use crate::shaders::UI_FLAT;
@@ -180,28 +183,33 @@ struct Texture {
     stride: usize,
 }
 
-/// What a quad samples.
+/// What a triangle samples.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tex {
     Atlas,
     /// an image's texture, by its `Arc`'s address
     Image(usize),
+    /// a gradient's texture of this frame, by its index in `gradients`
+    Gradient(usize),
 }
 
-/// A textured rectangle on the screen, pixels, clipped to it.
+/// A vertex as `ui_flat` takes it: pixels from the screen's top left, the
+/// texel, a premultiplied color the texel is multiplied by.
 #[derive(Clone, Copy)]
-struct Quad {
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    u0: f32,
-    v0: f32,
-    u1: f32,
-    v1: f32,
-    /// premultiplied
+struct Vert {
+    pos: [f32; 2],
+    uv: [f32; 2],
     color: [f32; 4],
+}
+
+/// Triangles in a row of one texture: `verts[from..to]`, over lines
+/// `top..bottom` (one draw a strip).
+struct Run {
     tex: Tex,
+    from: usize,
+    to: usize,
+    top: f32,
+    bottom: f32,
 }
 
 /// GPU time of the frames played, µs summed (for the display's log line).
@@ -219,7 +227,12 @@ pub struct Player {
     argb: TexelFormat,
     atlas: Atlas,
     textures: BTreeMap<usize, Texture>,
-    quads: Vec<Quad>,
+    /// this frame's gradients (kept for the next ones' to reuse)
+    gradients: Vec<Buffer>,
+    used_gradients: usize,
+    verts: Vec<Vert>,
+    runs: Vec<Run>,
+    scratch: Scratch,
     pos: Vec<[f32; 2]>,
     uv: Vec<[f32; 2]>,
     color: Vec<[f32; 4]>,
@@ -270,7 +283,11 @@ pub fn start(mct: Mct, first: &Framebuffer, pmic: Max77686) -> Option<Player> {
         argb: TexelFormat::BGRA_BYTES,
         atlas,
         textures: BTreeMap::new(),
-        quads: Vec::new(),
+        gradients: Vec::new(),
+        used_gradients: 0,
+        verts: Vec::new(),
+        runs: Vec::new(),
+        scratch: Scratch::default(),
         pos: Vec::new(),
         uv: Vec::new(),
         color: Vec::new(),
@@ -325,7 +342,7 @@ impl Player {
     /// this returns).
     pub fn play(&mut self, list: &List, fb: &Framebuffer) -> Result<(), Fail> {
         let (w, h) = (fb.width(), fb.height());
-        let built = self.build(list, w as f32, h as f32);
+        let built = self.build(list, w, h);
         if let Err(Fail::AtlasFull) = built {
             self.atlas.empty();
         }
@@ -359,125 +376,216 @@ impl Player {
         result
     }
 
-    /// The list as quads on a `w` x `h` screen, the textures it needs made.
-    fn build(&mut self, list: &List, w: f32, h: f32) -> Result<(), Fail> {
-        let mut quads = core::mem::take(&mut self.quads);
-        quads.clear();
-        let white = WHITE as f32 / 2.0 / ATLAS as f32;
-        let solid = |x0: f32, y0: f32, x1: f32, y1: f32, c: u32| Quad {
-            x0,
-            y0,
-            x1,
-            y1,
-            u0: white,
-            v0: white,
-            u1: white,
-            v1: white,
-            color: premultiplied(c),
-            tex: Tex::Atlas,
+    /// The list as triangles on a `w` x `h` screen (`List::render`), the
+    /// textures it needs made.
+    fn build(&mut self, list: &List, w: usize, h: usize) -> Result<(), Fail> {
+        self.verts.clear();
+        self.runs.clear();
+        self.used_gradients = 0;
+        let screen = IRect {
+            x0: 0,
+            y0: 0,
+            x1: w as i32,
+            y1: h as i32,
         };
         // the frames' black: a frame with nothing in it would leave the
         // buffer as it was
-        quads.push(solid(0.0, 0.0, w, h, 0xff00_0000));
+        self.solid(screen, 0xff00_0000);
+        let mut sc = core::mem::take(&mut self.scratch);
         let mut result = Ok(());
-        for op in list.ops() {
-            match op {
-                Op::Clear(c) => {
-                    let over_black = blend(0, c, alpha(c)) | 0xff00_0000;
-                    quads.truncate(1);
-                    quads[0] = solid(0.0, 0.0, w, h, over_black);
+        list.render(w, h, &mut sc, |d| {
+            if result.is_err() {
+                return;
+            }
+            result = self.draw(d, screen);
+        });
+        self.scratch = sc;
+        result
+    }
+
+    /// One thing of the list as triangles.
+    fn draw(&mut self, d: Draw<'_>, screen: IRect) -> Result<(), Fail> {
+        match d {
+            Draw::Clear { color, clip } => {
+                if clip == screen {
+                    // all that came before is covered
+                    self.verts.clear();
+                    self.runs.clear();
                 }
-                Op::FillRect {
-                    x,
-                    y,
-                    w: rw,
-                    h: rh,
-                    color,
-                } => {
-                    if alpha(color) != 0 && rw > 0 && rh > 0 {
-                        let (x0, y0) = (x as f32, y as f32);
-                        let (x1, y1) = (x0 + rw as f32, y0 + rh as f32);
-                        push_clipped(&mut quads, solid(x0, y0, x1, y1, color), w, h);
-                    }
+                self.solid(clip, color);
+            }
+            Draw::FillRect { rect, color } => self.solid(rect, color),
+            Draw::Text {
+                x,
+                y,
+                px,
+                color,
+                text,
+                clip,
+            } => {
+                let color = premultiplied(color);
+                let mut full = false;
+                let mut quads = Vec::new();
+                let atlas = &mut self.atlas;
+                ferrite_text::with(|e| {
+                    e.layout(text, px, |ch, g, pen| {
+                        if g.width == 0 || g.rows == 0 || full {
+                            return;
+                        }
+                        let Some((ax, ay)) = atlas.slot(ch, px, g) else {
+                            full = true;
+                            return;
+                        };
+                        let gx = x as f32 + pen as f32 + g.left as f32;
+                        let gy = y as f32 - g.top as f32;
+                        let t = |v: u16, n: u16| (v + n) as f32 / ATLAS as f32;
+                        quads.push((
+                            [gx, gy, gx + g.width as f32, gy + g.rows as f32],
+                            [t(ax, 0), t(ay, 0), t(ax, g.width), t(ay, g.rows)],
+                        ));
+                    })
+                });
+                if full {
+                    return Err(Fail::AtlasFull);
                 }
-                Op::Text {
-                    x,
-                    y,
-                    px,
-                    color,
-                    text,
-                } => {
-                    if alpha(color) == 0 {
-                        continue;
-                    }
-                    let color = premultiplied(color);
-                    let atlas = &mut self.atlas;
-                    let mut full = false;
-                    ferrite_text::with(|e| {
-                        e.layout(text, px, |ch, g, pen| {
-                            if g.width == 0 || g.rows == 0 || full {
-                                return;
-                            }
-                            let Some((ax, ay)) = atlas.slot(ch, px, g) else {
-                                full = true;
-                                return;
-                            };
-                            let gx = x as f32 + pen as f32 + g.left as f32;
-                            let gy = y as f32 - g.top as f32;
-                            let t = |v: u16, n: u16| (v + n) as f32 / ATLAS as f32;
-                            let q = Quad {
-                                x0: gx,
-                                y0: gy,
-                                x1: gx + g.width as f32,
-                                y1: gy + g.rows as f32,
-                                u0: t(ax, 0),
-                                v0: t(ay, 0),
-                                u1: t(ax, g.width),
-                                v1: t(ay, g.rows),
-                                color,
-                                tex: Tex::Atlas,
-                            };
-                            push_clipped(&mut quads, q, w, h);
-                        })
-                    });
-                    if full {
-                        result = Err(Fail::AtlasFull);
-                        break;
-                    }
+                for (r, uv) in quads {
+                    self.quad(r, uv, color, Tex::Atlas, clip);
                 }
-                Op::Image {
-                    image,
-                    x,
-                    y,
-                    w: iw,
-                    h: ih,
-                } => {
-                    if iw <= 0 || ih <= 0 {
-                        continue;
+            }
+            Draw::Image {
+                image,
+                x,
+                y,
+                w,
+                h,
+                clip,
+            } => {
+                self.texture(image)?;
+                let (x0, y0) = (x as f32, y as f32);
+                self.quad(
+                    [x0, y0, x0 + w as f32, y0 + h as f32],
+                    [0.0, 0.0, 1.0, 1.0],
+                    [1.0; 4],
+                    Tex::Image(Arc::as_ptr(image) as usize),
+                    clip,
+                );
+            }
+            Draw::Tris { tris, fill } => {
+                let white = WHITE as f32 / 2.0 / ATLAS as f32;
+                match fill {
+                    Fill::Solid(c) => {
+                        let c = premultiplied(c);
+                        let at = self.verts.len();
+                        self.verts.extend(tris.iter().map(|v| Vert {
+                            pos: [v.x, v.y],
+                            uv: [white, white],
+                            color: [c[0] * v.c, c[1] * v.c, c[2] * v.c, c[3] * v.c],
+                        }));
+                        self.ran(Tex::Atlas, at);
                     }
-                    if let Err(e) = self.texture(image) {
-                        result = Err(e);
-                        break;
+                    Fill::Gradient(g) => {
+                        let k = self.gradient(g)?;
+                        let at = self.verts.len();
+                        self.verts.extend(tris.iter().map(|v| Vert {
+                            pos: [v.x, v.y],
+                            uv: [Baked::u(g.t(v.x, v.y)), 0.5],
+                            color: [v.c; 4],
+                        }));
+                        self.ran(Tex::Gradient(k), at);
                     }
-                    let (x0, y0) = (x as f32, y as f32);
-                    let q = Quad {
-                        x0,
-                        y0,
-                        x1: x0 + iw as f32,
-                        y1: y0 + ih as f32,
-                        u0: 0.0,
-                        v0: 0.0,
-                        u1: 1.0,
-                        v1: 1.0,
-                        color: [1.0; 4],
-                        tex: Tex::Image(Arc::as_ptr(image) as usize),
-                    };
-                    push_clipped(&mut quads, q, w, h);
                 }
             }
         }
-        self.quads = quads;
-        result
+        Ok(())
+    }
+
+    /// `r` in `color` (straight ARGB): the atlas's white block times it.
+    fn solid(&mut self, r: IRect, color: u32) {
+        let white = WHITE as f32 / 2.0 / ATLAS as f32;
+        let r = [r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32];
+        let all = IRect {
+            x0: i32::MIN,
+            y0: i32::MIN,
+            x1: i32::MAX,
+            y1: i32::MAX,
+        };
+        self.quad(
+            r,
+            [white, white, white, white],
+            premultiplied(color),
+            Tex::Atlas,
+            all,
+        );
+    }
+
+    /// The rectangle `r` (left, top, right, bottom) textured by `uv` (the
+    /// same corners), cut to `clip` (its texels with it).
+    fn quad(&mut self, r: [f32; 4], uv: [f32; 4], color: [f32; 4], tex: Tex, clip: IRect) {
+        let (x0, y0) = (r[0].max(clip.x0 as f32), r[1].max(clip.y0 as f32));
+        let (x1, y1) = (r[2].min(clip.x1 as f32), r[3].min(clip.y1 as f32));
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let (dw, dh) = (r[2] - r[0], r[3] - r[1]);
+        let u = |x: f32| lerp(uv[0], uv[2], (x - r[0]) / dw);
+        let v = |y: f32| lerp(uv[1], uv[3], (y - r[1]) / dh);
+        let vert = |x: f32, y: f32| Vert {
+            pos: [x, y],
+            uv: [u(x), v(y)],
+            color,
+        };
+        let at = self.verts.len();
+        self.verts.extend(corners(
+            vert(x0, y0),
+            vert(x1, y0),
+            vert(x0, y1),
+            vert(x1, y1),
+        ));
+        self.ran(tex, at);
+    }
+
+    /// The vertices from `at` on joined to the last run (of their texture)
+    /// or a new one.
+    fn ran(&mut self, tex: Tex, at: usize) {
+        let to = self.verts.len();
+        if at == to {
+            return;
+        }
+        let (mut top, mut bottom) = (f32::MAX, f32::MIN);
+        for v in &self.verts[at..] {
+            (top, bottom) = (top.min(v.pos[1]), bottom.max(v.pos[1]));
+        }
+        match self.runs.last_mut() {
+            Some(r) if r.tex == tex && r.to == at => {
+                r.to = to;
+                (r.top, r.bottom) = (r.top.min(top), r.bottom.max(bottom));
+            }
+            _ => self.runs.push(Run {
+                tex,
+                from: at,
+                to,
+                top,
+                bottom,
+            }),
+        }
+    }
+
+    /// A texture of `g`'s texels for this frame: its index.
+    fn gradient(&mut self, g: &Baked) -> Result<usize, Fail> {
+        let k = self.used_gradients;
+        if k > 0 && self.gradients[k - 1].words()[..g.texels.len()] == g.texels {
+            return Ok(k - 1);
+        }
+        if k == self.gradients.len() {
+            self.gradients
+                .push(Buffer::new(g.texels.len() * 4).ok_or(Fail::NoMemory)?);
+        }
+        let b = &mut self.gradients[k];
+        b.words()[..g.texels.len()].copy_from_slice(&g.texels);
+        b.clean();
+        self.used_gradients += 1;
+        Ok(k)
     }
 
     /// `image`'s texture, made if it has none.
@@ -518,45 +626,45 @@ impl Player {
         Ok(())
     }
 
-    /// One GPU frame: the quads over lines `y0..y1`, full width.
+    /// One GPU frame: the triangles over lines `y0..y1`, full width
+    /// (whole: the GPU clips them to the frame).
     fn strip(&mut self, w: usize, y0: usize, y1: usize) -> Result<(), Fail> {
         let (top, bottom) = (y0 as f32, y1 as f32);
         let scale = [2.0 / w as f32, 2.0 / (y1 - y0) as f32];
         let mut frame = self.gpu.frame(Area::new(0, y0, w, y1 - y0), 0xff00_0000);
-        let quads = core::mem::take(&mut self.quads);
-        let mut at = 0;
         let mut result = Ok(());
-        while at < quads.len() {
-            // a run of quads of one texture: one draw
-            let tex = quads[at].tex;
+        for run in &self.runs {
+            if run.bottom <= top || run.top >= bottom {
+                continue;
+            }
             self.pos.clear();
             self.uv.clear();
             self.color.clear();
-            while at < quads.len() && quads[at].tex == tex {
-                let q = quads[at];
-                at += 1;
-                if q.y1 <= top || q.y0 >= bottom {
+            for t in self.verts[run.from..run.to].chunks_exact(3) {
+                let (a, b) = (
+                    t[0].pos[1].min(t[1].pos[1]).min(t[2].pos[1]),
+                    t[0].pos[1].max(t[1].pos[1]).max(t[2].pos[1]),
+                );
+                if b <= top || a >= bottom {
                     continue;
                 }
-                // clipped to the strip, its texels with it
-                let (a, b) = (q.y0.max(top), q.y1.min(bottom));
-                let v = |y: f32| q.v0 + (y - q.y0) / (q.y1 - q.y0) * (q.v1 - q.v0);
-                let (ya, yb) = (a - top, b - top);
-                self.pos
-                    .extend(corners([q.x0, ya], [q.x1, ya], [q.x0, yb], [q.x1, yb]));
-                self.uv.extend(corners(
-                    [q.u0, v(a)],
-                    [q.u1, v(a)],
-                    [q.u0, v(b)],
-                    [q.u1, v(b)],
-                ));
-                self.color.extend([q.color; 6]);
+                for v in t {
+                    self.pos.push([v.pos[0], v.pos[1] - top]);
+                    self.uv.push(v.uv);
+                    self.color.push(v.color);
+                }
             }
             if self.pos.is_empty() {
                 continue;
             }
-            let (addr, tw, th, stride) = match tex {
-                Tex::Atlas => (self.atlas.texels.addr(), ATLAS, ATLAS, ATLAS * 4),
+            let (addr, tw, th, stride, filter) = match run.tex {
+                Tex::Atlas => (
+                    self.atlas.texels.addr(),
+                    ATLAS,
+                    ATLAS,
+                    ATLAS * 4,
+                    Filter::Nearest,
+                ),
                 Tex::Image(key) => {
                     let t = &self.textures[&key];
                     let Some(img) = t.image.upgrade() else {
@@ -567,35 +675,42 @@ impl Player {
                         img.width() as usize,
                         img.height() as usize,
                         t.stride,
+                        Filter::Nearest,
                     )
                 }
+                Tex::Gradient(k) => (
+                    self.gradients[k].addr(),
+                    ferrite_gfx::paint::TEXELS,
+                    1,
+                    ferrite_gfx::paint::TEXELS * 4,
+                    Filter::Bilinear,
+                ),
             };
             // SAFETY: heap blocks the GPU maps, cleaned when written, kept
-            // and unchanged until the frame is shown (the atlas changes
-            // only in `build`, textures go only after the frames).
-            let drawn =
-                unsafe { frame.texture_at(addr, tw, th, stride, self.argb, Filter::Nearest) }
-                    .and_then(|texture| {
-                        frame
-                            .mesh(&self.flat)
-                            .attribute("pos", &self.pos)
-                            .attribute("uv", &self.uv)
-                            .attribute("color", &self.color)
-                            .build()
-                            .map(|mesh| {
-                                frame
-                                    .draw(&mesh)
-                                    .uniform("scale", &scale)
-                                    .texture("t", &texture)
-                                    .blend(Blend::Premultiplied);
-                            })
-                    });
+            // and unchanged until the frame is shown (the atlas and the
+            // gradients change only in `build`, textures go only after the
+            // frames).
+            let drawn = unsafe { frame.texture_at(addr, tw, th, stride, self.argb, filter) }
+                .and_then(|texture| {
+                    frame
+                        .mesh(&self.flat)
+                        .attribute("pos", &self.pos)
+                        .attribute("uv", &self.uv)
+                        .attribute("color", &self.color)
+                        .build()
+                        .map(|mesh| {
+                            frame
+                                .draw(&mesh)
+                                .uniform("scale", &scale)
+                                .texture("t", &texture)
+                                .blend(Blend::Premultiplied);
+                        })
+                });
             if let Err(e) = drawn {
                 result = Err(Fail::Gpu(e));
                 break;
             }
         }
-        self.quads = quads;
         result?;
         let t = frame.show().map_err(Fail::Gpu)?;
         self.times.frames += 1;
@@ -720,26 +835,4 @@ impl Player {
         }
         Ok(())
     }
-}
-
-/// `q` clipped to the `w` x `h` screen (its texels with it), if any of it
-/// is on it.
-fn push_clipped(quads: &mut Vec<Quad>, mut q: Quad, w: f32, h: f32) {
-    if q.x1 <= 0.0 || q.y1 <= 0.0 || q.x0 >= w || q.y0 >= h || q.x0 >= q.x1 || q.y0 >= q.y1 {
-        return;
-    }
-    let (x0, x1) = (q.x0.max(0.0), q.x1.min(w));
-    let (y0, y1) = (q.y0.max(0.0), q.y1.min(h));
-    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
-    let (du, dv) = (q.x1 - q.x0, q.y1 - q.y0);
-    (q.u0, q.u1) = (
-        lerp(q.u0, q.u1, (x0 - q.x0) / du),
-        lerp(q.u0, q.u1, (x1 - q.x0) / du),
-    );
-    (q.v0, q.v1) = (
-        lerp(q.v0, q.v1, (y0 - q.y0) / dv),
-        lerp(q.v0, q.v1, (y1 - q.y0) / dv),
-    );
-    (q.x0, q.x1, q.y0, q.y1) = (x0, x1, y0, y1);
-    quads.push(q);
 }

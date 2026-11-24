@@ -61,6 +61,17 @@ enum Op {
     ImageHeight,
     DrawImage,
     DrawImageScaled,
+    SetPaint,
+    SetGradient,
+    ClearGradient,
+    ShapeRect,
+    ShapeRoundRect,
+    ShapeOval,
+    ShapeArc,
+    ShapeLine,
+    ClipRect,
+    Save,
+    Restore,
 }
 
 /// A parameter / return type: kind and array dimensions.
@@ -73,6 +84,8 @@ const C: T = (Kind::Char, 0);
 const SS: T = (Kind::Str, 1);
 const CS: T = (Kind::Char, 1);
 const V: T = (Kind::Void, 0);
+const IS: T = (Kind::Int, 1);
+const FS: T = (Kind::Float, 1);
 /// an object (an `Action`: checked when called)
 const R: T = (Kind::Ref, 0);
 
@@ -132,6 +145,29 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
         &[R, I, I, I, I],
         V,
     ),
+    (SCREEN, "SetPaint", Op::SetPaint, &[I, I, F, I], V),
+    (
+        SCREEN,
+        "SetGradient",
+        Op::SetGradient,
+        &[F, F, F, F, IS, FS],
+        V,
+    ),
+    (SCREEN, "ClearGradient", Op::ClearGradient, &[], V),
+    (SCREEN, "Rect", Op::ShapeRect, &[F, F, F, F], V),
+    (
+        SCREEN,
+        "RoundRect",
+        Op::ShapeRoundRect,
+        &[F, F, F, F, F, F],
+        V,
+    ),
+    (SCREEN, "Oval", Op::ShapeOval, &[F, F, F, F], V),
+    (SCREEN, "Arc", Op::ShapeArc, &[F, F, F, F, F, F, B], V),
+    (SCREEN, "Line", Op::ShapeLine, &[F, F, F, F], V),
+    (SCREEN, "ClipRect", Op::ClipRect, &[F, F, F, F], V),
+    (SCREEN, "Save", Op::Save, &[], V),
+    (SCREEN, "Restore", Op::Restore, &[], V),
     (IMAGE, "Decode", Op::ImageDecode, &[R, S], B),
     (IMAGE, "WidthOf", Op::ImageWidth, &[R], I),
     (IMAGE, "HeightOf", Op::ImageHeight, &[R], I),
@@ -334,6 +370,96 @@ impl Vm {
             Op::FillRect => {
                 let i = |k: usize| a(k) as i32;
                 self.drawing()?.fill_rect(i(0), i(1), i(2), i(3), a(4));
+                0
+            }
+            Op::SetPaint => {
+                use ferrite_gfx::{Cap, Paint, Style};
+                let style = match a(1) {
+                    1 => Style::Stroke,
+                    2 => Style::FillAndStroke,
+                    _ => Style::Fill,
+                };
+                let cap = match a(3) {
+                    1 => Cap::Round,
+                    2 => Cap::Square,
+                    _ => Cap::Butt,
+                };
+                let width = f32::from_bits(a(2));
+                let p = Paint {
+                    color: a(0),
+                    style,
+                    width: if width.is_finite() {
+                        width.max(0.0)
+                    } else {
+                        0.0
+                    },
+                    cap,
+                };
+                self.drawing()?.set_paint(&p);
+                0
+            }
+            Op::SetGradient => {
+                let f = |k: usize| f32::from_bits(a(k));
+                if a(4) == 0 {
+                    return Err(Fault::NullReference);
+                }
+                let colors = self.array_words(a(4))?;
+                let positions = match a(5) {
+                    0 => None,
+                    h => Some(self.array_words(h)?),
+                };
+                let n = colors.len();
+                let stops: Vec<(u32, f32)> = colors
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &c)| {
+                        let p = match &positions {
+                            Some(ps) => ps.get(i).map_or(1.0, |&p| f32::from_bits(p)),
+                            // evenly spread
+                            None if n > 1 => i as f32 / (n - 1) as f32,
+                            None => 0.0,
+                        };
+                        (c, p)
+                    })
+                    .collect();
+                self.drawing()?
+                    .set_gradient(Some((f(0), f(1), f(2), f(3), &stops)));
+                0
+            }
+            Op::ClearGradient => {
+                self.drawing()?.set_gradient(None);
+                0
+            }
+            Op::ShapeRect | Op::ShapeOval | Op::ShapeLine | Op::ClipRect => {
+                let f = |k: usize| f32::from_bits(a(k));
+                let l = self.drawing()?;
+                let (x0, y0, x1, y1) = (f(0), f(1), f(2), f(3));
+                match op {
+                    Op::ShapeRect => l.rect(x0, y0, x1, y1),
+                    Op::ShapeOval => l.oval(x0, y0, x1, y1),
+                    Op::ShapeLine => l.line(x0, y0, x1, y1),
+                    _ => l.clip_rect(x0, y0, x1, y1),
+                }
+                0
+            }
+            Op::ShapeRoundRect => {
+                let f = |k: usize| f32::from_bits(a(k));
+                self.drawing()?
+                    .round_rect(f(0), f(1), f(2), f(3), f(4), f(5));
+                0
+            }
+            Op::ShapeArc => {
+                let f = |k: usize| f32::from_bits(a(k));
+                self.drawing()?
+                    .arc(f(0), f(1), f(2), f(3), f(4), f(5), a(6) != 0);
+                0
+            }
+            Op::Save => {
+                self.drawing()?.save();
+                0
+            }
+            Op::Restore => {
+                self.drawing()?.restore();
                 0
             }
             Op::ScreenShow => {

@@ -333,13 +333,30 @@ platform port, so the render tree is ported once, onto the new view model.
   `examples/gallery` screen. Board (GPU at 400 MHz): a gallery frame in
   6.9 ms (PP 6.2 ms) against 27 ms in software; the first one 46 ms (the
   photo's texture, the atlas).
+- 2026-11-24: the Android Canvas core. New list ops (float operands):
+  RECT, ROUND_RECT, OVAL, ARC, LINE drawn with the current PAINT (color,
+  fill / stroke / both, width, cap) and SHADER (a linear gradient), and
+  SAVE / RESTORE / CLIP_RECT. `List::render` resolves the state and
+  tessellates shapes into triangles with a coverage fringe (HWUI's vertex
+  alpha, as xl's GPU path; curves area-true: chords pushed out by
+  sqrt(step / sin step)); the software player fills those triangles at
+  pixel centres with a top-left-style rule (each pixel once: tested at
+  half alpha), the GPU draws them with `ui_flat` (coverage in the vertex
+  colour; gradients as a 256-texel bilinear texture), so both draw the
+  same pixels: `examples/canvas` on the board differs by at most 3 per
+  channel between them. Framework: `Paint`, `LinearGradient`,
+  `Screen.Draw*`. Board (`examples/canvas`, animated, a full-screen
+  gradient, cards, pie, ring, chart, translucent circles, a clip): GPU
+  16.2 ms a frame (GP 1.5 + PP 7.3 ms, the rest building on the CPU), 58
+  frames a second; the software player 598 ms (gradient pixels blended
+  through the uncached framebuffer).
 
 ## Next steps
 
-1. The display side next: the Android Canvas core ops (rounded rects,
-   circles / ovals, arcs, thick lines, paths, linear gradients, clipRect,
-   alpha; anti-aliased as in xl) on both players (2026-11-24: the user's
-   choice); filtered image scaling; drawing into a cached buffer (blending reads the
+1. The display side next: paths (`Path`: moveTo / lineTo / quadTo /
+   cubicTo / close, filled with non-zero winding, stroked with joins),
+   the rest of the Android Canvas core; filtered image scaling; less CPU
+   building a GPU frame (~7 ms of the canvas example's 16); drawing into a cached buffer (blending reads the
    uncached framebuffer back) is decided with the views (2026-11-24: the
    user's call), as part of how views cache what they draw; the sim (a host window) for golden tests; then
    phase 5's windows and views (`View.OnDraw(Canvas)`, invalidate). Later

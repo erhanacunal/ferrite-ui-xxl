@@ -11,16 +11,33 @@
 //! its alpha, a clear is its color over black. The surfaces played into are
 //! XRGB8888 (`0x00RRGGBB`, the board's framebuffer format): what a list
 //! draws is opaque.
-//! Coordinates are pixels, `i32`, anything outside the surface clipped.
+//! Coordinates are pixels, anything outside the surface (or the clip)
+//! clipped: `i32` for the first ops, `f32` (its bits in a word) for the
+//! Canvas ones (Android's `Canvas` core: shapes drawn with the current
+//! paint, `clipRect`, `save` / `restore`).
 //!
 //! The encoding is a stream of `u32` words: an op, then its operands.
 //!
 //! | op | operands |
 //! |---|---|
-//! | [`op::CLEAR`] | color |
+//! | [`op::CLEAR`] | color (the clip, all of it when there is none) |
 //! | [`op::FILL_RECT`] | x, y, width, height, color |
 //! | [`op::TEXT`] | x, y (the baseline), size (px per em), color, byte length, the UTF-8 bytes packed 4 a word (little-endian) |
 //! | [`op::IMAGE`] | index (into the list's [`List::images`]), x, y, width, height |
+//! | [`op::SAVE`] | (the clip onto a stack) |
+//! | [`op::RESTORE`] | (the clip saved last back; none saved: nothing) |
+//! | [`op::CLIP_RECT`] | left, top, right, bottom (f32; the clip is cut to it, edges rounded to pixels) |
+//! | [`op::PAINT`] | color, flags ([`Paint::flags`]), stroke width (f32): the shapes' paint from here on |
+//! | [`op::SHADER`] | stop count n; 0: none, else x0, y0, x1, y1 (f32) and n (color, position f32): a linear gradient in place of the paint's color |
+//! | [`op::RECT`] | left, top, right, bottom (f32) |
+//! | [`op::ROUND_RECT`] | left, top, right, bottom, rx, ry (f32) |
+//! | [`op::OVAL`] | left, top, right, bottom (f32) |
+//! | [`op::ARC`] | left, top, right, bottom, start, sweep (f32, degrees clockwise from 3 o'clock), use center (0 / 1) |
+//! | [`op::LINE`] | x0, y0, x1, y1 (f32; always stroked) |
+//!
+//! Shapes are anti-aliased triangles ([`tess`]) both players draw: the
+//! GPU, and the software one ([`raster`]); [`List::render`] works out the
+//! state and triangles for both.
 //!
 //! Text is drawn by `ferrite_text` (FreeType, the default font): each
 //! glyph's coverage blended over what is there ([`Target::blend`]). An image
@@ -33,6 +50,14 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use libm::floorf;
+
+pub mod paint;
+mod raster;
+pub mod tess;
+
+pub use paint::{Baked, Fill, Gradient, Paint, Style};
+pub use tess::{Cap, Vtx};
 
 /// The ops of a [`List`].
 pub mod op {
@@ -40,6 +65,16 @@ pub mod op {
     pub const FILL_RECT: u32 = 2;
     pub const TEXT: u32 = 3;
     pub const IMAGE: u32 = 4;
+    pub const SAVE: u32 = 5;
+    pub const RESTORE: u32 = 6;
+    pub const CLIP_RECT: u32 = 7;
+    pub const PAINT: u32 = 8;
+    pub const SHADER: u32 = 9;
+    pub const RECT: u32 = 10;
+    pub const ROUND_RECT: u32 = 11;
+    pub const OVAL: u32 = 12;
+    pub const ARC: u32 = 13;
+    pub const LINE: u32 = 14;
 }
 
 /// Decoded pixels, `width` a row: `0xAARRGGBB`, straight (not
@@ -110,6 +145,13 @@ pub struct List {
     words: Vec<u32>,
     /// what its IMAGE ops draw, each once
     images: Vec<Arc<Image>>,
+    /// the last PAINT's operands, the last SHADER's words (not recorded
+    /// again while they stay)
+    paint: Option<[u32; 3]>,
+    shader: Option<Vec<u32>>,
+    /// whether a clip is in force, and at each SAVE not yet restored
+    clipped: bool,
+    saves: Vec<bool>,
 }
 
 impl List {
@@ -117,6 +159,10 @@ impl List {
         List {
             words: Vec::new(),
             images: Vec::new(),
+            paint: None,
+            shader: None,
+            clipped: false,
+            saves: Vec::new(),
         }
     }
 
@@ -135,10 +181,111 @@ impl List {
     }
 
     pub fn clear(&mut self, color: u32) {
-        // everything before it is covered
-        self.words.clear();
-        self.images.clear();
+        if !self.clipped && self.saves.is_empty() {
+            // everything before it is covered
+            self.words.clear();
+            self.images.clear();
+            (self.paint, self.shader) = (None, None);
+        }
         self.words.extend_from_slice(&[op::CLEAR, color]);
+    }
+
+    /// `op` and its float operands, unless one isn't finite.
+    fn floats(&mut self, op: u32, v: &[f32]) -> bool {
+        if v.iter().any(|v| !v.is_finite()) {
+            return false;
+        }
+        self.words.push(op);
+        self.words.extend(v.iter().map(|v| v.to_bits()));
+        true
+    }
+
+    /// The clip onto the stack ([`restore`](Self::restore) takes it back).
+    pub fn save(&mut self) {
+        self.saves.push(self.clipped);
+        self.words.push(op::SAVE);
+    }
+
+    pub fn restore(&mut self) {
+        if let Some(c) = self.saves.pop() {
+            self.clipped = c;
+            self.words.push(op::RESTORE);
+        }
+    }
+
+    /// Cuts the clip to left..right, top..bottom (rounded to pixels).
+    pub fn clip_rect(&mut self, l: f32, t: f32, r: f32, b: f32) {
+        if self.floats(op::CLIP_RECT, &[l, t, r, b]) {
+            self.clipped = true;
+        }
+    }
+
+    /// The shapes' paint from here on.
+    pub fn set_paint(&mut self, p: &Paint) {
+        if !p.width.is_finite() {
+            return;
+        }
+        let w = [p.color, p.flags(), p.width.to_bits()];
+        if self.paint != Some(w) {
+            self.words.push(op::PAINT);
+            self.words.extend_from_slice(&w);
+            self.paint = Some(w);
+        }
+    }
+
+    /// A linear gradient from (x0, y0) to (x1, y1) through `stops`
+    /// (color, position; positions 0..=1, rising) in place of the paint's
+    /// color, or (None) the color again.
+    pub fn set_gradient(&mut self, g: Option<GradientSpec>) {
+        let mut w = Vec::new();
+        match g {
+            Some((x0, y0, x1, y1, stops)) if !stops.is_empty() => {
+                let mut fs = [x0, y0, x1, y1].to_vec();
+                fs.extend(stops.iter().map(|s| s.1));
+                if fs.iter().any(|v| !v.is_finite()) {
+                    return;
+                }
+                w.extend_from_slice(&[op::SHADER, stops.len() as u32]);
+                w.extend([x0, y0, x1, y1].iter().map(|v| v.to_bits()));
+                let mut last = f32::MIN;
+                for &(c, p) in stops {
+                    // positions rising, inside 0..=1
+                    last = p.clamp(0.0, 1.0).max(last);
+                    w.extend_from_slice(&[c, last.to_bits()]);
+                }
+            }
+            _ => w.extend_from_slice(&[op::SHADER, 0]),
+        }
+        if self.shader.as_ref() != Some(&w) {
+            self.words.extend_from_slice(&w);
+            self.shader = Some(w);
+        }
+    }
+
+    pub fn rect(&mut self, l: f32, t: f32, r: f32, b: f32) {
+        self.floats(op::RECT, &[l, t, r, b]);
+    }
+
+    pub fn round_rect(&mut self, l: f32, t: f32, r: f32, b: f32, rx: f32, ry: f32) {
+        self.floats(op::ROUND_RECT, &[l, t, r, b, rx, ry]);
+    }
+
+    pub fn oval(&mut self, l: f32, t: f32, r: f32, b: f32) {
+        self.floats(op::OVAL, &[l, t, r, b]);
+    }
+
+    /// Part of the oval in l, t, r, b: from `start` degrees (clockwise
+    /// from 3 o'clock) over `sweep`; with its centre, a pie.
+    #[allow(clippy::too_many_arguments)]
+    pub fn arc(&mut self, l: f32, t: f32, r: f32, b: f32, start: f32, sweep: f32, center: bool) {
+        if self.floats(op::ARC, &[l, t, r, b, start, sweep]) {
+            self.words.push(center as u32);
+        }
+    }
+
+    /// A line from (x0, y0) to (x1, y1), stroked whatever the style.
+    pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
+        self.floats(op::LINE, &[x0, y0, x1, y1]);
     }
 
     pub fn fill_rect(&mut self, x: i32, y: i32, width: i32, height: i32, color: u32) {
@@ -206,35 +353,326 @@ impl List {
 
     /// Play it into `s` (the software player).
     pub fn play(&self, s: &mut impl Target) {
+        let (w, h) = s.size();
+        let mut sc = Scratch::default();
+        self.render(w, h, &mut sc, |d| match d {
+            Draw::Clear { color, clip } => fill(s, clip, color),
+            Draw::FillRect { rect, color } => fill(s, rect, color),
+            Draw::Text {
+                x,
+                y,
+                px,
+                color,
+                text: t,
+                clip,
+            } => text(s, clip, x, y, px, color, t),
+            Draw::Image {
+                image: img,
+                x,
+                y,
+                w,
+                h,
+                clip,
+            } => image(s, clip, img, x, y, w, h),
+            Draw::Tris { tris, fill } => raster::tris(s, tris, &fill),
+        });
+    }
+
+    /// What the list draws on a `w` x `h` screen, in order, the state
+    /// (clip, paint) worked out and shapes as triangles: for a player.
+    pub fn render(&self, w: usize, h: usize, sc: &mut Scratch, mut f: impl FnMut(Draw<'_>)) {
+        let screen = IRect {
+            x0: 0,
+            y0: 0,
+            x1: w.min(i32::MAX as usize) as i32,
+            y1: h.min(i32::MAX as usize) as i32,
+        };
+        let mut clip = screen;
+        sc.stack.clear();
+        let mut paint = Paint::default();
+        let mut shader: Option<Gradient> = None;
         for op in self.ops() {
+            // a shape's outline: into sc.contour, closed or not, and its
+            // half thickness (a wider stroke closes its hole)
+            let mut shape: Option<(bool, f32)> = None;
+            let mut line = false;
+            sc.contour.clear();
             match op {
                 Op::Clear(c) => {
                     // over black
-                    let c = blend(0, c, alpha(c)) | 0xff00_0000;
-                    fill(s, 0, 0, i32::MAX, i32::MAX, c);
+                    let color = blend(0, c, alpha(c)) | 0xff00_0000;
+                    if !clip.is_empty() {
+                        f(Draw::Clear { color, clip });
+                    }
                 }
-                Op::FillRect { x, y, w, h, color } => fill(s, x, y, w, h, color),
+                Op::FillRect {
+                    x,
+                    y,
+                    w: rw,
+                    h: rh,
+                    color,
+                } => {
+                    let r = IRect::of(
+                        x as i64,
+                        y as i64,
+                        x as i64 + rw as i64,
+                        y as i64 + rh as i64,
+                    )
+                    .meet(clip);
+                    if !r.is_empty() && alpha(color) != 0 {
+                        f(Draw::FillRect { rect: r, color });
+                    }
+                }
                 Op::Text {
                     x,
                     y,
                     px,
                     color,
-                    text: t,
-                } => text(s, x, y, px, color, t),
-                Op::Image {
-                    image: img,
-                    x,
-                    y,
-                    w,
-                    h,
-                } => image(s, img, x, y, w, h),
+                    text,
+                } => {
+                    if !clip.is_empty() && alpha(color) != 0 {
+                        f(Draw::Text {
+                            x,
+                            y,
+                            px,
+                            color,
+                            text,
+                            clip,
+                        });
+                    }
+                }
+                Op::Image { image, x, y, w, h } => {
+                    if !clip.is_empty() && w > 0 && h > 0 {
+                        f(Draw::Image {
+                            image,
+                            x,
+                            y,
+                            w,
+                            h,
+                            clip,
+                        });
+                    }
+                }
+                Op::Save => sc.stack.push(clip),
+                Op::Restore => {
+                    if let Some(c) = sc.stack.pop() {
+                        clip = c;
+                    }
+                }
+                Op::ClipRect(r) => {
+                    let round =
+                        |v: f32| floorf(v + 0.5).clamp(i32::MIN as f32, i32::MAX as f32) as i64;
+                    let r = sorted(r);
+                    clip = clip.meet(IRect::of(
+                        round(r[0]),
+                        round(r[1]),
+                        round(r[2]),
+                        round(r[3]),
+                    ));
+                }
+                Op::Paint(p) => paint = p,
+                Op::Shader(g) => shader = g,
+                Op::Rect(r) => {
+                    let [l, t, r, b] = sorted(r);
+                    sc.contour
+                        .extend_from_slice(&[(l, t), (r, t), (r, b), (l, b)]);
+                    shape = Some((true, (r - l).min(b - t) / 2.0));
+                }
+                Op::RoundRect(r, rx, ry) => {
+                    let [l, t, r, b] = sorted(r);
+                    tess::round_rect(&mut sc.contour, l, t, r, b, rx, ry);
+                    shape = Some((true, (r - l).min(b - t) / 2.0));
+                }
+                Op::Oval(r) => {
+                    let [l, t, r, b] = sorted(r);
+                    let (rx, ry) = ((r - l) / 2.0, (b - t) / 2.0);
+                    tess::oval(&mut sc.contour, l + rx, t + ry, rx, ry);
+                    shape = Some((true, rx.min(ry)));
+                }
+                Op::Arc {
+                    rect,
+                    start,
+                    sweep,
+                    center,
+                } => {
+                    let [l, t, r, b] = sorted(rect);
+                    let (rx, ry) = ((r - l) / 2.0, (b - t) / 2.0);
+                    let (cx, cy) = (l + rx, t + ry);
+                    let rad = core::f32::consts::PI / 180.0;
+                    if sweep.abs() >= 360.0 {
+                        tess::oval(&mut sc.contour, cx, cy, rx, ry);
+                        shape = Some((true, rx.min(ry)));
+                    } else if sweep != 0.0 {
+                        if center {
+                            sc.contour.push((cx, cy));
+                        }
+                        tess::arc(&mut sc.contour, cx, cy, rx, ry, start * rad, sweep * rad);
+                        // without its centre, filled as a chord, stroked open
+                        shape = Some((center, 0.0));
+                    }
+                }
+                Op::Line(p) => {
+                    sc.contour.extend_from_slice(&[(p[0], p[1]), (p[2], p[3])]);
+                    line = true;
+                }
             }
+            if shape.is_none() && !line {
+                continue;
+            }
+            sc.mesh.clear();
+            let width = if paint.width > 0.0 { paint.width } else { 1.0 };
+            let hw = width / 2.0;
+            let Scratch {
+                mesh,
+                contour,
+                grown,
+                ..
+            } = sc;
+            match shape {
+                None => mesh.stroke(contour, width, false, paint.cap),
+                Some((closed, thick)) => match paint.style {
+                    Style::Fill => mesh.fill_convex(contour),
+                    Style::Stroke if closed && hw >= thick => {
+                        mesh.grow(contour, hw, grown);
+                        mesh.fill_convex(grown);
+                    }
+                    Style::Stroke => mesh.stroke(contour, width, closed, paint.cap),
+                    Style::FillAndStroke if closed => {
+                        mesh.grow(contour, hw, grown);
+                        mesh.fill_convex(grown);
+                    }
+                    Style::FillAndStroke => {
+                        mesh.fill_convex(contour);
+                        mesh.stroke(contour, width, false, paint.cap);
+                    }
+                },
+            }
+            sc.clipped.clear();
+            if clip.is_empty() {
+                continue;
+            }
+            tess::clip(
+                &sc.mesh.tris,
+                clip.x0 as f32,
+                clip.y0 as f32,
+                clip.x1 as f32,
+                clip.y1 as f32,
+                &mut sc.clipped,
+            );
+            if sc.clipped.is_empty() {
+                continue;
+            }
+            let fill = match &shader {
+                Some(g) => {
+                    let key = (g.stops.as_ptr() as usize, alpha(paint.color));
+                    if sc.baked.as_ref().is_none_or(|b| (b.0, b.1) != key) {
+                        sc.baked = Some((key.0, key.1, Baked::new(g, key.1)));
+                    }
+                    match &sc.baked {
+                        Some((_, _, b)) => Fill::Gradient(b),
+                        None => continue,
+                    }
+                }
+                None if alpha(paint.color) == 0 => continue,
+                None => Fill::Solid(paint.color),
+            };
+            f(Draw::Tris {
+                tris: &sc.clipped,
+                fill,
+            });
         }
     }
 }
 
-/// A decoded op of a [`List`] (the table in the module's header).
+/// A linear gradient for [`List::set_gradient`]: x0, y0, x1, y1, and its
+/// stops (color, position).
+pub type GradientSpec<'a> = (f32, f32, f32, f32, &'a [(u32, f32)]);
+
+/// A rectangle's corners in order (left <= right, top <= bottom).
+fn sorted(r: [f32; 4]) -> [f32; 4] {
+    [
+        r[0].min(r[2]),
+        r[1].min(r[3]),
+        r[0].max(r[2]),
+        r[1].max(r[3]),
+    ]
+}
+
+/// Pixels x0..x1, y0..y1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IRect {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+
+impl IRect {
+    fn of(x0: i64, y0: i64, x1: i64, y1: i64) -> IRect {
+        let c = |v: i64| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        IRect {
+            x0: c(x0),
+            y0: c(y0),
+            x1: c(x1),
+            y1: c(y1),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.x0 >= self.x1 || self.y0 >= self.y1
+    }
+
+    pub fn meet(&self, o: IRect) -> IRect {
+        IRect {
+            x0: self.x0.max(o.x0),
+            y0: self.y0.max(o.y0),
+            x1: self.x1.min(o.x1),
+            y1: self.y1.min(o.y1),
+        }
+    }
+}
+
+/// One thing to draw ([`List::render`]), clipped (or with its clip).
+#[derive(Clone, Copy, Debug)]
+pub enum Draw<'a> {
+    /// `color` (opaque) over all of `clip`
+    Clear { color: u32, clip: IRect },
+    /// `color` (ARGB) over `rect`
+    FillRect { rect: IRect, color: u32 },
+    Text {
+        x: i32,
+        y: i32,
+        px: i32,
+        color: u32,
+        text: &'a str,
+        clip: IRect,
+    },
+    Image {
+        image: &'a Arc<Image>,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        clip: IRect,
+    },
+    /// a shape: triangles (three [`Vtx`] each, inside the clip)
+    Tris { tris: &'a [Vtx], fill: Fill<'a> },
+}
+
+/// What [`List::render`] works in, kept between frames.
+#[derive(Default)]
+pub struct Scratch {
+    mesh: tess::Mesh,
+    clipped: Vec<Vtx>,
+    contour: Vec<tess::P>,
+    grown: Vec<tess::P>,
+    /// the last gradient baked: (its stops' address, the paint's alpha)
+    baked: Option<(usize, u8, Baked)>,
+    stack: Vec<IRect>,
+}
+
+/// A decoded op of a [`List`] (the table in the module's header).
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Op<'a> {
     Clear(u32),
     FillRect {
@@ -258,6 +696,23 @@ pub enum Op<'a> {
         w: i32,
         h: i32,
     },
+    Save,
+    Restore,
+    /// left, top, right, bottom
+    ClipRect([f32; 4]),
+    Paint(Paint),
+    Shader(Option<Gradient<'a>>),
+    Rect([f32; 4]),
+    RoundRect([f32; 4], f32, f32),
+    Oval([f32; 4]),
+    Arc {
+        rect: [f32; 4],
+        start: f32,
+        sweep: f32,
+        center: bool,
+    },
+    /// x0, y0, x1, y1
+    Line([f32; 4]),
 }
 
 /// [`List::ops`].
@@ -274,6 +729,10 @@ impl<'a> Iterator for Ops<'a> {
         let i = self.at;
         let arg = |k: usize| w.get(i + k).copied();
         let i32_ = |k: usize| arg(k).map(|v| v as i32);
+        let f32_ = |k: usize| arg(k).map(f32::from_bits).filter(|v| v.is_finite());
+        let fs = |k: usize| -> Option<[f32; 4]> {
+            Some([f32_(k)?, f32_(k + 1)?, f32_(k + 2)?, f32_(k + 3)?])
+        };
         let (op, len) = match *w.get(i)? {
             op::CLEAR => (Op::Clear(arg(1)?), 2),
             op::FILL_RECT => (
@@ -313,6 +772,46 @@ impl<'a> Iterator for Ops<'a> {
                 },
                 6,
             ),
+            op::SAVE => (Op::Save, 1),
+            op::RESTORE => (Op::Restore, 1),
+            op::CLIP_RECT => (Op::ClipRect(fs(1)?), 5),
+            op::PAINT => (Op::Paint(Paint::from_words(arg(1)?, arg(2)?, f32_(3)?)?), 4),
+            op::SHADER => match arg(1)? as usize {
+                0 => (Op::Shader(None), 2),
+                n => {
+                    let [x0, y0, x1, y1] = fs(2)?;
+                    let stops = w.get(i + 6..i + 6 + 2 * n)?;
+                    if stops
+                        .chunks_exact(2)
+                        .any(|s| !f32::from_bits(s[1]).is_finite())
+                    {
+                        return None;
+                    }
+                    (
+                        Op::Shader(Some(Gradient {
+                            x0,
+                            y0,
+                            x1,
+                            y1,
+                            stops,
+                        })),
+                        6 + 2 * n,
+                    )
+                }
+            },
+            op::RECT => (Op::Rect(fs(1)?), 5),
+            op::ROUND_RECT => (Op::RoundRect(fs(1)?, f32_(5)?, f32_(6)?), 7),
+            op::OVAL => (Op::Oval(fs(1)?), 5),
+            op::ARC => (
+                Op::Arc {
+                    rect: fs(1)?,
+                    start: f32_(5)?,
+                    sweep: f32_(6)?,
+                    center: arg(7)? != 0,
+                },
+                8,
+            ),
+            op::LINE => (Op::Line(fs(1)?), 5),
             _ => return None,
         };
         self.at += len;
@@ -350,20 +849,25 @@ pub trait Target {
 }
 
 /// Pixels a row is drawn in at a time (a stack buffer).
-const SPAN: usize = 256;
+pub(crate) const SPAN: usize = 256;
 
 /// `img` scaled to `w` x `h` at (x, y), clipped: each target pixel takes
 /// the source pixel its position falls in (16.16 fixed point, stepped: no
 /// division per pixel, which the A9 does in software for 64 bits).
-fn image(s: &mut impl Target, img: &Image, x: i32, y: i32, w: i32, h: i32) {
+fn image(s: &mut impl Target, c: IRect, img: &Image, x: i32, y: i32, w: i32, h: i32) {
     if w <= 0 || h <= 0 {
         return;
     }
-    let (sw, sh) = s.size();
-    let clip = |v: i64, size: usize| v.clamp(0, size as i64);
+    let c = c.meet(screen(s));
     let (x, y, w, h) = (x as i64, y as i64, w as i64, h as i64);
-    let (x0, x1) = (clip(x, sw), clip(x + w, sw));
-    let (y0, y1) = (clip(y, sh), clip(y + h, sh));
+    let (x0, x1) = (
+        (x).clamp(c.x0 as i64, c.x1 as i64),
+        (x + w).clamp(c.x0 as i64, c.x1 as i64),
+    );
+    let (y0, y1) = (
+        (y).clamp(c.y0 as i64, c.y1 as i64),
+        (y + h).clamp(c.y0 as i64, c.y1 as i64),
+    );
     let (iw, ih) = (img.width as i64, img.height as i64);
     // source columns per target column; (w - 1) steps stay below iw << 16
     // (iw <= 8192: 2^29). Each pixel takes the source pixel under its
@@ -404,7 +908,7 @@ fn image(s: &mut impl Target, img: &Image, x: i32, y: i32, w: i32, h: i32) {
 pub fn blend(under: u32, color: u32, a: u8) -> u32 {
     match a {
         0 => under,
-        255 => color,
+        255 => color & 0x00ff_ffff,
         a => {
             let a = a as u32;
             let mix = |shift: u32| {
@@ -418,27 +922,27 @@ pub fn blend(under: u32, color: u32, a: u8) -> u32 {
 
 /// `t` with its baseline from (x, y), clipped; its coverage times the
 /// color's alpha.
-fn text(s: &mut impl Target, x: i32, y: i32, px: i32, color: u32, t: &str) {
+fn text(s: &mut impl Target, clip: IRect, x: i32, y: i32, px: i32, color: u32, t: &str) {
     let a = alpha(color) as u32;
     if a == 0 {
         return;
     }
     let mut scaled = [0u8; SPAN];
-    let (w, h) = s.size();
+    let c = clip.meet(screen(s));
     ferrite_text::with(|e| {
         e.layout(t, px, |_, g, pen| {
             let gx = x as i64 + pen as i64 + g.left as i64;
             let gy = y as i64 - g.top as i64;
             let gw = g.width as i64;
-            // the columns of the glyph on the surface
-            let c0 = (-gx).clamp(0, gw);
-            let c1 = (w as i64 - gx).clamp(0, gw);
+            // the columns of the glyph in the clip
+            let c0 = (c.x0 as i64 - gx).clamp(0, gw);
+            let c1 = (c.x1 as i64 - gx).clamp(0, gw);
             if c0 >= c1 {
                 return;
             }
             for r in 0..g.rows as i64 {
                 let row = gy + r;
-                if row < 0 || row >= h as i64 {
+                if row < c.y0 as i64 || row >= c.y1 as i64 {
                     continue;
                 }
                 let at = (r * gw) as usize;
@@ -459,15 +963,19 @@ fn text(s: &mut impl Target, x: i32, y: i32, px: i32, color: u32, t: &str) {
     });
 }
 
-/// A rectangle in `color` (blended by its alpha), clipped to `t`.
-fn fill(t: &mut impl Target, x: i32, y: i32, width: i32, height: i32, color: u32) {
+/// The target's own rectangle.
+fn screen(t: &impl Target) -> IRect {
     let (w, h) = t.size();
-    let clip = |v: i64, size: usize| v.clamp(0, size as i64) as usize;
-    let (x0, x1) = (clip(x as i64, w), clip(x as i64 + width as i64, w));
-    let (y0, y1) = (clip(y as i64, h), clip(y as i64 + height as i64, h));
-    if x0 >= x1 || y0 >= y1 {
+    IRect::of(0, 0, w as i64, h as i64)
+}
+
+/// `r` in `color` (blended by its alpha), clipped to `t`.
+fn fill(t: &mut impl Target, r: IRect, color: u32) {
+    let r = r.meet(screen(t));
+    if r.is_empty() {
         return;
     }
+    let (x0, y0, x1, y1) = (r.x0 as usize, r.y0 as usize, r.x1 as usize, r.y1 as usize);
     match alpha(color) {
         0 => {}
         255 => t.fill_clipped(x0, y0, x1, y1, color & 0x00ff_ffff),
@@ -591,7 +1099,7 @@ mod tests {
                 op::FILL_RECT,
                 0,
             ],
-            images: Vec::new(),
+            ..List::new()
         };
         l.play(&mut s);
         assert_eq!(px, [9, 0, 0, 0]);
@@ -627,7 +1135,7 @@ mod tests {
         cut.pop();
         let cut = List {
             words: cut,
-            images: Vec::new(),
+            ..List::new()
         };
         let mut px2 = vec![0u32; 4];
         cut.play(&mut Surface::new(&mut px2, 2, 2, 2).unwrap());
@@ -662,7 +1170,7 @@ mod tests {
         // a bad index ends the list
         let bad = List {
             words: vec![op::IMAGE, 5, 0, 0, 1, 1, op::CLEAR, 1],
-            images: Vec::new(),
+            ..List::new()
         };
         bad.play(&mut s);
         assert_eq!(s.get(4, 3), 0xffffff);
@@ -703,5 +1211,148 @@ mod tests {
         l.play(&mut s);
         let max = px.iter().map(|&p| p & 0xff).max().unwrap();
         assert!((120..=129).contains(&max), "{max}");
+    }
+
+    /// (pixels lit, red summed / 255) of a w x h play of `l`.
+    fn play_list(l: &List, w: usize, h: usize) -> Vec<u32> {
+        let mut px = vec![0u32; w * h];
+        l.play(&mut Surface::new(&mut px, w, h, w).unwrap());
+        px
+    }
+
+    fn red(px: &[u32]) -> f32 {
+        px.iter().map(|p| (p >> 16 & 255) as f32 / 255.0).sum()
+    }
+
+    #[test]
+    fn shapes_cover_their_area_once() {
+        let half = 0x80ff_0000;
+        let shapes: [(&str, fn(&mut List)); 6] = [
+            ("circle", |l| l.oval(20.0, 20.0, 60.0, 60.0)),
+            ("round rect", |l| {
+                l.round_rect(10.5, 12.25, 70.0, 50.0, 8.0, 5.0)
+            }),
+            ("pie", |l| l.arc(10.0, 10.0, 70.0, 70.0, -30.0, 250.0, true)),
+            ("chord", |l| {
+                l.arc(10.0, 10.0, 70.0, 70.0, 20.0, 100.0, false)
+            }),
+            ("ring", |l| {
+                l.set_paint(&Paint {
+                    color: 0x80ff_0000,
+                    style: Style::Stroke,
+                    width: 6.0,
+                    cap: Cap::Butt,
+                });
+                l.oval(10.0, 10.0, 70.0, 70.0)
+            }),
+            ("line", |l| {
+                l.set_paint(&Paint {
+                    color: 0x80ff_0000,
+                    style: Style::Stroke,
+                    width: 5.0,
+                    cap: Cap::Round,
+                });
+                l.line(10.0, 15.0, 65.0, 60.0)
+            }),
+        ];
+        for (name, draw) in shapes {
+            let mut l = List::new();
+            l.set_paint(&Paint {
+                color: half,
+                ..Paint::default()
+            });
+            draw(&mut l);
+            let px = play_list(&l, 80, 80);
+            // half red at most: no pixel blended twice
+            let max = px.iter().map(|p| p >> 16 & 255).max().unwrap();
+            assert!((120..=129).contains(&max), "{name}: {max}");
+        }
+        // a filled circle of radius 20: pi r^2 at full red
+        let mut l = List::new();
+        l.set_paint(&Paint {
+            color: 0xffff_0000,
+            ..Paint::default()
+        });
+        l.oval(20.0, 20.0, 60.0, 60.0);
+        let ink = red(&play_list(&l, 80, 80));
+        let want = core::f32::consts::PI * 400.0;
+        assert!((ink - want).abs() / want < 0.01, "{ink}");
+        // a hairline (width 0): one pixel wide
+        let mut l = List::new();
+        l.set_paint(&Paint {
+            color: 0xffff_0000,
+            style: Style::Stroke,
+            ..Paint::default()
+        });
+        l.line(10.0, 20.5, 50.0, 20.5);
+        let px = play_list(&l, 80, 80);
+        assert!((red(&px) - 40.0).abs() < 1.0, "{}", red(&px));
+        assert_eq!(px[20 * 80 + 30], 0xff0000);
+    }
+
+    #[test]
+    fn clip_and_restore() {
+        let mut l = List::new();
+        l.set_paint(&Paint {
+            color: 0xffff_0000,
+            ..Paint::default()
+        });
+        l.save();
+        l.clip_rect(10.0, 10.0, 20.0, 20.0);
+        l.rect(0.0, 0.0, 40.0, 40.0);
+        l.fill_rect(0, 0, 40, 40, 0xff00_ff00);
+        // a clipped clear stays a clear of the clip, nothing dropped
+        l.clear(0xff00_00ff);
+        l.text(0, 30, 30, 0xffff_ffff, "H");
+        l.restore();
+        l.rect(30.0, 30.0, 32.0, 32.0);
+        let px = play_list(&l, 40, 40);
+        assert_eq!(px[15 * 40 + 15] & 0xffff, px[15 * 40 + 15] & 0xffff);
+        let outside = |x: usize, y: usize| px[y * 40 + x];
+        assert_eq!((outside(5, 5), outside(25, 15), outside(15, 25)), (0, 0, 0));
+        assert_eq!(outside(31, 31), 0xff0000);
+        assert_ne!(px[15 * 40 + 15], 0);
+        // the white H inside the clip only
+        assert!(
+            px.iter().enumerate().all(|(i, &p)| p != 0xffffff
+                || (10..20).contains(&(i % 40)) && (10..20).contains(&(i / 40)))
+        );
+        assert_eq!(l.words()[0], op::PAINT);
+    }
+
+    #[test]
+    fn gradients() {
+        let mut l = List::new();
+        l.set_paint(&Paint::default());
+        let stops = [(0xffff_0000, 0.0), (0xff00_00ff, 1.0)];
+        l.set_gradient(Some((10.0, 0.0, 90.0, 0.0, &stops)));
+        l.rect(0.0, 0.0, 100.0, 10.0);
+        // again: not recorded twice
+        let n = l.words().len();
+        l.set_gradient(Some((10.0, 0.0, 90.0, 0.0, &stops)));
+        assert_eq!(l.words().len(), n);
+        l.set_gradient(None);
+        l.rect(0.0, 10.0, 100.0, 20.0);
+        let px = play_list(&l, 100, 20);
+        let at = |x: usize| px[5 * 100 + x];
+        // clamped before and after, the middle between
+        assert_eq!((at(2), at(97)), (0xff0000, 0x0000ff));
+        let mid = at(50);
+        assert!(
+            (mid >> 16 & 255).abs_diff(128) < 4 && (mid & 255).abs_diff(128) < 4,
+            "{mid:06x}"
+        );
+        // the paint's color again below (opaque black)
+        assert_eq!(px[15 * 100 + 50], 0);
+        // the paint's alpha applies to the gradient
+        let mut l = List::new();
+        l.clear(0xff00_0000);
+        l.set_paint(&Paint {
+            color: 0x8000_0000,
+            ..Paint::default()
+        });
+        l.set_gradient(Some((0.0, 0.0, 1.0, 0.0, &[(0xffff_ffff, 0.0)])));
+        l.rect(0.0, 0.0, 4.0, 4.0);
+        assert_eq!(play_list(&l, 4, 4)[5], 0x808080);
     }
 }

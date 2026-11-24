@@ -23,6 +23,10 @@ Working branch: `main`.
 - `crates/gfx` — display lists (`List`: a frame as `u32` words) and the
   software player into a `Target` (`no_std`). The VM records an app's
   `Ferrite.Screen` calls into one; the board / `fr run --screen` play it.
+  `List::render` works out the state (clip stack, paint, gradient) and
+  turns shapes into anti-aliased triangles (`tess.rs`: a 1 px coverage
+  fringe, area-true curves) for both players: the software one fills them
+  (`raster.rs`), the GPU draws them, so the two agree to rounding.
 - `crates/text` — text: FreeType (`vendor/freetype`, 2.13.3, FTL) built by
   its build.rs with `cc` (TrueType, sfnt, autofit, smooth only; our
   `c/ftsystem.c`: memory from Rust's allocator, no files; on the board

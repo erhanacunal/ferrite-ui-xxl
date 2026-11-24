@@ -10,3 +10,4 @@ name = "ferrite_gfx"
 
 [dependencies]
 ferrite-text = { path = "../text" }
+libm = "0.2"

@@ -2551,6 +2551,61 @@ fn images_from_resources() {
     assert_eq!(px[3 * 20 + 18], 0xffffff);
 }
 
+#[test]
+fn canvas_shapes() {
+    let fw = framework();
+    let app = build_app(
+        r#"
+        class Program {
+            void Main() {
+                Screen.Clear(0xff000000);
+                Paint p = new Paint();
+                p.Color = 0xffff0000;
+                Screen.DrawCircle(10, 10, 6, p);
+                p.Style = Paint.Stroke;
+                p.StrokeWidth = 2;
+                p.Color = 0xff00ff00;
+                Screen.DrawRect(21, 1, 39, 19, p);
+                p.Alpha = 0x80;
+                p.StrokeCap = Paint.CapRound;
+                Screen.DrawLine(2, 30, 18, 30, p);
+                Debug.Print(p.Alpha);
+                Paint g = new Paint();
+                g.Shader = new LinearGradient(20, 0, 40, 0, new int[] { 0xffff0000, 0xff0000ff }, null);
+                Screen.Save();
+                Screen.ClipRect(20, 24, 40, 40);
+                Screen.DrawRoundRect(20, 20, 40, 36, 4, 4, g);
+                Screen.Restore();
+                Screen.DrawArc(0, 0, 4, 4, 0, 90, true, g);
+                Screen.Show();
+            }
+        }
+        "#,
+        std::slice::from_ref(&fw),
+    )
+    .unwrap();
+    let mut vm = Vm::new(load(vec![fw, app]).unwrap(), Limits::default());
+    vm.screen = (40, 40);
+    let mut h = Rec::default();
+    vm.start().unwrap();
+    assert_eq!(vm.resume(&mut h, u64::MAX).unwrap(), Slice::Done);
+    assert_eq!(h.out, [128]);
+    let f = vm.take_frame().unwrap();
+    let mut px = vec![0u32; 40 * 40];
+    f.play(&mut ferrite_gfx::Surface::new(&mut px, 40, 40, 40).unwrap());
+    let at = |x: usize, y: usize| px[y * 40 + x];
+    // the circle's middle, outside it; the stroke's edge, inside it
+    assert_eq!((at(10, 10), at(1, 10)), (0xff0000, 0));
+    // the pie at the top left: red (the gradient clamped)
+    assert_eq!(at(2, 2), 0xff0000);
+    assert_eq!((at(21, 10), at(30, 10)), (0x00ff00, 0));
+    // the half-green line
+    assert_eq!(at(10, 30) >> 8 & 255, 0x80);
+    // the gradient: red at its left, blue at its right, clipped above y 24
+    assert_eq!(at(30, 22), 0);
+    assert!(at(21, 30) >> 16 & 255 > 200 && at(38, 30) & 255 > 200);
+}
+
 /// `Input.Touch`'s packing, as the system makes a touch's arg.
 fn ferrite_touch(x: i32, y: i32, finger: i32) -> i32 {
     x | y << 12 | finger << 24

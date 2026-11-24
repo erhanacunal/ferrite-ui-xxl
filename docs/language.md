@@ -173,7 +173,17 @@ carry no state).
   `Screen.DrawImageScaled(image, x, y, w, h)` stretched (nearest pixel),
   its alpha blended. The pixels go when the `Image` is unreferenced
   (collected); a frame keeps what it draws (`examples/gallery`). A
-  frame is the whole picture. Touches come to the foreground
+  frame is the whole picture. Shapes as Android's Canvas (float pixels,
+  anti-aliased): `Screen.DrawRect` / `DrawRoundRect(l, t, r, b, rx, ry)` /
+  `DrawCircle` / `DrawOval` / `DrawArc(l, t, r, b, start, sweep,
+  useCenter)` / `DrawLine(x0, y0, x1, y1)`, each with a `Paint`: `Color`,
+  `Alpha`, `Style` (`Paint.Fill`, `Stroke`, `FillAndStroke`),
+  `StrokeWidth` (0 a hairline), `StrokeCap` (`Paint.CapButt`, `CapRound`,
+  `CapSquare`; joins are miters), `Shader` (`new LinearGradient(x0, y0,
+  x1, y1, colors, positions or null)`, clamped, times the paint's alpha).
+  `Screen.ClipRect(l, t, r, b)` cuts what follows (rounded to pixels),
+  `Save()` / `Restore()` take the clip back; a `Clear` under a clip fills
+  the clip (`examples/canvas`). Touches come to the foreground
   as messages: `what` -2 down, -3 moved, -4 lifted, `arg` the position and
   finger (`Input.X(arg)`, `Input.Y(arg)`, `Input.Finger(arg)`;
   `Input.IsTouch(what)` and the like). `examples/paint`.

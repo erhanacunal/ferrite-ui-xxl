@@ -6,10 +6,17 @@ namespace Ferrite;
 // 0xAARRGGBB as on Android (0xFF.. opaque; less is blended over what is
 // there; a Clear is over black); anything off the screen is clipped. (Before windows and views:
 // docs/plan.md, phase 5.)
+//
+// Shapes as Android's Canvas draws them (anti-aliased, float pixels:
+// (0, 0) is the top left pixel's corner): DrawRect, DrawRoundRect,
+// DrawCircle, DrawOval, DrawArc, DrawLine with a Paint (color, fill /
+// stroke, stroke width and cap, a LinearGradient); ClipRect cuts what the
+// calls after it draw, Save / Restore take the clip back.
 public class Screen {
     public static extern int Width();
     public static extern int Height();
-    // the whole screen in `color` (what was recorded before it is dropped)
+    // the whole screen in `color` (what was recorded before it is dropped);
+    // under a ClipRect, the clip only
     public static extern void Clear(int color);
     public static extern void FillRect(int x, int y, int width, int height, int color);
     public static extern void Show();
@@ -26,4 +33,66 @@ public class Screen {
     public static extern void DrawImage(Image image, int x, int y);
     // `image` stretched to width x height (nearest pixel)
     public static extern void DrawImageScaled(Image image, int x, int y, int width, int height);
+
+    public static void DrawRect(float left, float top, float right, float bottom, Paint paint) {
+        Use(paint);
+        Rect(left, top, right, bottom);
+    }
+
+    // corners of radii rx, ry (at most half the sides)
+    public static void DrawRoundRect(float left, float top, float right, float bottom, float rx, float ry, Paint paint) {
+        Use(paint);
+        RoundRect(left, top, right, bottom, rx, ry);
+    }
+
+    public static void DrawCircle(float cx, float cy, float radius, Paint paint) {
+        Use(paint);
+        Oval(cx - radius, cy - radius, cx + radius, cy + radius);
+    }
+
+    // the oval inside left, top, right, bottom
+    public static void DrawOval(float left, float top, float right, float bottom, Paint paint) {
+        Use(paint);
+        Oval(left, top, right, bottom);
+    }
+
+    // part of the oval in left, top, right, bottom: from `startAngle`
+    // degrees (0 at 3 o'clock, clockwise) over `sweepAngle`; with its
+    // centre a pie, else filled as a chord and stroked open
+    public static void DrawArc(float left, float top, float right, float bottom, float startAngle, float sweepAngle, bool useCenter, Paint paint) {
+        Use(paint);
+        Arc(left, top, right, bottom, startAngle, sweepAngle, useCenter);
+    }
+
+    // stroked whatever the paint's style (width 0: one pixel)
+    public static void DrawLine(float startX, float startY, float stopX, float stopY, Paint paint) {
+        Use(paint);
+        Line(startX, startY, stopX, stopY);
+    }
+
+    // what is drawn from here on is cut to left, top, right, bottom (inside
+    // the clip there is: rounded to pixels)
+    public static extern void ClipRect(float left, float top, float right, float bottom);
+    // the clip onto a stack; Restore takes it back
+    public static extern void Save();
+    public static extern void Restore();
+
+    private static void Use(Paint paint) {
+        SetPaint(paint.Color, paint.Style, paint.StrokeWidth, paint.StrokeCap);
+        LinearGradient g = paint.Shader;
+        if (g == null) {
+            ClearGradient();
+        } else {
+            SetGradient(g.X0, g.Y0, g.X1, g.Y1, g.Colors, g.Positions);
+        }
+    }
+
+    private static extern void SetPaint(int color, int style, float width, int cap);
+    private static extern void SetGradient(float x0, float y0, float x1, float y1, int[] colors, float[] positions);
+    private static extern void ClearGradient();
+    private static extern void Rect(float left, float top, float right, float bottom);
+    private static extern void RoundRect(float left, float top, float right, float bottom, float rx, float ry);
+    private static extern void Oval(float left, float top, float right, float bottom);
+    private static extern void Arc(float left, float top, float right, float bottom, float start, float sweep, bool center);
+    private static extern void Line(float x0, float y0, float x1, float y1);
 }

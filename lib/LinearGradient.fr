@@ -1,0 +1,22 @@
+namespace Ferrite;
+
+// Colors along the line from (x0, y0) to (x1, y1) (Android's
+// LinearGradient, clamped: the end colors go on past the ends).
+// `positions` (0..1, rising) place the colors; null spreads them evenly.
+public class LinearGradient {
+    public float X0 { get; private set; }
+    public float Y0 { get; private set; }
+    public float X1 { get; private set; }
+    public float Y1 { get; private set; }
+    public int[] Colors { get; private set; }
+    public float[] Positions { get; private set; }
+
+    public LinearGradient(float x0, float y0, float x1, float y1, int[] colors, float[] positions) {
+        X0 = x0;
+        Y0 = y0;
+        X1 = x1;
+        Y1 = y1;
+        Colors = colors;
+        Positions = positions;
+    }
+}
