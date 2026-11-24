@@ -15,6 +15,11 @@ use alloc::vec::Vec;
 const HDR: usize = 3;
 const FREE: u32 = u32::MAX;
 
+// `slot_bytes` / `copy_bytes` / `write_bytes` read the arena's words as
+// bytes in place: a string's text is packed little-endian, four per word.
+#[cfg(not(target_endian = "little"))]
+compile_error!("the heap reads string text in place: little-endian only");
+
 /// What the collector needs to know about a class.
 pub trait Layout {
     /// Is slot `slot` of an object of class `class` a reference?
@@ -136,6 +141,58 @@ impl Heap {
         let at = self.at(h)?;
         let n = self.arena[at + 2] as usize;
         Some(&mut self.arena[at + HDR..at + HDR + n])
+    }
+
+    /// Object `h`'s slots as bytes (each word little-endian).
+    pub fn slot_bytes(&self, h: u32) -> Option<&[u8]> {
+        let w = self.words(h)?;
+        // SAFETY: the words' own memory, read as bytes (u8 has no alignment
+        // or validity requirements).
+        Some(unsafe { core::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 4) })
+    }
+
+    /// Copy `len` bytes of `src`'s slots from byte `from` into another
+    /// object `dst`'s slots at byte `to`. False if either range is outside
+    /// its object (nothing copied).
+    pub fn copy_bytes(&mut self, src: u32, from: usize, dst: u32, to: usize, len: usize) -> bool {
+        let (Some(s), Some(d)) = (self.at(src), self.at(dst)) else {
+            return false;
+        };
+        let size = |o: usize| self.arena[o + 2] as usize * 4;
+        if src == dst || from + len > size(s) || to + len > size(d) {
+            return false;
+        }
+        let base = self.arena.as_mut_ptr() as *mut u8;
+        // SAFETY: both ranges inside the arena (checked against the objects'
+        // sizes), in two different objects, so apart.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                base.add((s + HDR) * 4 + from),
+                base.add((d + HDR) * 4 + to),
+                len,
+            );
+        }
+        true
+    }
+
+    /// Write `bytes` into `dst`'s slots at byte `to`; false if outside.
+    pub fn write_bytes(&mut self, dst: u32, to: usize, bytes: &[u8]) -> bool {
+        let Some(d) = self.at(dst) else {
+            return false;
+        };
+        if to + bytes.len() > self.arena[d + 2] as usize * 4 {
+            return false;
+        }
+        let base = self.arena.as_mut_ptr() as *mut u8;
+        // SAFETY: inside the object (checked).
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                base.add((d + HDR) * 4 + to),
+                bytes.len(),
+            );
+        }
+        true
     }
 
     pub fn get(&self, h: u32, slot: usize) -> Option<u32> {

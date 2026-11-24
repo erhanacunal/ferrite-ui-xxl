@@ -149,10 +149,20 @@ platform port, so the render tree is ported once, onto the new view model.
   v6, at most 255 registers. Bench 77.2 M -> 58.2 M instructions. Board at
   1400 MHz: bench 1.90 -> 1.72 s; static call 135 -> 103 ns, instance 146
   -> 105, virtual 174 -> 134, interface 171 -> 131, delegate 197 -> 163.
+- 2026-11-24: strings in the heap. `scat` copies both texts inside the
+  arena into the new string (byte lengths and char counts from the
+  headers: no copies out, no UTF-8 check, no counting); `i2s` / `b2s` /
+  `c2s` write digits from a stack buffer (u32 division); `seq` compares
+  lengths, then the bytes in place; all four have `tc` handlers (a full
+  heap goes to `step`). Board at 1400 MHz: `"item " + i` 2488 -> 706 ns,
+  bench 1.72 -> 1.55 s. What's left there is two allocations per `+`
+  (the number's string, then the result).
 
 ## Next steps
 
-1. String concatenation without the format / copy round trips. Then
-   modules from storage / HTTP.
+1. Allocation: `new` is ~330 ns at 1400 MHz (allocation, zeroing, the
+   collections it causes); a chain `a + b + c` makes a string per `+`
+   (an n-ary concatenation taking ints / chars directly would make one).
+   Then modules from storage / HTTP.
 2. Packed `byte[]`, string interpolation, `StringBuilder`.
 3. Multicast delegates / events.

@@ -57,6 +57,26 @@ pub fn read_str(heap: &Heap, h: u32) -> Option<String> {
     str_bytes(heap, h).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
+/// `v`'s decimal text, at the end of `buf` (u32 division: no 64-bit
+/// helper calls on the board).
+fn int_text(v: i32, buf: &mut [u8; 11]) -> &[u8] {
+    let mut n = v.unsigned_abs();
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if v < 0 {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    &buf[i..]
+}
+
 /// A float's text, as `F2S` makes it.
 fn float_text(f: f32) -> String {
     use core::fmt::Write;
@@ -379,11 +399,119 @@ impl Vm {
     }
 
     /// The bytes of a string register value (null = empty).
-    fn string_arg(&self, h: u32) -> Result<Vec<u8>, Fault> {
+    /// String `h`'s (byte length, char count); null is "".
+    fn str_header(&self, h: u32) -> Result<(usize, u32), Fault> {
         if h == 0 {
-            return Ok(Vec::new());
+            return Ok((0, 0));
         }
-        str_bytes(&self.heap, h).ok_or(Fault::BadAccess)
+        if self.heap.class_of(h) != Some(builtin::STRING) {
+            return Err(Fault::BadAccess);
+        }
+        let bytes = self.heap.get(h, 0).ok_or(Fault::BadAccess)?;
+        let chars = self.heap.get(h, 1).ok_or(Fault::BadAccess)?;
+        Ok((bytes as usize, chars))
+    }
+
+    /// A new string of `bytes` bytes and `chars` chars, its text zeroed.
+    /// `collect`: collect / grow for room; otherwise None when it doesn't
+    /// fit (nothing done).
+    fn alloc_string(
+        &mut self,
+        bytes: usize,
+        chars: u32,
+        collect: bool,
+    ) -> Result<Option<u32>, Fault> {
+        let slots = builtin::STRING_HEADER + bytes.div_ceil(4);
+        let h = if collect {
+            self.alloc(builtin::STRING, slots)?
+        } else {
+            match self.heap.alloc(builtin::STRING, slots) {
+                Some(h) => h,
+                None => return Ok(None),
+            }
+        };
+        self.heap.set(h, 0, bytes as u32);
+        self.heap.set(h, 1, chars);
+        Ok(Some(h))
+    }
+
+    /// `a + b` (null is ""): the texts copied inside the heap, already
+    /// valid UTF-8 with known char counts. None as `alloc_string`.
+    fn concat(&mut self, a: u32, b: u32, collect: bool) -> Result<Option<u32>, Fault> {
+        const TEXT: usize = builtin::STRING_HEADER * 4;
+        let (la, ca) = self.str_header(a)?;
+        let (lb, cb) = self.str_header(b)?;
+        // a collection here keeps `a` and `b`: they are in registers
+        let Some(h) = self.alloc_string(la + lb, ca + cb, collect)? else {
+            return Ok(None);
+        };
+        let ok = (la == 0 || self.heap.copy_bytes(a, TEXT, h, TEXT, la))
+            && (lb == 0 || self.heap.copy_bytes(b, TEXT, h, TEXT + la, lb));
+        if ok {
+            Ok(Some(h))
+        } else {
+            Err(Fault::BadAccess)
+        }
+    }
+
+    /// A new string of `text` (`chars` code points). None as `alloc_string`.
+    fn short_string(
+        &mut self,
+        text: &[u8],
+        chars: u32,
+        collect: bool,
+    ) -> Result<Option<u32>, Fault> {
+        let Some(h) = self.alloc_string(text.len(), chars, collect)? else {
+            return Ok(None);
+        };
+        self.heap.write_bytes(h, builtin::STRING_HEADER * 4, text);
+        Ok(Some(h))
+    }
+
+    /// `i2s` / `b2s` / `c2s` of `v` without a formatter (`f2s` isn't one of
+    /// them). None as `alloc_string`.
+    fn prim_text(&mut self, o: u8, v: u32, collect: bool) -> Result<Option<u32>, Fault> {
+        let mut buf = [0u8; 11];
+        match o {
+            op::I2S => {
+                let t = int_text(v as i32, &mut buf);
+                let n = t.len();
+                let (from, len) = (buf.len() - n, n);
+                self.short_string(&buf[from..from + len], len as u32, collect)
+            }
+            op::C2S => {
+                let c = char::from_u32(v).unwrap_or('\u{FFFD}');
+                let t = c.encode_utf8(&mut buf);
+                let n = t.len();
+                self.short_string(&buf[..n], 1, collect)
+            }
+            _ => {
+                let t: &[u8] = if v != 0 { b"true" } else { b"false" };
+                self.short_string(t, t.len() as u32, collect)
+            }
+        }
+    }
+
+    /// `a == b` by content (null equals only null).
+    fn str_eq(&self, a: u32, b: u32) -> Result<bool, Fault> {
+        const TEXT: usize = builtin::STRING_HEADER * 4;
+        if a == b {
+            return Ok(true);
+        }
+        if a == 0 || b == 0 {
+            return Ok(false);
+        }
+        let (la, ca) = self.str_header(a)?;
+        let (lb, cb) = self.str_header(b)?;
+        if la != lb || ca != cb {
+            return Ok(false);
+        }
+        let ta = self.heap.slot_bytes(a).ok_or(Fault::BadAccess)?;
+        let tb = self.heap.slot_bytes(b).ok_or(Fault::BadAccess)?;
+        match (ta.get(TEXT..TEXT + la), tb.get(TEXT..TEXT + lb)) {
+            (Some(x), Some(y)) => Ok(x == y),
+            _ => Err(Fault::BadAccess),
+        }
     }
 
     /// Length of array `h`.
@@ -683,14 +811,12 @@ impl Vm {
                 self.regs[d] = self.literals[lit];
             }
             op::SCAT => {
-                let mut s = self.string_arg(self.regs[b()])?;
-                s.extend_from_slice(&self.string_arg(self.regs[c()])?);
-                let d = a();
-                self.regs[d] = self.new_string(&s)?;
+                let (d, x, y) = (a(), self.regs[b()], self.regs[c()]);
+                self.regs[d] = self.concat(x, y, true)?.ok_or(Fault::OutOfMemory)?;
             }
             op::SEQ => {
                 let (x, y) = (self.regs[b()], self.regs[c()]);
-                let eq = x == y || x != 0 && y != 0 && self.string_arg(x)? == self.string_arg(y)?;
+                let eq = self.str_eq(x, y)?;
                 self.regs[a()] = eq as u32;
             }
             op::SLEN | op::SAT => {
@@ -707,16 +833,14 @@ impl Vm {
                     self.char_at(h, self.regs[c()])?
                 };
             }
-            op::I2S | op::F2S | op::B2S | op::C2S => {
-                let v = self.regs[b()];
-                let text = match o {
-                    op::I2S => alloc::format!("{}", v as i32),
-                    op::F2S => float_text(f32::from_bits(v)),
-                    op::C2S => String::from(char::from_u32(v).unwrap_or('\u{FFFD}')),
-                    _ => String::from(if v != 0 { "true" } else { "false" }),
-                };
+            op::F2S => {
+                let text = float_text(f32::from_bits(self.regs[b()]));
                 let d = a();
                 self.regs[d] = self.new_string(text.as_bytes())?;
+            }
+            op::I2S | op::B2S | op::C2S => {
+                let (d, v) = (a(), self.regs[b()]);
+                self.regs[d] = self.prim_text(o, v, true)?.ok_or(Fault::OutOfMemory)?;
             }
             op::CALL | op::CALL_VIRT | op::CALL_IFACE => {
                 let method = u16_at(1) as u32;

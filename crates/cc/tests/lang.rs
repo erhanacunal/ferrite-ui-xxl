@@ -943,9 +943,8 @@ fn logs(src: &str) -> Vec<String> {
     let fw = framework();
     let app =
         build_app(src, std::slice::from_ref(&fw)).unwrap_or_else(|e| panic!("compile error: {e}"));
-    let mut vm = Vm::new(load(vec![fw, app]).unwrap(), Limits::default());
-    let mut host = Rec::default();
-    vm.run_main(&mut host).unwrap();
+    let (host, r, _) = run_both(vec![fw, app], Limits::default());
+    r.unwrap();
     host.log
 }
 
@@ -1940,4 +1939,68 @@ fn call_arguments_and_results() {
             30303
         ]
     );
+}
+
+/// Concatenation, number / char / bool text and equality work on the heap's
+/// text directly: lengths in chars, indexing past a non-ASCII part, null as
+/// "", extremes; and with a small heap, collections during them.
+#[test]
+fn string_text_in_the_heap() {
+    let src = "
+        class Program {
+            void Main() {
+                string a = \"çé\"; string b = \"x€y\";
+                string ab = a + b;
+                Debug.Log(ab); Debug.Print(ab.Length); Debug.Print(ab[3]); Debug.Print(ab[4]);
+                string n = null;
+                Debug.Log(n + n); Debug.Log(n + a); Debug.Log(a + n); Debug.Log(\"\" + \"\");
+                Debug.Log(\"i\" + -2147483648 + \" \" + 2147483647 + \" \" + 0 + \" \" + -7);
+                Debug.Log(\"c\" + 'ğ' + '€' + true + false);
+                Debug.Print((\"ab\" + \"c\" == \"a\" + \"bc\") ? 1 : 0);
+                Debug.Print((\"ab\" == \"ac\") ? 1 : 0);
+                Debug.Print((n == null) ? 1 : 0);
+                Debug.Print((a == n) ? 1 : 0);
+                Debug.Print((ab == ab) ? 1 : 0);
+                string s = \"\";
+                for (int i = 0; i < 300; i++) { s = \"\" + i + \"ş\" + s; if (s.Length > 40) s = \"\"; }
+                Debug.Log(s);
+            }
+        }";
+    let logs = logs(src);
+    let tail = {
+        let mut s = String::new();
+        for i in 0..300 {
+            s = format!("{i}ş{s}");
+            if s.chars().count() > 40 {
+                s.clear();
+            }
+        }
+        s
+    };
+    assert_eq!(
+        logs,
+        [
+            "çéx€y",
+            "",
+            "çé",
+            "çé",
+            "",
+            "i-2147483648 2147483647 0 -7",
+            "cğ€truefalse",
+            tail.as_str(),
+        ]
+    );
+    let small = Limits {
+        heap_initial_words: 64,
+        heap_limit_words: 4096,
+        ..Limits::default()
+    };
+    let fw = framework();
+    let app = build_app(src, std::slice::from_ref(&fw)).unwrap();
+    let (host, r, vm) = run_both(vec![fw, app], small);
+    r.unwrap();
+    assert_eq!(host.log, logs);
+    // Length, [3] = '€', [4] = 'y', then the equalities
+    assert_eq!(host.out, [5, 0x20AC, 'y' as i32, 1, 0, 1, 0, 1]);
+    assert!(vm.heap.stats().collections > 0);
 }

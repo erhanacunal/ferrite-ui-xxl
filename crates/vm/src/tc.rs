@@ -487,6 +487,34 @@ fn sat(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
     next!(vm, unsafe { pc.add(4) }, r, n)
 }
 
+fn scat(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    let (x, y) = (op_reg!(r, pc, 2), op_reg!(r, pc, 3));
+    match vm.concat(x, y, false) {
+        Ok(Some(h)) => op_reg!(r, pc, 1) = h,
+        _ => slow!(vm, pc, r, n),
+    }
+    next!(vm, unsafe { pc.add(4) }, r, n)
+}
+
+fn seq(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    match vm.str_eq(op_reg!(r, pc, 2), op_reg!(r, pc, 3)) {
+        Ok(eq) => op_reg!(r, pc, 1) = eq as u32,
+        Err(_) => slow!(vm, pc, r, n),
+    }
+    next!(vm, unsafe { pc.add(4) }, r, n)
+}
+
+/// `i2s` / `b2s` / `c2s`
+fn prim_text(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    // SAFETY: the opcode
+    let o = unsafe { *pc };
+    match vm.prim_text(o, op_reg!(r, pc, 2), false) {
+        Ok(Some(h)) => op_reg!(r, pc, 1) = h,
+        _ => slow!(vm, pc, r, n),
+    }
+    next!(vm, unsafe { pc.add(3) }, r, n)
+}
+
 /// CALL / CALL_VIRT / CALL_IFACE of a bytecode method: push its frame and
 /// continue in it. Natives, null receivers, failed lookups and overflow go
 /// to `step`.
@@ -648,6 +676,11 @@ const fn table() -> [Handler; 256] {
     t[op::AGET as usize] = aget;
     t[op::APUT as usize] = aput;
     t[op::SLEN as usize] = slen;
+    t[op::SCAT as usize] = scat;
+    t[op::SEQ as usize] = seq;
+    t[op::I2S as usize] = prim_text;
+    t[op::B2S as usize] = prim_text;
+    t[op::C2S as usize] = prim_text;
     t[op::JEQ as usize] = jeq;
     t[op::JNE as usize] = jne;
     t[op::JLT as usize] = jlt;
