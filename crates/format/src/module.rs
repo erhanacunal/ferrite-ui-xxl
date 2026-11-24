@@ -60,6 +60,8 @@ pub mod class_flags {
     pub const INTERFACE: u8 = 1 << 0;
     /// can't be instantiated
     pub const ABSTRACT: u8 = 1 << 1;
+    /// a delegate type: an abstract class with one abstract `Invoke`
+    pub const DELEGATE: u8 = 1 << 2;
 }
 
 /// Field flags.

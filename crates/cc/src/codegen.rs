@@ -5,7 +5,7 @@
 //! reused only by the same kind, so the method's GC map is one bitmap.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ferrite_format::module::{NONE, class_flags, field_flags, flags};
 use ferrite_format::op;
@@ -85,6 +85,8 @@ struct ClassInfo {
     is_abstract: bool,
     /// interfaces it declares (an interface: those it extends)
     interfaces: Vec<usize>,
+    /// a delegate type (its `Invoke` is the signature)
+    is_delegate: bool,
 }
 
 /// The names a file sees: its namespace and `using`s.
@@ -129,6 +131,12 @@ pub struct Gen<'a> {
     scope: usize,
     /// array types by index (`Ty::Array`): their element types
     arrays: RefCell<Vec<Ty>>,
+    /// declarations (by position) of locals / parameters a lambda captures
+    captured: HashSet<Pos>,
+    /// code of methods generated early (lambda bodies), by method
+    pending: HashMap<usize, MethodDef>,
+    /// synthetic classes made so far (for unique names)
+    synth: usize,
 }
 
 pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
@@ -151,6 +159,9 @@ pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
         field_ref_ids: HashMap::new(),
         scope: 0,
         arrays: RefCell::new(vec![]),
+        captured: HashSet::new(),
+        pending: HashMap::new(),
+        synth: 0,
     };
     for u in units {
         let s = g.scopes.len();
@@ -188,9 +199,16 @@ pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
         }
     };
     let mut methods = Vec::with_capacity(g.own_methods.len());
-    for k in 0..g.own_methods.len() {
+    // lambdas add methods (and classes) while methods are generated
+    let mut k = 0;
+    while k < g.own_methods.len() {
         let mi = g.own_methods[k];
-        methods.push(g.method(mi)?);
+        let def = match g.pending.remove(&mi) {
+            Some(d) => d,
+            None => g.method(mi)?,
+        };
+        methods.push(def);
+        k += 1;
     }
     let mut classes = Vec::with_capacity(g.own_classes.len());
     for k in 0..g.own_classes.len() {
@@ -198,7 +216,7 @@ pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
         classes.push(g.class_def(c));
     }
     let name = g.intern(opts.package);
-    Ok(Module {
+    let mut m = Module {
         name,
         package_version: opts.version,
         strings: g.strings,
@@ -208,7 +226,76 @@ pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
         classes,
         methods,
         entry,
-    })
+    };
+    relocate_imports(&mut m)?;
+    Ok(m)
+}
+
+/// While compiling, import `k` has the local index `TEMP_IMPORT - k` (own
+/// classes and methods are still being added); afterwards it is `own + k`.
+const TEMP_IMPORT: u32 = u16::MAX as u32;
+
+fn relocate_imports(m: &mut Module) -> R<()> {
+    let (own_c, own_m) = (m.classes.len() as u32, m.methods.len() as u32);
+    let (imp_c, imp_m) = (m.import_classes.len() as u32, m.import_methods.len() as u32);
+    if own_c + imp_c > TEMP_IMPORT || own_m + imp_m > TEMP_IMPORT {
+        return Err(Diag::new(Pos::default(), "too many classes or methods"));
+    }
+    let class = |v: u32| {
+        if v != NONE && v + imp_c > TEMP_IMPORT {
+            own_c + (TEMP_IMPORT - v)
+        } else {
+            v
+        }
+    };
+    let method = |v: u32| {
+        if v + imp_m > TEMP_IMPORT {
+            own_m + (TEMP_IMPORT - v)
+        } else {
+            v
+        }
+    };
+    let ty = |t: &mut TypeRef| {
+        if t.kind == Kind::Ref {
+            t.class = class(t.class);
+        }
+    };
+    for r in m.import_methods.iter_mut().chain(m.field_refs.iter_mut()) {
+        r.class = class(r.class);
+    }
+    for c in &mut m.classes {
+        c.super_class = class(c.super_class);
+        for i in &mut c.interfaces {
+            *i = class(*i);
+        }
+        for f in &mut c.fields {
+            ty(&mut f.ty);
+        }
+    }
+    for d in &mut m.methods {
+        ty(&mut d.ret);
+        d.params.iter_mut().for_each(ty);
+        let code = &mut d.code;
+        let mut pc = 0;
+        while pc < code.len() {
+            let Some((fmt, _)) = op::info(code[pc]) else {
+                break;
+            };
+            let at = match fmt {
+                op::Fmt::RC => Some((pc + 2, false)),
+                op::Fmt::RRC => Some((pc + 3, false)),
+                op::Fmt::Call => Some((pc + 1, true)),
+                _ => None,
+            };
+            if let Some((i, is_method)) = at {
+                let v = u16::from_le_bytes([code[i], code[i + 1]]) as u32;
+                let nv = if is_method { method(v) } else { class(v) };
+                code[i..i + 2].copy_from_slice(&(nv as u16).to_le_bytes());
+            }
+            pc += fmt.size();
+        }
+    }
+    Ok(())
 }
 
 impl<'a> Gen<'a> {
@@ -233,7 +320,9 @@ impl<'a> Gen<'a> {
         }
         let name = self.classes[c].name.clone();
         let s = self.intern(&name);
-        let i = (self.own_classes.len() + self.import_classes.len()) as u32;
+        // imports count down from TEMP_IMPORT while own classes may still be
+        // added (lambdas); `relocate_imports` moves them after the own ones
+        let i = TEMP_IMPORT - self.import_classes.len() as u32;
         self.import_classes.push(s);
         self.class_imports.insert(c, i);
         i
@@ -253,7 +342,7 @@ impl<'a> Gen<'a> {
                     let class = self.class_local(self.methods[mi].class);
                     let name = self.methods[mi].name.clone();
                     let name = self.intern(&name);
-                    let i = (self.own_methods.len() + self.import_methods.len()) as u32;
+                    let i = TEMP_IMPORT - self.import_methods.len() as u32;
                     self.import_methods.push(MemberRef { class, name });
                     self.method_imports.insert(mi, i);
                     i
@@ -524,6 +613,7 @@ impl<'a> Gen<'a> {
                 is_interface: c.is(class_flags::INTERFACE),
                 is_abstract: c.is(class_flags::ABSTRACT),
                 interfaces: vec![],
+                is_delegate: c.is(class_flags::DELEGATE),
             });
             ids.push(id);
         }
@@ -652,6 +742,7 @@ impl<'a> Gen<'a> {
                 is_interface: decl.is_interface,
                 is_abstract: decl.is_abstract || decl.is_interface,
                 interfaces: vec![],
+                is_delegate: decl.is_delegate,
             });
         }
         // bases, resolved in each class's scope: a class's base class comes
@@ -1108,6 +1199,10 @@ impl<'a> Gen<'a> {
             class_flags::ABSTRACT
         } else {
             0
+        } | if info.is_delegate {
+            class_flags::DELEGATE
+        } else {
+            0
         };
         ClassDef {
             name,
@@ -1121,6 +1216,15 @@ impl<'a> Gen<'a> {
     // --- methods ---
 
     fn method(&mut self, mi: usize) -> R<MethodDef> {
+        let info = &self.methods[mi];
+        let (class, is_static, ret) = (info.class, info.is_static, info.ret);
+        let _ = (class, is_static, ret);
+        let def_base = self.method_header(mi);
+        self.method_body(mi, def_base)
+    }
+
+    /// A method's declaration in the module (no code yet).
+    fn method_header(&mut self, mi: usize) -> MethodDef {
         let info = &self.methods[mi];
         let (class, is_static, ret) = (info.class, info.is_static, info.ret);
         let mut f = flags::STATIC * is_static as u16;
@@ -1149,7 +1253,7 @@ impl<'a> Gen<'a> {
             let r = self.type_ref(t);
             params.push(r);
         }
-        let def_base = MethodDef {
+        MethodDef {
             class: self.classes[class].own.unwrap(),
             name: self.intern(&name),
             flags: f,
@@ -1158,7 +1262,12 @@ impl<'a> Gen<'a> {
             regs: 0,
             ref_regs: vec![],
             code: vec![],
-        };
+        }
+    }
+
+    fn method_body(&mut self, mi: usize, def_base: MethodDef) -> R<MethodDef> {
+        let info = &self.methods[mi];
+        let (class, is_static, ret) = (info.class, info.is_static, info.ret);
         if self.methods[mi].is_extern || self.methods[mi].is_abstract {
             let n = def_base.params.len();
             let mut refs = vec![0u8; n.div_ceil(8)];
@@ -1190,31 +1299,70 @@ impl<'a> Gen<'a> {
                 None => (&EMPTY, &[]),
             },
         };
-        fx.scopes.push(vec![]);
-        for (p, &t) in param_decls.iter().zip(&self.methods[mi].params.clone()) {
-            let r = fx.alloc(t.is_ref(), p.pos)?;
-            fx.scopes
-                .last_mut()
-                .unwrap()
-                .push((p.name.clone(), Local { reg: r, ty: t }));
+        // which locals lambdas capture
+        let mut cap = Capture::default();
+        cap.scopes.push(vec![]);
+        for p in param_decls {
+            cap.declare(&p.name, p.pos);
+        }
+        if self.methods[mi].is_ctor {
+            for f in &decl.fields {
+                if let Some(e) = &f.init {
+                    cap.expr(e);
+                }
+            }
+            for e in decl
+                .ctors
+                .first()
+                .and_then(|c| c.base_args.as_ref())
+                .into_iter()
+                .flatten()
+            {
+                cap.expr(e);
+            }
+        }
+        cap.block(body);
+        self.captured.extend(cap.out);
+
+        let regs: Vec<u8> = param_decls
+            .iter()
+            .zip(&self.methods[mi].params)
+            .map(|(p, t)| fx.alloc(t.is_ref(), p.pos))
+            .collect::<R<_>>()?;
+        fx.push_scope();
+        for ((p, &t), r) in param_decls
+            .iter()
+            .zip(&self.methods[mi].params.clone())
+            .zip(regs)
+        {
+            self.bind_local(&mut fx, &p.name, t, r, p.pos)?;
         }
         if self.methods[mi].is_ctor {
             self.ctor_prologue(&mut fx, class)?;
         }
         self.block(&mut fx, body)?;
+        self.body_tail(&mut fx, body, ret, self.methods[mi].pos)?;
+        self.finish(fx, def_base)
+    }
+
+    /// After a method's (or lambda's) block: the implicit `return;`, or the
+    /// check that a value is returned on every path.
+    fn body_tail(&mut self, fx: &mut Fx, body: &Block, ret: Ty, pos: Pos) -> R<()> {
         if ret == Ty::Void {
             fx.emit(&[op::RET_VOID]);
         } else if !always_returns(body) {
-            return Err(Diag::new(
-                self.methods[mi].pos,
-                "not all code paths return a value",
-            ));
+            return Err(Diag::new(pos, "not all code paths return a value"));
         } else if fx.needs_tail() {
             // only reachable by the verifier's eyes: keep code from running off the end
             let r = fx.temp(ret.is_ref(), Pos::default())?;
             fx.emit_ri(op::CONST, r, 0);
             fx.emit(&[op::RET, r]);
         }
+        Ok(())
+    }
+
+    /// Resolve labels, build the register map.
+    fn finish(&mut self, mut fx: Fx, def_base: MethodDef) -> R<MethodDef> {
         fx.patch()?;
         let regs = fx.kinds.len();
         let mut ref_regs = vec![0u8; regs.div_ceil(8)];
@@ -1284,8 +1432,7 @@ impl<'a> Gen<'a> {
                     .unwrap();
                 let fty = self.classes[class].fields[f].ty;
                 let fr = self.field_ref(class, &fd.name)?;
-                let v = self.expr(fx, init)?;
-                let v = self.coerce(fx, v, fty, init.pos)?;
+                let v = self.expr_as(fx, init, fty)?;
                 fx.emit_rrf(op::PUTF, v.reg, 0, fr);
                 fx.release(v);
             }
@@ -1296,14 +1443,87 @@ impl<'a> Gen<'a> {
     // --- statements ---
 
     fn block(&mut self, fx: &mut Fx, b: &Block) -> R<()> {
-        fx.scopes.push(vec![]);
+        fx.push_scope();
         for s in b {
             self.stmt(fx, s)?;
         }
-        for (_, l) in fx.scopes.pop().unwrap() {
-            fx.free(l.reg);
-        }
+        fx.pop_scope();
         Ok(())
+    }
+
+    /// Declare local `name`, whose value is in register `reg` (given to the
+    /// local). A captured one moves into its scope's environment object (made
+    /// on the scope's first captured declaration, so each pass through a loop
+    /// body gets a new one).
+    fn bind_local(&mut self, fx: &mut Fx, name: &str, ty: Ty, reg: u8, pos: Pos) -> R<()> {
+        if !self.captured.contains(&pos) {
+            fx.scopes.last_mut().unwrap().locals.push((
+                name.to_string(),
+                Local {
+                    reg,
+                    ty,
+                    field: None,
+                },
+            ));
+            return Ok(());
+        }
+        let (env, class) = match fx.scopes.last().unwrap().env {
+            Some(e) => e,
+            None => {
+                let c = self.synthetic_class("env", fx.class, None);
+                let r = fx.alloc(true, pos)?;
+                let cop = self.class_operand(c, pos)?;
+                fx.emit_rc(op::NEW, r, cop);
+                fx.scopes.last_mut().unwrap().env = Some((r, c));
+                (r, c)
+            }
+        };
+        self.add_field(class, name, ty);
+        let slot = self.field_ref(class, name)?;
+        fx.emit_rrf(op::PUTF, reg, env, slot);
+        fx.free(reg);
+        fx.scopes.last_mut().unwrap().locals.push((
+            name.to_string(),
+            Local {
+                reg: env,
+                ty,
+                field: Some(slot),
+            },
+        ));
+        Ok(())
+    }
+
+    /// A compiler-made class (`Outer<kind N>`): an environment, a lambda, a
+    /// method group.
+    fn synthetic_class(&mut self, kind: &str, outer: usize, base: Option<usize>) -> usize {
+        let name = format!("{}<{kind}{}>", self.classes[outer].name, self.synth);
+        self.synth += 1;
+        let id = self.classes.len();
+        self.by_name.insert(name.clone(), id);
+        self.classes.push(ClassInfo {
+            name,
+            base,
+            fields: vec![],
+            methods: HashMap::new(),
+            ctor: None,
+            own: Some(self.own_classes.len() as u32),
+            decl: None,
+            is_interface: false,
+            is_abstract: false,
+            interfaces: vec![],
+            is_delegate: false,
+        });
+        self.own_classes.push(id);
+        id
+    }
+
+    fn add_field(&mut self, c: usize, name: &str, ty: Ty) {
+        self.classes[c].fields.push(FieldInfo {
+            name: name.to_string(),
+            ty,
+            owner: c,
+            private: false,
+        });
     }
 
     fn stmt(&mut self, fx: &mut Fx, s: &Stmt) -> R<()> {
@@ -1331,11 +1551,7 @@ impl<'a> Gen<'a> {
                     (Some(t), Some(e)) => {
                         let r = fx.alloc(t.is_ref(), *pos)?;
                         self.value_to(fx, e, r, t)?;
-                        fx.scopes
-                            .last_mut()
-                            .unwrap()
-                            .push((name.clone(), Local { reg: r, ty: t }));
-                        return Ok(());
+                        return self.bind_local(fx, name, t, r, *pos);
                     }
                     (Some(t), None) => t,
                     (None, Some(e)) => {
@@ -1346,21 +1562,14 @@ impl<'a> Gen<'a> {
                         let r = fx.alloc(v.ty.is_ref(), *pos)?;
                         fx.mov(r, v.reg);
                         fx.release(v);
-                        fx.scopes
-                            .last_mut()
-                            .unwrap()
-                            .push((name.clone(), Local { reg: r, ty: v.ty }));
-                        return Ok(());
+                        return self.bind_local(fx, name, v.ty, r, *pos);
                     }
                     (None, None) => return Err(Diag::new(*pos, "`var` needs an initializer")),
                 };
                 // declared without initializer: zero / null
                 let r = fx.alloc(ty.is_ref(), *pos)?;
                 fx.emit_ri(op::CONST, r, 0);
-                fx.scopes
-                    .last_mut()
-                    .unwrap()
-                    .push((name.clone(), Local { reg: r, ty }));
+                self.bind_local(fx, name, ty, r, *pos)?;
             }
             Stmt::Expr(e) => {
                 if !matches!(
@@ -1415,7 +1624,7 @@ impl<'a> Gen<'a> {
                 step,
                 body,
             } => {
-                fx.scopes.push(vec![]);
+                fx.push_scope();
                 if let Some(i) = init {
                     self.stmt(fx, i)?;
                 }
@@ -1436,9 +1645,7 @@ impl<'a> Gen<'a> {
                 }
                 fx.jump(op::JMP, None, top);
                 fx.bind(end);
-                for (_, l) in fx.scopes.pop().unwrap() {
-                    fx.free(l.reg);
-                }
+                fx.pop_scope();
             }
             Stmt::Return { value, pos } => match (value, fx.ret) {
                 (None, Ty::Void) => fx.emit(&[op::RET_VOID]),
@@ -1447,8 +1654,7 @@ impl<'a> Gen<'a> {
                     return Err(Diag::new(e.pos, "a `void` method returns no value"));
                 }
                 (Some(e), want) => {
-                    let v = self.expr(fx, e)?;
-                    let v = self.coerce(fx, v, want, e.pos)?;
+                    let v = self.expr_as(fx, e, want)?;
                     fx.emit(&[op::RET, v.reg]);
                     fx.release(v);
                 }
@@ -1537,17 +1743,17 @@ impl<'a> Gen<'a> {
         }
         fx.emit(&[get_op, x, seq, i]);
         self.coerce_in(fx, x, elem, var_ty, pos)?;
-        fx.scopes
-            .push(vec![(name.to_string(), Local { reg: x, ty: var_ty })]);
+        fx.push_scope();
+        self.bind_local(fx, name, var_ty, x, pos)?;
         fx.loops.push(Loop { brk: end, cont });
         self.block(fx, body)?;
         fx.loops.pop();
-        fx.scopes.pop();
+        fx.pop_scope();
         fx.bind(cont);
         fx.emit(&[op::ADD, i, i, one]);
         fx.jump(op::JMP, None, top);
         fx.bind(end);
-        for r in [x, seq, len, i, one] {
+        for r in [seq, len, i, one] {
             fx.free(r);
         }
         Ok(())
@@ -1609,7 +1815,7 @@ impl<'a> Gen<'a> {
     /// Evaluate `e` into register `dst` as a `want` (an int widens to a
     /// float).
     fn value_to(&mut self, fx: &mut Fx, e: &Expr, dst: u8, want: Ty) -> R<()> {
-        let v = self.expr(fx, e)?;
+        let v = self.expr_as(fx, e, want)?;
         if v.ty != Ty::Void && v.ty.is_ref() != fx.kinds[dst as usize] {
             self.expect_ty(v.ty, want, e.pos)?;
         }
@@ -1708,8 +1914,7 @@ impl<'a> Gen<'a> {
                 if let Some(items) = init {
                     let idx = fx.temp(false, pos)?;
                     for (k, item) in items.iter().enumerate() {
-                        let v = self.expr(fx, item)?;
-                        let v = self.coerce(fx, v, elem, item.pos)?;
+                        let v = self.expr_as(fx, item, elem)?;
                         fx.emit_ri(op::CONST, idx, k as i32);
                         fx.emit(&[op::APUT, v.reg, arr, idx]);
                         fx.release(v);
@@ -1735,7 +1940,9 @@ impl<'a> Gen<'a> {
                 Ok(Val::fixed(Ty::Class(fx.class), fx.this_reg))
             }
             ExprKind::Name(n) => {
-                if let Some(l) = fx.find(n) {
+                if let Some(l) = fx.find(n)
+                    && l.field.is_none()
+                {
                     return Ok(Val::fixed(l.ty, l.reg));
                 }
                 let p = self.place(fx, e, None)?;
@@ -1747,15 +1954,7 @@ impl<'a> Gen<'a> {
                     return self.read(fx, p, pos);
                 }
                 let o = self.expr(fx, obj)?;
-                if name == "Length" && matches!(o.ty, Ty::Array(_) | Ty::Str) {
-                    fx.release(o);
-                    let r = fx.temp(false, pos)?;
-                    let code = if o.ty == Ty::Str { op::SLEN } else { op::ALEN };
-                    fx.emit(&[code, r, o.reg]);
-                    return Ok(Val::temp(Ty::Int, r));
-                }
-                let p = self.member_of(fx, o, name, pos)?;
-                self.read(fx, p, pos)
+                self.field_read(fx, o, name, pos)
             }
             ExprKind::Call(callee, args) => self.call(fx, callee, args, pos),
             ExprKind::New(cn, args) => {
@@ -1837,6 +2036,10 @@ impl<'a> Gen<'a> {
             ExprKind::Assign(target, op_, value) => self.assign(fx, target, *op_, value, pos),
             ExprKind::IncDec(target, d, prefix) => self.inc_dec(fx, target, *d, *prefix, pos),
             ExprKind::Base => Err(Diag::new(pos, "`base` is used only as `base.Method(...)`")),
+            ExprKind::Lambda(_) => Err(Diag::new(
+                pos,
+                "a lambda needs a delegate type here (`var` can't hold one)",
+            )),
             ExprKind::Is(a, t) | ExprKind::As(a, t) => {
                 let is = matches!(e.kind, ExprKind::Is(..));
                 let target = self.resolve(t, pos)?;
@@ -2003,6 +2206,8 @@ impl<'a> Gen<'a> {
             Base,
             Static,
             Expr(&'e Expr),
+            /// a delegate value: call its `Invoke`
+            Delegate(Val),
         }
         let (mi, recv) = match &callee.kind {
             ExprKind::Field(obj, n) if matches!(obj.kind, ExprKind::Base) => {
@@ -2030,7 +2235,9 @@ impl<'a> Gen<'a> {
                 }
                 (mi, Recv::Base)
             }
-            ExprKind::Name(n) => {
+            ExprKind::Name(n)
+                if fx.find(n).is_none() && self.lookup_method(fx.class, n).is_some() =>
+            {
                 let Some(mi) = self.lookup_method(fx.class, n) else {
                     return Err(Diag::new(pos, format!("unknown method `{n}`")));
                 };
@@ -2060,7 +2267,18 @@ impl<'a> Gen<'a> {
                     (usize::MAX, Recv::Expr(obj))
                 }
             }
-            _ => return Err(Diag::new(pos, "this can't be called")),
+            ExprKind::Name(n)
+                if fx.find(n).is_none()
+                    && !self.has_field(fx.class, n)
+                    && self.property(fx.class, n).is_none() =>
+            {
+                return Err(Diag::new(pos, format!("unknown method `{n}`")));
+            }
+            // a local, field or property holding a delegate, or any expression
+            _ => {
+                let f = self.expr(fx, callee)?;
+                (usize::MAX, Recv::Delegate(f))
+            }
         };
         let (mi, recv_val) = match recv {
             Recv::Expr(obj) => {
@@ -2068,17 +2286,27 @@ impl<'a> Gen<'a> {
                     unreachable!()
                 };
                 let o = self.expr(fx, obj)?;
-                let Ty::Class(c) = o.ty else {
-                    return Err(Diag::new(
-                        pos,
-                        format!("`{}` has no methods", self.ty_name(o.ty)),
-                    ));
+                let method = match o.ty {
+                    Ty::Class(c) => self.lookup_method(c, n),
+                    _ => None,
                 };
-                let Some(mi) = self.lookup_method(c, n) else {
-                    return Err(Diag::new(
-                        pos,
-                        format!("`{}` has no method `{n}`", self.classes[c].name),
-                    ));
+                let Some(mi) = method else {
+                    // a field / property holding a delegate
+                    let Ty::Class(c) = o.ty else {
+                        return Err(Diag::new(
+                            pos,
+                            format!("`{}` has no methods", self.ty_name(o.ty)),
+                        ));
+                    };
+                    if !self.has_field(c, n) && self.property(c, n).is_none() {
+                        return Err(Diag::new(
+                            pos,
+                            format!("`{}` has no method `{n}`", self.classes[c].name),
+                        ));
+                    }
+                    let f = self.field_read(fx, o, n, pos)?;
+                    let inv = self.delegate_target(&f, pos)?;
+                    return self.finish_call(fx, inv, Some(f), args, false, pos);
                 };
                 if self.methods[mi].is_static {
                     return Err(Diag::new(
@@ -2105,6 +2333,7 @@ impl<'a> Gen<'a> {
             }
             Recv::Base => (mi, Some(Val::fixed(Ty::Class(fx.class), fx.this_reg))),
             Recv::Static => (mi, None),
+            Recv::Delegate(f) => (self.delegate_target(&f, pos)?, Some(f)),
         };
         if self.methods[mi].private && self.methods[mi].class != fx.class {
             return Err(Diag::new(
@@ -2115,15 +2344,34 @@ impl<'a> Gen<'a> {
         if self.methods[mi].is_ctor {
             return Err(Diag::new(pos, "constructors are called with `new`"));
         }
-        let m = &self.methods[mi];
-        let dispatch = if matches!(recv, Recv::Base) || m.is_static {
+        self.finish_call(fx, mi, recv_val, args, matches!(recv, Recv::Base), pos)
+    }
+
+    /// `Invoke` of a delegate value.
+    fn delegate_target(&self, f: &Val, pos: Pos) -> R<usize> {
+        match f.ty {
+            Ty::Class(d) if self.classes[d].is_delegate => Ok(self.invoke_of(d)),
+            t => Err(Diag::new(
+                pos,
+                format!("a `{}` can't be called", self.ty_name(t)),
+            )),
+        }
+    }
+
+    /// Evaluate the arguments and call `mi` (`direct`: no dispatch).
+    fn finish_call(
+        &mut self,
+        fx: &mut Fx,
+        mi: usize,
+        recv_val: Option<Val>,
+        args: &[Expr],
+        direct: bool,
+        pos: Pos,
+    ) -> R<Val> {
+        let dispatch = if direct {
             op::CALL
-        } else if self.classes[m.class].is_interface {
-            op::CALL_IFACE
-        } else if m.is_virtual {
-            op::CALL_VIRT
         } else {
-            op::CALL
+            self.dispatch_op(mi)
         };
         let has_recv = recv_val.is_some();
         let first = self.args_block(fx, mi, args, pos, has_recv)?;
@@ -2297,7 +2545,18 @@ impl<'a> Gen<'a> {
     /// target's parts (the assigned value).
     fn place(&mut self, fx: &mut Fx, target: &Expr, next: Option<&Expr>) -> R<Place> {
         match &target.kind {
-            ExprKind::Name(n) if fx.find(n).is_some() => Ok(Place::Local(fx.find(n).unwrap())),
+            ExprKind::Name(n) if fx.find(n).is_some() => {
+                let l = fx.find(n).unwrap();
+                Ok(match l.field {
+                    // captured: a field of its environment
+                    Some(slot) => Place::Field {
+                        obj: Val::fixed(Ty::Null, l.reg),
+                        ty: l.ty,
+                        slot,
+                    },
+                    None => Place::Local(l),
+                })
+            }
             ExprKind::Name(n) => {
                 if self.has_field(fx.class, n) {
                     let (ty, slot) = self.this_field(fx, n, target.pos)?;
@@ -2404,6 +2663,293 @@ impl<'a> Gen<'a> {
             }
             _ => Err(Diag::new(target.pos, "can't assign to this")),
         }
+    }
+
+    /// `o.name` for an evaluated `o`: `Length`, a field, a property.
+    fn field_read(&mut self, fx: &mut Fx, o: Val, name: &str, pos: Pos) -> R<Val> {
+        if name == "Length" && matches!(o.ty, Ty::Array(_) | Ty::Str) {
+            fx.release(o);
+            let r = fx.temp(false, pos)?;
+            let code = if o.ty == Ty::Str { op::SLEN } else { op::ALEN };
+            fx.emit(&[code, r, o.reg]);
+            return Ok(Val::temp(Ty::Int, r));
+        }
+        let p = self.member_of(fx, o, name, pos)?;
+        self.read(fx, p, pos)
+    }
+
+    /// `e` as a value of type `want`: a lambda or a method group becomes a
+    /// delegate object, an int widens to a float.
+    fn expr_as(&mut self, fx: &mut Fx, e: &Expr, want: Ty) -> R<Val> {
+        if let Ty::Class(d) = want
+            && self.classes[d].is_delegate
+        {
+            match &e.kind {
+                ExprKind::Lambda(l) => return self.lambda(fx, l, d, e.pos),
+                ExprKind::Name(n)
+                    if fx.find(n).is_none()
+                        && !self.has_field(fx.class, n)
+                        && self.property(fx.class, n).is_none() =>
+                {
+                    if let Some(m) = self.lookup_method(fx.class, n) {
+                        let target = if self.methods[m].is_static {
+                            None
+                        } else if fx.is_static {
+                            return Err(Diag::new(
+                                e.pos,
+                                format!("instance method `{n}` used in a static method"),
+                            ));
+                        } else {
+                            Some(Val::fixed(Ty::Class(fx.class), fx.this_reg))
+                        };
+                        return self.method_group(fx, d, m, target, e.pos);
+                    }
+                }
+                ExprKind::Field(obj, n) if !matches!(obj.kind, ExprKind::Base) => {
+                    if let Some(c) = self.static_class(fx, obj)? {
+                        if let Some(m) = self
+                            .lookup_method(c, n)
+                            .filter(|&m| self.methods[m].is_static)
+                        {
+                            return self.method_group(fx, d, m, None, e.pos);
+                        }
+                    } else {
+                        let o = self.expr(fx, obj)?;
+                        if let Ty::Class(c) = o.ty
+                            && !self.has_field(c, n)
+                            && self.property(c, n).is_none()
+                            && let Some(m) = self.lookup_method(c, n)
+                        {
+                            if self.methods[m].is_static {
+                                return Err(Diag::new(
+                                    e.pos,
+                                    format!("`{n}` is static: use `{}.{n}`", self.classes[c].name),
+                                ));
+                            }
+                            return self.method_group(fx, d, m, Some(o), e.pos);
+                        }
+                        let v = self.field_read(fx, o, n, e.pos)?;
+                        return self.coerce(fx, v, want, e.pos);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let v = self.expr(fx, e)?;
+        self.coerce(fx, v, want, e.pos)
+    }
+
+    /// `Invoke` of delegate class `d`.
+    fn invoke_of(&self, d: usize) -> usize {
+        self.lookup_method(d, "Invoke")
+            .expect("a delegate has Invoke")
+    }
+
+    /// A lambda as a delegate `d`: a class deriving from `d` whose `Invoke`
+    /// is the body, holding `this` and the environments in scope.
+    fn lambda(&mut self, fx: &mut Fx, lam: &Lambda, d: usize, pos: Pos) -> R<Val> {
+        let inv = self.invoke_of(d);
+        let (pt, rt) = (self.methods[inv].params.clone(), self.methods[inv].ret);
+        if lam.params.len() != pt.len() {
+            return Err(Diag::new(
+                pos,
+                format!(
+                    "`{}` takes {} parameter(s), the lambda {}",
+                    self.classes[d].name,
+                    pt.len(),
+                    lam.params.len()
+                ),
+            ));
+        }
+        for (p, &t) in lam.params.iter().zip(&pt) {
+            if let Some(ty) = &p.ty
+                && self.resolve(ty, p.pos)? != t
+            {
+                return Err(Diag::new(
+                    p.pos,
+                    format!("parameter `{}` is a `{}` here", p.name, self.ty_name(t)),
+                ));
+            }
+        }
+        let lc = self.synthetic_class("lambda", fx.class, Some(d));
+        if !fx.is_static {
+            self.add_field(lc, "this", Ty::Class(fx.class));
+        }
+        let envs: Vec<(u8, usize)> = fx.scopes.iter().filter_map(|s| s.env).collect();
+        for (k, &(_, ec)) in envs.iter().enumerate() {
+            self.add_field(lc, &format!("env{k}"), Ty::Class(ec));
+        }
+        let mi = self.synthetic_invoke(lc, &pt, rt, pos);
+        let def = self.lambda_method(fx, lc, mi, lam, pos)?;
+        self.pending.insert(mi, def);
+        // the object
+        let r = fx.temp(true, pos)?;
+        let cop = self.class_operand(lc, pos)?;
+        fx.emit_rc(op::NEW, r, cop);
+        if !fx.is_static {
+            let f = self.field_ref(lc, "this")?;
+            fx.emit_rrf(op::PUTF, fx.this_reg, r, f);
+        }
+        for (k, &(reg, _)) in envs.iter().enumerate() {
+            let f = self.field_ref(lc, &format!("env{k}"))?;
+            fx.emit_rrf(op::PUTF, reg, r, f);
+        }
+        Ok(Val::temp(Ty::Class(d), r))
+    }
+
+    /// The `Invoke` override of a synthetic delegate class.
+    fn synthetic_invoke(&mut self, lc: usize, pt: &[Ty], rt: Ty, pos: Pos) -> usize {
+        let mi = self.methods.len();
+        self.methods.push(MethodInfo {
+            class: lc,
+            name: "Invoke".into(),
+            params: pt.to_vec(),
+            ret: rt,
+            is_static: false,
+            is_extern: false,
+            is_ctor: false,
+            private: false,
+            is_virtual: true,
+            is_abstract: false,
+            pos,
+            own: Some(self.own_methods.len() as u32),
+        });
+        self.own_methods.push(mi);
+        self.classes[lc].methods.insert("Invoke".into(), mi);
+        mi
+    }
+
+    /// The code of a lambda: its `this` and the captured environments come
+    /// from the lambda object's fields, its parameters from `Invoke`'s.
+    fn lambda_method(
+        &mut self,
+        outer: &Fx,
+        lc: usize,
+        mi: usize,
+        lam: &Lambda,
+        pos: Pos,
+    ) -> R<MethodDef> {
+        let (pt, rt) = (self.methods[mi].params.clone(), self.methods[mi].ret);
+        let def_base = self.method_header(mi);
+        let mut fx = Fx::new(outer.class, outer.is_static, rt);
+        fx.alloc(true, pos)?; // r0: the lambda object
+        let regs: Vec<u8> = pt
+            .iter()
+            .map(|t| fx.alloc(t.is_ref(), pos))
+            .collect::<R<_>>()?;
+        if !outer.is_static {
+            let r = fx.alloc(true, pos)?;
+            let f = self.field_ref(lc, "this")?;
+            fx.emit_rrf(op::GETF, r, 0, f);
+            fx.this_reg = r;
+        }
+        let mut k = 0;
+        for frame in &outer.scopes {
+            let Some((_, ec)) = frame.env else { continue };
+            let r = fx.alloc(true, pos)?;
+            let f = self.field_ref(lc, &format!("env{k}"))?;
+            fx.emit_rrf(op::GETF, r, 0, f);
+            k += 1;
+            let locals = frame
+                .locals
+                .iter()
+                .filter(|(_, l)| l.field.is_some())
+                .map(|(n, l)| (n.clone(), Local { reg: r, ..*l }))
+                .collect();
+            fx.scopes.push(ScopeFrame {
+                locals,
+                env: Some((r, ec)),
+            });
+        }
+        // own parameters (a new frame: an inner lambda may capture them)
+        fx.push_scope();
+        for (p, (&t, r)) in lam.params.iter().zip(pt.iter().zip(regs)) {
+            if fx.find(&p.name).is_some() || outer.find(&p.name).is_some() {
+                return Err(Diag::new(
+                    p.pos,
+                    format!("`{}` is already declared here", p.name),
+                ));
+            }
+            self.bind_local(&mut fx, &p.name, t, r, p.pos)?;
+        }
+        match &lam.body {
+            LambdaBody::Expr(e) if rt == Ty::Void => {
+                let v = self.discarded(&mut fx, e)?;
+                fx.release(v);
+                fx.emit(&[op::RET_VOID]);
+            }
+            LambdaBody::Expr(e) => {
+                let v = self.expr_as(&mut fx, e, rt)?;
+                fx.emit(&[op::RET, v.reg]);
+            }
+            LambdaBody::Block(b) => {
+                self.block(&mut fx, b)?;
+                self.body_tail(&mut fx, b, rt, pos)?;
+            }
+        }
+        self.finish(fx, def_base)
+    }
+
+    /// Method `m` as a delegate `d` (`obj.M`, `M`, `Class.M`): a class
+    /// deriving from `d` whose `Invoke` calls `m` on the stored target.
+    fn method_group(
+        &mut self,
+        fx: &mut Fx,
+        d: usize,
+        m: usize,
+        target: Option<Val>,
+        pos: Pos,
+    ) -> R<Val> {
+        let inv = self.invoke_of(d);
+        let (pt, rt) = (self.methods[inv].params.clone(), self.methods[inv].ret);
+        if self.methods[m].params != pt || self.methods[m].ret != rt {
+            return Err(Diag::new(
+                pos,
+                format!(
+                    "`{}` doesn't match the delegate `{}`",
+                    self.methods[m].name, self.classes[d].name
+                ),
+            ));
+        }
+        let lc = self.synthetic_class("method", fx.class, Some(d));
+        if let Some(t) = target {
+            self.add_field(lc, "target", t.ty);
+        }
+        let mi = self.synthetic_invoke(lc, &pt, rt, pos);
+        // Invoke: call `m` with the stored target and the arguments
+        let def_base = self.method_header(mi);
+        let mut ix = Fx::new(fx.class, true, rt);
+        ix.alloc(true, pos)?;
+        let regs: Vec<u8> = pt
+            .iter()
+            .map(|t| ix.alloc(t.is_ref(), pos))
+            .collect::<R<_>>()?;
+        let recv = match target {
+            Some(_) => {
+                let r = ix.alloc(true, pos)?;
+                let f = self.field_ref(lc, "target")?;
+                ix.emit_rrf(op::GETF, r, 0, f);
+                Some(r)
+            }
+            None => None,
+        };
+        let v = self.invoke(&mut ix, m, recv, &regs, false, pos)?;
+        if rt == Ty::Void {
+            ix.emit(&[op::RET_VOID]);
+        } else {
+            ix.emit(&[op::RET, v.reg]);
+        }
+        let def = self.finish(ix, def_base)?;
+        self.pending.insert(mi, def);
+        let r = fx.temp(true, pos)?;
+        let cop = self.class_operand(lc, pos)?;
+        fx.emit_rc(op::NEW, r, cop);
+        if let Some(t) = target {
+            let f = self.field_ref(lc, "target")?;
+            fx.emit_rrf(op::PUTF, t.reg, r, f);
+            fx.release(t);
+        }
+        Ok(Val::temp(Ty::Class(d), r))
     }
 
     /// Member `name` of evaluated object `o`: a field or an instance property.
@@ -2615,10 +3161,7 @@ impl<'a> Gen<'a> {
             return Ok(Val::fixed(l.ty, l.reg));
         }
         let v = match o {
-            None => {
-                let v = self.expr(fx, value)?;
-                self.coerce(fx, v, ty, value.pos)?
-            }
+            None => self.expr_as(fx, value, ty)?,
             Some(o) => {
                 let cur = self.load(fx, &p, pos)?;
                 let cur = fx.stabilize(cur, value, pos)?;
@@ -2805,8 +3348,18 @@ fn breaks(b: &Block) -> bool {
 
 #[derive(Clone, Copy)]
 struct Local {
+    /// its register, or (captured) its environment object's
     reg: u8,
     ty: Ty,
+    /// captured: its field in the environment
+    field: Option<u16>,
+}
+
+/// A block's locals; `env` holds the captured ones (register, class).
+#[derive(Default)]
+struct ScopeFrame {
+    locals: Vec<(String, Local)>,
+    env: Option<(u8, usize)>,
 }
 
 /// An evaluated expression: its register and whether we own it.
@@ -2849,7 +3402,7 @@ struct Fx {
     kinds: Vec<bool>,
     free_prim: Vec<u8>,
     free_ref: Vec<u8>,
-    scopes: Vec<Vec<(String, Local)>>,
+    scopes: Vec<ScopeFrame>,
     loops: Vec<Loop>,
     labels: Vec<Option<usize>>,
     patches: Vec<(usize, usize)>,
@@ -2882,9 +3435,26 @@ impl Fx {
         self.scopes
             .iter()
             .rev()
-            .flat_map(|s| s.iter().rev())
+            .flat_map(|s| s.locals.iter().rev())
             .find(|(n, _)| n == name)
             .map(|(_, l)| *l)
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(ScopeFrame::default());
+    }
+
+    /// Leave a scope: its registers (and its environment's) are free again.
+    fn pop_scope(&mut self) {
+        let f = self.scopes.pop().unwrap();
+        for (_, l) in f.locals {
+            if l.field.is_none() {
+                self.free(l.reg);
+            }
+        }
+        if let Some((r, _)) = f.env {
+            self.free(r);
+        }
     }
 
     fn new_reg(&mut self, is_ref: bool, pos: Pos) -> R<u8> {
@@ -3129,5 +3699,160 @@ fn writes_locals(e: &Expr) -> bool {
         ExprKind::Call(c, args) => writes_locals(c) || args.iter().any(writes_locals),
         ExprKind::New(_, args) => args.iter().any(writes_locals),
         _ => false,
+    }
+}
+
+/// Which locals / parameters lambdas capture: a name used inside a lambda
+/// that resolves to a declaration outside it.
+#[derive(Default)]
+struct Capture {
+    /// declarations in scope: name, position, lambda depth
+    scopes: Vec<Vec<(String, Pos, usize)>>,
+    depth: usize,
+    out: HashSet<Pos>,
+}
+
+impl Capture {
+    fn declare(&mut self, name: &str, pos: Pos) {
+        let d = self.depth;
+        self.scopes
+            .last_mut()
+            .unwrap()
+            .push((name.to_string(), pos, d));
+    }
+
+    fn use_name(&mut self, name: &str) {
+        let found = self
+            .scopes
+            .iter()
+            .rev()
+            .flat_map(|s| s.iter().rev())
+            .find(|(n, _, _)| n == name);
+        if let Some(&(_, pos, d)) = found
+            && d < self.depth
+        {
+            self.out.insert(pos);
+        }
+    }
+
+    fn block(&mut self, b: &Block) {
+        self.scopes.push(vec![]);
+        for s in b {
+            self.stmt(s);
+        }
+        self.scopes.pop();
+    }
+
+    fn stmt(&mut self, s: &Stmt) {
+        match s {
+            Stmt::Local {
+                name, init, pos, ..
+            } => {
+                if let Some(e) = init {
+                    self.expr(e);
+                }
+                self.declare(name, *pos);
+            }
+            Stmt::Expr(e) => self.expr(e),
+            Stmt::If { cond, then, els } => {
+                self.expr(cond);
+                self.block(then);
+                if let Some(b) = els {
+                    self.block(b);
+                }
+            }
+            Stmt::While { cond, body } => {
+                self.expr(cond);
+                self.block(body);
+            }
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                self.scopes.push(vec![]);
+                if let Some(i) = init {
+                    self.stmt(i);
+                }
+                for e in cond.iter().chain(step) {
+                    self.expr(e);
+                }
+                self.block(body);
+                self.scopes.pop();
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(e) = value {
+                    self.expr(e);
+                }
+            }
+            Stmt::Break(_) | Stmt::Continue(_) => {}
+            Stmt::Block(b) => self.block(b),
+            Stmt::Foreach {
+                name,
+                iter,
+                body,
+                pos,
+                ..
+            } => {
+                self.expr(iter);
+                self.scopes.push(vec![]);
+                self.declare(name, *pos);
+                self.block(body);
+                self.scopes.pop();
+            }
+        }
+    }
+
+    fn expr(&mut self, e: &Expr) {
+        match &e.kind {
+            ExprKind::Name(n) => self.use_name(n),
+            ExprKind::Field(a, _)
+            | ExprKind::Unary(_, a)
+            | ExprKind::Is(a, _)
+            | ExprKind::As(a, _)
+            | ExprKind::Cast(_, a)
+            | ExprKind::IncDec(a, _, _) => self.expr(a),
+            ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) | ExprKind::Assign(a, _, b) => {
+                self.expr(a);
+                self.expr(b);
+            }
+            ExprKind::Cond(a, b, c) => {
+                self.expr(a);
+                self.expr(b);
+                self.expr(c);
+            }
+            ExprKind::Call(c, args) => {
+                self.expr(c);
+                args.iter().for_each(|a| self.expr(a));
+            }
+            ExprKind::New(_, args) => args.iter().for_each(|a| self.expr(a)),
+            ExprKind::NewArray { len, init, .. } => {
+                if let Some(l) = len {
+                    self.expr(l);
+                }
+                init.iter().flatten().for_each(|a| self.expr(a));
+            }
+            ExprKind::Lambda(l) => {
+                self.depth += 1;
+                self.scopes.push(vec![]);
+                for p in &l.params {
+                    self.declare(&p.name, p.pos);
+                }
+                match &l.body {
+                    LambdaBody::Expr(b) => self.expr(b),
+                    LambdaBody::Block(b) => self.block(b),
+                }
+                self.scopes.pop();
+                self.depth -= 1;
+            }
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Str(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Null
+            | ExprKind::This
+            | ExprKind::Base => {}
+        }
     }
 }

@@ -10,7 +10,8 @@ const LIB: &str = "namespace Ferrite;
     public class Debug {
         public static extern void Print(int value);
         public static extern void Log(string text);
-    }";
+    }
+    public delegate void Action();";
 
 #[derive(Default)]
 struct Rec {
@@ -1192,4 +1193,170 @@ fn property_errors() {
         let e = error(src);
         assert!(e.contains(want), "{src}\n  expected `{want}`, got: {e}");
     }
+}
+
+#[test]
+fn delegates_and_lambdas() {
+    let out = run("
+        delegate int Op(int a, int b);
+        delegate void Handler(int v);
+        class Calc {
+            int bias = 100;
+            public int Add(int a, int b) { return a + b + bias; }
+            public static int Mul(int a, int b) { return a * b; }
+        }
+        class Program {
+            int field = 7;
+            Op stored = (a, b) => a - b;
+            int Apply(Op f, int x, int y) { return f(x, y); }
+            int Twice(int a, int b) { return 2 * (a + b); }
+            void Main() {
+                Op add = (a, b) => a + b;
+                Debug.Print(add(2, 3));
+                Debug.Print(Apply((int a, int b) => a * 10 + b, 4, 2));
+                Debug.Print(Apply(Calc.Mul, 6, 7));
+                Calc c = new Calc();
+                Debug.Print(Apply(c.Add, 1, 2));
+                Debug.Print(Apply(Twice, 1, 2));
+                Debug.Print(stored(10, 3));
+                Op uses_this = (a, b) => a + field;
+                field = 8;
+                Debug.Print(uses_this(1, 0));
+                Handler h = v => Debug.Print(v * 2);
+                h(21);
+                Op[] ops = new Op[] { add, (a, b) => a % b };
+                Debug.Print(ops[1](17, 5));
+                Action noop = () => { };
+                noop();
+                Op nul = null;
+                Debug.Print(nul == null ? 1 : 0);
+            }
+        }");
+    assert_eq!(out, vec![5, 42, 42, 103, 6, 7, 9, 42, 2, 1]);
+}
+
+#[test]
+fn closures_capture_variables() {
+    let out = run("
+        delegate int Get();
+        class Counter { public Action Inc; public Get Read; }
+        class Program {
+            Counter Make(int start) {
+                int n = start;                       // shared by both lambdas
+                Counter c = new Counter();
+                c.Inc = () => n++;
+                c.Read = () => n;
+                return c;
+            }
+            void Main() {
+                Counter a = Make(10); Counter b = Make(100);
+                a.Inc(); a.Inc(); b.Inc();
+                Debug.Print(a.Read()); Debug.Print(b.Read());
+                int x = 1;
+                Get gx = () => x * 10;
+                x = 5;                               // by reference, as C#
+                Debug.Print(gx());
+                // a new variable per loop pass
+                Get[] fs = new Get[3];
+                for (int i = 0; i < 3; i++) { int j = i; fs[i] = () => j; }
+                foreach (int k in new int[] { 7, 8 }) { if (k == 8) fs[2] = () => k; }
+                Debug.Print(fs[0]() * 100 + fs[1]() * 10 + fs[2]());
+                // nested lambdas see the outer ones' variables
+                int total = 0;
+                Action outer = () => {
+                    int inner = 3;
+                    Action add = () => { total += inner; inner++; };
+                    add(); add();
+                };
+                outer(); outer();
+                Debug.Print(total);
+                // a captured parameter
+                Get g = Capture(41);
+                Debug.Print(g());
+            }
+            Get Capture(int p) { p++; return () => p; }
+        }");
+    assert_eq!(out, vec![12, 101, 50, 18, 14, 42]);
+}
+
+#[test]
+fn delegate_errors() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "class Program { void Main() { var f = () => 1; } }",
+            "needs a delegate type",
+        ),
+        (
+            "delegate int Op(int a); class Program { void Main() { Op f = (a, b) => a; } }",
+            "takes 1 parameter(s), the lambda 2",
+        ),
+        (
+            "delegate int Op(int a); class Program { void Main() { Op f = (bool a) => 1; } }",
+            "is a `int` here",
+        ),
+        (
+            "delegate int Op(int a); class Program { void Main() { Op f = a => true; } }",
+            "expected `int`, found `bool`",
+        ),
+        (
+            "delegate int Op(int a); class Program { bool F(int a) { return true; } void Main() { Op f = F; } }",
+            "doesn't match the delegate `Op`",
+        ),
+        (
+            "delegate int Op(int a); class Program { void Main() { Op f = new Op(); } }",
+            "abstract",
+        ),
+        (
+            "class Program { void Main() { int x = 1; x(); } }",
+            "a `int` can't be called",
+        ),
+        (
+            "delegate void A(); class Program { void Main() { A f = () => { return 1; }; } }",
+            "returns no value",
+        ),
+        (
+            "delegate int G(); class Program { void Main() { G f = () => { }; } }",
+            "not all code paths",
+        ),
+        (
+            "delegate int G(int x); class Program { void Main() { int x = 1; G f = x => x; } }",
+            "already declared",
+        ),
+    ];
+    for (src, want) in cases {
+        let e = error(src);
+        assert!(e.contains(want), "{src}\n  expected `{want}`, got: {e}");
+    }
+}
+
+/// Lambdas survive collections: environments and delegate objects are
+/// ordinary heap objects.
+#[test]
+fn closures_under_gc() {
+    let src = "
+        delegate int Get();
+        class Program {
+            void Main() {
+                Get[] keep = new Get[50];
+                for (int round = 0; round < 40; round++) {
+                    for (int i = 0; i < 50; i++) {
+                        int v = round * 1000 + i;
+                        Get g = () => v;
+                        if (round == 39) keep[i] = g;
+                    }
+                }
+                int sum = 0;
+                foreach (Get g in keep) sum += g() - 39000;
+                Debug.Print(sum);
+            }
+        }";
+    let small = Limits {
+        heap_initial_words: 256,
+        heap_limit_words: 4096,
+        ..Limits::default()
+    };
+    let (out, r, vm) = exec(src, small);
+    r.unwrap();
+    assert_eq!(out, vec![1225]);
+    assert!(vm.heap.stats().collections > 0);
 }

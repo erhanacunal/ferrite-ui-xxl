@@ -14,7 +14,7 @@ use std::fmt;
 use ferrite_format::Module;
 
 /// A source position: file index, 1-based line and column.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Pos {
     pub file: u16,
     pub line: u32,

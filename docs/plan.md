@@ -92,11 +92,14 @@ platform port, so the render tree is ported once, onto the new view model.
   with conversions, content equality), arrays (prim / ref, jagged,
   initializers), `foreach`, `Debug.Log`; module format v4 (array dims,
   string kind). 37 tests.
+- 2026-11-24: properties (accessors as `get_X` / `set_X`), delegates,
+  lambdas with C# closures (environment objects per scope), method groups;
+  no VM change (delegates are abstract classes, lambdas synthetic
+  subclasses). 43 tests.
 
 ## Next steps
 
 1. VM on the board: a minimal BSP entry that runs a module from storage and
    prints over the console (the start of phase 3).
-2. Delegates / lambdas (event handlers), properties.
-3. Package manifest (permissions, required libraries + versions).
-4. String methods, `char`, packed `byte[]`.
+2. Package manifest (permissions, required libraries + versions).
+3. String methods, `char`, packed `byte[]`; multicast delegates / events.

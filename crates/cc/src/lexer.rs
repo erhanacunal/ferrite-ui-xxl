@@ -28,6 +28,7 @@ const KEYWORDS: &[&str] = &[
     "string",
     "var",
     "foreach",
+    "delegate",
     "in",
     "new",
     "return",

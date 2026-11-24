@@ -85,6 +85,19 @@ carry no state).
   static (computed only), `virtual` / `override` / `abstract`, in
   interfaces (`int X { get; }`), and `base.X` reads the base version. Reads,
   assignments, compound assignments and `++` / `--` call them.
+- **Delegates:** `delegate int Op(int a, int b);` declares a type (an
+  abstract class with `abstract int Invoke(int a, int b)`); the framework has
+  `Ferrite.Action` (`void ()`). A value is made from a lambda (`(a, b) => a +
+  b`, `x => { ... }`, `() => ...`, typed `(int a) => ...`) or a method group
+  (`Calc.Mul`, `obj.Add`, `Twice`; same parameter and return types), where a
+  delegate type is expected: variables, fields, arguments, returns, array
+  elements (not `var`). `f(args)` calls it (a null one faults). No
+  multicast (`+=`) yet.
+- **Closures:** as C#, a lambda captures variables, not values: captured
+  locals and parameters live in an environment object per scope (one per
+  loop pass), shared by every lambda that uses them; `this` is captured too.
+  A lambda / method group compiles to a class `Outer<lambdaN>` deriving from
+  the delegate, so calling one is a virtual call.
 - **Type tests:** `e is T` (bool; false for null), `e as T` (null when not a
   `T`), `(T)e` (an upcast is free; a downcast is checked and faults with
   `InvalidCast`, null passes). Casting between unrelated classes is a compile
@@ -117,6 +130,5 @@ carry no state).
   image).
 - `char`, string methods (`Substring`, `IndexOf`, `Split`, formatting),
   `byte[]` packed four per word, `int.Parse`.
-- Delegates / lambdas (event handlers).
 - Exceptions (`try` / `catch` / `throw`), then generics.
 - Several compile errors per run, warnings.

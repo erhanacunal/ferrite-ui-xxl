@@ -33,6 +33,8 @@ pub struct ClassDecl {
     pub bases: Vec<String>,
     pub is_interface: bool,
     pub is_abstract: bool,
+    /// `delegate R Name(params);`: an abstract class with `abstract R Invoke(params)`
+    pub is_delegate: bool,
     pub fields: Vec<FieldDecl>,
     pub methods: Vec<MethodDecl>,
     pub ctors: Vec<MethodDecl>,
@@ -78,6 +80,26 @@ pub struct Unit {
 }
 
 pub type Block = Vec<Stmt>;
+
+#[derive(Debug)]
+pub struct Lambda {
+    pub params: Vec<LambdaParam>,
+    pub body: LambdaBody,
+}
+
+#[derive(Debug)]
+pub struct LambdaParam {
+    pub name: String,
+    /// written type (`(int x) => ...`), else from the delegate
+    pub ty: Option<Type>,
+    pub pos: Pos,
+}
+
+#[derive(Debug)]
+pub enum LambdaBody {
+    Expr(Box<Expr>),
+    Block(Block),
+}
 
 #[derive(Debug)]
 pub enum Stmt {
@@ -188,6 +210,8 @@ pub enum ExprKind {
     Cast(Type, Box<Expr>),
     /// `a[i]`
     Index(Box<Expr>, Box<Expr>),
+    /// `(a, b) => e`, `x => { ... }`
+    Lambda(Box<Lambda>),
     /// `new T[n]` (elements of type `T`; `new int[n][]`: `int[]`) or
     /// `new T[] { a, b }`
     NewArray {

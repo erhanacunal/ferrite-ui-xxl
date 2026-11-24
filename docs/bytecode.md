@@ -14,7 +14,7 @@ package version, entry class (an own class, `Program`, or `NONE` =
 - **import methods:** (class, name) of methods of imported classes.
 - **field refs:** (class, name) of every field the code reads or writes.
 - **classes:** full name, superclass (an earlier own class, an imported one,
-  or `NONE`), flags (`INTERFACE`, `ABSTRACT`), interfaces (implemented; an
+  or `NONE`), flags (`INTERFACE`, `ABSTRACT`, `DELEGATE`), interfaces (implemented; an
   interface: extended), own fields (name, flags (`PRIVATE`), type).
 - **methods:** class, name, flags (`STATIC`, `NATIVE`, `CTOR`, `PRIVATE`,
   `VIRTUAL` = has a vtable slot, `ABSTRACT` = no code),

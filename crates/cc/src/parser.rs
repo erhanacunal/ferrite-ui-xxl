@@ -95,6 +95,10 @@ impl Parser {
                 return Err(self.unexpected("a class (`using` / `namespace` go first)"));
             }
             let mods = self.mods()?;
+            if self.is("delegate") {
+                u.classes.push(self.delegate()?);
+                continue;
+            }
             u.classes.push(self.class(mods)?);
         }
         Ok(u)
@@ -153,6 +157,7 @@ impl Parser {
             bases,
             is_interface,
             is_abstract: class_mods.is_abstract,
+            is_delegate: false,
             fields: vec![],
             methods: vec![],
             ctors: vec![],
@@ -223,6 +228,70 @@ impl Parser {
             }
         }
         Ok(c)
+    }
+
+    /// `delegate R Name(params);`
+    fn delegate(&mut self) -> R<ClassDecl> {
+        let pos = self.pos();
+        self.expect("delegate")?;
+        let ret = self.ty()?;
+        let name = self.ident()?;
+        let params = self.params()?;
+        self.expect(";")?;
+        let invoke = MethodDecl {
+            name: "Invoke".into(),
+            ret,
+            params,
+            body: None,
+            mods: Mods {
+                is_abstract: true,
+                ..Mods::default()
+            },
+            base_args: None,
+            pos,
+        };
+        Ok(ClassDecl {
+            name,
+            bases: vec![],
+            is_interface: false,
+            is_abstract: true,
+            is_delegate: true,
+            fields: vec![],
+            methods: vec![invoke],
+            ctors: vec![],
+            pos,
+        })
+    }
+
+    /// After `(`: a lambda's parameter list (`) =>` after the matching `)`)?
+    fn at_lambda(&self) -> bool {
+        let mut depth = 1;
+        let mut i = 0;
+        loop {
+            match self.peek_at(i) {
+                Tok::Sym("(") => depth += 1,
+                Tok::Sym(")") => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return *self.peek_at(i + 1) == Tok::Sym("=>");
+                    }
+                }
+                Tok::Sym(";" | "{" | "}") | Tok::Eof => return false,
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    /// A lambda after its parameters: `=> expr` or `=> { ... }`.
+    fn lambda_body(&mut self, params: Vec<LambdaParam>) -> R<ExprKind> {
+        self.expect("=>")?;
+        let body = if self.is("{") {
+            LambdaBody::Block(self.block()?)
+        } else {
+            LambdaBody::Expr(Box::new(self.expr()?))
+        };
+        Ok(ExprKind::Lambda(Box::new(Lambda { params, body })))
     }
 
     /// A property: its accessors become methods `get_X` / `set_X(value)`; an
@@ -825,7 +894,37 @@ impl Parser {
             Tok::Int(v) => ExprKind::Int(v),
             Tok::Float(v) => ExprKind::Float(v),
             Tok::Str(s) => ExprKind::Str(s),
+            Tok::Ident(n) if self.is("=>") => {
+                let params = vec![LambdaParam {
+                    name: n,
+                    ty: None,
+                    pos,
+                }];
+                self.lambda_body(params)?
+            }
             Tok::Ident(n) => ExprKind::Name(n),
+            Tok::Sym("(") if self.at_lambda() => {
+                let mut params = vec![];
+                if !self.eat(")") {
+                    loop {
+                        let ppos = self.pos();
+                        let untyped = matches!(self.peek(), Tok::Ident(_))
+                            && matches!(self.peek_at(1), Tok::Sym("," | ")"));
+                        let ty = if untyped { None } else { Some(self.ty()?) };
+                        let name = self.ident()?;
+                        params.push(LambdaParam {
+                            name,
+                            ty,
+                            pos: ppos,
+                        });
+                        if self.eat(")") {
+                            break;
+                        }
+                        self.expect(",")?;
+                    }
+                }
+                self.lambda_body(params)?
+            }
             Tok::Sym("true") => ExprKind::Bool(true),
             Tok::Sym("false") => ExprKind::Bool(false),
             Tok::Sym("null") => ExprKind::Null,

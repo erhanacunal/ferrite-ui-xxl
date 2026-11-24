@@ -1,0 +1,4 @@
+namespace Ferrite;
+
+// A callback without parameters or result (event handlers, posted work).
+public delegate void Action();
