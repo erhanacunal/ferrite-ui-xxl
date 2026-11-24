@@ -1,0 +1,17 @@
+[package]
+name = "ferrite-cc"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# The compiler (host). `fr` is its command line: build / run / dis.
+[lib]
+name = "ferrite_cc"
+
+[[bin]]
+name = "fr"
+path = "src/main.rs"
+
+[dependencies]
+ferrite-format = { path = "../format" }
+ferrite-vm = { path = "../vm" }

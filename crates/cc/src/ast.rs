@@ -1,0 +1,127 @@
+//! Syntax tree.
+
+use crate::Pos;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Type {
+    Void,
+    Int,
+    Bool,
+    Class(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Mods {
+    pub is_static: bool,
+    pub is_extern: bool,
+    pub is_private: bool,
+}
+
+#[derive(Debug)]
+pub struct ClassDecl {
+    pub name: String,
+    pub base: Option<String>,
+    pub fields: Vec<FieldDecl>,
+    pub methods: Vec<MethodDecl>,
+    pub ctors: Vec<MethodDecl>,
+    pub pos: Pos,
+}
+
+#[derive(Debug)]
+pub struct FieldDecl {
+    pub name: String,
+    pub ty: Type,
+    pub init: Option<Expr>,
+    pub mods: Mods,
+    pub pos: Pos,
+}
+
+#[derive(Debug)]
+pub struct Param {
+    pub name: String,
+    pub ty: Type,
+    pub pos: Pos,
+}
+
+#[derive(Debug)]
+pub struct MethodDecl {
+    pub name: String,
+    pub ret: Type,
+    pub params: Vec<Param>,
+    /// None for `extern`
+    pub body: Option<Block>,
+    pub mods: Mods,
+    pub pos: Pos,
+}
+
+pub type Block = Vec<Stmt>;
+
+#[derive(Debug)]
+pub enum Stmt {
+    /// `T x = e;` or `var x = e;` (`ty` None)
+    Local { name: String, ty: Option<Type>, init: Option<Expr>, pos: Pos },
+    Expr(Expr),
+    If { cond: Expr, then: Block, els: Option<Block> },
+    While { cond: Expr, body: Block },
+    For { init: Option<Box<Stmt>>, cond: Option<Expr>, step: Option<Expr>, body: Block },
+    Return { value: Option<Expr>, pos: Pos },
+    Break(Pos),
+    Continue(Pos),
+    Block(Block),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+    Ushr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    AndAnd,
+    OrOr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnOp {
+    Neg,
+    Not,
+    Inv,
+}
+
+#[derive(Debug)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub pos: Pos,
+}
+
+#[derive(Debug)]
+pub enum ExprKind {
+    Int(i64),
+    Bool(bool),
+    Null,
+    This,
+    Name(String),
+    Field(Box<Expr>, String),
+    /// `callee(args)`: callee is a `Name` or a `Field`
+    Call(Box<Expr>, Vec<Expr>),
+    New(String, Vec<Expr>),
+    Binary(BinOp, Box<Expr>, Box<Expr>),
+    Unary(UnOp, Box<Expr>),
+    /// `target = value` / `target op= value` (op Some)
+    Assign(Box<Expr>, Option<BinOp>, Box<Expr>),
+    /// `++x` / `x++` / `--x` / `x--`: (target, +1 or -1, prefix)
+    IncDec(Box<Expr>, i32, bool),
+    Cond(Box<Expr>, Box<Expr>, Box<Expr>),
+}

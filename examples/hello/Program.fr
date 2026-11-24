@@ -1,0 +1,61 @@
+// The first program: classes, fields, constructors, loops, the GC.
+class Counter {
+    private int count;
+    public int step = 1;
+
+    public Counter(int start) {
+        count = start;
+    }
+
+    public void Tick() {
+        count += step;
+    }
+
+    public int Value() {
+        return count;
+    }
+}
+
+class Node {
+    public int value;
+    public Node next;
+
+    public Node(int v, Node n) {
+        value = v;
+        next = n;
+    }
+}
+
+class Program {
+    Counter counter = new Counter(10);
+
+    void Main() {
+        for (int i = 0; i < 5; i++) {
+            counter.Tick();
+        }
+        Debug.Print(counter.Value());       // 15
+        Debug.Print(Fib(20));               // 6765
+
+        // A long-lived list plus lots of garbage: the GC keeps only the list.
+        Node list = null;
+        for (int i = 0; i < 100000; i++) {
+            Node garbage = new Node(i, null);
+            if (i % 1000 == 0) {
+                list = new Node(i, list);
+            }
+        }
+        int sum = 0;
+        int n = 0;
+        while (list != null) {
+            sum += list.value;
+            n++;
+            list = list.next;
+        }
+        Debug.Print(n);                     // 100
+        Debug.Print(sum);                   // 4950000
+    }
+
+    static int Fib(int n) {
+        return n < 2 ? n : Fib(n - 1) + Fib(n - 2);
+    }
+}

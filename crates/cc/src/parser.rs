@@ -1,0 +1,436 @@
+//! Recursive-descent parser (C#-like syntax, docs/language.md).
+
+use crate::ast::*;
+use crate::lexer::{Tok, Token};
+use crate::{Diag, Pos};
+
+pub struct Parser {
+    toks: Vec<Token>,
+    at: usize,
+}
+
+type R<T> = Result<T, Diag>;
+
+impl Parser {
+    pub fn new(toks: Vec<Token>) -> Parser {
+        Parser { toks, at: 0 }
+    }
+
+    fn peek(&self) -> &Tok {
+        &self.toks[self.at].tok
+    }
+    fn peek_at(&self, n: usize) -> &Tok {
+        &self.toks[(self.at + n).min(self.toks.len() - 1)].tok
+    }
+    fn pos(&self) -> Pos {
+        self.toks[self.at].pos
+    }
+    fn bump(&mut self) -> Tok {
+        let t = self.toks[self.at].tok.clone();
+        if self.at + 1 < self.toks.len() {
+            self.at += 1;
+        }
+        t
+    }
+    fn is(&self, s: &str) -> bool {
+        matches!(self.peek(), Tok::Sym(x) if *x == s)
+    }
+    fn eat(&mut self, s: &str) -> bool {
+        if self.is(s) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+    fn expect(&mut self, s: &str) -> R<()> {
+        if self.eat(s) {
+            Ok(())
+        } else {
+            Err(self.unexpected(&format!("`{s}`")))
+        }
+    }
+    fn unexpected(&self, wanted: &str) -> Diag {
+        let found = match self.peek() {
+            Tok::Ident(n) => format!("`{n}`"),
+            Tok::Int(v) => format!("`{v}`"),
+            Tok::Sym(s) => format!("`{s}`"),
+            Tok::Eof => "end of file".to_string(),
+        };
+        Diag::new(self.pos(), format!("expected {wanted}, found {found}"))
+    }
+    fn ident(&mut self) -> R<String> {
+        match self.peek().clone() {
+            Tok::Ident(n) => {
+                self.bump();
+                Ok(n)
+            }
+            _ => Err(self.unexpected("a name")),
+        }
+    }
+
+    pub fn unit(&mut self) -> R<Vec<ClassDecl>> {
+        let mut classes = Vec::new();
+        while *self.peek() != Tok::Eof {
+            self.mods()?;
+            classes.push(self.class()?);
+        }
+        Ok(classes)
+    }
+
+    fn mods(&mut self) -> R<Mods> {
+        let mut m = Mods::default();
+        loop {
+            if self.eat("public") || self.eat("protected") {
+            } else if self.eat("private") {
+                m.is_private = true;
+            } else if self.eat("static") {
+                m.is_static = true;
+            } else if self.eat("extern") {
+                m.is_extern = true;
+            } else {
+                return Ok(m);
+            }
+        }
+    }
+
+    fn class(&mut self) -> R<ClassDecl> {
+        let pos = self.pos();
+        self.expect("class")?;
+        let name = self.ident()?;
+        let base = if self.eat(":") { Some(self.ident()?) } else { None };
+        self.expect("{")?;
+        let mut c = ClassDecl { name, base, fields: vec![], methods: vec![], ctors: vec![], pos };
+        while !self.eat("}") {
+            let pos = self.pos();
+            let mods = self.mods()?;
+            if matches!(self.peek(), Tok::Ident(n) if *n == c.name) && *self.peek_at(1) == Tok::Sym("(") {
+                self.bump();
+                let params = self.params()?;
+                let body = Some(self.block()?);
+                c.ctors.push(MethodDecl { name: ".ctor".into(), ret: Type::Void, params, body, mods, pos });
+                continue;
+            }
+            let ty = self.ty()?;
+            let name = self.ident()?;
+            if self.is("(") {
+                let params = self.params()?;
+                let body = if mods.is_extern {
+                    self.expect(";")?;
+                    None
+                } else {
+                    Some(self.block()?)
+                };
+                c.methods.push(MethodDecl { name, ret: ty, params, body, mods, pos });
+            } else {
+                let init = if self.eat("=") { Some(self.expr()?) } else { None };
+                self.expect(";")?;
+                c.fields.push(FieldDecl { name, ty, init, mods, pos });
+            }
+        }
+        Ok(c)
+    }
+
+    fn ty(&mut self) -> R<Type> {
+        Ok(match self.peek().clone() {
+            Tok::Sym("void") => {
+                self.bump();
+                Type::Void
+            }
+            Tok::Sym("int") => {
+                self.bump();
+                Type::Int
+            }
+            Tok::Sym("bool") => {
+                self.bump();
+                Type::Bool
+            }
+            Tok::Ident(n) => {
+                self.bump();
+                Type::Class(n)
+            }
+            _ => return Err(self.unexpected("a type")),
+        })
+    }
+
+    fn params(&mut self) -> R<Vec<Param>> {
+        self.expect("(")?;
+        let mut ps = Vec::new();
+        if !self.eat(")") {
+            loop {
+                let pos = self.pos();
+                let ty = self.ty()?;
+                let name = self.ident()?;
+                ps.push(Param { name, ty, pos });
+                if self.eat(")") {
+                    break;
+                }
+                self.expect(",")?;
+            }
+        }
+        Ok(ps)
+    }
+
+    fn block(&mut self) -> R<Block> {
+        self.expect("{")?;
+        let mut stmts = Vec::new();
+        while !self.eat("}") {
+            stmts.push(self.stmt()?);
+        }
+        Ok(stmts)
+    }
+
+    /// Does a local declaration start here?
+    fn at_local(&self) -> bool {
+        match self.peek() {
+            Tok::Sym("int" | "bool" | "var") => true,
+            Tok::Ident(_) => matches!(self.peek_at(1), Tok::Ident(_)),
+            _ => false,
+        }
+    }
+
+    fn local(&mut self) -> R<Stmt> {
+        let pos = self.pos();
+        let ty = if self.eat("var") { None } else { Some(self.ty()?) };
+        let name = self.ident()?;
+        let init = if self.eat("=") { Some(self.expr()?) } else { None };
+        Ok(Stmt::Local { name, ty, init, pos })
+    }
+
+    fn stmt(&mut self) -> R<Stmt> {
+        let pos = self.pos();
+        if self.is("{") {
+            return Ok(Stmt::Block(self.block()?));
+        }
+        if self.eat("if") {
+            self.expect("(")?;
+            let cond = self.expr()?;
+            self.expect(")")?;
+            let then = self.body()?;
+            let els = if self.eat("else") { Some(self.body()?) } else { None };
+            return Ok(Stmt::If { cond, then, els });
+        }
+        if self.eat("while") {
+            self.expect("(")?;
+            let cond = self.expr()?;
+            self.expect(")")?;
+            return Ok(Stmt::While { cond, body: self.body()? });
+        }
+        if self.eat("for") {
+            self.expect("(")?;
+            let init = if self.is(";") {
+                None
+            } else if self.at_local() {
+                Some(Box::new(self.local()?))
+            } else {
+                Some(Box::new(Stmt::Expr(self.expr()?)))
+            };
+            self.expect(";")?;
+            let cond = if self.is(";") { None } else { Some(self.expr()?) };
+            self.expect(";")?;
+            let step = if self.is(")") { None } else { Some(self.expr()?) };
+            self.expect(")")?;
+            return Ok(Stmt::For { init, cond, step, body: self.body()? });
+        }
+        if self.eat("return") {
+            let value = if self.is(";") { None } else { Some(self.expr()?) };
+            self.expect(";")?;
+            return Ok(Stmt::Return { value, pos });
+        }
+        if self.eat("break") {
+            self.expect(";")?;
+            return Ok(Stmt::Break(pos));
+        }
+        if self.eat("continue") {
+            self.expect(";")?;
+            return Ok(Stmt::Continue(pos));
+        }
+        let s = if self.at_local() { self.local()? } else { Stmt::Expr(self.expr()?) };
+        self.expect(";")?;
+        Ok(s)
+    }
+
+    /// A statement as a block (the body of if / while / for).
+    fn body(&mut self) -> R<Block> {
+        if self.is("{") { self.block() } else { Ok(vec![self.stmt()?]) }
+    }
+
+    pub fn expr(&mut self) -> R<Expr> {
+        let lhs = self.cond()?;
+        let pos = self.pos();
+        let op = match self.peek() {
+            Tok::Sym("=") => None,
+            Tok::Sym(s) => match compound(s) {
+                Some(op) => Some(op),
+                None => return Ok(lhs),
+            },
+            _ => return Ok(lhs),
+        };
+        self.bump();
+        let rhs = self.expr()?;
+        Ok(Expr { kind: ExprKind::Assign(Box::new(lhs), op, Box::new(rhs)), pos })
+    }
+
+    fn cond(&mut self) -> R<Expr> {
+        let c = self.binary(0)?;
+        if !self.is("?") {
+            return Ok(c);
+        }
+        let pos = self.pos();
+        self.bump();
+        let a = self.expr()?;
+        self.expect(":")?;
+        let b = self.cond()?;
+        Ok(Expr { kind: ExprKind::Cond(Box::new(c), Box::new(a), Box::new(b)), pos })
+    }
+
+    fn binary(&mut self, min: u8) -> R<Expr> {
+        let mut lhs = self.unary()?;
+        while let Tok::Sym(s) = self.peek() {
+            let Some((op, prec)) = binop(s) else { break };
+            if prec < min {
+                break;
+            }
+            let pos = self.pos();
+            self.bump();
+            let rhs = self.binary(prec + 1)?;
+            lhs = Expr { kind: ExprKind::Binary(op, Box::new(lhs), Box::new(rhs)), pos };
+        }
+        Ok(lhs)
+    }
+
+    fn unary(&mut self) -> R<Expr> {
+        let pos = self.pos();
+        let op = match self.peek() {
+            Tok::Sym("-") => Some(UnOp::Neg),
+            Tok::Sym("!") => Some(UnOp::Not),
+            Tok::Sym("~") => Some(UnOp::Inv),
+            Tok::Sym("+") => {
+                self.bump();
+                return self.unary();
+            }
+            Tok::Sym(s @ ("++" | "--")) => {
+                let d = if *s == "++" { 1 } else { -1 };
+                self.bump();
+                let e = self.unary()?;
+                return Ok(Expr { kind: ExprKind::IncDec(Box::new(e), d, true), pos });
+            }
+            _ => None,
+        };
+        if let Some(op) = op {
+            self.bump();
+            let e = self.unary()?;
+            // fold a negative literal so i32::MIN is writable
+            if let (UnOp::Neg, ExprKind::Int(v)) = (op, &e.kind) {
+                return Ok(Expr { kind: ExprKind::Int(-v), pos });
+            }
+            return Ok(Expr { kind: ExprKind::Unary(op, Box::new(e)), pos });
+        }
+        self.postfix()
+    }
+
+    fn postfix(&mut self) -> R<Expr> {
+        let mut e = self.primary()?;
+        loop {
+            let pos = self.pos();
+            if self.eat(".") {
+                let name = self.ident()?;
+                e = Expr { kind: ExprKind::Field(Box::new(e), name), pos };
+            } else if self.is("(") {
+                let args = self.args()?;
+                e = Expr { kind: ExprKind::Call(Box::new(e), args), pos };
+            } else if self.is("++") || self.is("--") {
+                let d = if self.is("++") { 1 } else { -1 };
+                self.bump();
+                e = Expr { kind: ExprKind::IncDec(Box::new(e), d, false), pos };
+            } else {
+                return Ok(e);
+            }
+        }
+    }
+
+    fn args(&mut self) -> R<Vec<Expr>> {
+        self.expect("(")?;
+        let mut args = Vec::new();
+        if !self.eat(")") {
+            loop {
+                args.push(self.expr()?);
+                if self.eat(")") {
+                    break;
+                }
+                self.expect(",")?;
+            }
+        }
+        Ok(args)
+    }
+
+    fn primary(&mut self) -> R<Expr> {
+        let pos = self.pos();
+        let save = self.at;
+        let kind = match self.bump() {
+            Tok::Int(v) => ExprKind::Int(v),
+            Tok::Ident(n) => ExprKind::Name(n),
+            Tok::Sym("true") => ExprKind::Bool(true),
+            Tok::Sym("false") => ExprKind::Bool(false),
+            Tok::Sym("null") => ExprKind::Null,
+            Tok::Sym("this") => ExprKind::This,
+            Tok::Sym("(") => {
+                let e = self.expr()?;
+                self.expect(")")?;
+                return Ok(e);
+            }
+            Tok::Sym("new") => {
+                let name = self.ident()?;
+                ExprKind::New(name, self.args()?)
+            }
+            _ => {
+                self.at = save;
+                return Err(self.unexpected("an expression"));
+            }
+        };
+        Ok(Expr { kind, pos })
+    }
+}
+
+fn compound(s: &str) -> Option<BinOp> {
+    Some(match s {
+        "+=" => BinOp::Add,
+        "-=" => BinOp::Sub,
+        "*=" => BinOp::Mul,
+        "/=" => BinOp::Div,
+        "%=" => BinOp::Rem,
+        "&=" => BinOp::And,
+        "|=" => BinOp::Or,
+        "^=" => BinOp::Xor,
+        "<<=" => BinOp::Shl,
+        ">>=" => BinOp::Shr,
+        ">>>=" => BinOp::Ushr,
+        _ => return None,
+    })
+}
+
+/// Operator and precedence (higher binds tighter).
+fn binop(s: &str) -> Option<(BinOp, u8)> {
+    Some(match s {
+        "||" => (BinOp::OrOr, 1),
+        "&&" => (BinOp::AndAnd, 2),
+        "|" => (BinOp::Or, 3),
+        "^" => (BinOp::Xor, 4),
+        "&" => (BinOp::And, 5),
+        "==" => (BinOp::Eq, 6),
+        "!=" => (BinOp::Ne, 6),
+        "<" => (BinOp::Lt, 7),
+        "<=" => (BinOp::Le, 7),
+        ">" => (BinOp::Gt, 7),
+        ">=" => (BinOp::Ge, 7),
+        "<<" => (BinOp::Shl, 8),
+        ">>" => (BinOp::Shr, 8),
+        ">>>" => (BinOp::Ushr, 8),
+        "+" => (BinOp::Add, 9),
+        "-" => (BinOp::Sub, 9),
+        "*" => (BinOp::Mul, 10),
+        "/" => (BinOp::Div, 10),
+        "%" => (BinOp::Rem, 10),
+        _ => return None,
+    })
+}

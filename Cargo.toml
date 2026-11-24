@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["crates/format", "crates/vm", "crates/cc"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT"
+
+[profile.release]
+codegen-units = 1
+opt-level = "s"
+lto = true
+debug = false

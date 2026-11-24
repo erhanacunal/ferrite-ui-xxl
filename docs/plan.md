@@ -1,0 +1,91 @@
+# ferrite-ui-xxl plan
+
+A redesign of ferrite-ui-xl that follows Android's architecture on bare metal
+(first target: Exynos 4412 tablet, 1 GiB, 4× Cortex-A9, Mali-400). No backward
+compatibility with ferrite-ui / ferrite-ui-xl: no `.fl`, no object pool, no
+global variables, no low-end targets.
+
+## Decisions (2026-11-24)
+
+- New repository; ferrite-ui-xl stays the working reference until this one
+  overtakes it. Platform code (BSP, HAL, canvas, display lists, GPU player,
+  fonts, images, storage, net) is carried over; VM, pool, widget tree and
+  runtime are written anew.
+- Language: C#-like, classes only. No global variables and no mutable `static`
+  fields: state lives in objects. A program is a `Program` class; the runtime
+  creates it and calls its instance method `void Main()`.
+- Compiler in Rust, in this workspace. Opcodes and the module format are
+  defined once in `crates/format`, used by both the compiler and the VM.
+- Views are native framework classes (Rust) seen as classes by programs;
+  a program may subclass `View` and draw in `OnDraw(Canvas)`.
+
+## Android mapping
+
+| Android | here |
+|---|---|
+| Linux processes, threads | one executor per core; a process = VM + heap + looper. Isolation by verified bytecode, not the MMU (single address space, software-isolated processes). |
+| DEX + Dalvik / ART | typed, register-based bytecode (`crates/format`), load-time verifier, later quickening / threaded code |
+| ART GC | per-process heap, precise mark-compact; a GC stops only its own process |
+| Zygote + boot image | framework classes loaded once, shared read-only |
+| Binder | typed messages + service handles between processes |
+| system_server | native Rust services first (activity, window, package managers) |
+| HWUI UI thread + RenderThread | the process records display lists; CPU2 plays them (ferrite-ui-xl's `dl` + player) |
+| SurfaceFlinger | a surface per window, GPU compose |
+| Looper / Activity | `Program.Main()` then the process looper (input, timers, IPC) |
+| Launcher, SystemUI, Settings | apps written in the language |
+
+## Design rules
+
+- Registers have one kind (primitive or reference) for a whole method; the
+  compiler keeps them apart, so a method's GC map is one bitmap. Frames start
+  zeroed (references null).
+- References are handles (index into a per-heap table), so compaction moves
+  objects without touching anything but the table.
+- One thread per process at first; parallelism is between processes.
+- A fault kills its process (a crash dialog), exceptions come later.
+
+## Phases
+
+Order changed from the first draft: the language and VM come before the
+platform port, so the render tree is ported once, onto the new view model.
+
+1. **Language + compiler** (`crates/cc`): lexer, parser, type checker,
+   register allocation, GC maps, module writer. Host tests.
+2. **VM core** (`crates/vm`, `no_std` + alloc): loading, linking, vtables,
+   verifier, interpreter, strings, arrays, precise GC, faults, natives.
+   Milestone: `Program.Main()` on the host and on the board's console.
+3. **Platform port**: workspace crates for the BSP (exynos4412, sim) and the
+   device-agnostic platform (types, clip, lcd, canvas, dl, player, fonts,
+   images, jpeg, storage, net, perf). Milestone: a native test scene through
+   dl + player on the sim and the board.
+4. **Processes + scheduler**: process = VM + heap + looper, an executor per
+   core, preemption at safepoints (backward branches, calls) by an
+   instruction budget, IPC, activity manager (start / kill / crash), boot
+   image. Milestone: a program in an endless loop doesn't stall another; a
+   crash kills only its process.
+5. **UI + window system**: native views per process, invalidate / dirty,
+   a display list per window, playback per window on CPU2, compositor,
+   input dispatch (touch → gestures → focused window), animations, keyboard.
+   Milestone: a launcher and two apps, switching; golden tests per window.
+6. **Services + system apps**: files, settings, net / HTTP, audio, GPS,
+   package manager (install = verify + optimize), permissions, status bar,
+   Settings, setup.
+7. **Performance** (ongoing): inline caches, quickening, threaded code,
+   generational / concurrent GC, AOT to ARM.
+
+## Progress
+
+- 2026-11-24: repo, plan, language and bytecode drafts; first vertical slice
+  (classes, fields, constructors, single inheritance, static / instance
+  methods, int / bool, control flow, natives, precise mark-compact GC)
+  compiled and run on the host; 18 tests; the VM builds for
+  `armv7a-none-eabihf`.
+
+## Next steps
+
+1. Namespaces + packages (docs/language.md "Next"): fully qualified names,
+   the framework as a separate library module linked at load.
+2. `virtual` / `override` / interfaces, `base(...)`, casts.
+3. `float`, `string`, arrays.
+4. VM on the board: a minimal BSP entry that runs a module from storage and
+   prints over the console (the start of phase 3).

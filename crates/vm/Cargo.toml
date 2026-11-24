@@ -1,0 +1,12 @@
+[package]
+name = "ferrite-vm"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# The VM: loading, linking, the interpreter and the heap. `no_std` + alloc.
+[lib]
+name = "ferrite_vm"
+
+[dependencies]
+ferrite-format = { path = "../format" }

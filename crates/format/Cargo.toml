@@ -1,0 +1,9 @@
+[package]
+name = "ferrite-format"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# The module format and the instruction set, shared by the compiler and the VM.
+[lib]
+name = "ferrite_format"
