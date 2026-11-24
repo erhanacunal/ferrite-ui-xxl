@@ -8,4 +8,7 @@ extern crate alloc;
 pub mod module;
 pub mod op;
 
-pub use module::{ClassDef, FieldDef, Kind, MemberRef, MethodDef, Module, ReadError, TypeRef};
+pub use module::{
+    ClassDef, FieldDef, Kind, MemberRef, MethodDef, Module, ReadError, Require, TypeRef,
+    permissions,
+};

@@ -1,0 +1,14 @@
+namespace Geo;
+
+public abstract class Shape {
+    public abstract int Area();
+    public virtual string Name => "shape";
+}
+
+public class Rect : Shape {
+    int w;
+    int h;
+    public Rect(int w, int h) { this.w = w; this.h = h; }
+    public override int Area() { return w * h; }
+    public override string Name => "rect";
+}

@@ -18,13 +18,27 @@ use alloc::vec;
 use alloc::vec::Vec;
 use ferrite_format::module::{NONE, class_flags, flags};
 use ferrite_format::op::{self, Fmt};
-use ferrite_format::{Kind, MethodDef, Module, TypeRef};
+use ferrite_format::{Kind, MethodDef, Module, TypeRef, permissions};
 
 use crate::heap::Layout;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadError {
     Read(ferrite_format::ReadError),
+    /// a package with this id is already loaded
+    DuplicatePackage(String),
+    /// a required package isn't loaded
+    MissingPackage(String),
+    /// a required package is loaded in an older version
+    PackageTooOld {
+        name: String,
+        loaded: u32,
+        required: u32,
+    },
+    /// a class imported from a package the module doesn't require
+    NotRequired(String),
+    /// unknown permission bits, or permissions on a library
+    BadPermissions,
     /// an imported class no loaded module defines
     MissingClass(String),
     /// `Class.method` / `Class.field` not found along the class chain
@@ -77,6 +91,8 @@ pub struct Class {
     /// own methods: name, global index
     pub methods: Vec<(String, u32)>,
     pub flags: u8,
+    /// index of its package in `Program::packages`
+    pub package: u16,
     /// every interface it is an instance of (sorted; an interface includes
     /// itself)
     pub interfaces: Vec<u32>,
@@ -99,22 +115,50 @@ pub struct Program {
     /// code rewritten to global indices; `class` is global
     pub methods: Vec<MethodDef>,
     pub method_names: Vec<String>,
-    /// per method: the host's id of a native one
-    pub natives: Vec<u32>,
+    /// per method: the host's implementation of a native one
+    pub natives: Vec<Native>,
     /// per method: its vtable slot (NONE when not virtual)
     pub vslots: Vec<u32>,
     /// string literals (`sconst` operands), UTF-8
     pub literals: Vec<Vec<u8>>,
     /// the app's `Program` class, NONE until an app is loaded
     pub entry: u32,
-    /// package ids of the loaded modules, in load order
-    pub packages: Vec<String>,
+    /// the loaded modules, in load order
+    pub packages: Vec<Package>,
+    /// granted permissions: the app's (`permissions` bits)
+    pub permissions: u32,
     by_name: BTreeMap<String, u32>,
+}
+
+/// A loaded module's package.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Package {
+    pub id: String,
+    pub version: u32,
+    pub label: Option<String>,
+    /// what it asks for (an app)
+    pub permissions: u32,
+}
+
+/// A native method as the host implements it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Native {
+    /// the host's id (`Host::call`)
+    pub id: u32,
+    /// `permissions` bits a caller's process needs (else `PermissionDenied`)
+    pub permission: u32,
+}
+
+impl Native {
+    /// Callable by every app.
+    pub fn open(id: u32) -> Native {
+        Native { id, permission: 0 }
+    }
 }
 
 /// Resolves native methods (class full name + method name) at load time.
 pub trait Natives {
-    fn resolve(&mut self, class: &str, method: &str) -> Option<u32>;
+    fn resolve(&mut self, class: &str, method: &str) -> Option<Native>;
 }
 
 impl Layout for Program {
@@ -141,7 +185,7 @@ impl Program {
     /// program is left as it was.
     pub fn load(&mut self, module: Module, natives: &mut impl Natives) -> Result<(), LoadError> {
         let (nc, nm, nl) = (self.classes.len(), self.methods.len(), self.literals.len());
-        let entry = self.entry;
+        let (entry, perms) = (self.entry, self.permissions);
         let r = self.link(module, natives);
         if r.is_err() {
             for c in self.classes.drain(nc..) {
@@ -156,6 +200,7 @@ impl Program {
                 c.methods.retain(|&(_, m)| (m as usize) < nm);
             }
             self.entry = entry;
+            self.permissions = perms;
         }
         r
     }
@@ -218,14 +263,42 @@ impl Program {
             return Err(LoadError::TooBig);
         }
 
+        // the package: new, its requirements loaded, sane permissions
+        let id = m.str(m.name);
+        if self.packages.iter().any(|p| p.id == id) {
+            return Err(LoadError::DuplicatePackage(id.to_string()));
+        }
+        if m.permissions & !permissions::ALL != 0 || m.entry == NONE && m.permissions != 0 {
+            return Err(LoadError::BadPermissions);
+        }
+        let mut required = Vec::with_capacity(m.requires.len());
+        for r in &m.requires {
+            let n = m.str(r.name);
+            let Some(k) = self.packages.iter().position(|p| p.id == n) else {
+                return Err(LoadError::MissingPackage(n.to_string()));
+            };
+            if self.packages[k].version < r.version {
+                return Err(LoadError::PackageTooOld {
+                    name: n.to_string(),
+                    loaded: self.packages[k].version,
+                    required: r.version,
+                });
+            }
+            required.push(k as u16);
+        }
+        let package = self.packages.len() as u16;
+
         // local class index → global
         let mut class_map: Vec<u32> = (0..own_c as u32).map(|i| base_c + i).collect();
         for &name in &m.import_classes {
             let n = m.str(name);
-            class_map.push(
-                self.class(n)
-                    .ok_or_else(|| LoadError::MissingClass(n.to_string()))?,
-            );
+            let c = self
+                .class(n)
+                .ok_or_else(|| LoadError::MissingClass(n.to_string()))?;
+            if !required.contains(&self.classes[c as usize].package) {
+                return Err(LoadError::NotRequired(n.to_string()));
+            }
+            class_map.push(c);
         }
         let map_class = |c: u32| class_map.get(c as usize).copied();
         let map_type = |t: TypeRef| -> Option<TypeRef> {
@@ -314,6 +387,7 @@ impl Program {
                 fields,
                 methods: Vec::new(),
                 flags: c.flags,
+                package,
                 interfaces,
                 vtable: Vec::new(),
                 itable: Vec::new(),
@@ -385,7 +459,7 @@ impl Program {
             )
             .map_err(|pc| LoadError::BadCode { method: gi, pc })?;
             self.method_names.push(m.str(d.name).to_string());
-            self.natives.push(0);
+            self.natives.push(Native::default());
             self.vslots.push(NONE);
             self.methods.push(def);
         }
@@ -402,7 +476,15 @@ impl Program {
             }
             self.entry = class_map[m.entry as usize];
         }
-        self.packages.push(m.str(m.name).to_string());
+        if m.entry != NONE {
+            self.permissions = m.permissions;
+        }
+        self.packages.push(Package {
+            id: m.str(m.name).to_string(),
+            version: m.package_version,
+            label: (m.label != NONE).then(|| m.str(m.label).to_string()),
+            permissions: m.permissions,
+        });
         Ok(())
     }
 

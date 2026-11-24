@@ -34,8 +34,31 @@ carry no state).
   dotted name (`Geo.Square`) is a full name. Static calls take either form
   (`Debug.Print`, `Ferrite.Debug.Print`). `Program` may be in any namespace
   (one per app).
-- **Packages:** a module carries a package id and version (`fr build
-  --package com.example.hello`; default `app.<file stem>`). The app imports
+- **Packages:** a package is a directory: a manifest `package.toml` and
+  the `.fr` files below it (`fr build examples/shapes -L examples/geo`):
+
+  ```toml
+  id = "com.example.shapes"   # lower-case segments joined by dots
+  version = 1                 # positive integer
+  label = "Shapes"            # display name (optional)
+  kind = "app"                # or "library" (default: app)
+  permissions = ["storage"]   # an app's: internet, storage, location,
+                              # audio, settings, packages
+
+  [requires]                  # libraries with minimum versions
+  "com.example.geo" = 2
+  ```
+
+  The module records the package id, version, label, permissions and what
+  it requires: the manifest's libraries, plus every package its code imports
+  from (at the version compiled against; the framework `ferrite.framework`
+  is always available). The loader refuses a module whose required packages
+  aren't loaded or are older, a package loaded twice, and an import from a
+  package the module doesn't require. Permissions belong to the app's
+  process: the host marks a native method with the permission it needs, and
+  calling it without that permission faults (`PermissionDenied`); a library
+  has none of its own. Loose files still compile as an app (`fr build
+  a.fr --package com.example.hello`; default `app.<file stem>`). The app imports
   the library classes, methods and fields it uses by name; the loader links
   them (docs/bytecode.md "Linking"), so a library may add members or change
   its layout without recompiling apps. An app may subclass a library class;
@@ -125,9 +148,8 @@ carry no state).
 
 ## Next
 
-- A package manifest (permissions, the libraries an app needs with their
-  versions); the framework loaded once and shared by all processes (the boot
-  image).
+- The framework loaded once and shared by all processes (the boot image);
+  permissions granted by the user at install, not just declared.
 - `char`, string methods (`Substring`, `IndexOf`, `Split`, formatting),
   `byte[]` packed four per word, `int.Parse`.
 - Exceptions (`try` / `catch` / `throw`), then generics.

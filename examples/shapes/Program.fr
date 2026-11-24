@@ -1,0 +1,17 @@
+namespace Shapes;
+
+using Geo;
+
+class Square : Rect {
+    public Square(int s) : base(s, s) { }
+    public override string Name => "square";
+}
+
+class Program {
+    void Main() {
+        Shape[] all = new Shape[] { new Rect(2, 3), new Square(4) };
+        foreach (Shape s in all) {
+            Debug.Log(s.Name + ": " + s.Area());
+        }
+    }
+}

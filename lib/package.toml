@@ -1,0 +1,4 @@
+id = "ferrite.framework"
+version = 1
+label = "Ferrite framework"
+kind = "library"

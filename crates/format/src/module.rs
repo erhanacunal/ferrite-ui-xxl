@@ -17,6 +17,8 @@
 //! ```text
 //! magic "FRX\0"  version u16  flags u16
 //! name u32 (string: package id)  package version u32  entry u32 (own class or NONE)
+//! label u32 (string or NONE)  permissions u32
+//! requires:       count u16, each: package id u32, minimum version u32
 //! strings:        count u32, each: len u16 + UTF-8 bytes
 //! import classes: count u32, each: full name u32
 //! import methods: count u32, each: class u32, name u32
@@ -37,7 +39,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const MAGIC: [u8; 4] = *b"FRX\0";
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 pub const NONE: u32 = u32::MAX;
 
 /// Method flags.
@@ -62,6 +64,42 @@ pub mod class_flags {
     pub const ABSTRACT: u8 = 1 << 1;
     /// a delegate type: an abstract class with one abstract `Invoke`
     pub const DELEGATE: u8 = 1 << 2;
+}
+
+/// Permissions an app declares (its manifest); a native method may need one.
+/// Granted per process: the app's.
+pub mod permissions {
+    pub const INTERNET: u32 = 1 << 0;
+    pub const STORAGE: u32 = 1 << 1;
+    pub const LOCATION: u32 = 1 << 2;
+    pub const AUDIO: u32 = 1 << 3;
+    /// change device settings (WiFi, time, display)
+    pub const SETTINGS: u32 = 1 << 4;
+    /// install / remove packages
+    pub const PACKAGES: u32 = 1 << 5;
+
+    /// Manifest names, by bit.
+    pub const NAMES: [(&str, u32); 6] = [
+        ("internet", INTERNET),
+        ("storage", STORAGE),
+        ("location", LOCATION),
+        ("audio", AUDIO),
+        ("settings", SETTINGS),
+        ("packages", PACKAGES),
+    ];
+    pub const ALL: u32 = (1 << NAMES.len()) - 1;
+
+    pub fn by_name(name: &str) -> Option<u32> {
+        NAMES.iter().find(|(n, _)| *n == name).map(|&(_, b)| b)
+    }
+}
+
+/// A package a module needs loaded first, at least at `version`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Require {
+    /// package id (string)
+    pub name: u32,
+    pub version: u32,
 }
 
 /// Field flags.
@@ -215,6 +253,12 @@ pub struct Module {
     pub methods: Vec<MethodDef>,
     /// the `Program` class (own), or NONE for a library
     pub entry: u32,
+    /// display name (string) or NONE
+    pub label: u32,
+    /// `permissions` bits an app asks for (a library: 0)
+    pub permissions: u32,
+    /// packages it imports from (or declared it needs), with minimum versions
+    pub requires: Vec<Require>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,6 +306,13 @@ impl Module {
         put32(&mut w, self.name);
         put32(&mut w, self.package_version);
         put32(&mut w, self.entry);
+        put32(&mut w, self.label);
+        put32(&mut w, self.permissions);
+        put16(&mut w, self.requires.len() as u16);
+        for r in &self.requires {
+            put32(&mut w, r.name);
+            put32(&mut w, r.version);
+        }
         put32(&mut w, self.strings.len() as u32);
         for s in &self.strings {
             put16(&mut w, s.len() as u16);
@@ -325,8 +376,16 @@ impl Module {
             name: r.u32()?,
             package_version: r.u32()?,
             entry: r.u32()?,
+            label: r.u32()?,
+            permissions: r.u32()?,
             ..Module::default()
         };
+        for _ in 0..r.u16()? {
+            m.requires.push(Require {
+                name: r.u32()?,
+                version: r.u32()?,
+            });
+        }
         for _ in 0..r.u32()? {
             let n = r.u16()? as usize;
             let s = core::str::from_utf8(r.bytes(n)?).map_err(|_| ReadError::Utf8)?;
@@ -497,6 +556,12 @@ mod tests {
                 code: vec![crate::op::RET_VOID],
             }],
             entry: 0,
+            label: 3,
+            permissions: permissions::INTERNET | permissions::AUDIO,
+            requires: vec![Require {
+                name: 3,
+                version: 2,
+            }],
         };
         assert_eq!(Module::read(&m.write()), Ok(m.clone()));
         assert_eq!(m.class_name(1), "Ferrite.Debug");

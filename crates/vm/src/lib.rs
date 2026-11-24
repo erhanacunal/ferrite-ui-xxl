@@ -16,7 +16,7 @@ use ferrite_format::module::{NONE, flags};
 use ferrite_format::op;
 
 pub use heap::Heap;
-pub use link::{LoadError, Natives, Program};
+pub use link::{LoadError, Native, Natives, Package, Program};
 
 /// Class ids of the built-in heap objects (outside the program's classes).
 pub mod builtin {
@@ -72,6 +72,8 @@ pub enum Fault {
     /// `new T[n]` with `n < 0`
     NegativeSize,
     NoEntry,
+    /// a native method needs a permission the app didn't ask for
+    PermissionDenied,
     /// raised by a native method (its own code)
     Native(u32),
 }
@@ -191,7 +193,12 @@ impl Vm {
         let result = if args.len() != m.params.len() {
             Err(Fault::BadAccess)
         } else if m.is(flags::NATIVE) {
-            host.call(self.prog.natives[mi as usize], args, &mut self.heap)
+            let n = self.prog.natives[mi as usize];
+            if n.permission & !self.prog.permissions != 0 {
+                Err(Fault::PermissionDenied)
+            } else {
+                host.call(n.id, args, &mut self.heap)
+            }
         } else {
             self.reserve(base, mi)
                 .map(|()| {
@@ -582,9 +589,12 @@ impl Vm {
                     let cm = &self.prog.methods[callee as usize];
                     self.frames.last_mut().unwrap().pc = next as u32;
                     if cm.is(flags::NATIVE) {
-                        let id = self.prog.natives[callee as usize];
+                        let n = self.prog.natives[callee as usize];
+                        if n.permission & !self.prog.permissions != 0 {
+                            return Err(Fault::PermissionDenied);
+                        }
                         self.ret =
-                            host.call(id, &self.regs[first..first + argc], &mut self.heap)?;
+                            host.call(n.id, &self.regs[first..first + argc], &mut self.heap)?;
                     } else {
                         let callee_base = base + frame_regs;
                         self.reserve(callee_base, callee)?;

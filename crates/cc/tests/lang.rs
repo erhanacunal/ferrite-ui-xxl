@@ -3,13 +3,17 @@
 
 use ferrite_cc::{Options, Source, compile};
 use ferrite_format::Module;
-use ferrite_vm::{Fault, Heap, Host, Limits, LoadError, Natives, Program, Vm};
+use ferrite_format::permissions;
+use ferrite_vm::{Fault, Heap, Host, Limits, LoadError, Native, Natives, Program, Vm};
 
 /// The framework the tests compile against (a separate library module).
 const LIB: &str = "namespace Ferrite;
     public class Debug {
         public static extern void Print(int value);
         public static extern void Log(string text);
+    }
+    public class Net {
+        public static extern int Ping();
     }
     public delegate void Action();";
 
@@ -20,10 +24,14 @@ struct Rec {
 }
 
 impl Natives for Rec {
-    fn resolve(&mut self, class: &str, method: &str) -> Option<u32> {
+    fn resolve(&mut self, class: &str, method: &str) -> Option<Native> {
         match (class, method) {
-            ("Ferrite.Debug", "Print") => Some(1),
-            ("Ferrite.Debug", "Log") => Some(2),
+            ("Ferrite.Debug", "Print") => Some(Native::open(1)),
+            ("Ferrite.Debug", "Log") => Some(Native::open(2)),
+            ("Ferrite.Net", "Ping") => Some(Native {
+                id: 3,
+                permission: permissions::INTERNET,
+            }),
             _ => None,
         }
     }
@@ -31,6 +39,9 @@ impl Natives for Rec {
 
 impl Host for Rec {
     fn call(&mut self, id: u32, args: &[u32], heap: &mut Heap) -> Result<u32, Fault> {
+        if id == 3 {
+            return Ok(77);
+        }
         if id == 2 {
             let text = if args[0] == 0 {
                 "null".to_string()
@@ -47,11 +58,7 @@ impl Host for Rec {
 
 /// Compile a library from `src` (on top of `libs`).
 fn build_lib(src: &str, libs: &[Module], package: &str) -> Module {
-    let opts = Options {
-        package,
-        version: 1,
-        require_entry: false,
-    };
+    let opts = Options::new(package, 1, false);
     compile(
         &[Source {
             name: "lib.fr",
@@ -69,11 +76,7 @@ fn build_app(src: &str, libs: &[Module]) -> Result<Module, String> {
 
 /// An app of several files (one namespace per file).
 fn build_files(srcs: &[&str], libs: &[Module]) -> Result<Module, String> {
-    let opts = Options {
-        package: "test.app",
-        version: 1,
-        require_entry: true,
-    };
+    let opts = Options::new("test.app", 1, true);
     let sources: Vec<Source> = srcs
         .iter()
         .map(|t| Source {
@@ -541,7 +544,11 @@ fn app_extends_a_library_class() {
     r.unwrap();
     assert_eq!(out, vec![51, 9, 7, 7]);
     assert_eq!(
-        vm.prog.packages,
+        vm.prog
+            .packages
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
         ["ferrite.framework", "test.widgets", "test.app"]
     );
 }
@@ -592,9 +599,19 @@ fn linking_survives_layout_changes_and_reports_missing_members() {
         lib("namespace Lib; public class Box { public int b; public int Get() { return b; } }");
     let e = load(vec![fw.clone(), no_a, app.clone()]).err().unwrap();
     assert_eq!(e, LoadError::MissingField("Lib.Box.a".into()));
+    // another package without the class
+    let other = build_lib(
+        "namespace Other; public class X {}",
+        std::slice::from_ref(&fw),
+        "test.lib",
+    );
+    assert_eq!(
+        load(vec![fw.clone(), other, app.clone()]).err().unwrap(),
+        LoadError::MissingClass("Lib.Box".into())
+    );
     assert_eq!(
         load(vec![fw, app]).err().unwrap(),
-        LoadError::MissingClass("Lib.Box".into())
+        LoadError::MissingPackage("test.lib".into())
     );
 }
 
@@ -602,7 +619,7 @@ fn linking_survives_layout_changes_and_reports_missing_members() {
 fn failed_load_leaves_the_program_unchanged() {
     struct NoNatives;
     impl Natives for NoNatives {
-        fn resolve(&mut self, _: &str, _: &str) -> Option<u32> {
+        fn resolve(&mut self, _: &str, _: &str) -> Option<Native> {
             None
         }
     }
@@ -625,9 +642,12 @@ fn failed_load_leaves_the_program_unchanged() {
     let n = prog.classes.len();
     prog.load(app.clone(), &mut Rec::default()).unwrap();
     assert_eq!(prog.classes.len(), n + 2);
-    // the same app again: duplicate classes, rolled back
+    // the same classes again (another package): rolled back
+    let mut again = app.clone();
+    again.name = again.strings.len() as u32;
+    again.strings.push("test.again".into());
     assert_eq!(
-        prog.load(app, &mut Rec::default()).err(),
+        prog.load(again, &mut Rec::default()).err(),
         Some(LoadError::DuplicateClass("Thing".into()))
     );
     assert_eq!(prog.classes.len(), n + 2);
@@ -1359,4 +1379,197 @@ fn closures_under_gc() {
     r.unwrap();
     assert_eq!(out, vec![1225]);
     assert!(vm.heap.stats().collections > 0);
+}
+
+/// Compile `src` as package `id` (an app if it has a `Program`) with the
+/// manifest extras.
+fn build_pkg(
+    id: &str,
+    src: &str,
+    libs: &[Module],
+    permissions: u32,
+    requires: &[(String, u32)],
+) -> Result<Module, String> {
+    let opts = Options {
+        permissions,
+        requires,
+        label: Some("Label"),
+        ..Options::new(id, 1, src.contains("class Program"))
+    };
+    compile(
+        &[Source {
+            name: "p.fr",
+            text: src,
+        }],
+        libs,
+        &opts,
+    )
+    .map_err(|d| d.msg)
+}
+
+const POINT_LIB: &str = "namespace Geo; public class Point { public int X; }";
+const USES_POINT_LIB: &str = "using Geo; class Program { void Main() { Point p = new Point(); p.X = 5; Debug.Print(p.X); } }";
+
+#[test]
+fn packages_record_what_they_need() {
+    let fw = framework();
+    let mut geo = build_pkg("com.geo", POINT_LIB, std::slice::from_ref(&fw), 0, &[]).unwrap();
+    geo.package_version = 4;
+    // only the framework is used by geo: nothing required
+    assert!(geo.requires.is_empty());
+    let libs = vec![fw.clone(), geo.clone()];
+    let app = build_pkg(
+        "com.app",
+        USES_POINT_LIB,
+        &libs,
+        permissions::INTERNET,
+        &[("com.geo".into(), 2)],
+    )
+    .unwrap();
+    let req: Vec<(&str, u32)> = app
+        .requires
+        .iter()
+        .map(|r| (app.str(r.name), r.version))
+        .collect();
+    // the manifest's minimum first, then what the code imports from (at the
+    // version compiled against)
+    assert_eq!(req, vec![("com.geo", 2), ("ferrite.framework", 1)]);
+    assert_eq!(app.str(app.label), "Label");
+    let prog = load(vec![fw.clone(), geo.clone(), app.clone()]).unwrap();
+    assert_eq!(prog.permissions, permissions::INTERNET);
+    let ids: Vec<(&str, u32)> = prog
+        .packages
+        .iter()
+        .map(|p| (p.id.as_str(), p.version))
+        .collect();
+    assert_eq!(
+        ids,
+        vec![("ferrite.framework", 1), ("com.geo", 4), ("com.app", 1)]
+    );
+    let mut vm = Vm::new(prog, Limits::default());
+    let mut host = Rec::default();
+    vm.run_main(&mut host).unwrap();
+    assert_eq!(host.out, vec![5]);
+
+    // compile errors
+    let e = build_pkg(
+        "com.app",
+        USES_POINT_LIB,
+        &libs,
+        0,
+        &[("com.geo".into(), 5)],
+    )
+    .unwrap_err();
+    assert!(
+        e.contains("`com.geo` version 5 is required, version 4 is available"),
+        "{e}"
+    );
+    let e = build_pkg(
+        "com.app",
+        USES_POINT_LIB,
+        &libs,
+        0,
+        &[("com.other".into(), 1)],
+    )
+    .unwrap_err();
+    assert!(
+        e.contains("required library `com.other` isn't available"),
+        "{e}"
+    );
+    let e = build_pkg("com.geo", USES_POINT_LIB, &libs, 0, &[]).unwrap_err();
+    assert!(e.contains("package `com.geo` is given twice"), "{e}");
+}
+
+#[test]
+fn loader_checks_packages() {
+    let fw = framework();
+    let geo = build_pkg("com.geo", POINT_LIB, std::slice::from_ref(&fw), 0, &[]).unwrap();
+    let app = build_pkg(
+        "com.app",
+        USES_POINT_LIB,
+        &[fw.clone(), geo.clone()],
+        0,
+        &[],
+    )
+    .unwrap();
+    // geo isn't loaded
+    assert_eq!(
+        load(vec![fw.clone(), app.clone()]).err(),
+        Some(LoadError::MissingPackage("com.geo".into()))
+    );
+    // an older geo
+    let geo_req = |m: &Module| {
+        m.requires
+            .iter()
+            .position(|r| m.str(r.name) == "com.geo")
+            .unwrap()
+    };
+    let mut old = app.clone();
+    let k = geo_req(&old);
+    old.requires[k].version = 3;
+    assert_eq!(
+        load(vec![fw.clone(), geo.clone(), old]).err(),
+        Some(LoadError::PackageTooOld {
+            name: "com.geo".into(),
+            loaded: 1,
+            required: 3
+        })
+    );
+    // the same package twice
+    assert_eq!(
+        load(vec![fw.clone(), geo.clone(), geo.clone()]).err(),
+        Some(LoadError::DuplicatePackage("com.geo".into()))
+    );
+    // importing from a package not declared
+    let mut sneaky = app.clone();
+    sneaky.requires.retain(|r| app.str(r.name) != "com.geo");
+    assert_eq!(
+        load(vec![fw.clone(), geo.clone(), sneaky]).err(),
+        Some(LoadError::NotRequired("Geo.Point".into()))
+    );
+    // permissions: libraries have none, bits must be known
+    let mut bad = geo.clone();
+    bad.permissions = permissions::AUDIO;
+    assert_eq!(
+        load(vec![fw.clone(), bad]).err(),
+        Some(LoadError::BadPermissions)
+    );
+    let mut bad = app.clone();
+    bad.permissions = 1 << 31;
+    assert_eq!(
+        load(vec![fw.clone(), geo.clone(), bad]).err(),
+        Some(LoadError::BadPermissions)
+    );
+    // a failed load leaves the program as it was: loading the right one works
+    let mut prog = load(vec![fw, geo]).unwrap();
+    let mut missing = app.clone();
+    let k = geo_req(&missing);
+    missing.requires[k].version = 9;
+    assert!(prog.load(missing, &mut Rec::default()).is_err());
+    assert_eq!(prog.packages.len(), 2);
+    prog.load(app, &mut Rec::default()).unwrap();
+}
+
+#[test]
+fn natives_check_permissions() {
+    let src = "class Program { void Main() { Debug.Print(Net.Ping()); } }";
+    let fw = framework();
+    let run_with = |perms: u32| {
+        let app = build_pkg("com.app", src, std::slice::from_ref(&fw), perms, &[]).unwrap();
+        let mut vm = Vm::new(load(vec![fw.clone(), app]).unwrap(), Limits::default());
+        let mut host = Rec::default();
+        let r = vm.run_main(&mut host).map_err(|f| f.fault);
+        (host.out, r)
+    };
+    assert_eq!(run_with(0), (vec![], Err(Fault::PermissionDenied)));
+    assert_eq!(run_with(permissions::INTERNET), (vec![77], Ok(())));
+    // through a method group / delegate the check is the same: per process
+    let src2 =
+        "delegate int P(); class Program { void Main() { P p = Net.Ping; Debug.Print(p()); } }";
+    let app = build_pkg("com.app", src2, std::slice::from_ref(&fw), 0, &[]).unwrap();
+    let mut vm = Vm::new(load(vec![fw.clone(), app]).unwrap(), Limits::default());
+    assert_eq!(
+        vm.run_main(&mut Rec::default()).map_err(|f| f.fault),
+        Err(Fault::PermissionDenied)
+    );
 }

@@ -1,0 +1,5 @@
+# A library: shapes other packages build on.
+id = "com.example.geo"
+version = 2
+label = "Geometry"
+kind = "library"

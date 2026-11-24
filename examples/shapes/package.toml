@@ -1,0 +1,7 @@
+id = "com.example.shapes"
+version = 1
+label = "Shapes"
+permissions = ["storage"]
+
+[requires]
+"com.example.geo" = 2

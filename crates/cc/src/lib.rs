@@ -7,6 +7,7 @@ pub mod ast;
 pub mod codegen;
 pub mod dis;
 pub mod lexer;
+pub mod manifest;
 pub mod parser;
 
 use std::fmt;
@@ -36,8 +37,12 @@ impl Diag {
         }
     }
 
-    /// `file:line:col: message` with the file name from `names`.
+    /// `file:line:col: message` with the file name from `names` (no
+    /// position: the whole package, just the message).
     pub fn render(&self, names: &[&str]) -> String {
+        if self.pos.line == 0 {
+            return self.msg.clone();
+        }
         let file = names.get(self.pos.file as usize).copied().unwrap_or("?");
         format!("{file}:{}:{}: {}", self.pos.line, self.pos.col, self.msg)
     }

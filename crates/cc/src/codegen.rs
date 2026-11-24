@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use ferrite_format::module::{NONE, class_flags, field_flags, flags};
 use ferrite_format::op;
-use ferrite_format::{ClassDef, FieldDef, Kind, MemberRef, MethodDef, Module, TypeRef};
+use ferrite_format::{ClassDef, FieldDef, Kind, MemberRef, MethodDef, Module, Require, TypeRef};
 
 use crate::ast::*;
 use crate::{Diag, Pos};
@@ -87,6 +87,8 @@ struct ClassInfo {
     interfaces: Vec<usize>,
     /// a delegate type (its `Invoke` is the signature)
     is_delegate: bool,
+    /// defined by library `libs[i]`
+    lib: Option<usize>,
 }
 
 /// The names a file sees: its namespace and `using`s.
@@ -102,6 +104,28 @@ pub struct Options<'a> {
     pub version: u32,
     /// an app: a `Program` class must exist
     pub require_entry: bool,
+    /// display name
+    pub label: Option<&'a str>,
+    /// `permissions` bits (an app's)
+    pub permissions: u32,
+    /// libraries the manifest names, with minimum versions; each must be
+    /// among the libraries compiled against. A library the code imports
+    /// from is required anyway, at the version compiled against.
+    pub requires: &'a [(String, u32)],
+}
+
+impl<'a> Options<'a> {
+    /// An app (`require_entry`) or a library without manifest extras.
+    pub fn new(package: &'a str, version: u32, require_entry: bool) -> Options<'a> {
+        Options {
+            package,
+            version,
+            require_entry,
+            label: None,
+            permissions: 0,
+            requires: &[],
+        }
+    }
 }
 
 /// Namespace every file sees without a `using` (like `java.lang`).
@@ -171,8 +195,33 @@ pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
         });
         g.decls.extend(u.classes.iter().map(|c| (c, s)));
     }
-    for lib in libs {
-        g.declare_library(lib)?;
+    let at = Pos::default();
+    for (li, lib) in libs.iter().enumerate() {
+        let id = lib.str(lib.name);
+        if id == opts.package || libs[..li].iter().any(|l| l.str(l.name) == id) {
+            return Err(Diag::new(at, format!("package `{id}` is given twice")));
+        }
+        g.declare_library(li, lib)?;
+    }
+    for (id, v) in opts.requires {
+        match libs.iter().find(|l| l.str(l.name) == id) {
+            None => {
+                return Err(Diag::new(
+                    at,
+                    format!("required library `{id}` isn't available"),
+                ));
+            }
+            Some(l) if l.package_version < *v => {
+                return Err(Diag::new(
+                    at,
+                    format!(
+                        "`{id}` version {v} is required, version {} is available",
+                        l.package_version
+                    ),
+                ));
+            }
+            _ => {}
+        }
     }
     g.declare()?;
     let programs: Vec<usize> = g
@@ -215,6 +264,31 @@ pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
         let c = g.own_classes[k];
         classes.push(g.class_def(c));
     }
+    // what the module needs: the manifest's libraries, and every one it
+    // imports from (at the version compiled against)
+    let mut need: Vec<(String, u32)> = opts.requires.to_vec();
+    let mut used: Vec<usize> = g
+        .class_imports
+        .keys()
+        .filter_map(|&c| g.classes[c].lib)
+        .collect();
+    used.sort();
+    used.dedup();
+    for li in used {
+        let l = &libs[li];
+        let id = l.str(l.name);
+        if !need.iter().any(|(n, _)| n == id) {
+            need.push((id.to_string(), l.package_version));
+        }
+    }
+    let requires = need
+        .iter()
+        .map(|(n, v)| Require {
+            name: g.intern(n),
+            version: *v,
+        })
+        .collect();
+    let label = opts.label.map_or(NONE, |l| g.intern(l));
     let name = g.intern(opts.package);
     let mut m = Module {
         name,
@@ -226,6 +300,9 @@ pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
         classes,
         methods,
         entry,
+        label,
+        permissions: opts.permissions,
+        requires,
     };
     relocate_imports(&mut m)?;
     Ok(m)
@@ -588,7 +665,7 @@ impl<'a> Gen<'a> {
 
     /// The classes and methods a library module defines, as seen by the code
     /// being compiled.
-    fn declare_library(&mut self, lib: &Module) -> R<()> {
+    fn declare_library(&mut self, li: usize, lib: &Module) -> R<()> {
         let at = Pos::default();
         let pkg = lib.str(lib.name).to_string();
         let mut ids = Vec::with_capacity(lib.classes.len());
@@ -614,6 +691,7 @@ impl<'a> Gen<'a> {
                 is_abstract: c.is(class_flags::ABSTRACT),
                 interfaces: vec![],
                 is_delegate: c.is(class_flags::DELEGATE),
+                lib: Some(li),
             });
             ids.push(id);
         }
@@ -743,6 +821,7 @@ impl<'a> Gen<'a> {
                 is_abstract: decl.is_abstract || decl.is_interface,
                 interfaces: vec![],
                 is_delegate: decl.is_delegate,
+                lib: None,
             });
         }
         // bases, resolved in each class's scope: a class's base class comes
@@ -1512,6 +1591,7 @@ impl<'a> Gen<'a> {
             is_abstract: false,
             interfaces: vec![],
             is_delegate: false,
+            lib: None,
         });
         self.own_classes.push(id);
         id
