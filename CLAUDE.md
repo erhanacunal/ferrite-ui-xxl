@@ -23,8 +23,14 @@ Working branch: `main`.
 - `crates/vm` — loader / checks (`link.rs`), heap + GC (`heap.rs`),
   interpreter (`lib.rs`). `no_std` + alloc; must build for
   `armv7a-none-eabihf`.
-- `crates/cc` — compiler (lexer, parser, `codegen.rs`, disassembler) and the
-  `fr` command (`lib`, `build`, `run`, `dis`). Host only.
+- `crates/cc` — compiler (lexer, parser, `codegen.rs`, disassembler,
+  `manifest.rs`, `package.rs`) and the `fr` command (`lib`, `build`, `run`,
+  `dis`). Host only.
+- `bsp/exynos4412` — the firmware (its own cargo workspace, target
+  `armv7a-none-eabihf`): `build.rs` compiles `lib/` and the app into the
+  image, `main.rs` runs it on the VM with `Debug` on UART2.
+- `vendor/exynos_4412_rs` — the HAL (git submodule, MIT; same commit as
+  ferrite-ui-xl's). Its `jpeg` / `mfc` crates are GPL: never depend on them.
 - `lib/*.fr` — the framework (namespace `Ferrite`), its own library module
   (`ferrite.framework`); apps import from it and the loader links them.
 - `examples/` — programs.
@@ -34,9 +40,15 @@ Working branch: `main`.
 - Tests: `cargo test --workspace`
 - Lint: `cargo clippy --workspace --all-targets` (keep it at zero warnings)
 - VM for the board's target: `cargo build -p ferrite-vm --release --target armv7a-none-eabihf`
-- Run a program: `cargo run -p ferrite-cc --bin fr -- run examples/hello/Program.fr`
+- Run a program: `cargo run -p ferrite-cc --bin fr -- run examples/hello`
+  (a package directory; loose `.fr` files work too; `-L DIR` for libraries)
   (`dis` disassembles, `dis --framework` the framework; `build -o x.frx` and
   `lib -o framework.frx` write modules)
+- Firmware: `.\exynos4412.ps1` (build), `.\exynos4412.ps1 uart -Port COMx`
+  (send over UART2 and print the output), `-App examples\shapes -Libs
+  examples\geo` for another app; runs from RAM and restarts the board 15 s
+  after the app ends (uart_boot then boots the saved application). Needs
+  `git submodule update --init` and rust-objcopy (cargo-binutils).
 
 ## Rules
 

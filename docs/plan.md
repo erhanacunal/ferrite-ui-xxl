@@ -108,6 +108,11 @@ platform port, so the render tree is ported once, onto the new view model.
   `String.Trim(s)`, `int.Parse`); string / char / parse methods as VM
   intrinsics with checked signatures; `Format` fault. The tests compile the
   real `lib/`. 54 tests.
+- 2026-11-24: firmware `bsp/exynos4412` on the HAL (submodule): the app and
+  the framework compiled into the image by `build.rs` (package building moved
+  into `ferrite_cc::package`), loaded and run on CPU0 with the MMU and L2 on,
+  `Debug` on UART2, load / run time and steps per µs reported;
+  `exynos4412.ps1` builds and sends it to uart_boot. Not yet run on the board.
 
 ## Next steps
 

@@ -1,0 +1,7 @@
+# The firmware builds for the SoC only. link.x comes from exynos_4412_rs,
+# memory.x from this crate (build.rs puts it on the linker's search path).
+[build]
+target = "armv7a-none-eabihf"
+
+[target.armv7a-none-eabihf]
+rustflags = ["-Clink-arg=-Tlink.x"]

@@ -1,0 +1,31 @@
+[package]
+name = "ferrite-exynos4412"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Firmware for the Exynos 4412 tablet: runs a ferrite app on the VM, console on UART2"
+
+[[bin]]
+name = "ferrite"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+ferrite-format = { path = "../../crates/format" }
+ferrite-vm = { path = "../../crates/vm" }
+# HAL (MIT): startup, MMU, caches, console, timer, the TLSF heap.
+exynos_4412_rs = { path = "../../vendor/exynos_4412_rs/exynos_4412_rs", features = ["heap"] }
+
+# The app and the framework are compiled on the host by the build script.
+[build-dependencies]
+ferrite-cc = { path = "../../crates/cc" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = false
+
+# Its own workspace: it builds for the board only (.cargo/config.toml).
+[workspace]

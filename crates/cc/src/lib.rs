@@ -8,6 +8,7 @@ pub mod codegen;
 pub mod dis;
 pub mod lexer;
 pub mod manifest;
+pub mod package;
 pub mod parser;
 
 use std::fmt;
