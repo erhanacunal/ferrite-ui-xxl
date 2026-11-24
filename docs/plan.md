@@ -112,11 +112,17 @@ platform port, so the render tree is ported once, onto the new view model.
   the framework compiled into the image by `build.rs` (package building moved
   into `ferrite_cc::package`), loaded and run on CPU0 with the MMU and L2 on,
   `Debug` on UART2, load / run time and steps per µs reported;
-  `exynos4412.ps1` builds and sends it to uart_boot. Not yet run on the board.
+  `exynos4412.ps1` builds and sends it to uart_boot. On the board
+  (2026-11-24, CPU0, the clock U-Boot leaves): `examples/hello` prints the
+  same as on the host; 2 modules (3.3 KB) load in 0.37 ms; 2.12 M
+  instructions in 262 ms = 8 per µs, 31 collections (16 K-word initial
+  heap). The baseline for phase 7. The HAL's heap_test `memory.x` (1 GiB
+  heap) overruns the board's 1 GiB of DRAM: use ferrite-ui-xl's layout.
 
 ## Next steps
 
-1. VM on the board: a minimal BSP entry that runs a module from storage and
-   prints over the console (the start of phase 3).
+1. VM on the board, next: modules from storage (USERDATA ext4) or HTTP
+   instead of compiled in; the CPU clock and an interpreter profile on the
+   board.
 2. Packed `byte[]`, string interpolation, `StringBuilder`.
 3. Multicast delegates / events.
