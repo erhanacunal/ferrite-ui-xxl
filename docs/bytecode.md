@@ -66,6 +66,7 @@ code offsets), immediates four.
 | `add`…`ushr` 10–1A | a b c | int a = b op c (wrapping; `div` / `rem` by 0 fault; shifts use 5 bits) |
 | `neg` 1B, `not` 1C, `inv` 1D | a b | a = -b / (b == 0) / ~b |
 | `eq`…`ge` 20–25 | a b c | a = (b op c) as 0 / 1 (`eq` / `ne` also compare handles) |
+| `jeq`…`jge` 26–2B | a b target | jump if (a op b) (ints; `jeq` / `jne` also compare handles) |
 | `new` 30 | a class | a = a new instance, fields zeroed (the constructor is a separate `call`) |
 | `getf` 31 / `putf` 32 | a b field | a = b.field / b.field = a (null b faults) |
 | `is` 33 | a b class | a = (b is an instance of class / implements the interface) as 0 / 1; null is not |
@@ -86,6 +87,15 @@ code offsets), immediates four.
 | `seq` 56 | a b c | a = (b == c) by content (null equals only null) |
 | `slen` 57 / `sat` 58 | a b / a b c | a = b.Length / a = b[c] (chars: code points) |
 | `i2s` 59, `f2s` 5A, `b2s` 5B, `c2s` 5C | a b | a = the text of int / float / bool / char b |
+| `addi` 60, `muli` 61, `divi` 62, `remi` 63, `andi` 64, `ori` 65, `xori` 66, `shli` 67, `shri` 68, `ushri` 69 | a b imm16 | int a = b op imm (signed 16-bit; as `add`…`ushr`; `divi` / `remi` by 0 don't load) |
+| `jeqi`…`jgei` 6A–6F | a imm16 target | jump if (a op imm) (`jeqi` / `jnei` with 0 also test a handle for null) |
+
+The compiler uses the immediate forms when the right operand is a
+constant that fits 16 bits (`x - k` is `addi -k`; a constant 0 divisor
+stays `div` / `rem`, which fault at run time), compare-and-branch for an
+int / char comparison or a reference against null in a condition, and
+puts a loop's test after its body (entered by a jump to the test), so a
+pass costs one branch.
 
 ## Linking (`crates/vm/src/link.rs`)
 

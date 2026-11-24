@@ -529,6 +529,25 @@ impl Vm {
                     next = u16_at(2);
                 }
             }
+            op::JEQ..=op::JGE => {
+                let (x, y) = (self.regs[a()] as i32, self.regs[b()] as i32);
+                if op::compare(o - op::JEQ, x, y) {
+                    next = u16_at(3);
+                }
+            }
+            op::JEQI..=op::JGEI => {
+                let k = u16_at(2) as i16 as i32;
+                if op::compare(o - op::JEQI, self.regs[a()] as i32, k) {
+                    next = u16_at(4);
+                }
+            }
+            op::ADDI..=op::USHRI => {
+                let k = u16_at(3) as i16 as i32;
+                let x = self.regs[b()] as i32;
+                // a zero divisor doesn't load
+                let v = op::arith_imm(o, x, k).ok_or(Fault::DivideByZero)?;
+                self.regs[a()] = v as u32;
+            }
             op::ADD => bin!(i32::wrapping_add),
             op::SUB => bin!(i32::wrapping_sub),
             op::MUL => bin!(i32::wrapping_mul),

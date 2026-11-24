@@ -1772,3 +1772,120 @@ fn intrinsic_signatures_are_checked() {
     let e = load(vec![bad]).err().unwrap();
     assert!(matches!(e, LoadError::BadMethod { .. }), "{e:?}");
 }
+
+/// Immediate forms (`addi`...`ushri`) and compare-and-branch (`jeq`...,
+/// `jeqi`...): every operator with a constant right operand (16-bit and
+/// wider, so both forms), a variable one and a constant left one, over
+/// values around the 16-bit and 32-bit edges, against Rust's wrapping
+/// arithmetic.
+#[test]
+fn immediates_and_compare_branches() {
+    let xs = [
+        i32::MIN,
+        -32769,
+        -32768,
+        -5,
+        -1,
+        0,
+        1,
+        7,
+        32767,
+        32768,
+        i32::MAX,
+    ];
+    let ks = [-32768, -32767, -3, -1, 1, 2, 31, 32, 32767, 32768, 70000];
+    type Arith = (&'static str, fn(i32, i32) -> i32);
+    type Cmp = (&'static str, fn(i32, i32) -> bool);
+    let arith: [Arith; 11] = [
+        ("+", i32::wrapping_add),
+        ("-", i32::wrapping_sub),
+        ("*", i32::wrapping_mul),
+        ("/", i32::wrapping_div),
+        ("%", i32::wrapping_rem),
+        ("&", |x, k| x & k),
+        ("|", |x, k| x | k),
+        ("^", |x, k| x ^ k),
+        ("<<", |x, k| x.wrapping_shl(k as u32)),
+        (">>", |x, k| x.wrapping_shr(k as u32)),
+        (">>>", |x, k| (x as u32).wrapping_shr(k as u32) as i32),
+    ];
+    let cmps: [Cmp; 6] = [
+        ("==", |x, k| x == k),
+        ("!=", |x, k| x != k),
+        ("<", |x, k| x < k),
+        ("<=", |x, k| x <= k),
+        (">", |x, k| x > k),
+        (">=", |x, k| x >= k),
+    ];
+    // one method per constant (a method's code is at most 64 KiB)
+    let (mut methods, mut calls) = (String::new(), String::new());
+    let mut want = Vec::new();
+    for (i, &k) in ks.iter().enumerate() {
+        let mut body = format!("int x; int v = {k}; int y; bool b;\n");
+        for &x in &xs {
+            body.push_str(&format!("x = {x};\n"));
+            for (o, f) in &arith {
+                body.push_str(&format!(
+                    "Debug.Print(x {o} {k}); Debug.Print(x {o} v); y = x; y {o}= {k}; Debug.Print(y);\n"
+                ));
+                want.extend([f(x, k); 3]);
+            }
+            for (o, f) in &cmps {
+                body.push_str(&format!(
+                    "if (x {o} {k}) Debug.Print(1); else Debug.Print(0);
+                     if (x {o} v) Debug.Print(1); else Debug.Print(0);
+                     if ({k} {o} x) Debug.Print(1); else Debug.Print(0);
+                     if (!(x {o} {k})) Debug.Print(1); else Debug.Print(0);
+                     while (x {o} {k}) {{ Debug.Print(2); break; }}
+                     b = x {o} {k}; if (b) Debug.Print(1); else Debug.Print(0);\n"
+                ));
+                let (a, c) = (f(x, k), f(k, x));
+                want.extend([a as i32, a as i32, c as i32, !a as i32]);
+                if a {
+                    want.push(2);
+                }
+                want.push(a as i32);
+            }
+        }
+        methods.push_str(&format!("void K{i}() {{ {body} }}\n"));
+        calls.push_str(&format!("K{i}(); "));
+    }
+    let src = format!("class Program {{ void Main() {{ {calls} }}\n{methods} }}");
+    assert_eq!(run(&src), want);
+}
+
+/// Loops with the test at the bottom: `continue` runs the step, `break`
+/// leaves, endless forms, nested loops, conditions on chars and nulls.
+#[test]
+fn loop_shapes() {
+    assert_eq!(
+        main(
+            "int s = 0;
+             for (int i = 0; i < 10; i++) { if (i % 3 == 0) continue; if (i == 8) break; s += i; }
+             Debug.Print(s);
+             int n = 0; while (n < 5) { n++; if (n == 2) continue; s += 100; }
+             Debug.Print(s);
+             int k = 0; for (;;) { k++; if (k >= 4) break; } Debug.Print(k);
+             while (true) { k--; if (k == 0) break; } Debug.Print(k);
+             for (int i = 5; i < 3; i++) Debug.Print(-1);
+             int t = 0; for (int i = 0; i < 4; i++) for (int j = i; j < 4; j++) t++;
+             Debug.Print(t);
+             char c = 'a'; int m = 0; while (c <= 'e') { if (c != 'c') m++; c++; } Debug.Print(m);
+             string str = null; if (str == null) Debug.Print(7); str = \"x\";
+             if (str != null) Debug.Print(8); if (str == null) Debug.Print(-1);
+             foreach (char ch in \"hey\") Debug.Print(ch);
+             int[] a = new int[3]; a[1] = 4; int q = 0; foreach (int e in a) { if (e == 0) continue; q += e; }
+             Debug.Print(q);"
+        ),
+        vec![1 + 2 + 4 + 5 + 7, 1 + 2 + 4 + 5 + 7 + 400, 4, 0, 10, 4, 7, 8, 104, 101, 121, 4]
+    );
+}
+
+/// A constant zero divisor still faults at run time (no immediate form).
+#[test]
+fn constant_zero_divisor_faults() {
+    let src = "class Program { void Main() { int x = 5; Debug.Print(x / 0); } }";
+    assert_eq!(fault(src, Limits::default()), Fault::DivideByZero);
+    let src = "class Program { void Main() { int x = 5; x %= 0; } }";
+    assert_eq!(fault(src, Limits::default()), Fault::DivideByZero);
+}

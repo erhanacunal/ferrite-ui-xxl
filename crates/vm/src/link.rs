@@ -711,6 +711,13 @@ fn check_code(p: &Program, mi: u32) -> Result<(), LoadError> {
             Fmt::RR | Fmt::RRF | Fmt::RRB => reg_ok(b[0]) && reg_ok(b[1]),
             Fmt::RS => reg_ok(b[0]) && u16_at(1) < p.literals.len(),
             Fmt::RRR => reg_ok(b[0]) && reg_ok(b[1]) && reg_ok(b[2]),
+            Fmt::RRK => {
+                reg_ok(b[0])
+                    && reg_ok(b[1])
+                    && !(matches!(o, op::DIVI | op::REMI) && u16_at(2) == 0)
+            }
+            Fmt::RRL => reg_ok(b[0]) && reg_ok(b[1]),
+            Fmt::RKL => reg_ok(b[0]),
             // only concrete classes are instantiated
             Fmt::RC => {
                 reg_ok(b[0])
@@ -738,6 +745,8 @@ fn check_code(p: &Program, mi: u32) -> Result<(), LoadError> {
         match fmt {
             Fmt::L => targets.push((pc, u16_at(0))),
             Fmt::RL => targets.push((pc, u16_at(1))),
+            Fmt::RRL => targets.push((pc, u16_at(2))),
+            Fmt::RKL => targets.push((pc, u16_at(3))),
             _ => {}
         }
         let void = m.ret.kind == Kind::Void;

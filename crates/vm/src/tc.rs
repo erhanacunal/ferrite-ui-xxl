@@ -165,6 +165,47 @@ fn target(vm: &Vm, t: usize) -> *const u8 {
     unsafe { vm.code.add(t) }
 }
 
+/// Jump if `a op b` (`$k`: the comparison, `op::compare`).
+macro_rules! jcmp {
+    ($name:ident, $k:expr) => {
+        fn $name(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+            let (x, y) = (op_reg!(r, pc, 1) as i32, op_reg!(r, pc, 2) as i32);
+            let to = if op::compare($k, x, y) {
+                target(vm, u16_at!(pc, 3))
+            } else {
+                unsafe { pc.add(5) }
+            };
+            next!(vm, to, r, n)
+        }
+    };
+}
+
+/// Jump if `a op imm`.
+macro_rules! jcmpi {
+    ($name:ident, $k:expr) => {
+        fn $name(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+            let x = op_reg!(r, pc, 1) as i32;
+            let to = if op::compare($k, x, u16_at!(pc, 2) as i16 as i32) {
+                target(vm, u16_at!(pc, 4))
+            } else {
+                unsafe { pc.add(6) }
+            };
+            next!(vm, to, r, n)
+        }
+    };
+}
+
+/// `a = b op imm`.
+macro_rules! imm {
+    ($name:ident, $f:expr) => {
+        fn $name(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+            let (x, k) = (op_reg!(r, pc, 2) as i32, u16_at!(pc, 3) as i16 as i32);
+            op_reg!(r, pc, 1) = $f(x, k) as u32;
+            next!(vm, unsafe { pc.add(5) }, r, n)
+        }
+    };
+}
+
 // --- Exits ---
 
 /// The code offset of `pc` in the running method.
@@ -296,6 +337,46 @@ fn rem(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
     }
     op_reg!(r, pc, 1) = x.wrapping_rem(y) as u32;
     next!(vm, unsafe { pc.add(4) }, r, n)
+}
+
+jcmp!(jeq, 0);
+jcmp!(jne, 1);
+jcmp!(jlt, 2);
+jcmp!(jle, 3);
+jcmp!(jgt, 4);
+jcmp!(jge, 5);
+jcmpi!(jeqi, 0);
+jcmpi!(jnei, 1);
+jcmpi!(jlti, 2);
+jcmpi!(jlei, 3);
+jcmpi!(jgti, 4);
+jcmpi!(jgei, 5);
+imm!(addi, i32::wrapping_add);
+imm!(muli, i32::wrapping_mul);
+imm!(andi, |x, k| x & k);
+imm!(ori, |x, k| x | k);
+imm!(xori, |x, k| x ^ k);
+imm!(shli, |x: i32, k: i32| x.wrapping_shl(k as u32));
+imm!(shri, |x: i32, k: i32| x.wrapping_shr(k as u32));
+imm!(ushri, |x: i32, k: i32| (x as u32).wrapping_shr(k as u32));
+
+fn divi(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    let (x, k) = (op_reg!(r, pc, 2) as i32, u16_at!(pc, 3) as i16 as i32);
+    if k == 0 {
+        // doesn't load; keeps the division's own check out
+        slow!(vm, pc, r, n);
+    }
+    op_reg!(r, pc, 1) = x.wrapping_div(k) as u32;
+    next!(vm, unsafe { pc.add(5) }, r, n)
+}
+
+fn remi(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    let (x, k) = (op_reg!(r, pc, 2) as i32, u16_at!(pc, 3) as i16 as i32);
+    if k == 0 {
+        slow!(vm, pc, r, n);
+    }
+    op_reg!(r, pc, 1) = x.wrapping_rem(k) as u32;
+    next!(vm, unsafe { pc.add(5) }, r, n)
 }
 
 unary!(neg, |x: u32| (x as i32).wrapping_neg() as u32);
@@ -556,6 +637,28 @@ const fn table() -> [Handler; 256] {
     t[op::AGET as usize] = aget;
     t[op::APUT as usize] = aput;
     t[op::SLEN as usize] = slen;
+    t[op::JEQ as usize] = jeq;
+    t[op::JNE as usize] = jne;
+    t[op::JLT as usize] = jlt;
+    t[op::JLE as usize] = jle;
+    t[op::JGT as usize] = jgt;
+    t[op::JGE as usize] = jge;
+    t[op::JEQI as usize] = jeqi;
+    t[op::JNEI as usize] = jnei;
+    t[op::JLTI as usize] = jlti;
+    t[op::JLEI as usize] = jlei;
+    t[op::JGTI as usize] = jgti;
+    t[op::JGEI as usize] = jgei;
+    t[op::ADDI as usize] = addi;
+    t[op::MULI as usize] = muli;
+    t[op::DIVI as usize] = divi;
+    t[op::REMI as usize] = remi;
+    t[op::ANDI as usize] = andi;
+    t[op::ORI as usize] = ori;
+    t[op::XORI as usize] = xori;
+    t[op::SHLI as usize] = shli;
+    t[op::SHRI as usize] = shri;
+    t[op::USHRI as usize] = ushri;
     t[op::SAT as usize] = sat;
     t
 }

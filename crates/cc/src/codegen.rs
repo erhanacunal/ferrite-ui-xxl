@@ -1699,18 +1699,27 @@ impl<'a> Gen<'a> {
                     None => fx.bind(else_l),
                 }
             }
+            // the test after the body (entered by a jump to it): one branch
+            // per pass instead of a test and a jump back
             Stmt::While { cond, body } => {
-                let top = fx.label();
-                let end = fx.label();
+                let (top, test, end) = (fx.label(), fx.label(), fx.label());
+                let always = matches!(cond.kind, ExprKind::Bool(true));
+                if !always {
+                    fx.jump(op::JMP, None, test);
+                }
                 fx.bind(top);
-                self.cond_jump(fx, cond, end)?;
                 fx.loops.push(Loop {
                     brk: end,
-                    cont: top,
+                    cont: test,
                 });
                 self.block(fx, body)?;
                 fx.loops.pop();
-                fx.jump(op::JMP, None, top);
+                fx.bind(test);
+                if always {
+                    fx.jump(op::JMP, None, top);
+                } else {
+                    self.cond_jump_true(fx, cond, top)?;
+                }
                 fx.bind(end);
             }
             Stmt::For {
@@ -1723,13 +1732,15 @@ impl<'a> Gen<'a> {
                 if let Some(i) = init {
                     self.stmt(fx, i)?;
                 }
-                let top = fx.label();
-                let cont = fx.label();
-                let end = fx.label();
-                fx.bind(top);
-                if let Some(c) = cond {
-                    self.cond_jump(fx, c, end)?;
+                // as `while`: the test after the step
+                let (top, cont, test, end) = (fx.label(), fx.label(), fx.label(), fx.label());
+                let cond = cond
+                    .as_ref()
+                    .filter(|c| !matches!(c.kind, ExprKind::Bool(true)));
+                if cond.is_some() {
+                    fx.jump(op::JMP, None, test);
                 }
+                fx.bind(top);
                 fx.loops.push(Loop { brk: end, cont });
                 self.block(fx, body)?;
                 fx.loops.pop();
@@ -1738,7 +1749,11 @@ impl<'a> Gen<'a> {
                     let v = self.discarded(fx, s)?;
                     fx.release(v);
                 }
-                fx.jump(op::JMP, None, top);
+                fx.bind(test);
+                match cond {
+                    Some(c) => self.cond_jump_true(fx, c, top)?,
+                    None => fx.jump(op::JMP, None, top),
+                }
                 fx.bind(end);
                 fx.pop_scope();
             }
@@ -1817,14 +1832,9 @@ impl<'a> Gen<'a> {
         fx.emit(&[len_op, len, seq]);
         let i = fx.alloc(false, pos)?;
         fx.emit_ri(op::CONST, i, 0);
-        let one = fx.alloc(false, pos)?;
-        fx.emit_ri(op::CONST, one, 1);
-        let (top, cont, end) = (fx.label(), fx.label(), fx.label());
+        let (top, cont, test, end) = (fx.label(), fx.label(), fx.label(), fx.label());
+        fx.jump(op::JMP, None, test);
         fx.bind(top);
-        let more = fx.temp(false, pos)?;
-        fx.emit(&[op::LT, more, i, len]);
-        fx.jump(op::JZ, Some(more), end);
-        fx.free(more);
         let x = fx.alloc(var_ty.is_ref(), pos)?;
         if var_ty.is_ref() != elem.is_ref() {
             return Err(Diag::new(
@@ -1845,10 +1855,11 @@ impl<'a> Gen<'a> {
         fx.loops.pop();
         fx.pop_scope();
         fx.bind(cont);
-        fx.emit(&[op::ADD, i, i, one]);
-        fx.jump(op::JMP, None, top);
+        fx.emit_rrk(op::ADDI, i, i, 1);
+        fx.bind(test);
+        fx.jump_rr(op::JLT, i, len, top);
         fx.bind(end);
-        for r in [seq, len, i, one] {
+        for r in [seq, len, i] {
             fx.free(r);
         }
         Ok(())
@@ -1871,6 +1882,7 @@ impl<'a> Gen<'a> {
                 self.cond_jump(fx, b, target)
             }
             ExprKind::Unary(UnOp::Not, a) => self.cond_jump_true(fx, a, target),
+            _ if self.compare_jump(fx, e, target, false)? => Ok(()),
             _ => {
                 let v = self.expr(fx, e)?;
                 self.expect_ty(v.ty, Ty::Bool, e.pos)?;
@@ -1889,6 +1901,7 @@ impl<'a> Gen<'a> {
                 self.cond_jump_true(fx, b, target)
             }
             ExprKind::Unary(UnOp::Not, a) => self.cond_jump(fx, a, target),
+            _ if self.compare_jump(fx, e, target, true)? => Ok(()),
             _ => {
                 let v = self.expr(fx, e)?;
                 self.expect_ty(v.ty, Ty::Bool, e.pos)?;
@@ -1897,6 +1910,53 @@ impl<'a> Gen<'a> {
                 Ok(())
             }
         }
+    }
+
+    /// A comparison `e` as one compare-and-branch: jump to `target` when it
+    /// is `when`. Ints and chars, and a reference against null; other
+    /// operands compare as a value and `jz` / `jnz`. False if `e` isn't a
+    /// comparison (nothing emitted).
+    fn compare_jump(&mut self, fx: &mut Fx, e: &Expr, target: usize, when: bool) -> R<bool> {
+        let ExprKind::Binary(o, a, b) = &e.kind else {
+            return Ok(false);
+        };
+        let k = match o {
+            BinOp::Eq => 0,
+            BinOp::Ne => 1,
+            BinOp::Lt => 2,
+            BinOp::Le => 3,
+            BinOp::Gt => 4,
+            BinOp::Ge => 5,
+            _ => return Ok(false),
+        };
+        let va = self.expr(fx, a)?;
+        let va = fx.stabilize(va, b, e.pos)?;
+        let vb = self.expr(fx, b)?;
+        let int = |t: Ty| matches!(t, Ty::Int | Ty::Char);
+        let null_test = k <= 1 && va.ty.is_ref() && vb.ty == Ty::Null;
+        if !(int(va.ty) && int(vb.ty) || null_test) {
+            let v = self.operate(fx, *o, va, vb, (a.pos, b.pos), e.pos)?;
+            self.expect_ty(v.ty, Ty::Bool, e.pos)?;
+            fx.jump(if when { op::JNZ } else { op::JZ }, Some(v.reg), target);
+            fx.release(v);
+            return Ok(true);
+        }
+        let k = if when { k } else { negate(k) };
+        let imm = if vb.temp {
+            fx.last_const(vb.reg).and_then(|c| i16::try_from(c).ok())
+        } else {
+            None
+        };
+        if imm.is_some() {
+            fx.drop_last();
+        }
+        fx.release(vb);
+        fx.release(va);
+        match imm {
+            Some(c) => fx.jump_rk(op::JEQI + k, va.reg, c, target),
+            None => fx.jump_rr(op::JEQ + k, va.reg, vb.reg, target),
+        }
+        Ok(true)
     }
 
     // --- expressions ---
@@ -2698,10 +2758,22 @@ impl<'a> Gen<'a> {
             }
             arith(o)
         };
+        // `b` a constant just loaded: the immediate form instead
+        let fused = if vb.temp {
+            fx.last_const(vb.reg).and_then(|k| imm_form(code, k))
+        } else {
+            None
+        };
+        if fused.is_some() {
+            fx.drop_last();
+        }
         fx.release(vb);
         fx.release(va);
         let r = fx.temp(false, pos)?;
-        fx.emit(&[code, r, va.reg, vb.reg]);
+        match fused {
+            Some((io, k)) => fx.emit_rrk(io, r, va.reg, k),
+            None => fx.emit(&[code, r, va.reg, vb.reg]),
+        }
         Ok(Val::temp(ty, r))
     }
 
@@ -3385,32 +3457,39 @@ impl<'a> Gen<'a> {
         }
         let p = self.place(fx, target, None)?;
         let ty = p.ty();
-        let (add, bits) = match ty {
-            Ty::Float => (op::FADD, (d as f32).to_bits() as i32),
-            Ty::Char => (op::ADD, d),
+        // ints and chars: `addi`; floats: `fadd` of a constant
+        let one = match ty {
+            Ty::Float => {
+                let one = fx.temp(false, pos)?;
+                fx.emit_ri(op::CONST, one, (d as f32).to_bits() as i32);
+                Some(one)
+            }
+            Ty::Char => None,
             _ => {
                 self.expect_ty(ty, Ty::Int, target.pos)?;
-                (op::ADD, d)
+                None
             }
         };
-        let one = fx.temp(false, pos)?;
-        fx.emit_ri(op::CONST, one, bits);
+        let step = |fx: &mut Fx, dst: u8, src: u8| match one {
+            Some(one) => fx.emit(&[op::FADD, dst, src, one]),
+            None => fx.emit_rrk(op::ADDI, dst, src, d as i16),
+        };
         let result = match p {
             Place::Local(l) => {
                 if prefix {
-                    fx.emit(&[add, l.reg, l.reg, one]);
+                    step(fx, l.reg, l.reg);
                     Val::fixed(ty, l.reg)
                 } else {
                     let old = fx.temp(false, pos)?;
                     fx.mov(old, l.reg);
-                    fx.emit(&[add, l.reg, l.reg, one]);
+                    step(fx, l.reg, l.reg);
                     Val::temp(ty, old)
                 }
             }
             _ => {
                 let cur = self.load(fx, &p, pos)?;
                 let newv = fx.temp(false, pos)?;
-                fx.emit(&[add, newv, cur.reg, one]);
+                step(fx, newv, cur.reg);
                 self.store(fx, p, newv, pos)?;
                 if prefix {
                     fx.release(cur);
@@ -3421,7 +3500,9 @@ impl<'a> Gen<'a> {
                 }
             }
         };
-        fx.free(one);
+        if let Some(one) = one {
+            fx.free(one);
+        }
         Ok(result)
     }
 }
@@ -3485,6 +3566,33 @@ fn op_text(o: BinOp) -> &'static str {
 }
 
 static EMPTY: Block = Vec::new();
+
+/// The immediate form of int op `code` with right operand `k`: `sub` is
+/// `addi -k`; none for a comparison, a division by 0 (it must fault at run
+/// time) or a `k` past 16 bits.
+fn imm_form(code: u8, k: i32) -> Option<(u8, i16)> {
+    let (io, k) = match code {
+        op::ADD => (op::ADDI, k),
+        op::SUB => (op::ADDI, k.checked_neg()?),
+        op::MUL => (op::MULI, k),
+        op::DIV | op::REM if k == 0 => return None,
+        op::DIV => (op::DIVI, k),
+        op::REM => (op::REMI, k),
+        op::AND => (op::ANDI, k),
+        op::OR => (op::ORI, k),
+        op::XOR => (op::XORI, k),
+        op::SHL => (op::SHLI, k),
+        op::SHR => (op::SHRI, k),
+        op::USHR => (op::USHRI, k),
+        _ => return None,
+    };
+    Some((io, i16::try_from(k).ok()?))
+}
+
+/// The comparison that is true when `k` (`op::compare`'s order) is false.
+fn negate(k: u8) -> u8 {
+    [1, 0, 5, 4, 3, 2][k as usize]
+}
 
 fn arith(o: BinOp) -> (u8, Ty) {
     match o {
@@ -3779,6 +3887,7 @@ impl Fx {
                 | op::ALEN
                 | op::AGET
         ) || (op::ADD..=op::USHR).contains(&o)
+            || (op::ADDI..=op::USHRI).contains(&o)
             || (op::EQ..=op::GE).contains(&o)
             || (op::FADD..=op::F2I).contains(&o)
             || (op::SCONST..=op::C2S).contains(&o);
@@ -3787,6 +3896,53 @@ impl Fx {
         }
         self.code[self.last + 1] = dst;
         true
+    }
+
+    /// The value of the last instruction if it is `const reg, k` and no
+    /// jump lands after it (`drop_last` can then take it out).
+    fn last_const(&self, reg: u8) -> Option<i32> {
+        let (at, end) = (self.last, self.code.len());
+        if at >= end
+            || self.code[at] != op::CONST
+            || self.code[at + 1] != reg
+            || self.labels.contains(&Some(end))
+        {
+            return None;
+        }
+        Some(i32::from_le_bytes(
+            self.code[at + 2..at + 6].try_into().unwrap(),
+        ))
+    }
+
+    /// Remove the last instruction (after `last_const`). A label bound at
+    /// its start now lands on what replaces it.
+    fn drop_last(&mut self) {
+        self.code.truncate(self.last);
+        self.last = usize::MAX;
+    }
+
+    /// `a = b op k` (`addi`...`ushri`).
+    fn emit_rrk(&mut self, o: u8, a: u8, b: u8, k: i16) {
+        self.last = self.code.len();
+        self.code.extend_from_slice(&[o, a, b]);
+        self.code.extend_from_slice(&k.to_le_bytes());
+    }
+
+    /// Jump to `l` if `a op b` (`jeq`...`jge`).
+    fn jump_rr(&mut self, o: u8, a: u8, b: u8, l: usize) {
+        self.last = self.code.len();
+        self.code.extend_from_slice(&[o, a, b]);
+        self.patches.push((self.code.len(), l));
+        self.code.extend_from_slice(&[0, 0]);
+    }
+
+    /// Jump to `l` if `a op k` (`jeqi`...`jgei`).
+    fn jump_rk(&mut self, o: u8, a: u8, k: i16, l: usize) {
+        self.last = self.code.len();
+        self.code.extend_from_slice(&[o, a]);
+        self.code.extend_from_slice(&k.to_le_bytes());
+        self.patches.push((self.code.len(), l));
+        self.code.extend_from_slice(&[0, 0]);
     }
 
     fn emit_ri(&mut self, o: u8, a: u8, imm: i32) {

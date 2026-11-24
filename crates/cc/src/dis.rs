@@ -137,6 +137,9 @@ pub fn code(m: &Module, code: &[u8]) -> String {
             ),
             Fmt::L => format!("{}", u16_at(0)),
             Fmt::RL => format!("r{}, {}", b[0], u16_at(1)),
+            Fmt::RRK => format!("r{}, r{}, {}", b[0], b[1], u16_at(2) as i16),
+            Fmt::RRL => format!("r{}, r{}, {}", b[0], b[1], u16_at(2)),
+            Fmt::RKL => format!("r{}, {}, {}", b[0], u16_at(1) as i16, u16_at(3)),
             Fmt::RC => format!("r{}, {}", b[0], m.class_name(u16_at(1) as u32)),
             Fmt::RRB => format!(
                 "r{}, r{}, {}",

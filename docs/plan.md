@@ -136,12 +136,18 @@ platform port, so the render tree is ported once, onto the new view model.
   virtual 593 -> 175, interface 591 -> 184, delegate 688 -> 213, array 431
   -> 125, `new` 1179 -> 395, string index 424 -> 158; `"item " + i` 2401 ->
   2494 (the runtime's formatting and allocation, not dispatch).
+- 2026-11-24: fewer instructions. Immediate forms (`addi`... `ushri`),
+  compare-and-branch (`jeq`... / `jeqi`...), loops with the test at the
+  bottom, `++` as `addi`. The empty loop pass is 2 instructions (was 5);
+  bench 113.8 M -> 77.2 M instructions (-32 %), hello 2.12 M -> 1.45 M.
+  Board at 1400 MHz: bench 2.44 -> 1.90 s; empty loop pass 57 -> 29 ns,
+  arithmetic 107 -> 46, field 78 -> 64, static call 151 -> 135, array 125
+  -> 85, `new` 395 -> 323 (each less the faster loop).
 
 ## Next steps
 
-1. Fewer instructions from the compiler: immediates, compare-and-branch,
-   loop inversion, fewer moves (`const` + `mov` were 28 %). String
-   concatenation without the format / copy round trips. Then modules from
-   storage / HTTP.
+1. String concatenation without the format / copy round trips; calls
+   (argument moves, `result` after every call). Then modules from storage
+   / HTTP.
 2. Packed `byte[]`, string interpolation, `StringBuilder`.
 3. Multicast delegates / events.

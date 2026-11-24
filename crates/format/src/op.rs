@@ -38,6 +38,12 @@ pub enum Fmt {
     RS,
     /// `method16 first argc`
     Call,
+    /// `a b imm16` (signed)
+    RRK,
+    /// `a b target16`
+    RRL,
+    /// `a imm16 target16` (signed immediate)
+    RKL,
 }
 
 impl Fmt {
@@ -54,6 +60,8 @@ impl Fmt {
             Fmt::RC | Fmt::RS | Fmt::RRB => 4,
             Fmt::RRF | Fmt::RRC => 5,
             Fmt::Call => 5,
+            Fmt::RRK | Fmt::RRL => 5,
+            Fmt::RKL => 6,
         }
     }
 }
@@ -116,6 +124,15 @@ ops! {
     LE       = 0x23, RRR,  "le";
     GT       = 0x24, RRR,  "gt";
     GE       = 0x25, RRR,  "ge";
+
+    // compare and branch: jump if `a op b` (ints; `jeq` / `jne` also
+    // compare handles)
+    JEQ      = 0x26, RRL,  "jeq";
+    JNE      = 0x27, RRL,  "jne";
+    JLT      = 0x28, RRL,  "jlt";
+    JLE      = 0x29, RRL,  "jle";
+    JGT      = 0x2A, RRL,  "jgt";
+    JGE      = 0x2B, RRL,  "jge";
 
     /// `a = new class` (fields zeroed; the constructor is a separate CALL)
     NEW      = 0x30, RC,   "new";
@@ -185,4 +202,58 @@ ops! {
     B2S      = 0x5B, RR,   "b2s";
     /// `a = b.ToString()` of a char
     C2S      = 0x5C, RR,   "c2s";
+
+    // int arithmetic with an immediate: `a = b op imm` (as `add`...`ushr`;
+    // `divi` / `remi` by 0 don't load)
+    ADDI     = 0x60, RRK,  "addi";
+    MULI     = 0x61, RRK,  "muli";
+    DIVI     = 0x62, RRK,  "divi";
+    REMI     = 0x63, RRK,  "remi";
+    ANDI     = 0x64, RRK,  "andi";
+    ORI      = 0x65, RRK,  "ori";
+    XORI     = 0x66, RRK,  "xori";
+    SHLI     = 0x67, RRK,  "shli";
+    SHRI     = 0x68, RRK,  "shri";
+    USHRI    = 0x69, RRK,  "ushri";
+
+    // compare with an immediate and branch: jump if `a op imm` (`jeqi` /
+    // `jnei` with 0 also test a handle for null)
+    JEQI     = 0x6A, RKL,  "jeqi";
+    JNEI     = 0x6B, RKL,  "jnei";
+    JLTI     = 0x6C, RKL,  "jlti";
+    JLEI     = 0x6D, RKL,  "jlei";
+    JGTI     = 0x6E, RKL,  "jgti";
+    JGEI     = 0x6F, RKL,  "jgei";
+}
+
+/// The comparison `k` (0 = eq, ne, lt, le, gt, 5 = ge: the order of `eq`...
+/// `ge`, `jeq`...`jge` and `jeqi`...`jgei`).
+#[inline(always)]
+pub const fn compare(k: u8, x: i32, y: i32) -> bool {
+    match k {
+        0 => x == y,
+        1 => x != y,
+        2 => x < y,
+        3 => x <= y,
+        4 => x > y,
+        _ => x >= y,
+    }
+}
+
+/// `addi`...`ushri`: `x op k` (wrapping), None for a division by 0.
+#[inline(always)]
+pub const fn arith_imm(o: u8, x: i32, k: i32) -> Option<i32> {
+    Some(match o {
+        ADDI => x.wrapping_add(k),
+        MULI => x.wrapping_mul(k),
+        DIVI | REMI if k == 0 => return None,
+        DIVI => x.wrapping_div(k),
+        REMI => x.wrapping_rem(k),
+        ANDI => x & k,
+        ORI => x | k,
+        XORI => x ^ k,
+        SHLI => x.wrapping_shl(k as u32),
+        SHRI => x.wrapping_shr(k as u32),
+        _ => (x as u32).wrapping_shr(k as u32) as i32,
+    })
 }
