@@ -30,7 +30,8 @@ Working branch: `main`.
   `dis`). Host only.
 - `bsp/exynos4412` — the firmware (its own cargo workspace, custom target
   `armv7a-ferrite-eabihf.json`: no frame pointers, build-std, `divide.rs`): `build.rs` compiles `lib/` and the image's app
-  into the image; `main.rs` (CPU0) runs apps on the VM one at a time,
+  into the image; `main.rs` runs apps as processes (`procs.rs`: a task each
+  on CPU1-2's executors, mailboxes for their loopers; CPU0 keys/restarts),
   `storage.rs` (USERDATA ext4: `xxl/packages/<id>.frx`, `xxl/boot.txt`;
   `system/` WiFi files shared with uart_boot and ferrite-ui-xl), `net.rs`
   (CPU3: WiFi + the HTTP API, table in its header), `apps.rs` (package
@@ -62,7 +63,8 @@ Working branch: `main`.
   MHz). Once that firmware runs with WiFi: `fr run --host BOARD <package>`
   installs the package and what it requires (the framework too), runs it
   and prints its output (seconds instead of a firmware over UART); apps
-  run as processes side by side (`fr ps`, `fr stop [<pid>]`, `fr packages`,
+  run as processes side by side (`fr ps`, `fr stop [<pid>]`, `fr send
+  <text> [--pid N --what N --arg N]` a message to a looper, `fr packages`,
   `fr boot [<id>]`, all `--host BOARD`)
   (`FERRITE_HOST` instead of `--host`). Board at home: 192.168.88.120.
   The board boots xxl (`ferrite/ferrite.bin` on USERDATA, 1000 MHz, the

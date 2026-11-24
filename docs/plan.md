@@ -246,13 +246,34 @@ platform port, so the render tree is ported once, onto the new view model.
   ticks of 500 ms): exact alone, 3 ms of CPU in 5 s; beside a spin on the
   same core each tick up to one slice late (drift +30 ms by tick 10); a
   waiting process is killed.
+- 2026-11-24: messages from outside into the looper, and a woken process
+  first. `Looper.SetHandler(MessageHandler)` (`void (int what, int arg,
+  string text)`), `Process.Send(pid, what, arg, text)` and `Process.Id()`
+  are VM intrinsics: `Vm::deliver` queues a message (its text a Rust
+  string till it runs, so nothing to root), a send to itself goes straight
+  in, others through the host's `Vm::send`; with a handler and nothing
+  queued `resume` returns `Wait(u64::MAX)`. Board: a mailbox per process
+  (`procs::send`, at most 64), filled by `Process.Send`, `POST
+  /api/send?pid=&what=&arg=` (`fr send`) and the console's keys (the
+  newest process; `r` / `f` restart only while none runs, 0x18 always); a
+  waiting task wakes on a message or a kill (no more 50 ms polling). The
+  slice runs in chunks of 20000 instructions (~0.5 ms); between them the
+  task takes its mail and gives up the rest of its slice when a process
+  of its core is due (`procs::NEXT_WAKE` per core: a timer's time, 0 for a
+  message), then yields again while that one is due (embassy runs a batch
+  newest first). Local `fr run`: stdin lines are messages. Board at 1400
+  MHz: clock beside a spin on its core now exact (500 ... 5000 ms; was
+  +30 ms); ping/echo round trips (`examples/ping`, 100 each) 11-13 us
+  alone (same or other core), 109 us on one core beside a spin, 248 us
+  across cores with a spin on each (each wake within a chunk; it was up to
+  a 5 ms slice); bench 1644-1650 ms with chunks or without (no cost
+  measured; 1627 before is layout noise, per-op times equal). Saved as the
+  board's firmware (1000 MHz).
 
 ## Next steps
 
-1. Phase 4 next: messages from outside into the looper (input, network,
-   other processes), a woken process ahead of the ones using their whole
-   slice (a tick beside a spinning process is up to a slice late). Then the
-   platform port's display side. Later
+1. Phase 4 next: the platform port's display side (the screen, touch as
+   input messages to the foreground app). Later
    for speed: inlining small methods (constructors and accessors that only
    move fields), a generational collector.
 2. Packed `byte[]`, string interpolation, `StringBuilder`.

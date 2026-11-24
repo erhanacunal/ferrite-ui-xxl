@@ -162,8 +162,8 @@ fn run_both(modules: Vec<Module>, limits: Limits) -> (Rec, Result<(), FaultAt>, 
                 loop {
                     match vm.resume(&mut host, n)? {
                         Slice::Yield => {}
+                        Slice::Wait(u64::MAX) | Slice::Done => return Ok(()),
                         Slice::Wait(t) => vm.now = t,
-                        Slice::Done => return Ok(()),
                     }
                 }
             })(),
@@ -2277,4 +2277,142 @@ fn looper_quit_and_faults() {
     );
     assert_eq!(r.unwrap_err().fault, Fault::IndexOutOfRange);
     assert!(h.log.is_empty());
+}
+
+/// What `Process.Send` passed to the host's `Vm::send` (`messages_*`).
+type Sent = (u32, i32, i32, Option<String>);
+static SENT: std::sync::Mutex<Vec<Sent>> = std::sync::Mutex::new(Vec::new());
+
+fn record_send(pid: u32, what: i32, arg: i32, text: Option<&str>) -> bool {
+    SENT.lock()
+        .unwrap()
+        .push((pid, what, arg, text.map(String::from)));
+    pid == 7
+}
+
+const ECHO: &str = r#"
+    class Program {
+        int got;
+        void On(int what, int arg, string text) {
+            got++;
+            Debug.Log(what + " " + arg + " " + (text == null ? "null" : text));
+            // garbage between messages: their texts must survive collections
+            string junk = "";
+            for (int i = 0; i < 3000; i++) { junk = "x" + i; }
+            if (what == 9) { Looper.Quit(); }
+        }
+        void Main() {
+            Looper.SetHandler(On);
+            bool self = Process.Send(Process.Id(), 1, 2, "self");
+            bool other = Process.Send(7, 3, 4, null);
+            bool none = Process.Send(8, 5, 6, "x");
+            Debug.Log("id " + Process.Id() + " " + self + " " + other + " " + none);
+            Looper.PostDelayed(50, () => Debug.Log("posted"));
+        }
+    }
+"#;
+
+/// Messages from outside (`Vm::deliver`, `Process.Send`): run by the
+/// handler in arrival order among what is due; with a handler set and
+/// nothing queued the app waits (`Wait(u64::MAX)`) instead of ending.
+#[test]
+fn messages_from_outside() {
+    // alone: the message to itself, then nothing more can come
+    let (h, r, vm) = run_src(ECHO);
+    r.unwrap();
+    assert_eq!(h.log, ["id 1 true false false", "1 2 self", "posted"]);
+    assert_eq!(vm.now, 50_000);
+
+    let fw = framework();
+    let app = build_app(ECHO, std::slice::from_ref(&fw)).unwrap();
+    for threaded in [true, false] {
+        SENT.lock().unwrap().clear();
+        let mut vm = Vm::new(
+            load(vec![fw.clone(), app.clone()]).unwrap(),
+            Limits::default(),
+        );
+        vm.threaded = threaded;
+        vm.pid = 3;
+        vm.send = Some(record_send);
+        let mut h = Rec::default();
+        vm.start().unwrap();
+        // the message to itself (pid 3 now) ran, the posted one waits
+        let s = loop {
+            match vm.resume(&mut h, 1000).unwrap() {
+                Slice::Yield => {}
+                s => break s,
+            }
+        };
+        assert_eq!(s, Slice::Wait(50_000));
+        assert_eq!(
+            *SENT.lock().unwrap(),
+            [(7, 3, 4, None), (8, 5, 6, Some("x".to_string()))]
+        );
+        // delivered ones run at once, in order, before the posted one
+        vm.now = 10_000;
+        assert!(vm.deliver(5, -6, Some("über")));
+        assert!(vm.deliver(-1, 'k' as i32, None));
+        assert_eq!(vm.resume(&mut h, u64::MAX).unwrap(), Slice::Wait(50_000));
+        vm.now = 60_000;
+        assert_eq!(vm.resume(&mut h, u64::MAX).unwrap(), Slice::Wait(u64::MAX));
+        for i in 0..20 {
+            assert!(vm.deliver(100 + i, 0, Some(&format!("m{i}"))));
+        }
+        assert!(vm.deliver(9, 0, Some("bye")));
+        assert_eq!(vm.resume(&mut h, u64::MAX).unwrap(), Slice::Done);
+        assert!(!vm.deliver(1, 1, None), "taken after Quit");
+        assert!(vm.heap.stats().collections > 0);
+        let mut want = vec![
+            "id 3 true true false".to_string(),
+            "1 2 self".into(),
+            "5 -6 über".into(),
+            "-1 107 null".into(),
+            "posted".into(),
+        ];
+        want.extend((0..20).map(|i| format!("{} 0 m{i}", 100 + i)));
+        want.push("9 0 bye".into());
+        assert_eq!(h.log, want, "threaded {threaded}");
+    }
+}
+
+/// Without a handler a delivered message is dropped; a null handler ends
+/// the wait; a fault in the handler ends the app.
+#[test]
+fn messages_dropped_and_faults() {
+    let fw = framework();
+    let app = build_app(
+        r#"
+        class Program {
+            void Main() {
+                Looper.SetHandler((w, a, t) => { Debug.Print(w); if (w == 2) { Looper.SetHandler(null); } if (w == 4) { Debug.Print(t.Length); } });
+            }
+        }
+        "#,
+        std::slice::from_ref(&fw),
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        load(vec![fw.clone(), app.clone()]).unwrap(),
+        Limits::default(),
+    );
+    let mut h = Rec::default();
+    vm.start().unwrap();
+    assert_eq!(vm.resume(&mut h, u64::MAX).unwrap(), Slice::Wait(u64::MAX));
+    vm.deliver(1, 0, None);
+    vm.deliver(2, 0, None);
+    vm.deliver(3, 0, None);
+    assert_eq!(vm.resume(&mut h, u64::MAX).unwrap(), Slice::Done);
+    assert_eq!(h.out, [1, 2]);
+
+    let mut vm = Vm::new(load(vec![fw, app]).unwrap(), Limits::default());
+    let mut h = Rec::default();
+    vm.start().unwrap();
+    vm.resume(&mut h, u64::MAX).unwrap();
+    vm.deliver(4, 0, None);
+    assert_eq!(
+        vm.resume(&mut h, u64::MAX).unwrap_err().fault,
+        Fault::NullReference
+    );
+    assert!(!vm.deliver(1, 0, None), "ended");
+    assert_eq!(vm.resume(&mut h, u64::MAX).unwrap(), Slice::Done);
 }

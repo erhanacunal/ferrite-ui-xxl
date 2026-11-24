@@ -8,6 +8,7 @@
 //! fr install <package> --host H [-L DIR]...         upload it and what it requires to a board
 //! fr run   <package> --host H [-L DIR]...           install, run on the board, print its output
 //! fr stop [<pid>] --host H | fr ps --host H | fr boot [<id>] --host H | fr packages --host H
+//! fr send <text> [--pid N] [--what N] [--arg N] --host H    a message to a process's looper
 //! fr firmware [ferrite.bin] --host H                save a firmware for uart_boot to boot
 //! ```
 //!
@@ -20,7 +21,10 @@
 //! Required libraries other than the framework are compiled modules found as
 //! `<id>.frx` in the `-L` directories. `run --prof` prints the opcode
 //! profile (counts and time per opcode). `--lib DIR` sets the framework's
-//! package directory (default: `lib/`).
+//! package directory (default: `lib/`). A local `run` passes each line of
+//! stdin to the app's `MessageHandler` (`Looper.SetHandler`) as a message
+//! (what 0, arg 0, the line); an app waiting only for messages ends at the
+//! end of stdin.
 
 mod board;
 
@@ -53,6 +57,8 @@ struct Args {
     framework: bool,
     prof: bool,
     host: Option<String>,
+    /// `send`'s `--pid`, `--what`, `--arg` as `key=value`
+    msg: Vec<String>,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -73,6 +79,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         framework: false,
         prof: false,
         host: std::env::var("FERRITE_HOST").ok().filter(|h| !h.is_empty()),
+        msg: vec![],
     };
     let mut it = args[1..].iter();
     while let Some(x) = it.next() {
@@ -86,6 +93,11 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--framework" => a.framework = true,
             "--prof" => a.prof = true,
             "--host" => a.host = Some(it.next().ok_or("--host needs a board")?.clone()),
+            "--pid" | "--what" | "--arg" => {
+                let v = it.next().and_then(|v| v.parse::<i32>().ok());
+                let v = v.ok_or(format!("{x} needs a number"))?;
+                a.msg.push(format!("{}={v}", &x[2..]));
+            }
             _ => a.inputs.push(PathBuf::from(x)),
         }
     }
@@ -108,6 +120,11 @@ fn run(args: &[String]) -> Result<(), String> {
             return board::simple(&host()?, "POST", &path);
         }
         "ps" => return board::simple(&host()?, "GET", "/api/status"),
+        "send" => {
+            let text: Vec<String> = a.inputs.iter().map(|p| p.display().to_string()).collect();
+            let path = format!("/api/send?{}", a.msg.join("&"));
+            return board::send(&host()?, &path, text.join(" ").as_bytes());
+        }
         "packages" => return board::simple(&host()?, "GET", "/api/packages"),
         "firmware" => {
             let path = a.inputs.first().cloned().unwrap_or_else(|| {
@@ -274,20 +291,60 @@ fn nanos() -> u32 {
         .as_nanos() as u32
 }
 
-/// `start`, then `resume` with the real clock: a looper's wait sleeps.
+/// `start`, then `resume` with the real clock: a looper's wait sleeps, or
+/// takes a line of stdin as a message (read once the app first waits).
 fn run_real_time(vm: &mut Vm, host: &mut Console) -> Result<(), ferrite_vm::FaultAt> {
-    let t0 = std::time::Instant::now();
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+    use std::time::{Duration, Instant};
+    let t0 = Instant::now();
+    let mut lines: Option<Receiver<String>> = None;
+    // stdin's end: only the posted messages are left
+    let mut eof = false;
     vm.start()?;
     loop {
         vm.now = t0.elapsed().as_micros() as u64;
-        match vm.resume(host, 1 << 24)? {
-            Slice::Yield => {}
-            Slice::Wait(t) => {
-                std::thread::sleep(std::time::Duration::from_micros(t.saturating_sub(vm.now)))
-            }
+        let wait = match vm.resume(host, 1 << 24)? {
+            Slice::Yield => None,
+            Slice::Wait(t) => Some(t),
             Slice::Done => return Ok(()),
+        };
+        let rx = lines.get_or_insert_with(stdin_lines);
+        let got = match wait {
+            None => rx.try_recv().map_err(|e| e == TryRecvError::Disconnected),
+            Some(u64::MAX) if eof => return Ok(()),
+            Some(t) if eof => {
+                std::thread::sleep(Duration::from_micros(t.saturating_sub(vm.now)));
+                continue;
+            }
+            Some(u64::MAX) => rx.recv().map_err(|_| true),
+            Some(t) => {
+                let d = Duration::from_micros(t.saturating_sub(vm.now));
+                rx.recv_timeout(d)
+                    .map_err(|e| e == RecvTimeoutError::Disconnected)
+            }
+        };
+        match got {
+            Ok(line) => {
+                vm.now = t0.elapsed().as_micros() as u64;
+                vm.deliver(0, 0, Some(&line));
+            }
+            Err(disconnected) => eof |= disconnected,
         }
     }
+}
+
+/// Stdin's lines, from a thread.
+fn stdin_lines() -> std::sync::mpsc::Receiver<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    rx
 }
 
 fn micros() -> u32 {

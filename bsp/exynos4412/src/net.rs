@@ -14,14 +14,15 @@
 //! | `DELETE /api/packages/<id>` | removes an installed one |
 //! | `POST /api/run?app=<id>` | starts it as a new process (the others keep running); JSON `{"pid": n, "log": position}` |
 //! | `POST /api/stop[?pid=<n>]` | ends that process (or every one) |
+//! | `POST /api/send[?pid=<n>&what=<n>&arg=<n>]` | a message for that process's looper (default: the newest; `what`, `arg` 0), the body its text (none if empty) |
 //! | `POST /api/boot?app=<id>` | the app to run at boot (`xxl/boot.txt`); empty: the image's |
 //! | `GET /api/log?from=<position>` | the output since then (`out`); headers `X-Next` (the position after it), `X-Running` (the running pids) |
 //! | `POST /api/restart[?fastboot=1]` | restarts the board |
 //! | `PUT /api/firmware` | a firmware `.bin` saved as `ferrite/ferrite.bin`, which uart_boot boots (the one there before kept as `ferrite/ferrite.old`); optional `X-CRC32` |
 //!
-//! The processes run on CPU0 (`procs`: requests and their table); this side
-//! only reads and writes storage (its lock) and that shared state. A lost
-//! link isn't joined again.
+//! The processes run on CPU1-2 (`procs`: requests, their table and
+//! mailboxes); this side only reads and writes storage (its lock) and that
+//! shared state. A lost link isn't joined again.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -477,10 +478,14 @@ async fn json(socket: &mut TcpSocket<'_>, body: &str) -> TcpResult<()> {
     answer(socket, "200 OK", "application/json", "", body.as_bytes()).await
 }
 
+/// `POST /api/send`'s text, at most.
+const SEND_MAX: usize = 4096;
+
 const USAGE: &str = "ferrite-xxl\n\
 GET /api/status | /api/packages | /api/log?from=N\n\
 PUT /api/packages/<id> (a .frx) | DELETE /api/packages/<id>\n\
 POST /api/run?app=<id> | /api/stop[?pid=N] | /api/boot?app=<id> | /api/restart[?fastboot=1]\n\
+POST /api/send[?pid=N&what=N&arg=N] (the body: the text)\n\
 PUT /api/firmware (a .bin: saved for uart_boot)\n";
 
 async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
@@ -566,6 +571,37 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
             match procs::run(&id) {
                 Some(pid) => json(socket, &format!("{{\"pid\": {pid}, \"log\": {log}}}")).await,
                 None => text(socket, "503 Service Unavailable", "too many processes\n").await,
+            }
+        }
+        ("POST", "/api/send") => {
+            let num = |k| query(q, k).and_then(|v| v.parse::<i32>().ok());
+            let length = header(head, b"content-length")
+                .and_then(|v| core::str::from_utf8(v).ok()?.parse::<usize>().ok())
+                .unwrap_or(0);
+            if length > SEND_MAX {
+                return text(socket, "413 Content Too Large", "at most 4 KiB\n").await;
+            }
+            let mut body = buf[head_end..filled].to_vec();
+            body.truncate(length);
+            while body.len() < length {
+                let mut chunk = [0u8; 512];
+                let n = socket
+                    .read(&mut chunk[..(length - body.len()).min(512)])
+                    .await?;
+                if n == 0 {
+                    return Ok(());
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+            let msg = procs::Msg {
+                what: num("what").unwrap_or(0),
+                arg: num("arg").unwrap_or(0),
+                text: (!body.is_empty()).then(|| String::from_utf8_lossy(&body).into_owned()),
+            };
+            let pid = num("pid").map(|p| p as u32);
+            match procs::send(pid, msg) {
+                Ok(pid) => text(socket, "200 OK", &format!("sent to {pid}\n")).await,
+                Err(e) => text(socket, "404 Not Found", &format!("{e}\n")).await,
             }
         }
         ("POST", "/api/stop") => {

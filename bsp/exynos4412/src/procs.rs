@@ -9,11 +9,19 @@
 //! slice of [`SLICE`] instructions (`Vm::resume`), then yields to the
 //! others, so an endless loop doesn't keep them from running, and a fault
 //! ends only the process that made it. Ids (pids) count from 1 since boot.
+//!
+//! Each has a mailbox: messages from outside for its looper ([`send`]:
+//! another process's `Process.Send`, `POST /api/send`, the console's keys),
+//! which its task hands to the VM. A process waiting (its looper's next
+//! message not due, or none) is woken by a message or a kill. A woken one
+//! goes first: the one running on its core gives up the rest of its slice
+//! ([`woken`], looked at every [`CHUNK`] instructions).
 
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
-
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::task::Waker;
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
@@ -22,6 +30,10 @@ use exynos_4412_rs::smp::SpinLock;
 
 /// Instructions per turn: ~5 ms at 1400 MHz.
 pub const SLICE: u64 = 200_000;
+/// Instructions between looks at [`woken`] and the mailbox: ~0.5 ms.
+pub const CHUNK: u64 = 20_000;
+/// Messages a mailbox holds at most.
+const INBOX: usize = 64;
 /// Processes running at once, at most (the task pool in `main.rs`).
 pub const MAX: usize = 16;
 /// Ended processes kept for `/api/status`.
@@ -43,6 +55,31 @@ pub static RUNS: [Channel<CriticalSectionRawMutex, Run, 8>; CORES.len()] =
 /// 0, or 1 + the `BootMode` asked for (CPU0's keys task restarts).
 static RESTART: AtomicU8 = AtomicU8::new(0);
 
+/// Per core of [`CORES`]: the earliest time (µs, `Instant`) a waiting
+/// process there is due to wake (0: one has a message, MAX: none waits).
+static NEXT_WAKE: [AtomicU64; CORES.len()] = [const { AtomicU64::new(u64::MAX) }; CORES.len()];
+
+/// Counts every [`send`]: a process looks at its mailbox only when it moved.
+static SENT: AtomicU32 = AtomicU32::new(0);
+
+/// A message for a process's looper (`Vm::deliver`).
+pub struct Msg {
+    pub what: i32,
+    pub arg: i32,
+    pub text: Option<String>,
+}
+
+struct Mailbox {
+    pid: u32,
+    /// index in [`CORES`]
+    at: usize,
+    msgs: VecDeque<Msg>,
+    /// its task waits ([`wait`]): until `wake_at` (µs), or a message
+    waiting: bool,
+    wake_at: u64,
+    waker: Option<Waker>,
+}
+
 #[derive(Clone)]
 pub struct Info {
     pub pid: u32,
@@ -60,11 +97,32 @@ pub struct Info {
 struct Shared {
     /// running ones, then the last ended ones
     procs: Vec<Info>,
+    /// the running ones'
+    boxes: Vec<Mailbox>,
     last_pid: u32,
+}
+
+impl Shared {
+    fn mailbox(&mut self, pid: u32) -> Option<&mut Mailbox> {
+        self.boxes.iter_mut().find(|b| b.pid == pid)
+    }
+
+    /// `NEXT_WAKE` of core `at` after a change.
+    fn rewake(&self, at: usize) {
+        let t = self
+            .boxes
+            .iter()
+            .filter(|b| b.at == at && b.waiting)
+            .map(|b| if b.msgs.is_empty() { b.wake_at } else { 0 })
+            .min()
+            .unwrap_or(u64::MAX);
+        NEXT_WAKE[at].store(t, Ordering::Release);
+    }
 }
 
 static SHARED: SpinLock<Shared> = SpinLock::new(Shared {
     procs: Vec::new(),
+    boxes: Vec::new(),
     last_pid: 0,
 });
 
@@ -85,6 +143,14 @@ pub fn run(app: &str) -> Option<u32> {
         })
         .ok()?;
     s.last_pid = pid;
+    s.boxes.push(Mailbox {
+        pid,
+        at,
+        msgs: VecDeque::new(),
+        waiting: false,
+        wake_at: u64::MAX,
+        waker: None,
+    });
     s.procs.push(Info {
         pid,
         app: app.into(),
@@ -97,13 +163,101 @@ pub fn run(app: &str) -> Option<u32> {
     Some(pid)
 }
 
-/// Ends process `pid` (None: every one) after its current slice.
+/// Ends process `pid` (None: every one) after its current slice, or at
+/// once if it waits.
 pub fn kill(pid: Option<u32>) {
-    for p in SHARED.lock().procs.iter_mut() {
-        if p.running && pid.is_none_or(|w| w == p.pid) {
-            p.kill = true;
+    let mut wake = Vec::new();
+    {
+        let mut s = SHARED.lock();
+        let Shared { procs, boxes, .. } = &mut *s;
+        for p in procs.iter_mut() {
+            if p.running && pid.is_none_or(|w| w == p.pid) {
+                p.kill = true;
+                let b = boxes.iter_mut().find(|b| b.pid == p.pid);
+                wake.extend(b.and_then(|b| b.waker.take()));
+            }
         }
     }
+    wake.into_iter().for_each(Waker::wake);
+}
+
+/// A message for process `pid`'s looper (None: the newest running one, the
+/// foreground): the pid it went to.
+pub fn send(pid: Option<u32>, msg: Msg) -> Result<u32, &'static str> {
+    let (pid, waker) = {
+        let mut s = SHARED.lock();
+        let pid = match pid {
+            Some(p) => p,
+            None => s.boxes.last().ok_or("no process runs")?.pid,
+        };
+        let b = s.mailbox(pid).ok_or("no such process")?;
+        if b.msgs.len() >= INBOX {
+            return Err("its queue is full");
+        }
+        b.msgs.push_back(msg);
+        SENT.fetch_add(1, Ordering::Release);
+        let (at, waker) = (b.at, b.waker.take());
+        s.rewake(at);
+        (pid, waker)
+    };
+    if let Some(w) = waker {
+        w.wake();
+    }
+    Ok(pid)
+}
+
+/// The messages for process `pid`, taken, if any was sent since `seen`
+/// (updated).
+pub fn take(pid: u32, seen: &mut u32) -> VecDeque<Msg> {
+    let sent = SENT.load(Ordering::Acquire);
+    if sent == *seen {
+        return VecDeque::new();
+    }
+    *seen = sent;
+    let mut s = SHARED.lock();
+    match s.mailbox(pid) {
+        Some(b) if !b.msgs.is_empty() => {
+            let (at, msgs) = (b.at, core::mem::take(&mut b.msgs));
+            s.rewake(at);
+            msgs
+        }
+        _ => VecDeque::new(),
+    }
+}
+
+/// Process `pid` waits until `t` (µs; MAX: only for a message), or runs
+/// again (`None`).
+pub fn wait(pid: u32, t: Option<u64>) {
+    let mut s = SHARED.lock();
+    if let Some(b) = s.mailbox(pid) {
+        b.waiting = t.is_some();
+        b.wake_at = t.unwrap_or(u64::MAX);
+        let at = b.at;
+        s.rewake(at);
+    }
+}
+
+/// Whether waiting process `pid` is to run: a message or a kill came
+/// (otherwise `waker` is woken when one does).
+pub fn poll_wake(pid: u32, waker: &Waker) -> bool {
+    let mut s = SHARED.lock();
+    let killed = s.procs.iter().any(|p| p.pid == pid && p.kill);
+    match s.mailbox(pid) {
+        Some(b) if !killed && b.msgs.is_empty() => {
+            match &mut b.waker {
+                Some(w) => w.clone_from(waker),
+                None => b.waker = Some(waker.clone()),
+            }
+            false
+        }
+        _ => true,
+    }
+}
+
+/// Whether a process waiting on core `at` (index in [`CORES`]) is due at
+/// `now` (µs): the one running there then yields to it.
+pub fn woken(at: usize, now: u64) -> bool {
+    NEXT_WAKE[at].load(Ordering::Acquire) <= now
 }
 
 pub fn restart(mode: BootMode) {
@@ -143,6 +297,10 @@ pub fn ended(pid: u32, steps: u64, result: String) {
         p.running = false;
         p.steps = steps;
         p.result = result;
+    }
+    if let Some(i) = s.boxes.iter().position(|b| b.pid == pid) {
+        let at = s.boxes.remove(i).at;
+        s.rewake(at);
     }
     while s.procs.iter().filter(|p| !p.running).count() > HISTORY {
         let i = s.procs.iter().position(|p| !p.running).unwrap();

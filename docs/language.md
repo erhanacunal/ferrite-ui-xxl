@@ -143,6 +143,17 @@ carry no state).
   takes no CPU (`Vm::resume` returns `Slice::Wait`). `PostDelayed` counts
   from when it is called, so a handler re-posting itself drifts by its own
   lateness (as Android's `postDelayed`). `examples/clock`.
+- **Messages from outside:** `Looper.SetHandler(handler)` (a
+  `MessageHandler`: `void (int what, int arg, string text)`) receives
+  messages sent to the app, run on the looper like posted work (in arrival
+  order, after what is already due); with a handler set the app waits for
+  them instead of ending (until `Quit()` or `SetHandler(null)`).
+  `Process.Send(pid, what, arg, text)` sends one to a process (`true`:
+  taken), `Process.Id()` is the app's own pid. `what` / `arg` are the
+  sender's; the system's: `what` -1 a key (`arg` its character). Sources:
+  other processes, `fr send` (`POST /api/send`), the board's console keys
+  (to the newest process), a local `fr run`'s stdin lines (`what` 0).
+  `examples/echo`, `examples/ping`.
 - **Closures:** as C#, a lambda captures variables, not values: captured
   locals and parameters live in an environment object per scope (one per
   loop pass), shared by every lambda that uses them; `this` is captured too.

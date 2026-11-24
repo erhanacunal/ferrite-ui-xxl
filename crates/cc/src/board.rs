@@ -2,7 +2,8 @@
 //! `install` uploads a package and every module it requires (the framework
 //! too, so the board runs what this compiler built), `run --host` installs,
 //! runs and prints the board's output until the run ends, `stop` stops the
-//! running program, `boot` sets the app run at boot.
+//! running program, `send` a message to a process's looper, `boot` sets
+//! the app run at boot.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -155,6 +156,13 @@ pub fn run(host: &str, id: &str) -> Result<(), String> {
 /// Saves `bin` as the board's firmware (`PUT /api/firmware`).
 pub fn firmware(host: &str, bin: &[u8]) -> Result<(), String> {
     let r = ok(request(host, "PUT", "/api/firmware", bin)?, "firmware")?;
+    println!("{}", r.text());
+    Ok(())
+}
+
+/// `POST path` with `text` (`fr send`): the process it reached.
+pub fn send(host: &str, path: &str, text: &[u8]) -> Result<(), String> {
+    let r = ok(request(host, "POST", path, text)?, "send")?;
     println!("{}", r.text());
     Ok(())
 }

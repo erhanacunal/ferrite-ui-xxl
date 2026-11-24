@@ -1,0 +1,35 @@
+namespace Echo;
+
+using Ferrite;
+
+// Messages from outside: prints each one; a "ping" (what 1) is answered
+// to the process in `arg` (what 2, the same text). Ends on the text
+// "quit" or the key q.
+class Program {
+    int count;
+
+    void On(int what, int arg, string text) {
+        count++;
+        if (what == 1) {
+            Process.Send(arg, 2, Process.Id(), text);
+            return;
+        }
+        if (what == -1) {
+            Debug.Log("key " + (char)arg);
+            if (arg == 'q') { Quit(); }
+            return;
+        }
+        Debug.Log("message " + count + ": what " + what + ", arg " + arg + ", " + (text == null ? "no text" : "\"" + text + "\""));
+        if (text == "quit") { Quit(); }
+    }
+
+    void Quit() {
+        Debug.Log(count + " messages, bye");
+        Looper.Quit();
+    }
+
+    void Main() {
+        Looper.SetHandler(On);
+        Debug.Log("echo is process " + Process.Id() + ", waiting for messages");
+    }
+}

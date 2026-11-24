@@ -1,0 +1,11 @@
+namespace Ferrite;
+
+// The running app as a process among others (on the board: `fr ps`).
+public class Process {
+    // this app's process id
+    public static extern int Id();
+    // a message to process `pid`'s MessageHandler (Looper.SetHandler):
+    // whether it was taken (false: no such process, it has quit or its
+    // queue is full; nothing tells whether it handled the message)
+    public static extern bool Send(int pid, int what, int arg, string text);
+}

@@ -6,7 +6,8 @@
 //! executor of the core it was placed on (the one with the fewest), which
 //! runs a slice of instructions then yields to that core's others, with
 //! `Debug.Print` / `Debug.Log` on the console and in the log ring (`out`;
-//! lines tagged `[pid]` while several run). At boot it starts the app
+//! lines tagged `[pid]` while several run), and messages from outside
+//! handed to its looper (`procs::send`). At boot it starts the app
 //! `xxl/boot.txt` names, else the image's (build.rs); then whatever
 //! `POST /api/run` asks for. A package resolves to the installed module,
 //! else the image's (`apps`).
@@ -14,10 +15,11 @@
 //! CPU0 itself keeps the keys and restarts ([`keys_task`]): the system's side.
 //!
 //! `FERRITE_MHZ` at build time sets the CPU clock first (U-Boot leaves 1000);
-//! the `prof` feature prints the opcode profile. Keys on the console: `r`
-//! restarts the board, `f` restarts into fastboot. Without the network the
-//! board restarts 15 s after the boot app ends (uart_boot then boots its
-//! saved application), as before.
+//! the `prof` feature prints the opcode profile. Keys on the console go to
+//! the newest process (`what` -1); uartboot's restart byte (0x18) restarts
+//! the board, and while no process runs `r` restarts it, `f` into
+//! fastboot. Without the network the board restarts 15 s after the boot
+//! app ends (uart_boot then boots its saved application), as before.
 
 #![no_std]
 #![no_main]
@@ -33,6 +35,7 @@ mod storage;
 
 use alloc::format;
 use alloc::string::{String, ToString};
+use core::pin::Pin;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::Poll;
 
@@ -140,7 +143,7 @@ async fn control_task(spawner: Spawner, core: usize) {
     loop {
         let procs::Run { pid, app } = procs::RUNS[at].receive().await;
         let r = spawn(pid, &app, mct)
-            .and_then(|p| process_task(p, mct).map_err(|_| String::from("too many processes")));
+            .and_then(|p| process_task(p, mct, at).map_err(|_| String::from("too many processes")));
         match r {
             Ok(token) => {
                 RUNNING.fetch_add(1, Ordering::Relaxed);
@@ -155,40 +158,87 @@ async fn control_task(spawner: Spawner, core: usize) {
 }
 
 /// A process: a slice of instructions, then the others' turn (`yield_now`
-/// puts it at the end of the executor's queue), or asleep till the
-/// looper's next message is due; until it is done, faults or is killed.
+/// puts it in the executor's next batch), or asleep till the looper's next
+/// message is due or one comes from outside; until it is done, faults or is
+/// killed. It runs its slice in chunks: between them it takes its mail and
+/// gives up the rest of the slice if a process of this core has woken.
 #[embassy_executor::task(pool_size = 16)]
-async fn process_task(mut p: Proc, mct: Mct) {
+async fn process_task(mut p: Proc, mct: Mct, at: usize) {
     const _: () = assert!(procs::MAX == 16);
+    let (mut used, mut seen) = (0, u32::MAX);
+    // the MCT's count (embassy's `Instant` is it in µs)
+    let mut t = mct.count();
     let result = loop {
+        for m in procs::take(p.pid, &mut seen) {
+            p.vm.deliver(m.what, m.arg, m.text.as_deref());
+        }
         let tagged = RUNNING.load(Ordering::Relaxed) > 1;
-        p.vm.now = Instant::now().as_micros();
-        let t = mct.count();
+        p.vm.now = t / COUNTS_PER_US;
         let r =
-            p.vm.resume(&mut Console { pid: p.pid, tagged }, procs::SLICE);
-        p.busy += mct.count() - t;
+            p.vm.resume(&mut Console { pid: p.pid, tagged }, procs::CHUNK);
+        let end = mct.count();
+        p.busy += end - t;
+        t = end;
         let wait = match r {
             Ok(Slice::Yield) => None,
-            Ok(Slice::Wait(at)) => Some(Instant::from_micros(at)),
+            Ok(Slice::Wait(t)) => Some(t),
             Ok(Slice::Done) => break String::from("ok"),
             Err(f) => break fault_text(&p.vm, f),
         };
+        if wait.is_none() {
+            used += procs::CHUNK;
+            if used < procs::SLICE && !procs::woken(at, t / COUNTS_PER_US) {
+                continue;
+            }
+        }
+        used = 0;
         if procs::progress(p.pid, p.vm.steps) {
             break String::from("killed");
         }
         match wait {
-            // the looper's next message: asleep till then (a kill is seen
-            // within KILL_CHECK)
-            Some(at) => Timer::at(at.min(Instant::now() + KILL_CHECK)).await,
-            None => yield_now().await,
+            Some(t) => {
+                procs::wait(p.pid, Some(t));
+                wake(p.pid, t).await;
+                procs::wait(p.pid, None);
+            }
+            None => {
+                yield_now().await;
+                // a woken one may be in the same batch, after this one (a
+                // batch runs newest first): let it run before going on
+                for _ in 0..4 {
+                    if !procs::woken(at, Instant::now().as_micros()) {
+                        break;
+                    }
+                    yield_now().await;
+                }
+            }
         }
+        t = mct.count();
     };
     RUNNING.fetch_sub(1, Ordering::Relaxed);
     report(&p, &result);
 }
 
-/// How long a waiting process takes at most to see a kill.
-const KILL_CHECK: Duration = Duration::from_millis(50);
+/// Until `t` (µs; MAX: no time), a message for process `pid` or its kill.
+async fn wake(pid: u32, t: u64) {
+    let mut timer = (t != u64::MAX).then(|| Timer::at(Instant::from_micros(t)));
+    core::future::poll_fn(|cx| {
+        if procs::poll_wake(pid, cx.waker()) {
+            return Poll::Ready(());
+        }
+        match timer.as_mut() {
+            Some(tm) => Pin::new(tm).poll(cx),
+            None => Poll::Pending,
+        }
+    })
+    .await
+}
+
+/// `Process.Send` to another process (`Vm::send`).
+fn send_message(pid: u32, what: i32, arg: i32, text: Option<&str>) -> bool {
+    let text = text.map(String::from);
+    procs::send(Some(pid), procs::Msg { what, arg, text }).is_ok()
+}
 
 /// Wakes itself once: the task goes to the end of the run queue.
 async fn yield_now() {
@@ -237,6 +287,8 @@ fn spawn(pid: u32, app: &str, mct: Mct) -> Result<Proc, String> {
     let prog = apps::modules(app, None).and_then(apps::link)?;
     let mut vm = Vm::new(prog, Limits::default());
     vm.clock = Some(cpu::read_cycle_counter);
+    vm.pid = pid;
+    vm.send = Some(send_message);
     #[cfg(feature = "prof")]
     {
         vm.prof.clock = Some(cpu::read_cycle_counter);
@@ -291,13 +343,25 @@ fn report(p: &Proc, result: &str) {
     procs::ended(pid, vm.steps, result.into());
 }
 
-/// The console's keys: `r` or uartboot's restart byte (0x18, `--reset`)
-/// restarts the board, `f` restarts into fastboot.
+/// The console's keys: to the newest process (what -1, arg the byte);
+/// uartboot's restart byte (0x18, `--reset`) restarts the board, and so do
+/// `r` (`f`: into fastboot) while no process runs.
 fn keys() {
-    match console::uart().try_read_byte() {
-        Some(b'r' | 0x18) => restart(BootMode::Normal),
-        Some(b'f') => restart(BootMode::Fastboot),
-        _ => {}
+    while let Some(b) = console::uart().try_read_byte() {
+        let idle = procs::running() == 0;
+        match b {
+            0x18 => restart(BootMode::Normal),
+            b'r' if idle => restart(BootMode::Normal),
+            b'f' if idle => restart(BootMode::Fastboot),
+            _ => {
+                let key = procs::Msg {
+                    what: -1,
+                    arg: b as i32,
+                    text: None,
+                };
+                let _ = procs::send(None, key);
+            }
+        }
     }
 }
 

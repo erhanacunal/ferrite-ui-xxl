@@ -1,7 +1,8 @@
 //! Natives the VM implements itself: the methods of `string`, `char`, the
-//! parsers (`int.Parse`) and the looper's queue, declared `extern` in the
-//! framework (`lib/String.fr`, `Char.fr`, `Int.fr`, `Float.fr`, `Looper.fr`)
-//! and resolved before the host's natives.
+//! parsers (`int.Parse`), the looper's queue and messages between
+//! processes, declared `extern` in the framework (`lib/String.fr`,
+//! `Char.fr`, `Int.fr`, `Float.fr`, `Looper.fr`, `Process.fr`) and resolved
+//! before the host's natives.
 //! Each has a fixed signature the loader checks, since the code trusts it
 //! (a returned handle must be a reference to the collector).
 
@@ -43,6 +44,9 @@ enum Op {
     Post,
     PostDelayed,
     Quit,
+    SetHandler,
+    ProcessId,
+    Send,
 }
 
 /// A parameter / return type: kind and array dimensions.
@@ -61,6 +65,7 @@ const R: T = (Kind::Ref, 0);
 const STR: &str = "Ferrite.String";
 const CHR: &str = "Ferrite.Char";
 const LOOPER: &str = "Ferrite.Looper";
+const PROCESS: &str = "Ferrite.Process";
 
 /// class, method, op, parameters, return
 const TABLE: &[(&str, &str, Op, &[T], T)] = &[
@@ -91,6 +96,9 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (LOOPER, "Post", Op::Post, &[R], V),
     (LOOPER, "PostDelayed", Op::PostDelayed, &[I, R], V),
     (LOOPER, "Quit", Op::Quit, &[], V),
+    (LOOPER, "SetHandler", Op::SetHandler, &[R], V),
+    (PROCESS, "Id", Op::ProcessId, &[], I),
+    (PROCESS, "Send", Op::Send, &[I, I, I, S], B),
 ];
 
 /// The intrinsic `class.method`, if `m` (static) has its signature: its id
@@ -275,6 +283,18 @@ impl Vm {
             Op::Quit => {
                 self.quit();
                 0
+            }
+            Op::SetHandler => {
+                self.set_handler(a(0))?;
+                0
+            }
+            Op::ProcessId => self.pid,
+            Op::Send => {
+                let text = match a(3) {
+                    0 => None,
+                    h => Some(self.text(h)?),
+                };
+                self.send_to(a(0), a(1) as i32, a(2) as i32, text.as_deref()) as u32
             }
         })
     }

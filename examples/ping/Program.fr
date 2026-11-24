@@ -1,0 +1,45 @@
+namespace Ping;
+
+using Ferrite;
+
+// Round trips to the echo app: send this app a message whose text is the
+// echo process's pid (`fr send 3 --pid <ping's pid>`); it sends 100 pings
+// (what 1, one after the other's answer) and prints the round-trip times.
+class Program {
+    int to;
+    int sent;
+    int start;
+    int total;
+    int worst;
+
+    void On(int what, int arg, string text) {
+        if (what == 2) {
+            int us = Debug.Micros() - start;
+            total += us;
+            if (us > worst) { worst = us; }
+            if (sent == 100) {
+                Debug.Log("100 round trips to " + to + ": " + total / 100 + " us each, worst " + worst + " us");
+                Looper.Quit();
+                return;
+            }
+            Ping();
+            return;
+        }
+        to = int.Parse(text);
+        Ping();
+    }
+
+    void Ping() {
+        sent++;
+        start = Debug.Micros();
+        if (!Process.Send(to, 1, Process.Id(), "ping " + sent)) {
+            Debug.Log("process " + to + " took no message");
+            Looper.Quit();
+        }
+    }
+
+    void Main() {
+        Looper.SetHandler(On);
+        Debug.Log("ping is process " + Process.Id() + "; send it the echo's pid");
+    }
+}

@@ -122,14 +122,42 @@ pub enum Fault {
 /// The framework's delegate posted to the looper.
 const ACTION: &str = "Ferrite.Action";
 
-/// A posted action (`Vm::messages`).
-#[derive(Clone, Copy)]
+/// The framework's delegate receiving messages from outside the app.
+const HANDLER: &str = "Ferrite.MessageHandler";
+
+/// `Vm::send`: deliver a message to process `pid` (not this one); whether
+/// it was taken.
+pub type SendFn = fn(pid: u32, what: i32, arg: i32, text: Option<&str>) -> bool;
+
+/// A queued message (`Vm::messages`).
 struct Message {
     /// `Vm::now` it runs at, at the earliest
     due: u64,
     /// posting order, among equal `due`
     seq: u64,
-    action: u32,
+    work: Work,
+}
+
+enum Work {
+    /// `Looper.Post`: an `Action`
+    Action(u32),
+    /// from outside (`Vm::deliver`): for the `MessageHandler`
+    External {
+        what: i32,
+        arg: i32,
+        text: Option<String>,
+    },
+}
+
+/// What `resume` runs next when the frames are empty.
+enum Entry {
+    /// method `mi` with its only argument (`this`)
+    Call(u32, u32),
+    External {
+        what: i32,
+        arg: i32,
+        text: Option<String>,
+    },
 }
 
 /// How `Vm::resume` came back.
@@ -138,7 +166,8 @@ pub enum Slice {
     /// the budget is spent; `resume` again to go on
     Yield,
     /// nothing to run before `Vm::now` reaches this (µs): the next posted
-    /// message's time
+    /// message's time; `u64::MAX`: none, but a message from outside
+    /// (`deliver`) may come
     Wait(u64),
     /// `Main()` has returned and no message is left (or `Looper.Quit()`)
     Done,
@@ -228,6 +257,14 @@ pub struct Vm {
     quit: bool,
     /// `Ferrite.Action.Invoke`'s vtable slot (`start`), NONE without one
     invoke_slot: u32,
+    /// `Looper.SetHandler`'s `MessageHandler` (0: none), a root
+    handler: u32,
+    /// `Ferrite.MessageHandler.Invoke`'s vtable slot, as `invoke_slot`
+    handler_slot: u32,
+    /// this program's process id (`Process.Id()`; the host sets it)
+    pub pid: u32,
+    /// how `Process.Send` reaches other processes (None: it can't)
+    pub send: Option<SendFn>,
     /// frame depth the running `run` returns at
     depth: usize,
     /// the top frame's code while `tc` runs
@@ -313,6 +350,10 @@ impl Vm {
             posted: 0,
             quit: false,
             invoke_slot: NONE,
+            handler: 0,
+            handler_slot: NONE,
+            pid: 1,
+            send: None,
             depth: 0,
             code: core::ptr::null(),
             tc_exit: tc::Exit::Done,
@@ -352,12 +393,62 @@ impl Vm {
         let obj = self.new_object(entry).map_err(at0)?;
         self.pinned.push(obj);
         self.queued = alloc::vec![main, ctor];
-        self.invoke_slot = self
-            .prog
-            .class(ACTION)
-            .and_then(|c| self.prog.find_method(c, "Invoke"))
-            .map_or(NONE, |m| self.prog.vslots[m as usize]);
+        let slot = |name| {
+            self.prog
+                .class(name)
+                .and_then(|c| self.prog.find_method(c, "Invoke"))
+                .map_or(NONE, |m| self.prog.vslots[m as usize])
+        };
+        self.invoke_slot = slot(ACTION);
+        self.handler_slot = slot(HANDLER);
         Ok(())
+    }
+
+    /// `Looper.SetHandler`: who gets the messages from outside (null: no
+    /// one; they are then dropped).
+    pub(crate) fn set_handler(&mut self, handler: u32) -> Result<(), Fault> {
+        if handler != 0 {
+            let class = self.heap.class_of(handler).ok_or(Fault::BadAccess)?;
+            let ok = self
+                .prog
+                .class(HANDLER)
+                .is_some_and(|h| self.prog.is_instance(class, h));
+            if !ok || self.handler_slot == NONE {
+                return Err(Fault::InvalidCast);
+            }
+        }
+        if !self.quit {
+            self.handler = handler;
+        }
+        Ok(())
+    }
+
+    /// A message from outside the app (another process, the network,
+    /// input), for its `MessageHandler`: queued to run at `now`, after
+    /// what is already due. False once the app has quit.
+    pub fn deliver(&mut self, what: i32, arg: i32, text: Option<&str>) -> bool {
+        if self.quit {
+            return false;
+        }
+        self.posted += 1;
+        self.messages.push(Message {
+            due: self.now,
+            seq: self.posted,
+            work: Work::External {
+                what,
+                arg,
+                text: text.map(String::from),
+            },
+        });
+        true
+    }
+
+    /// `Process.Send`: to this process itself, else through `send`.
+    pub(crate) fn send_to(&mut self, pid: u32, what: i32, arg: i32, text: Option<&str>) -> bool {
+        if pid == self.pid {
+            return self.deliver(what, arg, text);
+        }
+        self.send.is_some_and(|f| f(pid, what, arg, text))
     }
 
     /// `Looper.Post` / `PostDelayed`: `action` to run `delay_us` from now.
@@ -372,7 +463,7 @@ impl Vm {
             self.messages.push(Message {
                 due: self.now.saturating_add(delay_us),
                 seq: self.posted,
-                action,
+                work: Work::Action(action),
             });
         }
         Ok(())
@@ -381,14 +472,16 @@ impl Vm {
     /// `Looper.Quit`: nothing more runs once the running method returns.
     pub(crate) fn quit(&mut self) {
         self.quit = true;
+        self.handler = 0;
         self.messages.clear();
     }
 
-    /// The method to run when the frames are empty: the constructor, `Main`,
-    /// then the posted messages due at `now`. Err: wait or done.
-    fn next_entry(&mut self) -> Result<(u32, u32), Slice> {
+    /// What to run when the frames are empty: the constructor, `Main`,
+    /// then the messages due at `now`. Err: wait or done (nothing queued,
+    /// and no handler for messages from outside).
+    fn next_entry(&mut self) -> Result<Entry, Slice> {
         if let (Some(mi), Some(&obj)) = (self.queued.pop(), self.pinned.first()) {
-            return Ok((mi, obj));
+            return Ok(Entry::Call(mi, obj));
         }
         let next = self
             .messages
@@ -396,17 +489,58 @@ impl Vm {
             .enumerate()
             .min_by_key(|(_, m)| (m.due, m.seq))
             .map(|(i, m)| (i, m.due));
-        let Some((i, due)) = next.filter(|_| !self.quit) else {
+        if self.quit {
             return Err(Slice::Done);
+        }
+        let Some((i, due)) = next else {
+            return Err(if self.handler != 0 {
+                Slice::Wait(u64::MAX)
+            } else {
+                Slice::Done
+            });
         };
         if due > self.now {
             return Err(Slice::Wait(due));
         }
-        let action = self.messages.remove(i).action;
-        // checked at `post`: an Action, so its class has the slot
-        let class = self.heap.class_of(action).unwrap_or(0);
-        let mi = self.prog.classes[class as usize].vtable[self.invoke_slot as usize];
-        Ok((mi, action))
+        Ok(match self.messages.remove(i).work {
+            Work::Action(action) => {
+                // checked at `post`: an Action, so its class has the slot
+                Entry::Call(self.method_in_slot(action, self.invoke_slot), action)
+            }
+            Work::External { what, arg, text } => Entry::External { what, arg, text },
+        })
+    }
+
+    /// The method in vtable slot `slot` of `obj`'s class.
+    fn method_in_slot(&self, obj: u32, slot: u32) -> u32 {
+        let class = self.heap.class_of(obj).unwrap_or(0);
+        self.prog.classes[class as usize].vtable[slot as usize]
+    }
+
+    /// Frame 0 for `entry`: its method and arguments (an external
+    /// message's text allocated here: it may collect). False: an external
+    /// message without a handler, dropped.
+    fn enter_entry(&mut self, entry: Entry) -> Result<bool, Fault> {
+        let (mi, args) = match entry {
+            Entry::Call(mi, obj) => (mi, [obj, 0, 0, 0]),
+            Entry::External { what, arg, text } => {
+                if self.handler == 0 {
+                    return Ok(false);
+                }
+                let text = match text {
+                    Some(t) => self.new_string(t.as_bytes())?,
+                    None => 0,
+                };
+                // checked at `set_handler`: a MessageHandler
+                let mi = self.method_in_slot(self.handler, self.handler_slot);
+                (mi, [self.handler, what as u32, arg as u32, text])
+            }
+        };
+        let argc = self.prog.methods[mi as usize].params.len().min(args.len());
+        self.reserve(0, mi)?;
+        self.regs[..argc].copy_from_slice(&args[..argc]);
+        self.enter(mi, 0, argc, NO_RET);
+        Ok(true)
     }
 
     /// `start`, then `resume` until done; time is virtual (a wait moves
@@ -416,8 +550,9 @@ impl Vm {
         loop {
             match self.resume(host, u64::MAX)? {
                 Slice::Yield => {}
+                // nothing more can come
+                Slice::Wait(u64::MAX) | Slice::Done => return Ok(()),
                 Slice::Wait(t) => self.now = t,
-                Slice::Done => return Ok(()),
             }
         }
     }
@@ -425,36 +560,36 @@ impl Vm {
     /// Run about `budget` more instructions of the program `start` set up
     /// (a call a native makes runs to its end first): the constructor,
     /// `Main()`, then the looper's messages as they come due (`now`). `Wait`
-    /// when the next one isn't due yet, `Done` once none is left; a fault
-    /// ends the program (frames and messages gone).
+    /// when the next one isn't due yet (or, with a `MessageHandler`, till
+    /// one is delivered), `Done` once none is left; a fault ends the program
+    /// (frames and messages gone).
     pub fn resume<H: Host>(&mut self, host: &mut H, budget: u64) -> Result<Slice, FaultAt> {
         self.slice_end = self.steps.saturating_add(budget);
         loop {
             if self.frames.is_empty() {
-                let (mi, obj) = match self.next_entry() {
+                let entry = match self.next_entry() {
                     Ok(e) => e,
                     Err(s) => return Ok(s),
                 };
-                if let Err(fault) = self.reserve(0, mi) {
-                    self.queued.clear();
-                    self.messages.clear();
-                    return Err(FaultAt {
-                        fault,
-                        method: mi,
-                        pc: 0,
-                    });
+                match self.enter_entry(entry) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(fault) => {
+                        self.end();
+                        return Err(FaultAt {
+                            fault,
+                            method: NONE,
+                            pc: 0,
+                        });
+                    }
                 }
-                self.regs[0] = obj;
-                self.enter(mi, 0, 1, NO_RET);
             }
             match self.run(host, 0) {
                 Ok(true) => continue,
                 Ok(false) => return Ok(Slice::Yield),
                 Err(fault) => {
                     let f = self.frames.last().copied();
-                    self.frames.clear();
-                    self.queued.clear();
-                    self.messages.clear();
+                    self.end();
                     return Err(FaultAt {
                         fault,
                         method: f.map_or(NONE, |f| f.method),
@@ -463,6 +598,13 @@ impl Vm {
                 }
             }
         }
+    }
+
+    /// A fault: the program ends (nothing left to run, nothing taken).
+    fn end(&mut self) {
+        self.frames.clear();
+        self.queued.clear();
+        self.quit();
     }
 
     /// Call method `mi` with `args` (its parameter count) and run it to
@@ -824,6 +966,7 @@ impl Vm {
             pinned,
             literals,
             messages,
+            handler,
             ..
         } = self;
         let methods = &prog.methods;
@@ -836,11 +979,15 @@ impl Vm {
                 .map(move |r| regs[base + r])
         });
         let literals = literals.iter().copied();
-        let posted = messages.iter().map(|m| m.action);
+        let posted = messages.iter().filter_map(|m| match m.work {
+            Work::Action(a) => Some(a),
+            Work::External { .. } => None,
+        });
         heap.collect(
             pinned
                 .iter()
                 .copied()
+                .chain(core::iter::once(*handler))
                 .chain(literals)
                 .chain(posted)
                 .chain(frame_refs),
