@@ -4,7 +4,9 @@
 use ferrite_cc::{Options, Source, compile};
 use ferrite_format::Module;
 use ferrite_format::permissions;
-use ferrite_vm::{Fault, FaultAt, Heap, Host, Limits, LoadError, Native, Natives, Program, Vm};
+use ferrite_vm::{
+    Fault, FaultAt, Heap, Host, Limits, LoadError, Native, Natives, Program, Slice, Vm,
+};
 
 /// The framework the tests compile against: the real one (`lib/`), plus a
 /// native that needs a permission.
@@ -143,7 +145,8 @@ fn load(modules: Vec<Module>) -> Result<Program, LoadError> {
 /// the instruction count and the heap. The threaded run is returned.
 fn run_both(modules: Vec<Module>, limits: Limits) -> (Rec, Result<(), FaultAt>, Vm) {
     let bytes: Vec<Vec<u8>> = modules.iter().map(|m| m.write()).collect();
-    let go = |threaded: bool| {
+    // `slice`: run in `resume`s of that many instructions
+    let go = |threaded: bool, slice: Option<u64>| {
         let mut prog = Program::new();
         for b in &bytes {
             prog.load(Module::read(b).unwrap(), &mut Rec::default())
@@ -152,15 +155,26 @@ fn run_both(modules: Vec<Module>, limits: Limits) -> (Rec, Result<(), FaultAt>, 
         let mut vm = Vm::new(prog, limits);
         vm.threaded = threaded;
         let mut host = Rec::default();
-        let r = vm.run_main(&mut host);
+        let r = match slice {
+            None => vm.run_main(&mut host),
+            Some(n) => (|| {
+                vm.start()?;
+                while vm.resume(&mut host, n)? == Slice::Yield {}
+                Ok(())
+            })(),
+        };
         (host, r, vm)
     };
-    let (h0, r0, v0) = go(false);
-    let (h1, r1, v1) = go(true);
-    assert_eq!((&h0.out, &h0.log), (&h1.out, &h1.log), "output");
-    assert_eq!(r0, r1, "fault");
-    assert_eq!(v0.steps, v1.steps, "instructions");
-    assert_eq!(v0.heap.stats(), v1.heap.stats(), "heap");
+    let (h0, r0, v0) = go(false, None);
+    let (h1, r1, v1) = go(true, None);
+    let (h2, r2, v2) = go(true, Some(37));
+    let (h3, r3, v3) = go(false, Some(37));
+    for (h, r, v) in [(&h1, &r1, &v1), (&h2, &r2, &v2), (&h3, &r3, &v3)] {
+        assert_eq!((&h0.out, &h0.log), (&h.out, &h.log), "output");
+        assert_eq!(&r0, r, "fault");
+        assert_eq!(v0.steps, v.steps, "instructions");
+        assert_eq!(v0.heap.stats(), v.heap.stats(), "heap");
+    }
     (h1, r1, v1)
 }
 
@@ -2102,4 +2116,49 @@ fn stop_from_outside() {
         assert_eq!(ASKED.load(Ordering::Relaxed), 4);
         assert!(vm.steps >= 3 << 20);
     }
+}
+
+/// Two programs take turns (`resume` slices), as processes on one core: an
+/// endless one doesn't keep the other from finishing, and each keeps its
+/// own heap and output.
+#[test]
+fn programs_take_turns() {
+    let fw = framework();
+    let spin = build_app(
+        "class Program { void Main() { int i = 0; while (true) { i++; if ((i & 65535) == 0) Debug.Print(i); } } }",
+        std::slice::from_ref(&fw),
+    )
+    .unwrap();
+    let count = build_app(
+        "class Program { void Main() { string s = \"\"; for (int i = 0; i < 20000; i++) { s = \"\" + i; } Debug.Log(s); } }",
+        std::slice::from_ref(&fw),
+    )
+    .unwrap();
+    let mut a = Vm::new(load(vec![fw.clone(), spin]).unwrap(), Limits::default());
+    let mut b = Vm::new(load(vec![fw, count]).unwrap(), Limits::default());
+    let (mut ha, mut hb) = (Rec::default(), Rec::default());
+    a.start().unwrap();
+    b.start().unwrap();
+    let mut turns = 0;
+    loop {
+        assert_eq!(a.resume(&mut ha, 10_000).unwrap(), Slice::Yield);
+        turns += 1;
+        if b.resume(&mut hb, 10_000).unwrap() == Slice::Done {
+            break;
+        }
+    }
+    assert_eq!(hb.log, ["19999"]);
+    assert!(ha.log.is_empty() && hb.out.is_empty());
+    // each slice of the endless one used its whole budget
+    assert!(
+        turns > 1 && a.steps == turns * 10_000,
+        "{turns} turns, {} steps",
+        a.steps
+    );
+    assert!(
+        ha.out
+            .iter()
+            .enumerate()
+            .all(|(k, &v)| v == (k as i32 + 1) * 65536)
+    );
 }

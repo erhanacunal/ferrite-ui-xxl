@@ -119,6 +119,15 @@ pub enum Fault {
     Stopped,
 }
 
+/// How `Vm::resume` came back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slice {
+    /// the budget is spent; `resume` again to go on
+    Yield,
+    /// `Main()` has returned
+    Done,
+}
+
 /// Where a fault happened (innermost frame).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FaultAt {
@@ -187,6 +196,11 @@ pub struct Vm {
     /// asked about every ~million instructions: true stops the program with
     /// `Fault::Stopped`
     pub stop: Option<fn() -> bool>,
+    /// `resume`: the top-level run yields once `steps` reaches this
+    slice_end: u64,
+    /// methods `resume` enters once the frames are empty (the Program
+    /// instance as the argument), last first: `Main` after the constructor
+    queued: Vec<u32>,
     /// frame depth the running `run` returns at
     depth: usize,
     /// the top frame's code while `tc` runs
@@ -265,6 +279,8 @@ impl Vm {
             clock: None,
             gc_ticks: 0,
             stop: None,
+            slice_end: u64::MAX,
+            queued: Vec::new(),
             depth: 0,
             code: core::ptr::null(),
             tc_exit: tc::Exit::Done,
@@ -274,9 +290,9 @@ impl Vm {
         }
     }
 
-    /// Create the entry class's instance (its constructor runs) and call its
-    /// `void Main()`.
-    pub fn run_main<H: Host>(&mut self, host: &mut H) -> Result<(), FaultAt> {
+    /// Set up the program: the entry class's instance created, its
+    /// constructor then `void Main()` to run (`resume`).
+    pub fn start(&mut self) -> Result<(), FaultAt> {
         let at0 = |fault| FaultAt {
             fault,
             method: NONE,
@@ -303,9 +319,53 @@ impl Vm {
         }
         let obj = self.new_object(entry).map_err(at0)?;
         self.pinned.push(obj);
-        self.invoke(host, ctor, &[obj])?;
-        self.invoke(host, main, &[obj])?;
+        self.queued = alloc::vec![main, ctor];
         Ok(())
+    }
+
+    /// `start`, then `resume` until `Main()` returns.
+    pub fn run_main<H: Host>(&mut self, host: &mut H) -> Result<(), FaultAt> {
+        self.start()?;
+        while self.resume(host, u64::MAX)? == Slice::Yield {}
+        Ok(())
+    }
+
+    /// Run about `budget` more instructions of the program `start` set up
+    /// (a call a native makes runs to its end first). `Done` once `Main()`
+    /// has returned; a fault ends the program (frames gone).
+    pub fn resume<H: Host>(&mut self, host: &mut H, budget: u64) -> Result<Slice, FaultAt> {
+        self.slice_end = self.steps.saturating_add(budget);
+        loop {
+            if self.frames.is_empty() {
+                let (Some(mi), Some(&obj)) = (self.queued.pop(), self.pinned.first()) else {
+                    return Ok(Slice::Done);
+                };
+                if let Err(fault) = self.reserve(0, mi) {
+                    self.queued.clear();
+                    return Err(FaultAt {
+                        fault,
+                        method: mi,
+                        pc: 0,
+                    });
+                }
+                self.regs[0] = obj;
+                self.enter(mi, 0, 1, NO_RET);
+            }
+            match self.run(host, 0) {
+                Ok(true) => continue,
+                Ok(false) => return Ok(Slice::Yield),
+                Err(fault) => {
+                    let f = self.frames.last().copied();
+                    self.frames.clear();
+                    self.queued.clear();
+                    return Err(FaultAt {
+                        fault,
+                        method: f.map_or(NONE, |f| f.method),
+                        pc: f.map_or(0, |f| f.pc),
+                    });
+                }
+            }
+        }
     }
 
     /// Call method `mi` with `args` (its parameter count) and run it to
@@ -334,7 +394,7 @@ impl Vm {
                     self.enter(mi, base, args.len(), NO_RET);
                 })
                 .and_then(|()| self.run(host, depth))
-                .map(|()| self.ret)
+                .map(|_| self.ret)
         };
         result.map_err(|fault| {
             let f = self.frames.last().copied();
@@ -687,18 +747,29 @@ impl Vm {
     /// Run until the frame stack is back to `depth`: threaded (`tc`), each
     /// instruction it leaves to `step`, or all of them in `step` (`threaded`
     /// off, or profiling).
-    fn run<H: Host>(&mut self, host: &mut H, depth: usize) -> Result<(), Fault> {
+    /// Ok(false): yielded (only the top-level run, `depth` 0, at
+    /// `slice_end`).
+    fn run<H: Host>(&mut self, host: &mut H, depth: usize) -> Result<bool, Fault> {
         let outer = core::mem::replace(&mut self.depth, depth);
         let r = self.run_to(host, depth);
         self.depth = outer;
         r
     }
 
-    fn run_to<H: Host>(&mut self, host: &mut H, depth: usize) -> Result<(), Fault> {
+    fn run_to<H: Host>(&mut self, host: &mut H, depth: usize) -> Result<bool, Fault> {
+        let yields = depth == 0;
         loop {
+            if yields && self.steps >= self.slice_end {
+                return Ok(false);
+            }
             if self.use_threaded() {
-                match tc::run(self) {
-                    tc::Exit::Done => return Ok(()),
+                let left = if yields {
+                    self.slice_end - self.steps
+                } else {
+                    u64::MAX
+                };
+                match tc::run(self, left.min(tc::BUDGET as u64) as u32) {
+                    tc::Exit::Done => return Ok(true),
                     tc::Exit::Budget if self.stop.is_some_and(|f| f()) => {
                         return Err(Fault::Stopped);
                     }
@@ -707,7 +778,7 @@ impl Vm {
                 }
             }
             if self.step(host, depth)? {
-                return Ok(());
+                return Ok(true);
             }
             if self.steps & STOP_CHECK == 0 && self.stop.is_some_and(|f| f()) {
                 return Err(Fault::Stopped);

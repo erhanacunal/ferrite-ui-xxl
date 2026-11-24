@@ -202,11 +202,25 @@ platform port, so the render tree is ported once, onto the new view model.
   program runs, so `uartboot.py --reset` works as with xl. The saved image
   runs at U-Boot's 1000 MHz (no thermal control yet); measurements still
   go over UART with `-Mhz 1400`.
+- 2026-11-24, phase 4a: processes on one core. The VM is resumable:
+  `Vm::start` sets the program up (instance, constructor then `Main`
+  queued), `Vm::resume(host, budget)` runs about that many instructions
+  and comes back `Yield` or `Done` (`run_main` loops on it; the lang tests
+  also run every program in slices of 37 and compare). A call a native
+  makes still runs to its end. On the board each app is a process (its own
+  VM and heap; `procs.rs`: pids, the request queue CPU3 fills, the table
+  for `/api/status`), CPU0 round-robins slices of 200k instructions (~5 ms
+  at 1400 MHz) and idles in `wfi` when none runs. `POST /api/run` starts
+  another process, `POST /api/stop?pid=` ends one; output lines are tagged
+  `[pid]` while several run. Board: `app.spin` (endless) running while
+  `fr run` of bench completes (its wall-clock timings about double), then
+  `fr stop 2` ends only the spin.
 
 ## Next steps
 
-1. Phase 4: processes (VM + heap + looper per app), several at once, the
-   scheduler across cores. Then the platform port's display side. Later
+1. Phase 4 next: processes on CPU1-2 (a scheduler per core, a process
+   staying on its core: its heap isn't shared), a looper per app (a message
+   queue, `Main` returning without ending the app), then the platform port's display side. Then the platform port's display side. Later
    for speed: inlining small methods (constructors and accessors that only
    move fields), a generational collector.
 2. Packed `byte[]`, string interpolation, `StringBuilder`.

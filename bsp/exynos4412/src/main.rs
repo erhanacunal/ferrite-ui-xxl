@@ -1,11 +1,13 @@
-//! ferrite on the Exynos 4412 (docs/plan.md, phase 3).
+//! ferrite on the Exynos 4412 (docs/plan.md, phases 3-4).
 //!
 //! CPU0 mounts USERDATA (`storage`), starts the network on CPU3 (`net`:
-//! WiFi + the HTTP API) and runs apps on the VM, one at a time, with
-//! `Debug.Print` / `Debug.Log` on the console and in the log ring (`out`).
-//! At boot it runs the app `xxl/boot.txt` names, else the image's (build.rs);
-//! then whatever `POST /api/run` asks for. A package resolves to the
-//! installed module, else the image's (`apps`).
+//! WiFi + the HTTP API) and runs apps as processes (`procs`): each its own
+//! VM, in turns of a slice of instructions ([`schedule`]), with
+//! `Debug.Print` / `Debug.Log` on the console and in the log ring (`out`;
+//! lines tagged `[pid]` while several run). At boot it starts the app
+//! `xxl/boot.txt` names, else the image's (build.rs); then whatever
+//! `POST /api/run` asks for. A package resolves to the installed module,
+//! else the image's (`apps`).
 //!
 //! `FERRITE_MHZ` at build time sets the CPU clock first (U-Boot leaves 1000);
 //! the `prof` feature prints the opcode profile. Keys on the console: `r`
@@ -22,10 +24,12 @@ mod apps;
 mod divide;
 mod net;
 mod out;
+mod procs;
 mod storage;
 
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 use exynos_4412_rs::cpufreq;
 use exynos_4412_rs::drivers::gic::Gic;
@@ -36,7 +40,7 @@ use exynos_4412_rs::drivers::power::{self, BootMode};
 use exynos_4412_rs::drivers::timer::Mct;
 use exynos_4412_rs::exceptions::ExceptionFrame;
 use exynos_4412_rs::{BootArgs, console, cpu, embassy, heap, mmu, soc};
-use ferrite_vm::{Fault, Heap, Host, Limits, Vm};
+use ferrite_vm::{Fault, FaultAt, Heap, Host, Limits, Slice, Vm};
 
 use out::say;
 
@@ -89,26 +93,138 @@ fn main(_args: BootArgs) -> ! {
         .map(|b| String::from_utf8_lossy(&b).trim().to_string())
         .filter(|id| apps::valid_id(id))
         .unwrap_or_else(apps::default_app);
-    let mut next = Some(boot);
+    procs::run(&boot);
+    schedule(mct)
+}
+
+/// A running app: its own VM (program, heap, frames).
+struct Proc {
+    pid: u32,
+    app: String,
+    vm: Vm,
+    /// MCT counts spent in its slices
+    busy: u64,
+}
+
+/// CPU0's loop: the requests (`procs`), then a slice of the next process in
+/// turn; idle (`wfi`) when none runs.
+fn schedule(mct: Mct) -> ! {
+    let mut run: Vec<Proc> = Vec::new();
+    let mut turn = 0usize;
     loop {
-        if let Some(id) = next.take() {
-            run_app(&id, mct);
-        }
-        if !net::active() {
-            finish(mct);
-        }
-        match net::take_request() {
-            Some(net::Request::Run(id)) => next = Some(id),
-            Some(net::Request::Restart(mode)) => restart(mode),
-            None => {}
+        for r in procs::take() {
+            match r {
+                procs::Request::Run { pid, app } => match spawn(pid, &app, mct) {
+                    Ok(p) => run.push(p),
+                    Err(e) => {
+                        say!("[{pid}] {e}");
+                        procs::ended(pid, 0, e);
+                    }
+                },
+                procs::Request::Kill(which) => {
+                    run.retain_mut(|p| {
+                        if which.is_some_and(|w| w != p.pid) {
+                            return true;
+                        }
+                        report(p, mct, "killed");
+                        false
+                    });
+                }
+                procs::Request::Restart(mode) => restart(mode),
+            }
         }
         keys();
-        // until the next interrupt: CPU3's tick (`net`) brings one every
-        // 50 ms at least, the MCT's being routed here
-        if next.is_none() {
+        if run.is_empty() {
+            if !net::active() {
+                finish(mct);
+            }
+            // until the next interrupt: CPU3's tick (`net`) brings one every
+            // 50 ms at least, the MCT's being routed here
             wfi();
+            continue;
+        }
+        turn %= run.len();
+        let tagged = run.len() > 1;
+        let p = &mut run[turn];
+        let t = mct.count();
+        let r =
+            p.vm.resume(&mut Console { pid: p.pid, tagged }, procs::SLICE);
+        p.busy += mct.count() - t;
+        match r {
+            Ok(Slice::Yield) => {
+                procs::progress(p.pid, p.vm.steps);
+                turn += 1;
+            }
+            Ok(Slice::Done) => {
+                report(p, mct, "ok");
+                run.remove(turn);
+            }
+            Err(f) => {
+                let text = fault_text(&p.vm, f);
+                report(p, mct, &text);
+                run.remove(turn);
+            }
         }
     }
+}
+
+/// Process `pid` of package `app`: loaded with what it requires, started.
+fn spawn(pid: u32, app: &str, mct: Mct) -> Result<Proc, String> {
+    let t = mct.count();
+    let prog = apps::modules(app, None).and_then(apps::link)?;
+    let mut vm = Vm::new(prog, Limits::default());
+    vm.clock = Some(cpu::read_cycle_counter);
+    #[cfg(feature = "prof")]
+    {
+        vm.prof.clock = Some(cpu::read_cycle_counter);
+    }
+    vm.start().map_err(|f| fault_text(&vm, f))?;
+    say!(
+        "[{pid}] {app} loaded in {} us",
+        (mct.count() - t) / COUNTS_PER_US
+    );
+    Ok(Proc {
+        pid,
+        app: app.into(),
+        vm,
+        busy: 0,
+    })
+}
+
+fn fault_text(vm: &Vm, f: FaultAt) -> String {
+    let p = &vm.prog;
+    match p.methods.get(f.method as usize) {
+        Some(d) => format!(
+            "fault: {:?} in {}.{} at {}",
+            f.fault, p.classes[d.class as usize].name, p.method_names[f.method as usize], f.pc
+        ),
+        None => format!("fault: {:?}", f.fault),
+    }
+}
+
+/// Process `p` has ended with `result`: its numbers printed, the table told.
+fn report(p: &Proc, _mct: Mct, result: &str) {
+    let (vm, pid) = (&p.vm, p.pid);
+    let us = (p.busy / COUNTS_PER_US).max(1);
+    let st = vm.heap.stats();
+    say!(
+        "[{pid}] {} ended: {result} [{} steps in {} us = {} steps/us; {} objects live, {} collections]",
+        p.app,
+        vm.steps,
+        us,
+        vm.steps / us,
+        st.live_objects,
+        st.collections
+    );
+    say!(
+        "[{pid}] [collections: {} Mcycles, {} cycles each; arena {} words]",
+        vm.gc_ticks / 1_000_000,
+        vm.gc_ticks / (st.collections.max(1) as u64),
+        st.arena_words
+    );
+    #[cfg(feature = "prof")]
+    print_profile(vm);
+    procs::ended(pid, vm.steps, result.into());
 }
 
 fn wfi() {
@@ -124,83 +240,6 @@ fn keys() {
         Some(b'f') => restart(BootMode::Fastboot),
         _ => {}
     }
-}
-
-/// `Vm::stop`: also reads the keys, so a restart works while a program runs.
-fn stop_or_keys() -> bool {
-    keys();
-    net::stop_requested()
-}
-
-/// Loads package `id` with what it requires and runs its `Main()`.
-fn run_app(id: &str, mct: Mct) {
-    let us = |from: u64| (mct.count() - from) / COUNTS_PER_US;
-    {
-        let mut r = net::RUNS.lock();
-        r.app = id.to_string();
-        r.running = true;
-        r.started += 1;
-    }
-    say!("run {id}");
-    let t = mct.count();
-    let result = match apps::modules(id, None).and_then(apps::link) {
-        Err(e) => {
-            say!("{e}");
-            e
-        }
-        Ok(prog) => {
-            say!("loaded in {} us", us(t));
-            let mut vm = Vm::new(prog, Limits::default());
-            vm.clock = Some(cpu::read_cycle_counter);
-            vm.stop = Some(stop_or_keys);
-            #[cfg(feature = "prof")]
-            {
-                vm.prof.clock = Some(cpu::read_cycle_counter);
-            }
-            let t = mct.count();
-            let r = vm.run_main(&mut Console);
-            let run_us = us(t).max(1);
-            let st = vm.heap.stats();
-            say!(
-                "[{} steps in {} us = {} steps/us; {} objects live, {} collections]",
-                vm.steps,
-                run_us,
-                vm.steps / run_us,
-                st.live_objects,
-                st.collections
-            );
-            say!(
-                "[collections: {} Mcycles, {} cycles each; arena {} words]",
-                vm.gc_ticks / 1_000_000,
-                vm.gc_ticks / (st.collections.max(1) as u64),
-                st.arena_words
-            );
-            #[cfg(feature = "prof")]
-            print_profile(&vm);
-            match r {
-                Ok(()) => String::from("ok"),
-                Err(f) => {
-                    let p = &vm.prog;
-                    let text = match p.methods.get(f.method as usize) {
-                        Some(d) => format!(
-                            "fault: {:?} in {}.{} at {}",
-                            f.fault,
-                            p.classes[d.class as usize].name,
-                            p.method_names[f.method as usize],
-                            f.pc
-                        ),
-                        None => format!("fault: {:?}", f.fault),
-                    };
-                    say!("{text}");
-                    text
-                }
-            }
-        }
-    };
-    let mut r = net::RUNS.lock();
-    r.running = false;
-    r.done += 1;
-    r.result = result;
 }
 
 fn set_clock(i2c: I2c, mct: Mct, mhz: u32) {
@@ -266,8 +305,21 @@ fn stop(msg: &str) -> ! {
 }
 
 /// `Ferrite.Debug` on the console and the log ring (`apps::Board` resolves
-/// them).
-struct Console;
+/// them), for process `pid` (its lines tagged when `tagged`).
+struct Console {
+    pid: u32,
+    tagged: bool,
+}
+
+impl Console {
+    fn line(&self, text: core::fmt::Arguments<'_>) {
+        if self.tagged {
+            say!("[{}] {text}", self.pid);
+        } else {
+            say!("{text}");
+        }
+    }
+}
 
 impl ferrite_vm::Natives for Console {
     fn resolve(&mut self, class: &str, method: &str) -> Option<ferrite_vm::Native> {
@@ -278,12 +330,12 @@ impl ferrite_vm::Natives for Console {
 impl Host for Console {
     fn call(&mut self, id: u32, args: &[u32], heap: &mut Heap) -> Result<u32, Fault> {
         match id {
-            apps::PRINT => say!("{}", args[0] as i32),
-            apps::LOG if args[0] == 0 => say!(""),
-            apps::LOG => say!(
-                "{}",
-                ferrite_vm::read_str(heap, args[0]).ok_or(Fault::BadAccess)?
-            ),
+            apps::PRINT => self.line(format_args!("{}", args[0] as i32)),
+            apps::LOG if args[0] == 0 => self.line(format_args!("")),
+            apps::LOG => {
+                let s = ferrite_vm::read_str(heap, args[0]).ok_or(Fault::BadAccess)?;
+                self.line(format_args!("{s}"))
+            }
             apps::MICROS => return Ok((Mct::new().count() / COUNTS_PER_US) as u32),
             _ => return Err(Fault::Native(id)),
         }

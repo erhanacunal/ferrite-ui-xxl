@@ -8,19 +8,19 @@
 //!
 //! | Request | Does |
 //! |---|---|
-//! | `GET /api/status` | JSON: the app, whether it runs, runs started / ended, the last result |
+//! | `GET /api/status` | JSON: the processes (running ones, the last ended ones: pid, app, instructions, result) |
 //! | `GET /api/packages` | JSON: installed packages (id, bytes) and the image's |
 //! | `PUT /api/packages/<id>` | installs a module (`.frx`): read, linked with what it requires (as a run would), saved |
 //! | `DELETE /api/packages/<id>` | removes an installed one |
-//! | `POST /api/run?app=<id>` | runs it (stops the running one first); JSON `{"run": n, "log": position}` |
-//! | `POST /api/stop` | stops the running program (`Fault::Stopped`) |
+//! | `POST /api/run?app=<id>` | starts it as a new process (the others keep running); JSON `{"pid": n, "log": position}` |
+//! | `POST /api/stop[?pid=<n>]` | ends that process (or every one) |
 //! | `POST /api/boot?app=<id>` | the app to run at boot (`xxl/boot.txt`); empty: the image's |
-//! | `GET /api/log?from=<position>` | the output since then (`out`); headers `X-Next` (the position after it), `X-Runs-Done` |
+//! | `GET /api/log?from=<position>` | the output since then (`out`); headers `X-Next` (the position after it), `X-Running` (the running pids) |
 //! | `POST /api/restart[?fastboot=1]` | restarts the board |
 //! | `PUT /api/firmware` | a firmware `.bin` saved as `ferrite/ferrite.bin`, which uart_boot boots (the one there before kept as `ferrite/ferrite.old`); optional `X-CRC32` |
 //!
-//! The VM runs on CPU0 ([`Request`], [`take_request`]); this side only
-//! reads and writes storage (its lock) and the shared state here. A lost
+//! The processes run on CPU0 (`procs`: requests and their table); this side
+//! only reads and writes storage (its lock) and that shared state. A lost
 //! link isn't joined again.
 
 use alloc::boxed::Box;
@@ -28,7 +28,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::ptr::addr_of_mut;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 
 use embassy_net::tcp::TcpSocket;
 use embassy_net::{Config, DhcpConfig, Stack, StackResources};
@@ -41,12 +41,12 @@ use exynos_4412_rs::drivers::power::BootMode;
 use exynos_4412_rs::drivers::sdhci::Sdhci;
 use exynos_4412_rs::drivers::timer::Mct;
 use exynos_4412_rs::embassy::{self, wifi};
-use exynos_4412_rs::smp::{self, SpinLock};
+use exynos_4412_rs::smp;
 use exynos_4412_rs::wpa::{self, Supplicant};
 use exynos_4412_rs::{cpu, soc};
 
 use crate::out::say;
-use crate::{apps, out, storage};
+use crate::{apps, out, procs, storage};
 
 const CORE: usize = 3;
 const WIFI_FILE: &str = "wifi.txt";
@@ -163,47 +163,6 @@ static STATE: AtomicU8 = AtomicU8::new(State::Off as u8);
 pub fn active() -> bool {
     matches!(STATE.load(Ordering::Acquire), 1 | 2)
 }
-
-/// What CPU3 asks CPU0 to do.
-pub enum Request {
-    Run(String),
-    Restart(BootMode),
-}
-
-static REQUEST: SpinLock<Option<Request>> = SpinLock::new(None);
-static STOP: AtomicBool = AtomicBool::new(false);
-
-/// CPU0: the request waiting, if any (a run request also clears a stop).
-pub fn take_request() -> Option<Request> {
-    let r = REQUEST.lock().take();
-    if matches!(r, Some(Request::Run(_))) {
-        STOP.store(false, Ordering::Release);
-    }
-    r
-}
-
-/// CPU0 (`Vm::stop`): stop the running program?
-pub fn stop_requested() -> bool {
-    STOP.load(Ordering::Acquire) || matches!(*REQUEST.lock(), Some(Request::Run(_)))
-}
-
-/// What runs on CPU0, for `/api/status` (`main` writes it).
-pub struct Runs {
-    pub app: String,
-    pub running: bool,
-    pub started: u32,
-    pub done: u32,
-    /// how the last run ended
-    pub result: String,
-}
-
-pub static RUNS: SpinLock<Runs> = SpinLock::new(Runs {
-    app: String::new(),
-    running: false,
-    started: 0,
-    done: 0,
-    result: String::new(),
-});
 
 // --- bring-up -----------------------------------------------------------------------------------
 
@@ -531,7 +490,7 @@ async fn json(socket: &mut TcpSocket<'_>, body: &str) -> TcpResult<()> {
 const USAGE: &str = "ferrite-xxl\n\
 GET /api/status | /api/packages | /api/log?from=N\n\
 PUT /api/packages/<id> (a .frx) | DELETE /api/packages/<id>\n\
-POST /api/run?app=<id> | /api/stop | /api/boot?app=<id> | /api/restart[?fastboot=1]\n\
+POST /api/run?app=<id> | /api/stop[?pid=N] | /api/boot?app=<id> | /api/restart[?fastboot=1]\n\
 PUT /api/firmware (a .bin: saved for uart_boot)\n";
 
 async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
@@ -571,8 +530,12 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
         ("GET", "/api/log") => {
             let from = query(q, "from").and_then(|v| v.parse().ok()).unwrap_or(0);
             let (t, next) = out::since(from);
-            let done = RUNS.lock().done;
-            let extra = format!("X-Next: {next}\r\nX-Runs-Done: {done}\r\n");
+            let running: Vec<String> = procs::list()
+                .iter()
+                .filter(|p| p.running)
+                .map(|p| p.pid.to_string())
+                .collect();
+            let extra = format!("X-Next: {next}\r\nX-Running: {}\r\n", running.join(","));
             answer(
                 socket,
                 "200 OK",
@@ -610,12 +573,13 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
                 .await;
             }
             let log = out::position();
-            let run = RUNS.lock().started + 1;
-            *REQUEST.lock() = Some(Request::Run(id));
-            json(socket, &format!("{{\"run\": {run}, \"log\": {log}}}")).await
+            match procs::run(&id) {
+                Some(pid) => json(socket, &format!("{{\"pid\": {pid}, \"log\": {log}}}")).await,
+                None => text(socket, "503 Service Unavailable", "too many processes\n").await,
+            }
         }
         ("POST", "/api/stop") => {
-            STOP.store(true, Ordering::Release);
+            procs::kill(query(q, "pid").and_then(|v| v.parse().ok()));
             text(socket, "200 OK", "stopping\n").await
         }
         ("POST", "/api/boot") => {
@@ -639,8 +603,7 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
                 BootMode::Normal
             };
             text(socket, "200 OK", "restarting\n").await?;
-            STOP.store(true, Ordering::Release);
-            *REQUEST.lock() = Some(Request::Restart(mode));
+            procs::restart(mode);
             Ok(())
         }
         ("PUT" | "POST", "/api/firmware") => {
@@ -810,14 +773,22 @@ async fn firmware(
 }
 
 fn status_json() -> String {
-    let r = RUNS.lock();
+    let list: Vec<String> = procs::list()
+        .iter()
+        .map(|p| {
+            format!(
+                "{{\"pid\": {}, \"app\": {}, \"running\": {}, \"steps\": {}, \"result\": {}}}",
+                p.pid,
+                json_str(&p.app),
+                p.running,
+                p.steps,
+                json_str(&p.result)
+            )
+        })
+        .collect();
     format!(
-        "{{\"app\": {}, \"running\": {}, \"runs_started\": {}, \"runs_done\": {}, \"result\": {}, \"log\": {}}}",
-        json_str(&r.app),
-        r.running,
-        r.started,
-        r.done,
-        json_str(&r.result),
+        "{{\"processes\": [{}], \"log\": {}}}",
+        list.join(", "),
         out::position()
     )
 }

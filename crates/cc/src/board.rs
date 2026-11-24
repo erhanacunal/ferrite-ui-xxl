@@ -113,8 +113,8 @@ pub fn run(host: &str, id: &str) -> Result<(), String> {
             .parse()
             .ok()
     };
-    let (run, mut from) = (
-        field("run").ok_or("run: bad answer")?,
+    let (pid, mut from) = (
+        field("pid").ok_or("run: bad answer")?,
         field("log").ok_or("run: bad answer")?,
     );
     loop {
@@ -128,11 +128,10 @@ pub fn run(host: &str, id: &str) -> Result<(), String> {
             .header("X-Next")
             .and_then(|v| v.parse().ok())
             .unwrap_or(from);
-        let done: u64 = r
-            .header("X-Runs-Done")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-        if done >= run && next == from {
+        let running = r
+            .header("X-Running")
+            .is_some_and(|v| v.split(',').any(|p| p.parse() == Ok(pid)));
+        if !running && next == from {
             break;
         }
         if next == from {
@@ -141,9 +140,15 @@ pub fn run(host: &str, id: &str) -> Result<(), String> {
         from = next;
     }
     let status = ok(request(host, "GET", "/api/status", &[])?, "status")?.text();
-    match status.find("\"result\": \"fault") {
-        Some(_) => Err(String::from("the run ended with a fault")),
-        None => Ok(()),
+    let me = format!("\"pid\": {pid},");
+    let entry = status.split('{').find(|e| e.starts_with(&me)).unwrap_or("");
+    if entry.contains("\"result\": \"ok\"") {
+        Ok(())
+    } else {
+        Err(format!(
+            "process {pid}: {}",
+            entry.trim_end_matches([',', ' ', ']', '}'])
+        ))
     }
 }
 

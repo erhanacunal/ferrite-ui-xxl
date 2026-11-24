@@ -61,8 +61,9 @@ Working branch: `main`.
   `examples/bench` times the basic operations (compare on the board at 1400
   MHz). Once that firmware runs with WiFi: `fr run --host BOARD <package>`
   installs the package and what it requires (the framework too), runs it
-  and prints its output (seconds instead of a firmware over UART); `fr
-  stop|packages --host BOARD`, `fr boot [<id>] --host BOARD`
+  and prints its output (seconds instead of a firmware over UART); apps
+  run as processes side by side (`fr ps`, `fr stop [<pid>]`, `fr packages`,
+  `fr boot [<id>]`, all `--host BOARD`)
   (`FERRITE_HOST` instead of `--host`). Board at home: 192.168.88.120.
   The board boots xxl (`ferrite/ferrite.bin` on USERDATA, 1000 MHz, the
   image's app `examples/hello`); `fr firmware --host BOARD [file.bin]`

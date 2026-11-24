@@ -36,14 +36,15 @@ pub(crate) enum Exit {
 
 /// Instructions per `run` before it comes back (a scheduler's time slice
 /// later; for now how often `steps` is brought up to date).
-const BUDGET: u32 = 1 << 20;
+pub(crate) const BUDGET: u32 = 1 << 20;
 
 /// A handler: the VM, the instruction's opcode, the running frame's
 /// registers, the budget left (this instruction already counted).
 type Handler = fn(&mut Vm, *const u8, *mut u32, u32);
 
 /// Run from the top frame until an `Exit`.
-pub(crate) fn run(vm: &mut Vm) -> Exit {
+/// `budget`: instructions at most (at least 1).
+pub(crate) fn run(vm: &mut Vm, budget: u32) -> Exit {
     let f = *vm.frames.last().unwrap();
     vm.code = vm.prog.methods[f.method as usize].code.as_ptr();
     // SAFETY: the frame's pc is an instruction start in its code, its
@@ -54,8 +55,8 @@ pub(crate) fn run(vm: &mut Vm) -> Exit {
             vm.regs.as_mut_ptr().add(f.base as usize),
         )
     };
-    dispatch(vm, pc, r, BUDGET);
-    vm.steps += (BUDGET - vm.tc_left) as u64;
+    dispatch(vm, pc, r, budget);
+    vm.steps += (budget - vm.tc_left) as u64;
     vm.tc_exit
 }
 

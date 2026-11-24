@@ -7,7 +7,7 @@
 //! fr dis   <package> | <module.frx> [-L DIR]...     disassemble (`fr dis --framework`)
 //! fr install <package> --host H [-L DIR]...         upload it and what it requires to a board
 //! fr run   <package> --host H [-L DIR]...           install, run on the board, print its output
-//! fr stop --host H | fr boot [<id>] --host H | fr packages --host H
+//! fr stop [<pid>] --host H | fr ps --host H | fr boot [<id>] --host H | fr packages --host H
 //! fr firmware [ferrite.bin] --host H                save a firmware for uart_boot to boot
 //! ```
 //!
@@ -100,7 +100,14 @@ fn run(args: &[String]) -> Result<(), String> {
             .ok_or("give `--host BOARD` (or FERRITE_HOST)")
     };
     match a.cmd.as_str() {
-        "stop" => return board::simple(&host()?, "POST", "/api/stop"),
+        "stop" => {
+            let path = match a.inputs.first() {
+                Some(pid) => format!("/api/stop?pid={}", pid.display()),
+                None => String::from("/api/stop"),
+            };
+            return board::simple(&host()?, "POST", &path);
+        }
+        "ps" => return board::simple(&host()?, "GET", "/api/status"),
         "packages" => return board::simple(&host()?, "GET", "/api/packages"),
         "firmware" => {
             let path = a.inputs.first().cloned().unwrap_or_else(|| {
