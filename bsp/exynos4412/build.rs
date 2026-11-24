@@ -27,6 +27,7 @@ fn main() {
         .unwrap_or_default();
     println!("cargo:rerun-if-env-changed=FERRITE_APP");
     println!("cargo:rerun-if-env-changed=FERRITE_LIBS");
+    println!("cargo:rerun-if-env-changed=FERRITE_MHZ");
     for d in [&lib, &app].into_iter().chain(&dirs) {
         println!("cargo:rerun-if-changed={}", d.display());
     }

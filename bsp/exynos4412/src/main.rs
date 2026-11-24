@@ -2,7 +2,8 @@
 //!
 //! Runs the app compiled into the image (build.rs) on the VM, with its
 //! `Debug.Print` / `Debug.Log` on the console (UART2, 115200n8), and reports
-//! the time it took. Then `r` restarts the board (uart_boot boots the saved
+//! the time it took. `FERRITE_MHZ` at build time sets the CPU clock first
+//! (U-Boot leaves 1000); the `prof` feature prints the opcode profile. Then `r` restarts the board (uart_boot boots the saved
 //! application), `f` restarts into fastboot; after 15 s it restarts by
 //! itself.
 
@@ -14,7 +15,10 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::String;
 
+use exynos_4412_rs::cpufreq;
+use exynos_4412_rs::drivers::i2c::{Bus, I2c};
 use exynos_4412_rs::drivers::l2c::L2c;
+use exynos_4412_rs::drivers::max77686::Max77686;
 use exynos_4412_rs::drivers::power::{self, BootMode};
 use exynos_4412_rs::drivers::timer::Mct;
 use exynos_4412_rs::{BootArgs, console, cpu, heap, mmu, println, soc};
@@ -39,6 +43,11 @@ fn main(_args: BootArgs) -> ! {
         Ok(size) => println!("heap: {} MiB", size >> 20),
         Err(e) => stop(&format!("heap::init: {e:?}")),
     }
+    if let Some(mhz) = option_env!("FERRITE_MHZ") {
+        set_clock(mct, mhz.parse().unwrap_or(1000));
+    }
+    println!("CPU0 at {} MHz", cpufreq::arm_hz() / 1_000_000);
+    cpu::start_cycle_counter();
     let us = |from: u64| (mct.count() - from) / COUNTS_PER_US;
 
     let t = mct.count();
@@ -63,6 +72,10 @@ fn main(_args: BootArgs) -> ! {
     );
 
     let mut vm = Vm::new(prog, Limits::default());
+    #[cfg(feature = "prof")]
+    {
+        vm.prof.clock = Some(cpu::read_cycle_counter);
+    }
     let t = mct.count();
     let r = vm.run_main(&mut host);
     let run_us = us(t).max(1);
@@ -75,6 +88,8 @@ fn main(_args: BootArgs) -> ! {
         st.live_objects,
         st.collections
     );
+    #[cfg(feature = "prof")]
+    print_profile(&vm);
     if let Err(f) = r {
         let p = &vm.prog;
         match p.methods.get(f.method as usize) {
@@ -89,6 +104,42 @@ fn main(_args: BootArgs) -> ! {
         }
     }
     finish(mct)
+}
+
+fn set_clock(mct: Mct, mhz: u32) {
+    let i2c = I2c::new(Bus::I2c0);
+    if let Err(e) = i2c.init(400_000, 100) {
+        println!("i2c0: {e:?}");
+        return;
+    }
+    match cpufreq::set_arm_mhz(Max77686::new(i2c), mct, mhz) {
+        Ok(c) => println!(
+            "CPU clock {} -> {} MHz, vdd_arm {} -> {} mV",
+            c.from_hz / 1_000_000,
+            c.to_hz / 1_000_000,
+            c.from_microvolts / 1000,
+            c.to_microvolts / 1000
+        ),
+        Err(e) => println!("CPU clock {mhz} MHz: {e:?}"),
+    }
+}
+
+/// The opcodes by time: count, share, cycles each.
+#[cfg(feature = "prof")]
+fn print_profile(vm: &Vm) {
+    let top = vm.prof.top();
+    let (n, t) = top.iter().fold((0u64, 0u64), |(n, t), x| (n + x.1, t + x.2));
+    println!("opcode          count      %    Mcycles      %  cycles each");
+    for (o, c, cy) in top.into_iter().take(24) {
+        let name = ferrite_format::op::info(o).map_or("?", |(_, n)| n);
+        println!(
+            "{name:<10} {c:>10} {:>5}% {:>10} {:>5}% {:>8}",
+            c * 100 / n.max(1),
+            cy / 1_000_000,
+            cy * 100 / t.max(1),
+            cy / c.max(1)
+        );
+    }
 }
 
 /// `r`: restart, `f`: fastboot; a restart after 15 s anyway, so the board
@@ -124,12 +175,14 @@ struct Console;
 
 const PRINT: u32 = 1;
 const LOG: u32 = 2;
+const MICROS: u32 = 3;
 
 impl Natives for Console {
     fn resolve(&mut self, class: &str, method: &str) -> Option<Native> {
         match (class, method) {
             ("Ferrite.Debug", "Print") => Some(Native::open(PRINT)),
             ("Ferrite.Debug", "Log") => Some(Native::open(LOG)),
+            ("Ferrite.Debug", "Micros") => Some(Native::open(MICROS)),
             _ => None,
         }
     }
@@ -144,6 +197,7 @@ impl Host for Console {
                 "{}",
                 ferrite_vm::read_str(heap, args[0]).ok_or(Fault::BadAccess)?
             ),
+            MICROS => return Ok((Mct::new().count() / COUNTS_PER_US) as u32),
             _ => return Err(Fault::Native(id)),
         }
         Ok(0)

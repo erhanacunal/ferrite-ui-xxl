@@ -11,6 +11,10 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[features]
+# The VM's opcode profile, timed by the cycle counter (printed after the run).
+prof = ["ferrite-vm/prof"]
+
 [dependencies]
 ferrite-format = { path = "../../crates/format" }
 ferrite-vm = { path = "../../crates/vm" }

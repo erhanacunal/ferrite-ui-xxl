@@ -1,0 +1,114 @@
+namespace Bench;
+
+// Times the VM's basic operations: each section runs N passes of one
+// operation inside the same counting loop, and prints its time per pass
+// in ns with the empty loop's time subtracted. Runs on the host
+// (`fr run examples/bench`) and the board (`exynos4412.ps1 -App examples\bench`).
+
+delegate int Op(int a, int b);
+
+interface IAdder {
+    int Add(int a, int b);
+}
+
+class Base : IAdder {
+    public int field;
+    public int Plain(int a, int b) { return a + b; }
+    public virtual int Virt(int a, int b) { return a + b; }
+    public int Add(int a, int b) { return a + b; }
+}
+
+class Derived : Base {
+    public override int Virt(int a, int b) { return a - b; }
+}
+
+class Node {
+    public int value;
+    public Node next;
+    public Node(int v, Node n) { value = v; next = n; }
+}
+
+class Program {
+    // the empty loop's time per pass, in tenths of a ns
+    int empty = 0;
+
+    static int Add(int a, int b) { return a + b; }
+
+    void Report(string name, int n, int start) {
+        int us = Debug.Micros() - start;
+        // ns per pass, with the loop itself taken out (in tenths)
+        // (n is a multiple of 10000: no overflow for minutes of work)
+        int tenths = us / (n / 10000) - empty;
+        if (name == "loop") {
+            empty = tenths;
+            tenths = us / (n / 10000);
+        }
+        Debug.Log(name.PadRight(10, ' ') + (tenths / 10) + "." + Int.Abs(tenths % 10) + " ns");
+    }
+
+    void Main() {
+        int n = 1000000;
+        int x = 0;
+        int t;
+
+        t = Debug.Micros();
+        for (int i = 0; i < n; i++) { }
+        Report("loop", n, t);
+
+        t = Debug.Micros();
+        for (int i = 0; i < n; i++) { x = x * 3 + (i ^ (x >> 2)); }
+        Report("arith", n, t);
+
+        Base b = new Derived();
+        t = Debug.Micros();
+        for (int i = 0; i < n; i++) { b.field += i; }
+        Report("field", n, t);
+
+        t = Debug.Micros();
+        for (int i = 0; i < n; i++) { x = Add(x, i); }
+        Report("static", n, t);
+
+        t = Debug.Micros();
+        for (int i = 0; i < n; i++) { x = b.Plain(x, i); }
+        Report("call", n, t);
+
+        t = Debug.Micros();
+        for (int i = 0; i < n; i++) { x = b.Virt(x, i); }
+        Report("virtual", n, t);
+
+        IAdder ia = b;
+        t = Debug.Micros();
+        for (int i = 0; i < n; i++) { x = ia.Add(x, i); }
+        Report("interface", n, t);
+
+        Op op = (p, q) => p + q;
+        t = Debug.Micros();
+        for (int i = 0; i < n; i++) { x = op(x, i); }
+        Report("delegate", n, t);
+
+        int[] arr = new int[1024];
+        t = Debug.Micros();
+        for (int i = 0; i < n; i++) { arr[i & 1023] += i; }
+        Report("array", n, t);
+
+        Node keep = null;
+        t = Debug.Micros();
+        for (int i = 0; i < n; i++) {
+            Node g = new Node(i, null);
+            if ((i & 4095) == 0) keep = new Node(i, keep);
+        }
+        Report("new", n, t);
+
+        int m = 100000;
+        string s = "";
+        t = Debug.Micros();
+        for (int i = 0; i < m; i++) { s = "item " + i; }
+        Report("string+", m, t);
+
+        t = Debug.Micros();
+        for (int i = 0; i < m; i++) { x += s.Length + s[2]; }
+        Report("string[]", m, t);
+
+        Debug.Print(x + arr[5] + b.field);
+    }
+}

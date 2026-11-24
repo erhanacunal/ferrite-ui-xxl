@@ -144,4 +144,3 @@ pub fn compile_files(files: &[PathBuf], libs: &[Module], opts: &Options) -> Resu
         d.render(&names)
     })
 }
-

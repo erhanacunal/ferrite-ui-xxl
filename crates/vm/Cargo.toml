@@ -8,5 +8,9 @@ license.workspace = true
 [lib]
 name = "ferrite_vm"
 
+[features]
+# Per-opcode counts and time (`Vm::prof`): a clock read per instruction.
+prof = []
+
 [dependencies]
 ferrite-format = { path = "../format" }

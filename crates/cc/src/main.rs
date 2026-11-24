@@ -11,7 +11,8 @@
 //! `.fr` below it (docs/language.md "Packages"). Loose `.fr` files also work:
 //! an app `app.<first file's stem>` version 1 (`--package ID` renames it).
 //! Required libraries other than the framework are compiled modules found as
-//! `<id>.frx` in the `-L` directories. `--lib DIR` sets the framework's
+//! `<id>.frx` in the `-L` directories. `run --prof` prints the opcode
+//! profile (counts and time per opcode). `--lib DIR` sets the framework's
 //! package directory (default: `lib/`).
 
 use std::path::{Path, PathBuf};
@@ -41,6 +42,7 @@ struct Args {
     lib_dirs: Vec<PathBuf>,
     package: Option<String>,
     framework: bool,
+    prof: bool,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -59,6 +61,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         lib_dirs: vec![],
         package: None,
         framework: false,
+        prof: false,
     };
     let mut it = args[1..].iter();
     while let Some(x) = it.next() {
@@ -70,6 +73,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--lib" => a.lib = it.next().ok_or("--lib needs a directory")?.into(),
             "--package" => a.package = Some(it.next().ok_or("--package needs an id")?.clone()),
             "--framework" => a.framework = true,
+            "--prof" => a.prof = true,
             _ => a.inputs.push(PathBuf::from(x)),
         }
     }
@@ -126,7 +130,13 @@ fn run(args: &[String]) -> Result<(), String> {
             prog.load(app, &mut host)
                 .map_err(|e| format!("load: {e:?}"))?;
             let mut vm = Vm::new(prog, Limits::default());
+            if a.prof {
+                vm.prof.clock = Some(nanos);
+            }
             let r = vm.run_main(&mut host);
+            if a.prof {
+                print_profile(&vm);
+            }
             let st = vm.heap.stats();
             eprintln!(
                 "[{} steps, {} objects live, {} collections]",
@@ -193,18 +203,57 @@ fn module(a: &Args, libs: &Libraries) -> Result<(Module, Option<PathBuf>), Strin
     Ok((m, Some(first.with_extension("frx"))))
 }
 
+/// A nanosecond clock for the profile (wraps).
+fn nanos() -> u32 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_nanos() as u32
+}
+
+fn micros() -> u32 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_micros() as u32
+}
+
+/// The opcodes by time: count, share of instructions, time, ns each.
+fn print_profile(vm: &Vm) {
+    let top = vm.prof.top();
+    let (n, t): (u64, u64) = top.iter().fold((0, 0), |(n, t), x| (n + x.1, t + x.2));
+    eprintln!(
+        "{:<10} {:>12} {:>6} {:>10} {:>6} {:>8}",
+        "opcode", "count", "%", "ms", "%", "ns each"
+    );
+    for (o, c, ns) in top {
+        let name = ferrite_format::op::info(o).map_or("?", |(_, n)| n);
+        eprintln!(
+            "{name:<10} {c:>12} {:>5.1}% {:>10.2} {:>5.1}% {:>8.1}",
+            c as f64 * 100.0 / n.max(1) as f64,
+            ns as f64 / 1e6,
+            ns as f64 * 100.0 / t.max(1) as f64,
+            ns as f64 / c as f64
+        );
+    }
+}
+
 /// Natives of the host runner: `Ferrite.Debug.Print(int)`, `Log(string)`,
 /// open to every app.
 struct Console;
 
 const PRINT: u32 = 1;
 const LOG: u32 = 2;
+const MICROS: u32 = 3;
 
 impl Natives for Console {
     fn resolve(&mut self, class: &str, method: &str) -> Option<Native> {
         match (class, method) {
             ("Ferrite.Debug", "Print") => Some(Native::open(PRINT)),
             ("Ferrite.Debug", "Log") => Some(Native::open(LOG)),
+            ("Ferrite.Debug", "Micros") => Some(Native::open(MICROS)),
             _ => None,
         }
     }
@@ -226,6 +275,7 @@ impl Host for Console {
                 println!("{}", text.ok_or(Fault::BadAccess)?);
                 Ok(0)
             }
+            MICROS => Ok(micros()),
             _ => Err(Fault::Native(id)),
         }
     }

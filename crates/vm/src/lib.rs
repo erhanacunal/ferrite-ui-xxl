@@ -137,6 +137,59 @@ pub struct Vm {
     limits: Limits,
     /// instructions executed
     pub steps: u64,
+    /// per-opcode counts and time, when a clock is set
+    #[cfg(feature = "prof")]
+    pub prof: Prof,
+}
+
+/// The opcode profile: each instruction's time is the clock's advance until
+/// the next one starts (a call's includes a native's work, a `new` the
+/// collection it caused).
+#[cfg(feature = "prof")]
+pub struct Prof {
+    /// a free-running counter (cycles, ticks); wraps
+    pub clock: Option<fn() -> u32>,
+    pub counts: [u64; 256],
+    pub time: [u64; 256],
+    last_op: Option<u8>,
+    last_t: u32,
+}
+
+#[cfg(feature = "prof")]
+impl Prof {
+    fn new() -> Prof {
+        Prof {
+            clock: None,
+            counts: [0; 256],
+            time: [0; 256],
+            last_op: None,
+            last_t: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn tick(&mut self, o: Option<u8>) {
+        let Some(clock) = self.clock else { return };
+        let t = clock();
+        if let Some(p) = self.last_op {
+            self.time[p as usize] += t.wrapping_sub(self.last_t) as u64;
+        }
+        if let Some(o) = o {
+            self.counts[o as usize] += 1;
+        }
+        self.last_op = o;
+        self.last_t = t;
+    }
+
+    /// Opcodes by time, most first: (opcode, count, time).
+    pub fn top(&self) -> Vec<(u8, u64, u64)> {
+        let mut v: Vec<(u8, u64, u64)> = (0..256)
+            .filter(|&o| self.counts[o] > 0)
+            .map(|o| (o as u8, self.counts[o], self.time[o]))
+            .collect();
+        v.sort_by_key(|x| core::cmp::Reverse(x.2));
+        v
+    }
 }
 
 impl Vm {
@@ -151,6 +204,8 @@ impl Vm {
             ret: 0,
             limits,
             steps: 0,
+            #[cfg(feature = "prof")]
+            prof: Prof::new(),
         }
     }
 
@@ -382,6 +437,8 @@ impl Vm {
             let c = || code[pc + 3] as usize + base;
             let u16_at = |i: usize| u16::from_le_bytes([code[pc + i], code[pc + i + 1]]) as usize;
             self.steps += 1;
+            #[cfg(feature = "prof")]
+            self.prof.tick(Some(o));
             let mut next = pc + op::info(o).map_or(1, |(fmt, _)| fmt.size());
             macro_rules! bin {
                 ($f:expr) => {{
@@ -413,6 +470,8 @@ impl Vm {
                     self.ret = if o == op::RET { self.regs[a()] } else { 0 };
                     self.frames.pop();
                     if self.frames.len() == depth {
+                        #[cfg(feature = "prof")]
+                        self.prof.tick(None);
                         return Ok(());
                     }
                     continue;

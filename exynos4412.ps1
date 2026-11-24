@@ -27,6 +27,12 @@
 .PARAMETER Libs
     Directories with the <id>.frx of libraries the app requires.
 
+.PARAMETER Mhz
+    CPU clock the firmware sets before running (200..1400; default: U-Boot's 1000).
+
+.PARAMETER Prof
+    Build with the VM's opcode profile (cycles per opcode, printed after the run).
+
 .PARAMETER Port
     Serial port for 'uart' (e.g. COM8). Default: $env:EXYNOS_PORT.
 
@@ -49,6 +55,8 @@ param(
     [string] $Action = 'build',
     [string] $App = 'examples\hello',
     [string[]] $Libs = @(),
+    [int] $Mhz = 0,
+    [switch] $Prof,
     [string] $Port = $env:EXYNOS_PORT,
     [string] $BoardHost = $env:EXYNOS_HOST,
     [int] $Wait = 0,
@@ -79,14 +87,16 @@ if ($Action -eq 'uart' -and -not $Port) {
 Write-Host "[build] app: $App" -ForegroundColor Cyan
 $env:FERRITE_APP = (Resolve-Path (Join-Path $Root $App)).Path
 $env:FERRITE_LIBS = ($Libs | ForEach-Object { (Resolve-Path (Join-Path $Root $_)).Path }) -join ';'
+if ($Mhz -gt 0) { $env:FERRITE_MHZ = "$Mhz" } else { Remove-Item Env:FERRITE_MHZ -ErrorAction SilentlyContinue }
+$Features = if ($Prof) { @('--features', 'prof') } else { @() }
 Push-Location $BspDir
 try {
-    cargo build --release
+    cargo build --release @Features
     if ($LASTEXITCODE -ne 0) { Write-Error "Build failed." }
 }
 finally {
     Pop-Location
-    Remove-Item Env:FERRITE_APP, Env:FERRITE_LIBS -ErrorAction SilentlyContinue
+    Remove-Item Env:FERRITE_APP, Env:FERRITE_LIBS, Env:FERRITE_MHZ -ErrorAction SilentlyContinue
 }
 rust-objcopy -O binary $Elf $Bin
 if ($LASTEXITCODE -ne 0) { Write-Error "objcopy failed." }

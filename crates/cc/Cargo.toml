@@ -14,4 +14,5 @@ path = "src/main.rs"
 
 [dependencies]
 ferrite-format = { path = "../format" }
-ferrite-vm = { path = "../vm" }
+# `fr run --prof`: the opcode profile
+ferrite-vm = { path = "../vm", features = ["prof"] }

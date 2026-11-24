@@ -40,6 +40,7 @@ impl Natives for Rec {
         match (class, method) {
             ("Ferrite.Debug", "Print") => Some(Native::open(1)),
             ("Ferrite.Debug", "Log") => Some(Native::open(2)),
+            ("Ferrite.Debug", "Micros") => Some(Native::open(4)),
             ("Ferrite.Net", "Ping") => Some(Native {
                 id: 3,
                 permission: permissions::INTERNET,
@@ -53,6 +54,9 @@ impl Host for Rec {
     fn call(&mut self, id: u32, args: &[u32], heap: &mut Heap) -> Result<u32, Fault> {
         if id == 3 {
             return Ok(77);
+        }
+        if id == 4 {
+            return Ok(0);
         }
         if id == 2 {
             let text = if args[0] == 0 {

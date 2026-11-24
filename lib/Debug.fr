@@ -4,4 +4,6 @@ namespace Ferrite;
 public class Debug {
     public static extern void Print(int value);
     public static extern void Log(string text);
+    // a microsecond clock (wraps; subtract two readings)
+    public static extern int Micros();
 }
