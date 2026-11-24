@@ -155,30 +155,40 @@ async fn control_task(spawner: Spawner, core: usize) {
 }
 
 /// A process: a slice of instructions, then the others' turn (`yield_now`
-/// puts it at the end of the executor's queue), until it returns, faults
-/// or is killed.
+/// puts it at the end of the executor's queue), or asleep till the
+/// looper's next message is due; until it is done, faults or is killed.
 #[embassy_executor::task(pool_size = 16)]
 async fn process_task(mut p: Proc, mct: Mct) {
     const _: () = assert!(procs::MAX == 16);
     let result = loop {
         let tagged = RUNNING.load(Ordering::Relaxed) > 1;
+        p.vm.now = Instant::now().as_micros();
         let t = mct.count();
         let r =
             p.vm.resume(&mut Console { pid: p.pid, tagged }, procs::SLICE);
         p.busy += mct.count() - t;
-        match r {
-            Ok(Slice::Yield) => {}
+        let wait = match r {
+            Ok(Slice::Yield) => None,
+            Ok(Slice::Wait(at)) => Some(Instant::from_micros(at)),
             Ok(Slice::Done) => break String::from("ok"),
             Err(f) => break fault_text(&p.vm, f),
-        }
+        };
         if procs::progress(p.pid, p.vm.steps) {
             break String::from("killed");
         }
-        yield_now().await;
+        match wait {
+            // the looper's next message: asleep till then (a kill is seen
+            // within KILL_CHECK)
+            Some(at) => Timer::at(at.min(Instant::now() + KILL_CHECK)).await,
+            None => yield_now().await,
+        }
     };
     RUNNING.fetch_sub(1, Ordering::Relaxed);
     report(&p, &result);
 }
+
+/// How long a waiting process takes at most to see a kill.
+const KILL_CHECK: Duration = Duration::from_millis(50);
 
 /// Wakes itself once: the task goes to the end of the run queue.
 async fn yield_now() {

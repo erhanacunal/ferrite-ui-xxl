@@ -235,11 +235,24 @@ platform port, so the render tree is ported once, onto the new view model.
   beside two spins sharing a core (arith 45.7 -> 92.9 ns); two benches at
   once, one per core, 1646 / 1637 ms each (L2 and the allocator shared:
   ~1%).
+- 2026-11-24: the looper. `Ferrite.Looper.Post(Action)`,
+  `PostDelayed(ms, Action)`, `Quit()` are VM intrinsics; the queue is the
+  VM's (`Vm::messages`, roots for the collector). `Vm::resume` runs the
+  constructor, `Main`, then each message as it comes due against
+  `Vm::now` (the caller's clock, µs), returning `Slice::Wait(t)` when the
+  next isn't due and `Done` when none is left. `run_main` uses virtual time
+  (a wait jumps), `fr run` the real clock (it sleeps), the board's process
+  task `Timer::at` (a kill seen within 50 ms). Board (`examples/clock`, 10
+  ticks of 500 ms): exact alone, 3 ms of CPU in 5 s; beside a spin on the
+  same core each tick up to one slice late (drift +30 ms by tick 10); a
+  waiting process is killed.
 
 ## Next steps
 
-1. Phase 4 next: a looper per app (a message
-   queue, `Main` returning without ending the app), then the platform port's display side. Then the platform port's display side. Later
+1. Phase 4 next: messages from outside into the looper (input, network,
+   other processes), a woken process ahead of the ones using their whole
+   slice (a tick beside a spinning process is up to a slice late). Then the
+   platform port's display side. Later
    for speed: inlining small methods (constructors and accessors that only
    move fields), a generational collector.
 2. Packed `byte[]`, string interpolation, `StringBuilder`.

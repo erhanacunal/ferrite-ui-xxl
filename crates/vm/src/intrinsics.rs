@@ -1,6 +1,7 @@
-//! Natives the VM implements itself: the methods of `string`, `char` and the
-//! parsers (`int.Parse`), declared `extern` in the framework (`lib/String.fr`,
-//! `Char.fr`, `Int.fr`, `Float.fr`) and resolved before the host's natives.
+//! Natives the VM implements itself: the methods of `string`, `char`, the
+//! parsers (`int.Parse`) and the looper's queue, declared `extern` in the
+//! framework (`lib/String.fr`, `Char.fr`, `Int.fr`, `Float.fr`, `Looper.fr`)
+//! and resolved before the host's natives.
 //! Each has a fixed signature the loader checks, since the code trusts it
 //! (a returned handle must be a reference to the collector).
 
@@ -39,6 +40,9 @@ enum Op {
     IsLower,
     CharToUpper,
     CharToLower,
+    Post,
+    PostDelayed,
+    Quit,
 }
 
 /// A parameter / return type: kind and array dimensions.
@@ -50,9 +54,13 @@ const F: T = (Kind::Float, 0);
 const C: T = (Kind::Char, 0);
 const SS: T = (Kind::Str, 1);
 const CS: T = (Kind::Char, 1);
+const V: T = (Kind::Void, 0);
+/// an object (an `Action`: checked when called)
+const R: T = (Kind::Ref, 0);
 
 const STR: &str = "Ferrite.String";
 const CHR: &str = "Ferrite.Char";
+const LOOPER: &str = "Ferrite.Looper";
 
 /// class, method, op, parameters, return
 const TABLE: &[(&str, &str, Op, &[T], T)] = &[
@@ -80,6 +88,9 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (CHR, "IsLower", Op::IsLower, &[C], B),
     (CHR, "ToUpper", Op::CharToUpper, &[C], C),
     (CHR, "ToLower", Op::CharToLower, &[C], C),
+    (LOOPER, "Post", Op::Post, &[R], V),
+    (LOOPER, "PostDelayed", Op::PostDelayed, &[I, R], V),
+    (LOOPER, "Quit", Op::Quit, &[], V),
 ];
 
 /// The intrinsic `class.method`, if `m` (static) has its signature: its id
@@ -251,6 +262,19 @@ impl Vm {
                 } else {
                     a(0)
                 }
+            }
+            Op::Post => {
+                self.post(a(0), 0)?;
+                0
+            }
+            Op::PostDelayed => {
+                let ms = (a(0) as i32).max(0) as u64;
+                self.post(a(1), ms * 1000)?;
+                0
+            }
+            Op::Quit => {
+                self.quit();
+                0
             }
         })
     }

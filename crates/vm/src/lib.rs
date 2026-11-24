@@ -119,12 +119,28 @@ pub enum Fault {
     Stopped,
 }
 
+/// The framework's delegate posted to the looper.
+const ACTION: &str = "Ferrite.Action";
+
+/// A posted action (`Vm::messages`).
+#[derive(Clone, Copy)]
+struct Message {
+    /// `Vm::now` it runs at, at the earliest
+    due: u64,
+    /// posting order, among equal `due`
+    seq: u64,
+    action: u32,
+}
+
 /// How `Vm::resume` came back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slice {
     /// the budget is spent; `resume` again to go on
     Yield,
-    /// `Main()` has returned
+    /// nothing to run before `Vm::now` reaches this (µs): the next posted
+    /// message's time
+    Wait(u64),
+    /// `Main()` has returned and no message is left (or `Looper.Quit()`)
     Done,
 }
 
@@ -201,6 +217,17 @@ pub struct Vm {
     /// methods `resume` enters once the frames are empty (the Program
     /// instance as the argument), last first: `Main` after the constructor
     queued: Vec<u32>,
+    /// the caller's clock in µs, set before each `resume`: what
+    /// `Looper.PostDelayed` counts from and posted messages are due against
+    pub now: u64,
+    /// the looper's queue (`Looper.Post`): run after `Main`, by time then
+    /// posting order; its actions are roots
+    messages: Vec<Message>,
+    posted: u64,
+    /// `Looper.Quit()` was called: done once the running method returns
+    quit: bool,
+    /// `Ferrite.Action.Invoke`'s vtable slot (`start`), NONE without one
+    invoke_slot: u32,
     /// frame depth the running `run` returns at
     depth: usize,
     /// the top frame's code while `tc` runs
@@ -281,6 +308,11 @@ impl Vm {
             stop: None,
             slice_end: u64::MAX,
             queued: Vec::new(),
+            now: 0,
+            messages: Vec::new(),
+            posted: 0,
+            quit: false,
+            invoke_slot: NONE,
             depth: 0,
             code: core::ptr::null(),
             tc_exit: tc::Exit::Done,
@@ -320,28 +352,92 @@ impl Vm {
         let obj = self.new_object(entry).map_err(at0)?;
         self.pinned.push(obj);
         self.queued = alloc::vec![main, ctor];
+        self.invoke_slot = self
+            .prog
+            .class(ACTION)
+            .and_then(|c| self.prog.find_method(c, "Invoke"))
+            .map_or(NONE, |m| self.prog.vslots[m as usize]);
         Ok(())
     }
 
-    /// `start`, then `resume` until `Main()` returns.
+    /// `Looper.Post` / `PostDelayed`: `action` to run `delay_us` from now.
+    pub(crate) fn post(&mut self, action: u32, delay_us: u64) -> Result<(), Fault> {
+        let class = self.heap.class_of(action).ok_or(Fault::NullReference)?;
+        let action_class = self.prog.class(ACTION).ok_or(Fault::BadAccess)?;
+        if !self.prog.is_instance(class, action_class) || self.invoke_slot == NONE {
+            return Err(Fault::InvalidCast);
+        }
+        if !self.quit {
+            self.posted += 1;
+            self.messages.push(Message {
+                due: self.now.saturating_add(delay_us),
+                seq: self.posted,
+                action,
+            });
+        }
+        Ok(())
+    }
+
+    /// `Looper.Quit`: nothing more runs once the running method returns.
+    pub(crate) fn quit(&mut self) {
+        self.quit = true;
+        self.messages.clear();
+    }
+
+    /// The method to run when the frames are empty: the constructor, `Main`,
+    /// then the posted messages due at `now`. Err: wait or done.
+    fn next_entry(&mut self) -> Result<(u32, u32), Slice> {
+        if let (Some(mi), Some(&obj)) = (self.queued.pop(), self.pinned.first()) {
+            return Ok((mi, obj));
+        }
+        let next = self
+            .messages
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, m)| (m.due, m.seq))
+            .map(|(i, m)| (i, m.due));
+        let Some((i, due)) = next.filter(|_| !self.quit) else {
+            return Err(Slice::Done);
+        };
+        if due > self.now {
+            return Err(Slice::Wait(due));
+        }
+        let action = self.messages.remove(i).action;
+        // checked at `post`: an Action, so its class has the slot
+        let class = self.heap.class_of(action).unwrap_or(0);
+        let mi = self.prog.classes[class as usize].vtable[self.invoke_slot as usize];
+        Ok((mi, action))
+    }
+
+    /// `start`, then `resume` until done; time is virtual (a wait moves
+    /// `now` to the next message's time at once).
     pub fn run_main<H: Host>(&mut self, host: &mut H) -> Result<(), FaultAt> {
         self.start()?;
-        while self.resume(host, u64::MAX)? == Slice::Yield {}
-        Ok(())
+        loop {
+            match self.resume(host, u64::MAX)? {
+                Slice::Yield => {}
+                Slice::Wait(t) => self.now = t,
+                Slice::Done => return Ok(()),
+            }
+        }
     }
 
     /// Run about `budget` more instructions of the program `start` set up
-    /// (a call a native makes runs to its end first). `Done` once `Main()`
-    /// has returned; a fault ends the program (frames gone).
+    /// (a call a native makes runs to its end first): the constructor,
+    /// `Main()`, then the looper's messages as they come due (`now`). `Wait`
+    /// when the next one isn't due yet, `Done` once none is left; a fault
+    /// ends the program (frames and messages gone).
     pub fn resume<H: Host>(&mut self, host: &mut H, budget: u64) -> Result<Slice, FaultAt> {
         self.slice_end = self.steps.saturating_add(budget);
         loop {
             if self.frames.is_empty() {
-                let (Some(mi), Some(&obj)) = (self.queued.pop(), self.pinned.first()) else {
-                    return Ok(Slice::Done);
+                let (mi, obj) = match self.next_entry() {
+                    Ok(e) => e,
+                    Err(s) => return Ok(s),
                 };
                 if let Err(fault) = self.reserve(0, mi) {
                     self.queued.clear();
+                    self.messages.clear();
                     return Err(FaultAt {
                         fault,
                         method: mi,
@@ -358,6 +454,7 @@ impl Vm {
                     let f = self.frames.last().copied();
                     self.frames.clear();
                     self.queued.clear();
+                    self.messages.clear();
                     return Err(FaultAt {
                         fault,
                         method: f.map_or(NONE, |f| f.method),
@@ -726,6 +823,7 @@ impl Vm {
             frames,
             pinned,
             literals,
+            messages,
             ..
         } = self;
         let methods = &prog.methods;
@@ -738,8 +836,14 @@ impl Vm {
                 .map(move |r| regs[base + r])
         });
         let literals = literals.iter().copied();
+        let posted = messages.iter().map(|m| m.action);
         heap.collect(
-            pinned.iter().copied().chain(literals).chain(frame_refs),
+            pinned
+                .iter()
+                .copied()
+                .chain(literals)
+                .chain(posted)
+                .chain(frame_refs),
             &*prog,
         );
     }

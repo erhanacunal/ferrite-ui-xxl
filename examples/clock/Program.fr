@@ -1,0 +1,27 @@
+namespace Clock;
+
+using Ferrite;
+
+// The looper: Main returns at once, a tick every 500 ms prints the time
+// since the start (how late each tick ran shows the scheduling), then quits.
+class Program {
+    int ticks;
+    int start;
+
+    void Tick() {
+        ticks++;
+        int ms = (Debug.Micros() - start) / 1000;
+        Debug.Log("tick " + ticks + " at " + ms + " ms");
+        if (ticks == 10) {
+            Looper.Quit();
+            return;
+        }
+        Looper.PostDelayed(500, Tick);
+    }
+
+    void Main() {
+        start = Debug.Micros();
+        Looper.PostDelayed(500, Tick);
+        Debug.Log("Main returned");
+    }
+}

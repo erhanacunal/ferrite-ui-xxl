@@ -133,6 +133,16 @@ carry no state).
   delegate type is expected: variables, fields, arguments, returns, array
   elements (not `var`). `f(args)` calls it (a null one faults). No
   multicast (`+=`) yet.
+- **The looper:** an app's `Main()` may return with work posted, which
+  then runs one at a time on the app's thread: `Looper.Post(action)`,
+  `Looper.PostDelayed(ms, action)` (an `Action`: a lambda or a method
+  group), by time then posting order. The app ends when nothing is left to
+  run or wait for, or once the running method returns after
+  `Looper.Quit()` (what's posted is dropped). A fault ends the app. The
+  queue is the VM's (posted actions are roots); while it waits, the app
+  takes no CPU (`Vm::resume` returns `Slice::Wait`). `PostDelayed` counts
+  from when it is called, so a handler re-posting itself drifts by its own
+  lateness (as Android's `postDelayed`). `examples/clock`.
 - **Closures:** as C#, a lambda captures variables, not values: captured
   locals and parameters live in an environment object per scope (one per
   loop pass), shared by every lambda that uses them; `this` is captured too.

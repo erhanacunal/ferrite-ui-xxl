@@ -30,7 +30,7 @@ use std::process::ExitCode;
 use ferrite_cc::package::{FRAMEWORK, Libraries, build_package, compile_files, requires_ids};
 use ferrite_cc::{Options, dis};
 use ferrite_format::{Module, module::NONE};
-use ferrite_vm::{Fault, Heap, Host, Limits, Native, Natives, Program, Vm};
+use ferrite_vm::{Fault, Heap, Host, Limits, Native, Natives, Program, Slice, Vm};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -195,7 +195,7 @@ fn run(args: &[String]) -> Result<(), String> {
             if a.prof {
                 vm.prof.clock = Some(nanos);
             }
-            let r = vm.run_main(&mut host);
+            let r = run_real_time(&mut vm, &mut host);
             if a.prof {
                 print_profile(&vm);
             }
@@ -272,6 +272,22 @@ fn nanos() -> u32 {
         .get_or_init(std::time::Instant::now)
         .elapsed()
         .as_nanos() as u32
+}
+
+/// `start`, then `resume` with the real clock: a looper's wait sleeps.
+fn run_real_time(vm: &mut Vm, host: &mut Console) -> Result<(), ferrite_vm::FaultAt> {
+    let t0 = std::time::Instant::now();
+    vm.start()?;
+    loop {
+        vm.now = t0.elapsed().as_micros() as u64;
+        match vm.resume(host, 1 << 24)? {
+            Slice::Yield => {}
+            Slice::Wait(t) => {
+                std::thread::sleep(std::time::Duration::from_micros(t.saturating_sub(vm.now)))
+            }
+            Slice::Done => return Ok(()),
+        }
+    }
 }
 
 fn micros() -> u32 {

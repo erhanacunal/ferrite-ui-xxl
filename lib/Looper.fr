@@ -1,0 +1,13 @@
+namespace Ferrite;
+
+// The app's message loop (Android's Looper and Handler in one): work posted
+// here runs after Main() returns, one at a time on the app's thread, by time
+// then posting order. The app ends when nothing is left to run or wait for,
+// or after Quit(). The VM keeps the queue (crates/vm/src/intrinsics.rs).
+public class Looper {
+    public static extern void Post(Action action);
+    // runs `ms` milliseconds from now, at the earliest
+    public static extern void PostDelayed(int ms, Action action);
+    // ends the app once the running method returns; what's posted is dropped
+    public static extern void Quit();
+}

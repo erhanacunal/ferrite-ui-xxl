@@ -159,8 +159,13 @@ fn run_both(modules: Vec<Module>, limits: Limits) -> (Rec, Result<(), FaultAt>, 
             None => vm.run_main(&mut host),
             Some(n) => (|| {
                 vm.start()?;
-                while vm.resume(&mut host, n)? == Slice::Yield {}
-                Ok(())
+                loop {
+                    match vm.resume(&mut host, n)? {
+                        Slice::Yield => {}
+                        Slice::Wait(t) => vm.now = t,
+                        Slice::Done => return Ok(()),
+                    }
+                }
             })(),
         };
         (host, r, vm)
@@ -174,6 +179,7 @@ fn run_both(modules: Vec<Module>, limits: Limits) -> (Rec, Result<(), FaultAt>, 
         assert_eq!(&r0, r, "fault");
         assert_eq!(v0.steps, v.steps, "instructions");
         assert_eq!(v0.heap.stats(), v.heap.stats(), "heap");
+        assert_eq!(v0.now, v.now, "time");
     }
     (h1, r1, v1)
 }
@@ -953,6 +959,14 @@ fn library_virtuals_and_interfaces_link_by_name() {
 }
 
 /// Run a program; what it logged (`Debug.Log`).
+/// An app with the framework, run both ways (`run_both`).
+fn run_src(src: &str) -> (Rec, Result<(), FaultAt>, Vm) {
+    let fw = framework();
+    let app =
+        build_app(src, std::slice::from_ref(&fw)).unwrap_or_else(|e| panic!("compile error: {e}"));
+    run_both(vec![fw, app], Limits::default())
+}
+
 fn logs(src: &str) -> Vec<String> {
     let fw = framework();
     let app =
@@ -2161,4 +2175,106 @@ fn programs_take_turns() {
             .enumerate()
             .all(|(k, &v)| v == (k as i32 + 1) * 65536)
     );
+}
+
+/// The looper: posted work runs after `Main`, by time then posting order;
+/// a handler can post again (a timer); lambdas keep what they capture
+/// through collections; the app ends when nothing is left.
+#[test]
+fn looper_runs_posted_work() {
+    let (h, r, vm) = run_src(
+        r#"
+        class Program {
+            int ticks;
+            void Tick() {
+                ticks++;
+                Debug.Log("tick " + ticks);
+                if (ticks < 3) { Looper.PostDelayed(100, Tick); }
+            }
+            void Main() {
+                Looper.PostDelayed(10, () => Debug.Log("b (10 ms)"));
+                Looper.Post(() => Debug.Log("a"));
+                Looper.PostDelayed(5, () => Debug.Log("d (5 ms)"));
+                Looper.Post(() => Debug.Log("c"));
+                Looper.PostDelayed(1, Tick);
+                for (int i = 0; i < 5; i++) {
+                    string s = "kept " + i;
+                    Looper.PostDelayed(400 + i, () => Debug.Log(s));
+                }
+                // garbage enough for several collections before they run
+                string junk = "";
+                for (int i = 0; i < 20000; i++) { junk = "x" + i; }
+                Debug.Log("main done");
+            }
+        }
+        "#,
+    );
+    r.unwrap();
+    assert_eq!(
+        h.log,
+        [
+            "main done",
+            "a",
+            "c",
+            "tick 1",
+            "d (5 ms)",
+            "b (10 ms)",
+            "tick 2",
+            "tick 3",
+            "kept 0",
+            "kept 1",
+            "kept 2",
+            "kept 3",
+            "kept 4"
+        ]
+    );
+    assert!(vm.heap.stats().collections > 0);
+    // virtual time: the last message's
+    assert_eq!(vm.now, 404_000);
+}
+
+/// `Looper.Quit()` ends the app with work still posted; posting a null or
+/// faulting in a handler ends it too.
+#[test]
+fn looper_quit_and_faults() {
+    let (h, r, _) = run_src(
+        r#"
+        class Program {
+            int n;
+            void Again() {
+                n++;
+                Debug.Print(n);
+                if (n == 4) { Looper.Quit(); Looper.Post(Again); Debug.Log("after quit"); }
+                Looper.PostDelayed(20, Again);
+            }
+            void Main() { Looper.Post(Again); Looper.PostDelayed(1000, () => Debug.Log("never")); }
+        }
+        "#,
+    );
+    r.unwrap();
+    assert_eq!(h.out, [1, 2, 3, 4]);
+    assert_eq!(h.log, ["after quit"]);
+
+    let (h, r, _) = run_src(
+        r#"
+        class Program {
+            void Main() { Action a = null; Looper.Post(() => Debug.Log("ran")); Looper.Post(a); }
+        }
+        "#,
+    );
+    assert_eq!(r.unwrap_err().fault, Fault::NullReference);
+    assert!(h.log.is_empty());
+
+    let (h, r, _) = run_src(
+        r#"
+        class Program {
+            void Main() {
+                Looper.Post(() => { int[] a = new int[1]; a[2] = 1; });
+                Looper.PostDelayed(5, () => Debug.Log("not after a fault"));
+            }
+        }
+        "#,
+    );
+    assert_eq!(r.unwrap_err().fault, Fault::IndexOutOfRange);
+    assert!(h.log.is_empty());
 }
