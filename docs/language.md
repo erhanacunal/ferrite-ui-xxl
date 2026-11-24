@@ -159,7 +159,8 @@ carry no state).
   (to the newest process), a local `fr run`'s stdin lines (`what` 0).
   `examples/echo`, `examples/ping`.
 - **The screen (before views):** `Screen.Clear(color)`,
-  `Screen.FillRect(x, y, w, h, color)` (0xRRGGBB, clipped) record a frame,
+  `Screen.FillRect(x, y, w, h, color)` (0xAARRGGBB as on Android: 0xFF.. opaque, a lower alpha blended;
+  clipped) record a frame,
   `Screen.Show()` hands it to the display, which shows the foreground app's
   latest (the newest app that has shown one); `Screen.Width()` /
   `Height()`. `Screen.DrawText(x, y, text, size, color)` draws text in the

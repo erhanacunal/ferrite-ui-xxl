@@ -17,7 +17,7 @@ class Program {
         if (fit) {
             Screen.DrawImageScaled(photo, 0, 0, w, h);
         } else {
-            Screen.Clear(0x101018);
+            Screen.Clear(0xff101018);
             Screen.DrawImage(photo, (w - photo.Width) / 2, (h - photo.Height) / 2);
         }
         int x = 40;
@@ -31,7 +31,7 @@ class Program {
         string label = "photo.jpg " + photo.Width + "x" + photo.Height + ", " + mode + ": touch to switch";
         // the badge stretched to the label
         Screen.DrawImageScaled(badge, 32, 24, Screen.TextWidth(label, 26) + 48, badge.Height);
-        Screen.DrawText(56, 66, label, 26, 0xffffff);
+        Screen.DrawText(56, 66, label, 26, 0xffffffff);
         Screen.Show();
     }
 

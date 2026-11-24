@@ -149,13 +149,13 @@ impl Engine {
         ((pen + 32) >> 6) as i32
     }
 
-    /// Each glyph of `text` at `px` with where its pen is (pixels from the
-    /// start, rounded).
-    pub fn layout(&mut self, text: &str, px: i32, mut f: impl FnMut(&Glyph, i32)) {
+    /// Each char of `text` and its glyph at `px`, with where its pen is
+    /// (pixels from the start, rounded).
+    pub fn layout(&mut self, text: &str, px: i32, mut f: impl FnMut(char, &Glyph, i32)) {
         let mut pen = 0i64;
         for ch in text.chars() {
             if let Some(g) = self.glyph(ch, px) {
-                f(g, ((pen + 32) >> 6) as i32);
+                f(ch, g, ((pen + 32) >> 6) as i32);
                 pen += g.advance as i64;
             }
         }
@@ -195,7 +195,7 @@ mod tests {
             let w1 = e.width("Hello", 20);
             assert!((w2 - 2 * w1).abs() <= 3, "{w1} {w2}");
             let mut pens = Vec::new();
-            e.layout("ab", 20, |_, x| pens.push(x));
+            e.layout("ab", 20, |_, _, x| pens.push(x));
             assert_eq!(pens[0], 0);
             assert!(pens[1] > 8);
             // a space has an advance and no pixels

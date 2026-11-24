@@ -2426,9 +2426,9 @@ fn screen_frames_and_touch() {
         r#"
         class Program {
             void Draw(int x, int y) {
-                Screen.Clear(0x101018);
-                Screen.FillRect(x - 2, y - 2, 5, 5, 0xff0000);
-                Screen.FillRect(Screen.Width() - 1, Screen.Height() - 1, 9, 9, 0x00ff00);
+                Screen.Clear(0xff101018);
+                Screen.FillRect(x - 2, y - 2, 5, 5, 0xffff0000);
+                Screen.FillRect(Screen.Width() - 1, Screen.Height() - 1, 9, 9, 0xff00ff00);
                 Screen.Show();
             }
             void On(int what, int arg, string text) {
@@ -2497,7 +2497,7 @@ fn images_from_resources() {
                 if (Image.Load("bad.png") == null) { Debug.Print(2); }
                 Image j = Image.Load("pics/j.jpg");
                 Debug.Print(j.Width * 100 + j.Height);
-                Screen.Clear(0xffffff);
+                Screen.Clear(0xffffffff);
                 Screen.DrawImage(p, 0, 0);
                 Screen.DrawImageScaled(j, 10, 0, 8, 4);
                 Screen.Show();

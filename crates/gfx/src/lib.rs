@@ -6,7 +6,11 @@
 //! whole frame: playing it draws everything, so it needs nothing from the
 //! frame before.
 //!
-//! Colors are XRGB8888 (`0x00RRGGBB`), the board's framebuffer format.
+//! Colors are ARGB (`0xAARRGGBB`, straight alpha: Android's color ints;
+//! 0xFF.. is opaque): a rectangle or text is blended over what is there by
+//! its alpha, a clear is its color over black. The surfaces played into are
+//! XRGB8888 (`0x00RRGGBB`, the board's framebuffer format): what a list
+//! draws is opaque.
 //! Coordinates are pixels, `i32`, anything outside the surface clipped.
 //!
 //! The encoding is a stream of `u32` words: an op, then its operands.
@@ -87,7 +91,17 @@ impl core::fmt::Debug for Image {
 
 /// `0x00RRGGBB` from its parts.
 pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
-    (r as u32) << 16 | (g as u32) << 8 | b as u32
+    argb(255, r, g, b)
+}
+
+/// `0xAARRGGBB` from its parts.
+pub const fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
+    (a as u32) << 24 | (r as u32) << 16 | (g as u32) << 8 | b as u32
+}
+
+/// An ARGB color's alpha.
+pub const fn alpha(color: u32) -> u8 {
+    (color >> 24) as u8
 }
 
 /// A recorded frame.
@@ -185,61 +199,129 @@ impl List {
         ]);
     }
 
-    /// Play it into `s`. An undecodable op ends the list there.
+    /// Its ops in order; an undecodable one ends it there.
+    pub fn ops(&self) -> Ops<'_> {
+        Ops { list: self, at: 0 }
+    }
+
+    /// Play it into `s` (the software player).
     pub fn play(&self, s: &mut impl Target) {
-        let w = &self.words;
-        let mut i = 0;
-        while i < w.len() {
-            let arg = |k: usize| w.get(i + k).copied();
-            match w[i] {
-                op::CLEAR => {
-                    let Some(c) = arg(1) else { return };
+        for op in self.ops() {
+            match op {
+                Op::Clear(c) => {
+                    // over black
+                    let c = blend(0, c, alpha(c)) | 0xff00_0000;
                     fill(s, 0, 0, i32::MAX, i32::MAX, c);
-                    i += 2;
                 }
-                op::FILL_RECT => {
-                    let (Some(x), Some(y), Some(wd), Some(h), Some(c)) =
-                        (arg(1), arg(2), arg(3), arg(4), arg(5))
-                    else {
-                        return;
-                    };
-                    fill(s, x as i32, y as i32, wd as i32, h as i32, c);
-                    i += 6;
-                }
-                op::TEXT => {
-                    let (Some(x), Some(y), Some(px), Some(c), Some(n)) =
-                        (arg(1), arg(2), arg(3), arg(4), arg(5))
-                    else {
-                        return;
-                    };
-                    let words = (n as usize).div_ceil(4);
-                    let Some(packed) = w.get(i + 6..i + 6 + words) else {
-                        return;
-                    };
-                    let bytes: Vec<u8> = packed.iter().flat_map(|w| w.to_le_bytes()).collect();
-                    let Ok(t) = core::str::from_utf8(&bytes[..n as usize]) else {
-                        return;
-                    };
-                    text(s, x as i32, y as i32, px as i32, c, t);
-                    i += 6 + words;
-                }
-                op::IMAGE => {
-                    let (Some(k), Some(x), Some(y), Some(wd), Some(h)) =
-                        (arg(1), arg(2), arg(3), arg(4), arg(5))
-                    else {
-                        return;
-                    };
-                    let Some(img) = self.images.get(k as usize) else {
-                        return;
-                    };
-                    image(s, img, x as i32, y as i32, wd as i32, h as i32);
-                    i += 6;
-                }
-                _ => return,
+                Op::FillRect { x, y, w, h, color } => fill(s, x, y, w, h, color),
+                Op::Text {
+                    x,
+                    y,
+                    px,
+                    color,
+                    text: t,
+                } => text(s, x, y, px, color, t),
+                Op::Image {
+                    image: img,
+                    x,
+                    y,
+                    w,
+                    h,
+                } => image(s, img, x, y, w, h),
             }
         }
     }
 }
+
+/// A decoded op of a [`List`] (the table in the module's header).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op<'a> {
+    Clear(u32),
+    FillRect {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        color: u32,
+    },
+    Text {
+        x: i32,
+        y: i32,
+        px: i32,
+        color: u32,
+        text: &'a str,
+    },
+    Image {
+        image: &'a Arc<Image>,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    },
+}
+
+/// [`List::ops`].
+pub struct Ops<'a> {
+    list: &'a List,
+    at: usize,
+}
+
+impl<'a> Iterator for Ops<'a> {
+    type Item = Op<'a>;
+
+    fn next(&mut self) -> Option<Op<'a>> {
+        let w = &self.list.words[..];
+        let i = self.at;
+        let arg = |k: usize| w.get(i + k).copied();
+        let i32_ = |k: usize| arg(k).map(|v| v as i32);
+        let (op, len) = match *w.get(i)? {
+            op::CLEAR => (Op::Clear(arg(1)?), 2),
+            op::FILL_RECT => (
+                Op::FillRect {
+                    x: i32_(1)?,
+                    y: i32_(2)?,
+                    w: i32_(3)?,
+                    h: i32_(4)?,
+                    color: arg(5)?,
+                },
+                6,
+            ),
+            op::TEXT => {
+                let n = arg(5)? as usize;
+                let words = w.get(i + 6..i + 6 + n.div_ceil(4))?;
+                // SAFETY: the words' own memory as bytes (little-endian:
+                // the packing's order), within them (n <= 4 x words).
+                let bytes = unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, n) };
+                (
+                    Op::Text {
+                        x: i32_(1)?,
+                        y: i32_(2)?,
+                        px: i32_(3)?,
+                        color: arg(4)?,
+                        text: core::str::from_utf8(bytes).ok()?,
+                    },
+                    6 + words.len(),
+                )
+            }
+            op::IMAGE => (
+                Op::Image {
+                    image: self.list.images.get(arg(1)? as usize)?,
+                    x: i32_(2)?,
+                    y: i32_(3)?,
+                    w: i32_(4)?,
+                    h: i32_(5)?,
+                },
+                6,
+            ),
+            _ => return None,
+        };
+        self.at += len;
+        Some(op)
+    }
+}
+
+#[cfg(not(target_endian = "little"))]
+compile_error!("TEXT's bytes are read in place: little-endian only");
 
 /// What a list plays into: the primitives, already clipped.
 pub trait Target {
@@ -333,11 +415,17 @@ pub fn blend(under: u32, color: u32, a: u8) -> u32 {
     }
 }
 
-/// `t` with its baseline from (x, y), clipped.
+/// `t` with its baseline from (x, y), clipped; its coverage times the
+/// color's alpha.
 fn text(s: &mut impl Target, x: i32, y: i32, px: i32, color: u32, t: &str) {
+    let a = alpha(color) as u32;
+    if a == 0 {
+        return;
+    }
+    let mut scaled = [0u8; SPAN];
     let (w, h) = s.size();
     ferrite_text::with(|e| {
-        e.layout(t, px, |g, pen| {
+        e.layout(t, px, |_, g, pen| {
             let gx = x as i64 + pen as i64 + g.left as i64;
             let gy = y as i64 - g.top as i64;
             let gw = g.width as i64;
@@ -354,20 +442,45 @@ fn text(s: &mut impl Target, x: i32, y: i32, px: i32, color: u32, t: &str) {
                 }
                 let at = (r * gw) as usize;
                 let cov = &g.coverage[at + c0 as usize..at + c1 as usize];
-                s.blend((gx + c0) as usize, row as usize, cov, color);
+                if a == 255 {
+                    s.blend((gx + c0) as usize, row as usize, cov, color);
+                    continue;
+                }
+                for (i, part) in cov.chunks(SPAN).enumerate() {
+                    let out = &mut scaled[..part.len()];
+                    for (o, &c) in out.iter_mut().zip(part) {
+                        *o = ((c as u32 * a + 127) / 255) as u8;
+                    }
+                    s.blend((gx + c0) as usize + i * SPAN, row as usize, out, color);
+                }
             }
         })
     });
 }
 
-/// A rectangle in `color`, clipped to `t`.
+/// A rectangle in `color` (blended by its alpha), clipped to `t`.
 fn fill(t: &mut impl Target, x: i32, y: i32, width: i32, height: i32, color: u32) {
     let (w, h) = t.size();
     let clip = |v: i64, size: usize| v.clamp(0, size as i64) as usize;
     let (x0, x1) = (clip(x as i64, w), clip(x as i64 + width as i64, w));
     let (y0, y1) = (clip(y as i64, h), clip(y as i64 + height as i64, h));
-    if x0 < x1 && y0 < y1 {
-        t.fill_clipped(x0, y0, x1, y1, color);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    match alpha(color) {
+        0 => {}
+        255 => t.fill_clipped(x0, y0, x1, y1, color & 0x00ff_ffff),
+        a => {
+            let cov = [a; SPAN];
+            for row in y0..y1 {
+                let mut x = x0;
+                while x < x1 {
+                    let n = (x1 - x).min(SPAN);
+                    t.blend(x, row, &cov[..n], color);
+                    x += n;
+                }
+            }
+        }
     }
 }
 
@@ -439,15 +552,16 @@ mod tests {
         let mut px = vec![7u32; 12 * 5];
         let mut s = Surface::new(&mut px, 10, 5, 12).unwrap();
         let mut l = List::new();
-        l.fill_rect(0, 0, 3, 3, 1);
-        l.clear(2);
-        l.fill_rect(-5, 3, 7, 10, 3);
-        l.fill_rect(8, -1, 100, 2, 4);
-        l.fill_rect(i32::MAX, i32::MAX, i32::MAX, 1, 5);
-        l.fill_rect(i32::MIN, 0, 0, 1, 6);
+        let o = |c: u32| 0xff00_0000 | c;
+        l.fill_rect(0, 0, 3, 3, o(1));
+        l.clear(o(2));
+        l.fill_rect(-5, 3, 7, 10, o(3));
+        l.fill_rect(8, -1, 100, 2, o(4));
+        l.fill_rect(i32::MAX, i32::MAX, i32::MAX, 1, o(5));
+        l.fill_rect(i32::MIN, 0, 0, 1, o(6));
         l.play(&mut s);
         // the clear dropped what came before it
-        assert_eq!(l.words()[..2], [op::CLEAR, 2]);
+        assert_eq!(l.words()[..2], [op::CLEAR, o(2)]);
         assert_eq!(s.get(0, 0), 2);
         assert_eq!((s.get(1, 3), s.get(1, 4), s.get(2, 4)), (3, 3, 2));
         assert_eq!(
@@ -469,7 +583,7 @@ mod tests {
                 0,
                 1,
                 1,
-                9,
+                0xff00_0009,
                 77,
                 op::CLEAR,
                 5,
@@ -489,8 +603,8 @@ mod tests {
         let mut px = vec![0u32; w * h];
         let mut s = Surface::new(&mut px, w, h, w).unwrap();
         let mut l = List::new();
-        l.text(-3, 30, 24, 0xffffff, "Hığ!");
-        l.text(10, 10, 12, 0xff0000, "");
+        l.text(-3, 30, 24, 0xffffffff, "Hığ!");
+        l.text(10, 10, 12, 0xffff0000, "");
         // cut short: ignored
         l.play(&mut s);
         let lit = |r: core::ops::Range<usize>| {
@@ -527,7 +641,7 @@ mod tests {
         let mut px = vec![0u32; 8 * 4];
         let mut s = Surface::new(&mut px, 8, 4, 8).unwrap();
         let mut l = List::new();
-        l.clear(0xffffff);
+        l.clear(0xffffffff);
         // twice the size: 4x2 at (-1, 1), its left column clipped
         l.image(&img, -1, 1, 4, 2);
         l.image(&solid, 6, 0, 5, 1);
@@ -551,5 +665,42 @@ mod tests {
         };
         bad.play(&mut s);
         assert_eq!(s.get(4, 3), 0xffffff);
+    }
+
+    #[test]
+    fn alpha_colors() {
+        let mut px = vec![0u32; 4 * 2];
+        let mut s = Surface::new(&mut px, 4, 2, 4).unwrap();
+        let mut l = List::new();
+        // a clear is over black
+        l.clear(0x80ff_ffff);
+        l.fill_rect(0, 1, 1, 1, 0xff00_00ff);
+        // half black over the clear's gray, invisible, half red
+        l.fill_rect(1, 0, 1, 2, 0x8000_0000);
+        l.fill_rect(2, 0, 1, 2, 0x00ff_0000);
+        l.fill_rect(3, 0, 1, 1, 0x80ff_0000);
+        l.play(&mut s);
+        assert_eq!(s.get(0, 0), 0x808080);
+        assert_eq!(s.get(0, 1), 0x0000ff);
+        assert_eq!(s.get(1, 0), 0x404040);
+        assert_eq!(s.get(2, 0), 0x808080);
+        assert_eq!(s.get(3, 0), 0xc04040);
+        assert_eq!(
+            (rgb(1, 2, 3), argb(4, 1, 2, 3), alpha(0x7f00_0000)),
+            (0xff01_0203, 0x0401_0203, 0x7f)
+        );
+        // text at alpha 0 draws nothing; at half, at most half
+        let mut px = vec![0u32; 40 * 20];
+        let mut s = Surface::new(&mut px, 40, 20, 40).unwrap();
+        let mut l = List::new();
+        l.text(2, 16, 16, 0x00ff_ffff, "H");
+        l.play(&mut s);
+        assert!(px.iter().all(|&p| p == 0));
+        let mut s = Surface::new(&mut px, 40, 20, 40).unwrap();
+        let mut l = List::new();
+        l.text(2, 16, 16, 0x80ff_ffff, "H");
+        l.play(&mut s);
+        let max = px.iter().map(|&p| p & 0xff).max().unwrap();
+        assert!((120..=129).contains(&max), "{max}");
     }
 }
