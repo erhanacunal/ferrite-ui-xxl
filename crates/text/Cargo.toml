@@ -1,0 +1,15 @@
+[package]
+name = "ferrite-text"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# Text: FreeType (vendor/freetype, FTL) rasterizing glyphs, a glyph cache,
+# measuring; the default font Roboto (fonts/, SIL OFL 1.1). `no_std` + alloc.
+[lib]
+name = "ferrite_text"
+
+[dependencies]
+
+[build-dependencies]
+cc = "1"

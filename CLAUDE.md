@@ -23,6 +23,13 @@ Working branch: `main`.
 - `crates/gfx` — display lists (`List`: a frame as `u32` words) and the
   software player into a `Target` (`no_std`). The VM records an app's
   `Ferrite.Screen` calls into one; the board / `fr run --screen` play it.
+- `crates/text` — text: FreeType (`vendor/freetype`, 2.13.3, FTL) built by
+  its build.rs with `cc` (TrueType, sfnt, autofit, smooth only; our
+  `c/ftsystem.c`: memory from Rust's allocator, no files; on the board
+  `arm-none-eabi-gcc` on PATH, no C library: `c/ferrite_ftstdlib.h` +
+  `c/ferrite_libc.c`), `c/ferrite_ft.c` the few calls Rust makes; a glyph
+  cache behind a spin lock (any core). Default font Roboto Regular
+  (`fonts/`, OFL 1.1). gfx's TEXT op plays through it.
 - `crates/vm` — loader / checks (`link.rs`), heap + GC (`heap.rs`),
   interpreter: threaded handlers (`tc.rs`, `become`) for the hot opcodes,
   `Vm::step` (`lib.rs`) for the rest and the reference semantics. `no_std` +
@@ -47,6 +54,8 @@ Working branch: `main`.
   `heap::init`.
 - `vendor/exynos_4412_rs` — the HAL (git submodule, MIT; same commit as
   ferrite-ui-xl's). Its `jpeg` / `mfc` crates are GPL: never depend on them.
+- `vendor/freetype` — FreeType (git submodule, tag VER-2-13-3), used under
+  the FreeType License (FTL, credit in the docs), not its GPL option.
 - `lib/*.fr` — the framework (namespace `Ferrite`), its own library module
   (`ferrite.framework`); apps import from it and the loader links them.
 - `examples/` — programs.
@@ -61,8 +70,10 @@ Working branch: `main`.
   `--screen shot.bmp` writes the last frame it showed)
   (`dis` disassembles, `dis --framework` the framework; `build -o x.frx` and
   `lib -o framework.frx` write modules)
-- Firmware: `.\exynos4412.ps1` (build), `.\exynos4412.ps1 uart -Port COMx`
-  (send over UART2 and print the output), `-App examples\shapes -Libs
+- Firmware: `.\exynos4412.ps1` (build), `.\exynos4412.ps1 http -BoardHost
+  BOARD -Wait 30` (send over WiFi to uart_boot's `POST /boot`: 0.4 s; the
+  board restarted first with `POST /api/restart`), `.\exynos4412.ps1 uart
+  -Port COMx` (send over UART2, ~100 s, and print the output), `-App examples\shapes -Libs
   examples\geo` for another app; runs from RAM and restarts the board 15 s
   after the app ends (uart_boot then boots the saved application). `-Mhz
   1400` sets the CPU clock first, `-Prof` prints the opcode profile;

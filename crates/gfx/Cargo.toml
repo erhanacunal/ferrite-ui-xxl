@@ -9,3 +9,4 @@ license.workspace = true
 name = "ferrite_gfx"
 
 [dependencies]
+ferrite-text = { path = "../text" }

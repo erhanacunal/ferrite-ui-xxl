@@ -15,3 +15,11 @@ MEMORY
 }
 
 __heap_size = 960M;
+
+/*
+ * Each core's SVC stack (the code's; link.x's default is 16K): FreeType
+ * (crates/text) rasterizes with a few KiB of cells and the auto-hinter's
+ * tables on the stack, and 16K overflowed into .bss below it (ferrite_text's
+ * glyph cache was the first victim). 4 x 256K comes out of the image's 40M.
+ */
+__svc_stack_size = 256K;

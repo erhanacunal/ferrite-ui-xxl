@@ -158,7 +158,11 @@ carry no state).
   `Screen.FillRect(x, y, w, h, color)` (0xRRGGBB, clipped) record a frame,
   `Screen.Show()` hands it to the display, which shows the foreground app's
   latest (the newest app that has shown one); `Screen.Width()` /
-  `Height()`. A frame is the whole picture. Touches come to the foreground
+  `Height()`. `Screen.DrawText(x, y, text, size, color)` draws text in the
+  default font (Roboto, FreeType, anti-aliased) at `size` pixels per em,
+  its baseline from (x, y); `Screen.TextWidth(text, size)`,
+  `TextAscent(size)`, `LineHeight(size)` measure (`examples/text`). A
+  frame is the whole picture. Touches come to the foreground
   as messages: `what` -2 down, -3 moved, -4 lifted, `arg` the position and
   finger (`Input.X(arg)`, `Input.Y(arg)`, `Input.Finger(arg)`;
   `Input.IsTouch(what)` and the like). `examples/paint`.

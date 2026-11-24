@@ -12,4 +12,12 @@ public class Screen {
     public static extern void Clear(int color);
     public static extern void FillRect(int x, int y, int width, int height, int color);
     public static extern void Show();
+    // `text` (null: none) at `size` pixels per em, its baseline starting at
+    // (x, y), in the default font (Roboto, rendered by FreeType)
+    public static extern void DrawText(int x, int y, string text, int size, int color);
+    // how wide DrawText draws `text`, in pixels
+    public static extern int TextWidth(string text, int size);
+    // a size's height above the baseline, and from one baseline to the next
+    public static extern int TextAscent(int size);
+    public static extern int LineHeight(int size);
 }

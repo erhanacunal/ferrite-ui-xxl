@@ -285,10 +285,29 @@ platform port, so the render tree is ported once, onto the new view model.
   --screen` writes the last frame locally. Board (1400 MHz,
   `examples/paint`): a frame (full clear + rects) draws in 2.2 ms; touches
   sent over `fr send` are drawn, checked by the screenshot.
+- 2026-11-24: text with FreeType. `crates/text` builds FreeType 2.13.3
+  (submodule, FTL) with `cc`: MSVC on the host, `arm-none-eabi-gcc`
+  (Cortex-A9, NEON, hard float) on the board with a tiny libc of our own
+  and FreeType's memory from Rust's allocator; Roboto Regular (OFL)
+  embedded. Glyphs: light hinting (vertical only), 8-bit coverage, cached
+  per (char, size). gfx's `TEXT` op (UTF-8 in the list) blends coverage
+  (`Target::blend`; the board reads the row back and writes one span).
+  `Screen.DrawText` / `TextWidth` / `TextAscent` / `LineHeight`;
+  `examples/text` (sizes 12-90 px, Turkish letters, a paragraph wrapped by
+  measuring). The firmware grows 0.6 -> 1.1 MB. FreeType's rasterizer
+  needs more than the HAL's 16 KiB SVC stack: overflowing it into .bss
+  corrupted the glyph cache, so `memory.x` sets 256 KiB a core. Also:
+  firmware sent over WiFi (`exynos4412.ps1 http`, 0.4 s instead of ~100 s
+  over UART); started that way the first WiFi join is refused (the access
+  point still holds uart_boot's association), so the join is tried up to
+  3 times, the chip reset in between. Board (1000 MHz, `examples/text`):
+  the screenshot matches the host's; a frame of it draws in 87 ms with an
+  empty glyph cache, 26 ms after (most of it reading the uncached
+  framebuffer back to blend: draw into a cached buffer, or the GPU, next).
 
 ## Next steps
 
-1. The display side next: text (xl's fonts), images, then xl's display
+1. The display side next: images, then xl's display
    list ops and GPU player; the sim (a host window) for golden tests; then
    phase 5's windows and views (`View.OnDraw(Canvas)`, invalidate). Later
    for speed: inlining small methods (constructors and accessors that only

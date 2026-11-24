@@ -52,6 +52,10 @@ enum Op {
     ScreenClear,
     FillRect,
     ScreenShow,
+    DrawText,
+    TextWidth,
+    TextAscent,
+    LineHeight,
 }
 
 /// A parameter / return type: kind and array dimensions.
@@ -110,6 +114,10 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (SCREEN, "Clear", Op::ScreenClear, &[I], V),
     (SCREEN, "FillRect", Op::FillRect, &[I, I, I, I, I], V),
     (SCREEN, "Show", Op::ScreenShow, &[], V),
+    (SCREEN, "DrawText", Op::DrawText, &[I, I, S, I, I], V),
+    (SCREEN, "TextWidth", Op::TextWidth, &[S, I], I),
+    (SCREEN, "TextAscent", Op::TextAscent, &[I], I),
+    (SCREEN, "LineHeight", Op::LineHeight, &[I], I),
 ];
 
 /// The intrinsic `class.method`, if `m` (static) has its signature: its id
@@ -315,6 +323,18 @@ impl Vm {
                 self.show();
                 0
             }
+            Op::DrawText => {
+                let t = self.text_or_empty(a(2))?;
+                let i = |k: usize| a(k) as i32;
+                self.drawing()?.text(i(0), i(1), i(3), a(4), &t);
+                0
+            }
+            Op::TextWidth => {
+                let t = self.text_or_empty(a(0))?;
+                ferrite_text::with(|e| e.width(&t, a(1) as i32)) as u32
+            }
+            Op::TextAscent => ferrite_text::with(|e| e.metrics(a(0) as i32).ascent) as u32,
+            Op::LineHeight => ferrite_text::with(|e| e.metrics(a(0) as i32).line_height) as u32,
             Op::Send => {
                 let text = match a(3) {
                     0 => None,
@@ -323,6 +343,14 @@ impl Vm {
                 self.send_to(a(0), a(1) as i32, a(2) as i32, text.as_deref()) as u32
             }
         })
+    }
+
+    /// String `h` as text, null as "".
+    fn text_or_empty(&self, h: u32) -> Result<String, Fault> {
+        if h == 0 {
+            return Ok(String::new());
+        }
+        self.text(h)
     }
 
     /// String `h` as text (null faults).

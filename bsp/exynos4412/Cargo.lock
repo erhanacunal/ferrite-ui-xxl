@@ -346,6 +346,16 @@ version = "0.1.0"
 [[package]]
 name = "ferrite-gfx"
 version = "0.1.0"
+dependencies = [
+ "ferrite-text",
+]
+
+[[package]]
+name = "ferrite-text"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
 
 [[package]]
 name = "ferrite-vm"
@@ -353,6 +363,7 @@ version = "0.1.0"
 dependencies = [
  "ferrite-format",
  "ferrite-gfx",
+ "ferrite-text",
 ]
 
 [[package]]

@@ -57,6 +57,9 @@ const NVRAM_FILE: &str = "wifinv.txt";
 const DEFAULT_HOSTNAME: &str = "exynos";
 const SCAN_TIMEOUT_MS: u64 = 20_000;
 const JOIN_TIMEOUT_MS: u64 = 30_000;
+/// Joins tried before WiFi is given up, and the pause between them.
+const JOIN_TRIES: u32 = 3;
+const RETRY_MS: u64 = 1000;
 const COUNTS_PER_MS: u64 = soc::MCT_CLOCK_HZ as u64 / 1000;
 
 const RX_FRAMES: usize = 16;
@@ -83,6 +86,8 @@ struct Settings {
     hostname: String,
     firmware: &'static [u8],
     nvram: &'static [u8],
+    /// to power the chip again for another try
+    pmic: Option<Max77686>,
 }
 
 impl Settings {
@@ -115,6 +120,7 @@ fn parse(text: &[u8]) -> Settings {
         hostname: String::from(DEFAULT_HOSTNAME),
         firmware: &[],
         nvram: &[],
+        pmic: None,
     };
     for line in text.split(|&b| b == b'\n') {
         let line = line.trim_ascii();
@@ -194,6 +200,7 @@ pub fn start(pmic: Max77686, mct: Mct) {
     };
     s.firmware = Box::leak(fw.into_boxed_slice());
     s.nvram = Box::leak(nv.into_boxed_slice());
+    s.pmic = Some(pmic);
     SETTINGS.store(Box::leak(Box::new(s)), Ordering::Release);
     if let Err(e) = bcm4334::power_on(pmic, mct) {
         say!("net: chip power ERROR {e:?}");
@@ -316,16 +323,38 @@ fn join(mct: Mct) -> Result<Option<Joined>, Error> {
 fn cpu3(_core: usize) -> ! {
     Gic::new().init_this_cpu();
     cpu::enable_irq();
-    let joined = match join(Mct::new()) {
-        Ok(Some(j)) => j,
-        Ok(None) => {
-            STATE.store(State::Failed as u8, Ordering::Release);
-            cpu::halt()
-        }
-        Err(e) => {
-            say!("net: WiFi ERROR {e:?}");
-            STATE.store(State::Failed as u8, Ordering::Release);
-            cpu::halt()
+    let mct = Mct::new();
+    let mut tries = 1;
+    let joined = loop {
+        match join(mct) {
+            Ok(Some(j)) => break j,
+            Ok(None) => {
+                STATE.store(State::Failed as u8, Ordering::Release);
+                cpu::halt()
+            }
+            // Started by uart_boot's POST /boot, the first join is refused
+            // (JoinFailed, status 1): the access point still holds uart_boot's
+            // association. The chip from reset again, a little later, joins.
+            Err(e) if tries < JOIN_TRIES => {
+                say!("net: WiFi ERROR {e:?}, trying again");
+                tries += 1;
+                bcm4334::power_off();
+                let at = mct.count();
+                while mct.count() - at < RETRY_MS * COUNTS_PER_MS {
+                    core::hint::spin_loop();
+                }
+                let pmic = settings().pmic.expect("set with the settings");
+                if let Err(e) = bcm4334::power_on(pmic, mct) {
+                    say!("net: chip power ERROR {e:?}");
+                    STATE.store(State::Failed as u8, Ordering::Release);
+                    cpu::halt()
+                }
+            }
+            Err(e) => {
+                say!("net: WiFi ERROR {e:?}");
+                STATE.store(State::Failed as u8, Ordering::Release);
+                cpu::halt()
+            }
         }
     };
     let mut dhcp = DhcpConfig::default();

@@ -1,0 +1,55 @@
+namespace TextDemo;
+
+using Ferrite;
+
+// Text on the screen: sizes from 12 to 96 px, a paragraph wrapped by
+// measuring words, and a counter redrawn on each touch.
+class Program {
+    int touches;
+
+    void Draw() {
+        int w = Screen.Width();
+        Screen.Clear(0xf5f5f5);
+        Screen.FillRect(0, 0, w, 96, 0x3f51b5);
+        Screen.DrawText(32, 64, "Ferrite — Roboto, FreeType", 40, 0xffffff);
+        int y = 150;
+        int size = 12;
+        while (size <= 96) {
+            y += Screen.LineHeight(size);
+            Screen.DrawText(32, y, size + " px: Hamburgefonstiv ğüşıöç İĞÜŞÖÇ 0123456789", size, 0x212121);
+            size = size * 3 / 2;
+        }
+        y += 40;
+        string text = "A paragraph is wrapped here by measuring each word with Screen.TextWidth: the words that fit on a line are drawn on it, the rest go to the next one. Touch the screen to count.";
+        string[] words = text.Split(' ');
+        int left = 32;
+        int right = w / 2;
+        int x = left;
+        int size2 = 22;
+        y += Screen.TextAscent(size2);
+        for (int i = 0; i < words.Length; i++) {
+            int ww = Screen.TextWidth(words[i], size2);
+            if (x > left && x + ww > right) {
+                x = left;
+                y += Screen.LineHeight(size2);
+            }
+            Screen.DrawText(x, y, words[i], size2, 0x424242);
+            x += ww + Screen.TextWidth(" ", size2);
+        }
+        string count = touches + " touches";
+        int cw = Screen.TextWidth(count, 64);
+        Screen.FillRect(w - cw - 64, 140, cw + 32, 96, 0xffffff);
+        Screen.DrawText(w - cw - 48, 140 + 72, count, 64, 0xe91e63);
+        Screen.Show();
+    }
+
+    void On(int what, int arg, string text) {
+        if (Input.IsDown(what)) { touches++; Draw(); }
+        if (Input.IsKey(what) && arg == 'q') { Looper.Quit(); }
+    }
+
+    void Main() {
+        Looper.SetHandler(On);
+        Draw();
+    }
+}
