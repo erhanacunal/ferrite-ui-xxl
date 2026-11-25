@@ -15,13 +15,18 @@ fn edge_x(a: &Vtx, b: &Vtx, y: f32) -> f32 {
     a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y)
 }
 
-/// Fills `tris` (three vertices each, inside the target) with `fill`.
-pub fn tris(s: &mut impl Target, tris: &[Vtx], fill: &Fill) {
+/// Fills `tris` (three vertices each), (dx, dy) from where they say and
+/// inside the target there, with `fill` (in their coordinates).
+pub fn tris(s: &mut impl Target, tris: &[Vtx], fill: &Fill, dx: i32, dy: i32) {
+    let (dx, dy) = (dx as f32, dy as f32);
     let (w, h) = s.size();
     let mut cov = [0u8; SPAN];
     let mut px = [0u32; SPAN];
     for t in tris.chunks_exact(3) {
         let mut v = [t[0], t[1], t[2]];
+        for p in &mut v {
+            (p.x, p.y) = (p.x + dx, p.y + dy);
+        }
         // top to bottom (ties left to right): an edge's ends in one order
         // whichever triangle it is in
         v.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
@@ -70,7 +75,7 @@ pub fn tris(s: &mut impl Target, tris: &[Vtx], fill: &Fill) {
                         s.read(x as usize, row as usize, out);
                         for (i, p) in out.iter_mut().enumerate() {
                             let xc = (x as usize + i) as f32 + 0.5;
-                            *p = over(*p, fill.sample(xc, yc), at(i));
+                            *p = over(*p, fill.sample(xc - dx, yc - dy), at(i));
                         }
                         s.write(x as usize, row as usize, out);
                     }
@@ -82,8 +87,9 @@ pub fn tris(s: &mut impl Target, tris: &[Vtx], fill: &Fill) {
 }
 
 /// `r`'s pixels (inside the target) covered by `cov` (`r`'s width a row),
-/// filled with `fill`.
-pub fn mask(s: &mut impl Target, r: crate::IRect, cov: &[u8], fill: &Fill) {
+/// filled with `fill` (dx, dy) from where it is.
+pub fn mask(s: &mut impl Target, r: crate::IRect, cov: &[u8], fill: &Fill, dx: i32, dy: i32) {
+    let (dx, dy) = (dx as f32, dy as f32);
     let w = (r.x1 - r.x0) as usize;
     let mut scaled = [0u8; SPAN];
     let mut px = [0u32; SPAN];
@@ -106,7 +112,7 @@ pub fn mask(s: &mut impl Target, r: crate::IRect, cov: &[u8], fill: &Fill) {
                     let yc = y as f32 + 0.5;
                     for (k, (p, &c)) in out.iter_mut().zip(part).enumerate() {
                         let xc = (x + k) as f32 + 0.5;
-                        *p = over(*p, fill.sample(xc, yc), c as f32 / 255.0);
+                        *p = over(*p, fill.sample(xc - dx, yc - dy), c as f32 / 255.0);
                     }
                     s.write(x, y, out);
                 }

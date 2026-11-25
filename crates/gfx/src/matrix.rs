@@ -67,6 +67,16 @@ impl Matrix {
         )
     }
 
+    /// The whole pixels of its translation (none of one too far to
+    /// count).
+    pub fn whole(&self) -> (i32, i32) {
+        let n = |v: f32| {
+            let f = libm::floorf(v);
+            if f.abs() < 1_048_576.0 { f as i32 } else { 0 }
+        };
+        (n(self.0[2]), n(self.0[5]))
+    }
+
     pub fn is_identity(&self) -> bool {
         *self == Matrix::IDENTITY
     }

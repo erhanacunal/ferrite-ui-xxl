@@ -565,12 +565,31 @@ platform port, so the render tree is ported once, onto the new view model.
   software within 2. Touches there were sent over HTTP (too far apart in
   time to fling: flung by a message); a finger on the panel is still to
   try.
+- 2026-11-25: kept shapes that move. gfx works a shape out in its own
+  place: `List::render` takes the whole pixels of the matrix's
+  translation off (the clip and the paint's inverse with them) and adds
+  them to what comes out, so `cache::key` has neither the place nor the
+  clip. `Draw::Tris` / `Mask` carry the place (`dx`, `dy`; the fill is in
+  the shape's coordinates), the software player adds it as it fills. A
+  kept shape's triangles are the uncut ones, and as one clip cut them: a
+  view's box cuts the fringe of a shape that fills it (0.6 of a pixel
+  out), and that clip is the same wherever the view is; the clip that
+  cuts most keeps its cut (the rows at a list's ends are cut for the
+  frame). A coverage serves while its clip leaves it whole or is the
+  same. The GPU player keeps vertices in the shape's place too and moves
+  them as it copies them into a strip (an item's `off`); a draw's damage
+  number has its place in it; a text's name is its string, size and
+  colour, its quads from the baseline's start (kept while the clip
+  leaves it whole). So forty rows are one card's triangles, and "+ 1" one
+  text. Board, `examples/scroll` flung: 5.5 -> 4.35 ms a frame (triangles
+  made 0.57 + 0.55 -> 0.22 + 0.20, 30 draws kept of 41); `examples/views`
+  a tap 1.7 ms; pixels as before on the host (one of `views` by 1), GPU =
+  software within 2 / 4.
 
 ## Next steps
 
-1. Views next: kept shapes that move (a whole-pixel translation out of
-   `cache::key` and the player's names, added when drawn: a scroll frame
-   then makes nothing again), a scroll bar and overscroll, the full
+1. Views next: a scroll frame's rest (the GPU's 2.4 ms of 4.35: every
+   tile changes; the rows' damage adds), a scroll bar and overscroll, the full
    gesture set as recognizers (long press, double tap, scale) when
    something needs them; more widgets (image, check box, slider, text
    input with the keyboard), gravity and alignment, focus and keys,

@@ -33,7 +33,11 @@ Working branch: `main`.
   texture of the frame on the GPU. `cache.rs`: what a shape renders to
   (triangles, coverage) is kept in the player's `Scratch` by a number of
   what it depends on, while it is drawn every frame; anything new that
-  changes a shape's triangles or coverage must be in `cache::key`.
+  changes a shape's triangles or coverage must be in `cache::key`. Not
+  where it is: a shape is worked out with the whole pixels of the
+  matrix's translation taken off (`Draw::Tris` / `Mask`'s `dx`, `dy` say
+  where it is drawn; the fill is in the shape's coordinates), nor the
+  clip (kept uncut, and as one clip cut it).
 - `crates/text` — text: FreeType (`vendor/freetype`, 2.13.3, FTL) built by
   its build.rs with `cc` (TrueType, sfnt, autofit, smooth only; our
   `c/ftsystem.c`: memory from Rust's allocator, no files; on the board
@@ -63,8 +67,9 @@ Working branch: `main`.
   player: a list as `ui_flat` quads, a glyph atlas, image textures, in
   strips of 1024 tiles; `Damage`: only the tiles whose draws changed are
   rendered, so whatever changes a draw's pixels must change its number; `Shape`:
-  a kept draw's vertices and numbers, so what they depend on must be in
-  its name; self-tested at start, else the software player;
+  a kept draw's vertices and numbers, in its own place (an `Item`'s `off`
+  is added as they are copied), so what they depend on, but where they are, must be
+  in its name; self-tested at start, else the software player;
   `POST /api/gpu?on=0|1` switches it, the two agree to rounding),
   `shaders.rs` (generated from `shaders/*.vert|frag` by the HAL's
   `tools/shaderc` in WSL: `shaderc.py -o src/shaders.rs shaders/ui_flat.vert

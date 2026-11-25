@@ -31,7 +31,10 @@
 //! text drawn again are kept as they were made, and a frame's triangles
 //! are copied only into the strips that are rendered, those reaching the
 //! tiles that are (`Player::gather`): a frame that changes little costs
-//! its list's walk and a number a draw.
+//! its list's walk and a number a draw. They are kept in their own place
+//! and moved to where they are drawn as they are copied (an [`Item`]'s
+//! `off`), so what scrolls, and the same shape or text in many places, is
+//! made once.
 //!
 //! [`start`] brings the GPU up (the heap mapped: the framebuffers, textures
 //! and atlas are heap memory; the clock raised to 400 MHz) and runs a
@@ -432,7 +435,8 @@ struct Piece {
 }
 
 /// What a draw came to, kept while it is drawn every frame: its triangles
-/// and what it adds to [`Damage`] (numbers and boxes).
+/// and what it adds to [`Damage`] (numbers and boxes), in its own place
+/// (wherever it is drawn).
 struct Shape {
     verts: Verts,
     adds: Vec<(u64, [f32; 4])>,
@@ -447,11 +451,29 @@ struct Item {
     tex: Tex,
     /// plain and small: may go on in a text's draw (`Player::ran`)
     small: bool,
-    /// the box around them (left, top, right, bottom)
+    /// the box around them on the screen (left, top, right, bottom)
     b: [f32; 4],
+    /// where they are drawn, from where their vertices say
+    off: [f32; 2],
     from: usize,
     to: usize,
     kept: Option<Arc<Shape>>,
+}
+
+/// A number for the place `off`, for what is drawn there ([`Damage`]: the
+/// same triangles elsewhere are other pixels). 0 at (0, 0).
+fn place(off: [f32; 2]) -> u64 {
+    if off == [0.0, 0.0] {
+        return 0;
+    }
+    let mut hash = Hash::new(0x6f66);
+    hash.floats(&off);
+    hash.get()
+}
+
+/// The box `b`, `off` further.
+fn moved(b: [f32; 4], off: [f32; 2]) -> [f32; 4] {
+    [b[0] + off[0], b[1] + off[1], b[2] + off[0], b[3] + off[1]]
 }
 
 /// What one GPU frame draws: the triangles that reach its tiles, in the
@@ -576,8 +598,11 @@ pub struct Player {
     items: Vec<Item>,
     verts: Verts,
     /// the draw being built: its first item, what it added to `damage`
+    /// (in its own place), where it is drawn, whether a clip cut it
     first: usize,
     adds: Vec<(u64, [f32; 4])>,
+    off: [f32; 2],
+    cut: bool,
     /// what draws came to, by a number of the draw, and the frame each was
     /// last drawn in: gone when not drawn
     shapes: BTreeMap<u64, (Arc<Shape>, u32)>,
@@ -688,6 +713,8 @@ pub fn start(mct: Mct, first: &Framebuffer, pmic: Max77686) -> Option<Player> {
         verts: Verts::default(),
         first: 0,
         adds: Vec::new(),
+        off: [0.0; 2],
+        cut: false,
         shapes: BTreeMap::new(),
         last: Vec::new(),
         seen: Vec::new(),
@@ -872,6 +899,8 @@ impl Player {
     fn draw(&mut self, d: Draw<'_>, screen: IRect) -> Result<(), Fail> {
         self.first = self.items.len();
         self.adds.clear();
+        self.off = [0.0; 2];
+        self.cut = false;
         match d {
             Draw::Clear { color, clip } => {
                 if clip == screen {
@@ -892,13 +921,15 @@ impl Player {
                 text,
                 clip,
             } => {
-                // as it was drawn before: its glyphs' quads as they are
+                // as it was drawn before, here or elsewhere: its glyphs'
+                // quads (from the baseline's start) as they are, if the
+                // clip leaves them whole
+                let off = [x as f32, y as f32];
                 let mut hash = Hash::new(5 + (self.atlas.emptied << 8));
-                hash.words(&[x as u32, y as u32, px as u32, color]);
-                hash.words(&[clip.x0, clip.y0, clip.x1, clip.y1].map(|v| v as u32));
+                hash.words(&[px as u32, color]);
                 hash.bytes(text.as_bytes());
                 let name = hash.get();
-                if self.again(name, Tex::Atlas) {
+                if self.again(name, Tex::Atlas, off, Some(clip)) {
                     return Ok(());
                 }
                 let keep = self.last.binary_search(&name).is_ok();
@@ -918,8 +949,8 @@ impl Player {
                             full = true;
                             return;
                         };
-                        let gx = x as f32 + pen as f32 + g.left as f32;
-                        let gy = y as f32 - g.top as f32;
+                        let gx = pen as f32 + g.left as f32;
+                        let gy = -(g.top as f32);
                         let t = |v: u16, n: u16| (v + n) as f32 / ATLAS as f32;
                         quads.push((
                             [gx, gy, gx + g.width as f32, gy + g.rows as f32],
@@ -930,10 +961,12 @@ impl Player {
                 if full {
                     return Err(Fail::AtlasFull);
                 }
+                self.off = off;
+                let clip = clip.moved(-x, -y);
                 for (r, uv) in quads {
                     self.quad(r, uv, color, Tex::Atlas, clip);
                 }
-                if keep {
+                if keep && !self.cut {
                     self.keep(name);
                 }
             }
@@ -960,6 +993,8 @@ impl Player {
                 cov,
                 fill,
                 id,
+                dx,
+                dy,
             } => {
                 let tex = match fill {
                     // kept by gfx: its texture kept too
@@ -973,7 +1008,7 @@ impl Player {
                         }
                         Tex::Kept(id)
                     }
-                    _ => Tex::Mask(self.mask(rect, cov, &fill)?),
+                    _ => Tex::Mask(self.mask(rect, cov, &fill, dx, dy)?),
                 };
                 let color = match fill {
                     Fill::Solid(c) => premultiplied(c),
@@ -995,8 +1030,17 @@ impl Player {
                 let uv = [0.0, 0.0, w / m.w as f32, h / m.h as f32];
                 self.quad(r, uv, color, tex, screen);
             }
-            Draw::Tris { tris, fill, id } => {
+            Draw::Tris {
+                tris,
+                fill,
+                id,
+                dx,
+                dy,
+            } => {
                 let white = WHITE as f32 / 2.0 / ATLAS as f32;
+                // (the vertices and the fill in the triangles' own place)
+                let off = [dx as f32, dy as f32];
+                self.off = off;
                 // triangles gfx keeps, filled as before: the vertices made
                 // of them then
                 let name = |kind: u32, key: u64| {
@@ -1008,7 +1052,7 @@ impl Player {
                     Fill::Solid(c) => {
                         let key = c as u64;
                         let name = name(6, key);
-                        if id != 0 && self.again(name, Tex::None) {
+                        if id != 0 && self.again(name, Tex::None, off, None) {
                             return Ok(());
                         }
                         let c = premultiplied(c);
@@ -1028,7 +1072,7 @@ impl Player {
                     Fill::Gradient(g) => {
                         let (k, key) = self.gradient(g)?;
                         let name = name(7, key);
-                        if id != 0 && self.again(name, Tex::Gradient(k)) {
+                        if id != 0 && self.again(name, Tex::Gradient(k), off, None) {
                             return Ok(());
                         }
                         let at = self.verts.len();
@@ -1073,7 +1117,7 @@ impl Player {
     /// coverage (the quad's colour then the paint's), or what the fill
     /// gives each pixel's centre (a gradient's texel) x coverage. Its
     /// index.
-    fn mask(&mut self, r: IRect, cov: &[u8], fill: &Fill) -> Result<usize, Fail> {
+    fn mask(&mut self, r: IRect, cov: &[u8], fill: &Fill, dx: i32, dy: i32) -> Result<usize, Fail> {
         let (w, h) = ((r.x1 - r.x0) as usize, (r.y1 - r.y0) as usize);
         if w > 4096 || h > 4096 {
             return Err(Fail::TooLarge);
@@ -1110,13 +1154,14 @@ impl Player {
             match fill {
                 Fill::Solid(_) => break,
                 _ => {
-                    let yc = (r.y0 as usize + row) as f32 + 0.5;
+                    // (the fill is (dx, dy) from where it is drawn)
+                    let yc = (r.y0 - dy) as f32 + row as f32 + 0.5;
                     for (i, (t, &c)) in out.iter_mut().zip(line).enumerate() {
                         if c == 0 {
                             *t = 0;
                             continue;
                         }
-                        let xc = (r.x0 as usize + i) as f32 + 0.5;
+                        let xc = (r.x0 - dx) as f32 + i as f32 + 0.5;
                         let s = fill.sample(xc, yc);
                         let ch = |sh: u32| (((s >> sh & 255) * c as u32 + 127) / 255) << sh;
                         *t = ch(24) | ch(16) | ch(8) | ch(0);
@@ -1156,6 +1201,7 @@ impl Player {
     fn quad(&mut self, r: [f32; 4], uv: [f32; 4], color: [f32; 4], tex: Tex, clip: IRect) {
         let (x0, y0) = (r[0].max(clip.x0 as f32), r[1].max(clip.y0 as f32));
         let (x1, y1) = (r[2].min(clip.x1 as f32), r[3].min(clip.y1 as f32));
+        self.cut |= [x0, y0, x1, y1] != r;
         if x0 >= x1 || y0 >= y1 {
             return;
         }
@@ -1199,22 +1245,35 @@ impl Player {
         self.first = 0;
     }
 
-    /// The draw numbered `name`, if it is kept: what it came to then goes
-    /// into the frame (sampling `tex`) and its numbers into [`Damage`].
-    fn again(&mut self, name: u64, tex: Tex) -> bool {
+    /// The draw numbered `name`, if it is kept (and, with a `clip`, all of
+    /// it is inside that when drawn at `off`): what it came to then goes
+    /// into the frame there (sampling `tex`) and its numbers into
+    /// [`Damage`].
+    fn again(&mut self, name: u64, tex: Tex, off: [f32; 2], clip: Option<IRect>) -> bool {
         let Some((shape, used)) = self.shapes.get_mut(&name) else {
             return false;
         };
+        let b = moved(shape.b, off);
+        if let Some(c) = clip
+            && !(b[0] >= c.x0 as f32
+                && b[1] >= c.y0 as f32
+                && b[2] <= c.x1 as f32
+                && b[3] <= c.y1 as f32)
+        {
+            return false;
+        }
         *used = self.frame;
         self.times.kept += 1;
         let shape = shape.clone();
+        let there = place(off);
         for &(key, b) in &shape.adds {
-            self.damage.add(key, b);
+            self.damage.add(key ^ there, moved(b, off));
         }
         self.items.push(Item {
             tex,
             small: shape.small,
-            b: shape.b,
+            b,
+            off,
             from: 0,
             to: shape.verts.len(),
             kept: Some(shape),
@@ -1234,18 +1293,20 @@ impl Player {
         }
         let verts = self.verts.split_off(item.from);
         (item.from, item.to) = (0, verts.len());
+        let back = [-item.off[0], -item.off[1]];
         let shape = Arc::new(Shape {
             verts,
             adds: self.adds.clone(),
             small: item.small,
-            b: item.b,
+            b: moved(item.b, back),
         });
         item.kept = Some(shape.clone());
         self.shapes.insert(name, (shape, self.frame));
     }
 
-    /// The triangles in `verts` from `at` on (of one texture) are an item
-    /// of the frame (the draw's last, if they go on from it). For
+    /// The triangles in `verts` from `at` on (of one texture), drawn at
+    /// `self.off` from there, are an item of the frame (the draw's last,
+    /// if they go on from it). For
     /// [`Damage`], `key` is their number (all in one box), or (`each`)
     /// their fill's: each triangle then has its own number and box, so a
     /// shape that changes in one place changes only the tiles there.
@@ -1261,10 +1322,12 @@ impl Player {
             }
             b
         };
+        let off = self.off;
+        let there = place(off);
         let all;
         if !each {
             all = around(&self.verts.pos[at..]);
-            self.damage.add(key, all);
+            self.damage.add(key ^ there, moved(all, off));
             self.adds.push((key, all));
         } else {
             // each triangle's number and box, once
@@ -1287,16 +1350,16 @@ impl Player {
                     b[2].max(tb[2]),
                     b[3].max(tb[3]),
                 ];
-                apart += Damage::tiles(tb);
+                apart += Damage::tiles(moved(tb, off));
                 parts.push((hash.get(), tb));
             }
             all = b;
             // each in its own box, unless the boxes together are much
             // more than the shape's (a large shape's fan: every triangle
             // across all of it): then one number in the shape's
-            if apart <= 2 * Damage::tiles(all) {
+            if apart <= 2 * Damage::tiles(moved(all, off)) {
                 for &(k, b) in &parts {
-                    self.damage.add(k, b);
+                    self.damage.add(k ^ there, moved(b, off));
                 }
                 self.adds.extend_from_slice(&parts);
             } else {
@@ -1306,7 +1369,7 @@ impl Player {
                     hash.word((k >> 32) as u32);
                 }
                 let k = hash.get();
-                self.damage.add(k, all);
+                self.damage.add(k ^ there, moved(all, off));
                 self.adds.push((k, all));
             }
             self.parts = parts;
@@ -1325,9 +1388,15 @@ impl Player {
         };
         self.times.made += 1;
         let goes_on = self.items.len() > self.first;
+        let all = moved(all, off);
         match self.items.last_mut() {
             Some(i)
-                if goes_on && i.kept.is_none() && i.tex == tex && i.small == small && i.to == at =>
+                if goes_on
+                    && i.kept.is_none()
+                    && i.tex == tex
+                    && i.small == small
+                    && i.to == at
+                    && i.off == off =>
             {
                 i.to = to;
                 i.b = [
@@ -1341,6 +1410,7 @@ impl Player {
                 tex,
                 small,
                 b: all,
+                off,
                 from: at,
                 to,
                 kept: None,
@@ -1370,6 +1440,7 @@ impl Player {
                 });
             } else {
                 // the triangles that do, a row of them a piece
+                let b = moved(b, [-item.off[0], -item.off[1]]);
                 let pos = match &item.kept {
                     Some(shape) => &shape.verts.pos,
                     None => &self.verts.pos,
@@ -1541,15 +1612,20 @@ impl Player {
                     let pieces = &s.pieces[run.from..run.to];
                     let builder = builder
                         .attribute_with("pos", run.verts, |out| {
-                            if top == 0.0 {
-                                return fill(out, pieces, |p| &of(p).pos[p.from..p.to]);
-                            }
                             let mut at = 0;
                             for p in pieces {
-                                for v in &of(p).pos[p.from..p.to] {
-                                    out[at] = [v[0], v[1] - top];
-                                    at += 1;
+                                let src = &of(p).pos[p.from..p.to];
+                                let [ox, oy] = items[p.item].off;
+                                let oy = oy - top;
+                                let to = &mut out[at..at + src.len()];
+                                if ox == 0.0 && oy == 0.0 {
+                                    to.copy_from_slice(src);
+                                } else {
+                                    for (t, v) in to.iter_mut().zip(src) {
+                                        *t = [v[0] + ox, v[1] + oy];
+                                    }
                                 }
+                                at += src.len();
                             }
                         })
                         .attribute_with("color", run.verts, |out| {

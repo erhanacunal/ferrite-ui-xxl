@@ -519,10 +519,17 @@ impl List {
                 h,
                 clip,
             } => image(s, clip, img, x, y, w, h),
-            Draw::Tris { tris, fill, .. } => raster::tris(s, tris, &fill),
+            Draw::Tris {
+                tris, fill, dx, dy, ..
+            } => raster::tris(s, tris, &fill, dx, dy),
             Draw::Mask {
-                rect, cov, fill, ..
-            } => raster::mask(s, rect, cov, &fill),
+                rect,
+                cov,
+                fill,
+                dx,
+                dy,
+                ..
+            } => raster::mask(s, rect, cov, &fill, dx, dy),
         });
     }
 
@@ -559,7 +566,7 @@ impl List {
         mut st: State<'a>,
         depth: usize,
         sc: &mut Scratch,
-        mut f: &mut F,
+        f: &mut F,
     ) {
         // what was saved before this list isn't its to restore
         let base = sc.stack.len();
@@ -567,36 +574,60 @@ impl List {
             // what the op before made is kept; this one's, if it was made
             // before, is drawn as it was
             sc.cache.store();
-            if st.inv.is_some()
-                && !st.clip.is_empty()
-                && let Some((key, ink)) = cache::key(&op, &st.m, st.clip, &st.paint)
+            // what the op draws is worked out in its own place, `rs`: the
+            // matrix without the whole pixels of its translation, which
+            // are added to what comes out (`g`). So what a shape renders
+            // to doesn't depend on where it is: a view that moves, or
+            // the same shape in another place, is the kept one.
+            let (ox, oy) = st.m.whole();
+            let rs = if (ox, oy) == (0, 0) {
+                st
+            } else {
+                let m = &st.m.0;
+                State {
+                    clip: st.clip.moved(-ox, -oy),
+                    m: Matrix([m[0], m[1], m[2] - ox as f32, m[3], m[4], m[5] - oy as f32]),
+                    inv: st
+                        .inv
+                        .map(|i| i.concat(&Matrix::translate(ox as f32, oy as f32))),
+                    ..st
+                }
+            };
+            let mut g = |d: Draw<'_>| f(d.moved(ox, oy));
+            if rs.inv.is_some()
+                && !rs.clip.is_empty()
+                && let Some((key, ink)) = cache::key(&op, &rs.m, &rs.paint)
             {
                 let Scratch { cache, baked, .. } = &mut *sc;
                 let fill = match ink {
                     cache::Ink::Solid(c) => Some(Fill::Solid(c)),
-                    cache::Ink::Paint => fill_of(&st, baked),
+                    cache::Ink::Paint => fill_of(&rs, baked),
                 };
                 // (no fill: nothing shows)
                 let Some(fill) = fill else {
                     continue;
                 };
-                let kept = cache.replay(key, |piece| match piece {
-                    cache::Piece::Tris(tris, id) => f(Draw::Tris {
+                let kept = cache.replay(key, rs.clip, |piece| match piece {
+                    cache::Kept::Tris(tris, id) => g(Draw::Tris {
                         tris,
                         fill,
-                        id: *id,
+                        id,
+                        dx: 0,
+                        dy: 0,
                     }),
-                    cache::Piece::Mask(rect, cov, id) => f(Draw::Mask {
-                        rect: *rect,
+                    cache::Kept::Mask(rect, cov, id) => g(Draw::Mask {
+                        rect,
                         cov,
                         fill,
-                        id: *id,
+                        id,
+                        dx: 0,
+                        dy: 0,
                     }),
                 });
                 if kept {
                     continue;
                 }
-                cache.miss(key);
+                cache.miss(key, rs.clip);
             }
             // a shape's outline: into sc.contour (its own coordinates),
             // closed or not, and its half thickness (a wider stroke
@@ -615,6 +646,7 @@ impl List {
                             clip: st.clip,
                         });
                     }
+                    continue;
                 }
                 Op::FillRect {
                     x,
@@ -626,18 +658,18 @@ impl List {
                     if alpha(color) == 0 {
                         continue;
                     }
-                    if st.m.is_identity() {
+                    if rs.m.is_identity() {
                         let r = IRect::of(
                             x as i64,
                             y as i64,
                             x as i64 + rw as i64,
                             y as i64 + rh as i64,
                         )
-                        .meet(st.clip);
+                        .meet(rs.clip);
                         if !r.is_empty() {
-                            f(Draw::FillRect { rect: r, color });
+                            g(Draw::FillRect { rect: r, color });
                         }
-                    } else if st.inv.is_some() {
+                    } else if rs.inv.is_some() {
                         // under a matrix: a shape of that color
                         let (l, t) = (x as f32, y as f32);
                         let (r, b) = (l + rw as f32, t + rh as f32);
@@ -649,11 +681,11 @@ impl List {
                                 ..Paint::default()
                             },
                             shader: None,
-                            ..st
+                            ..rs
                         };
                         sc.mesh.clear();
-                        fill_shape(sc, &st.m, false);
-                        emit_mesh(sc, &flat, &mut f);
+                        fill_shape(sc, &rs.m, false);
+                        emit_mesh(sc, &flat, &mut g);
                     }
                 }
                 Op::Text {
@@ -666,34 +698,34 @@ impl List {
                     if st.clip.is_empty() || alpha(color) == 0 {
                         continue;
                     }
-                    if st.m.is_identity() {
-                        f(Draw::Text {
+                    if rs.m.is_identity() {
+                        g(Draw::Text {
                             x,
                             y,
                             px,
                             color,
                             text,
-                            clip: st.clip,
+                            clip: rs.clip,
                         });
-                    } else if st.inv.is_some() {
-                        text_under(sc, &st, x, y, px, color, text, &mut f);
+                    } else if rs.inv.is_some() {
+                        text_under(sc, &rs, x, y, px, color, text, &mut g);
                     }
                 }
                 Op::Image { image, x, y, w, h } => {
                     if st.clip.is_empty() || w <= 0 || h <= 0 {
                         continue;
                     }
-                    if st.m.is_identity() {
-                        f(Draw::Image {
+                    if rs.m.is_identity() {
+                        g(Draw::Image {
                             image,
                             x,
                             y,
                             w,
                             h,
-                            clip: st.clip,
+                            clip: rs.clip,
                         });
-                    } else if let Some(inv) = &st.inv {
-                        image_under(sc, &st, inv, image, [x, y, w, h], &mut f);
+                    } else if let Some(inv) = &rs.inv {
+                        image_under(sc, &rs, inv, image, [x, y, w, h], &mut g);
                     }
                 }
                 Op::Save => sc.stack.push((st.clip, st.m)),
@@ -740,6 +772,7 @@ impl List {
                         // what it saved and didn't restore
                         sc.stack.truncate(saved);
                     }
+                    continue;
                 }
                 Op::ClipRect(r) => {
                     let round =
@@ -810,11 +843,11 @@ impl List {
                 }
                 Op::Path { even_odd, words } => {
                     if !st.clip.is_empty() && st.inv.is_some() {
-                        draw_path(sc, &st, even_odd, words, &mut f);
+                        draw_path(sc, &rs, even_odd, words, &mut g);
                     }
                 }
             }
-            if (shape.is_none() && !line) || st.inv.is_none() || st.clip.is_empty() {
+            if (shape.is_none() && !line) || rs.inv.is_none() || rs.clip.is_empty() {
                 continue;
             }
             sc.mesh.clear();
@@ -827,9 +860,9 @@ impl List {
                 0.5 / st.m.mean_scale().max(1e-6)
             };
             match shape {
-                None => stroke_shape(sc, &st, false, &mut f),
+                None => stroke_shape(sc, &rs, false, &mut g),
                 Some((closed, thick)) => match paint.style {
-                    Style::Fill => fill_shape(sc, &st.m, false),
+                    Style::Fill => fill_shape(sc, &rs.m, false),
                     // a stroke that leaves no hole, a fill with its
                     // stroke: the outline moved out, filled (each pixel
                     // once)
@@ -839,16 +872,16 @@ impl List {
                         sc.mesh.tol = tol;
                         sc.mesh.grow(&sc.contour, hw, paint.join, &mut sc.grown);
                         sc.mesh.tol = tess::TOLERANCE;
-                        fill_shape(sc, &st.m, true);
+                        fill_shape(sc, &rs.m, true);
                     }
-                    Style::Stroke => stroke_shape(sc, &st, closed, &mut f),
+                    Style::Stroke => stroke_shape(sc, &rs, closed, &mut g),
                     Style::FillAndStroke => {
-                        fill_shape(sc, &st.m, false);
-                        stroke_shape(sc, &st, false, &mut f);
+                        fill_shape(sc, &rs.m, false);
+                        stroke_shape(sc, &rs, false, &mut g);
                     }
                 },
             }
-            emit_mesh(sc, &st, &mut f);
+            emit_mesh(sc, &rs, &mut g);
         }
     }
 }
@@ -927,17 +960,52 @@ fn clip_mesh(sc: &mut Scratch, clip: IRect) -> bool {
     !sc.clipped.is_empty()
 }
 
-/// `sc.mesh`'s triangles cut to the clip, drawn with the paint.
+/// `sc.mesh`'s triangles drawn with the paint inside the clip (kept as
+/// they are, before the clip cuts them).
 fn emit_mesh(sc: &mut Scratch, st: &State, f: &mut impl FnMut(Draw<'_>)) {
-    if !clip_mesh(sc, st.clip) {
+    if sc.mesh.tris.is_empty() || st.clip.is_empty() {
         return;
     }
-    let id = sc.cache.tris(&sc.clipped);
+    let b = bounds(sc.mesh.tris.iter().map(|v| (v.x, v.y)));
+    let id = sc.cache.tris(&sc.mesh.tris, b);
     if let Some(fill) = fill_of(st, &mut sc.baked) {
+        emit_tris(&sc.mesh.tris, b, id, st.clip, &mut sc.clipped, fill, f);
+    }
+}
+
+/// `tris` (inside the box `b`; kept as `id`, or 0) filled with `fill`
+/// inside `clip`: as they are when the clip leaves them whole, else cut
+/// to it into `clipped` (and no longer the kept ones).
+fn emit_tris(
+    tris: &[Vtx],
+    b: [f32; 4],
+    id: u64,
+    clip: IRect,
+    clipped: &mut Vec<Vtx>,
+    fill: Fill<'_>,
+    f: &mut impl FnMut(Draw<'_>),
+) {
+    let (x0, y0) = (clip.x0 as f32, clip.y0 as f32);
+    let (x1, y1) = (clip.x1 as f32, clip.y1 as f32);
+    if cache::whole(b, clip) {
         f(Draw::Tris {
-            tris: &sc.clipped,
+            tris,
             fill,
             id,
+            dx: 0,
+            dy: 0,
+        });
+        return;
+    }
+    clipped.clear();
+    tess::clip(tris, x0, y0, x1, y1, clipped);
+    if !clipped.is_empty() {
+        f(Draw::Tris {
+            tris: clipped,
+            fill,
+            id: 0,
+            dx: 0,
+            dy: 0,
         });
     }
 }
@@ -1006,6 +1074,8 @@ fn stroke_bent(sc: &mut Scratch, st: &State, f: &mut impl FnMut(Draw<'_>)) {
                 cov: &sc.mask,
                 fill,
                 id,
+                dx: 0,
+                dy: 0,
             });
         }
     }
@@ -1194,6 +1264,8 @@ fn text_under(
             cov: &sc.mask,
             fill: Fill::Solid(color),
             id,
+            dx: 0,
+            dy: 0,
         });
     }
 }
@@ -1249,6 +1321,8 @@ fn image_under(
             tris: &sc.clipped,
             fill: Fill::Image(image, to_image),
             id: 0,
+            dx: 0,
+            dy: 0,
         });
     }
 }
@@ -1384,6 +1458,8 @@ fn draw_path(
                     cov: &sc.mask,
                     fill,
                     id,
+                    dx: 0,
+                    dy: 0,
                 });
             }
         }
@@ -1448,6 +1524,21 @@ impl IRect {
         self.x0 >= self.x1 || self.y0 >= self.y1
     }
 
+    /// The same (dx, dy) further.
+    pub fn moved(&self, dx: i32, dy: i32) -> IRect {
+        IRect {
+            x0: self.x0.saturating_add(dx),
+            y0: self.y0.saturating_add(dy),
+            x1: self.x1.saturating_add(dx),
+            y1: self.y1.saturating_add(dy),
+        }
+    }
+
+    /// Whether all of `o` is inside.
+    pub fn holds(&self, o: IRect) -> bool {
+        o.x0 >= self.x0 && o.y0 >= self.y0 && o.x1 <= self.x1 && o.y1 <= self.y1
+    }
+
     pub fn meet(&self, o: IRect) -> IRect {
         IRect {
             x0: self.x0.max(o.x0),
@@ -1494,26 +1585,115 @@ pub enum Draw<'a> {
     /// a shape: triangles (three [`Vtx`] each, inside the clip)
     ///
     /// `id`: 0, or a number that stays with these triangles from frame to
-    /// frame while the shape is drawn the same way (a player may keep
-    /// what it made of them).
+    /// frame while the shape is drawn (a player may keep what it made of
+    /// them).
+    ///
+    /// They are drawn (dx, dy) from where their coordinates say (whole
+    /// pixels: where the shape is; the kept ones of a shape that moves,
+    /// or is drawn in several places, are the same). The fill is in
+    /// their coordinates: what it gives a vertex doesn't move with them.
     Tris {
         tris: &'a [Vtx],
         fill: Fill<'a>,
         id: u64,
+        dx: i32,
+        dy: i32,
     },
     /// a path's fill (a stroke, text under a matrix that bends them):
     /// `rect`'s pixels covered by `cov` (its width a row, 0..=255; inside
     /// the clip)
     ///
     /// `id`: 0, or a number that stays with this coverage from frame to
-    /// frame while the shape is drawn the same way (a player may keep
-    /// what it made of it).
+    /// frame while the shape is drawn (a player may keep what it made of
+    /// it), wherever `rect` is.
+    ///
+    /// (dx, dy): as a [`Draw::Tris`]'s for the fill, which gives the pixel
+    /// (x, y) what it has at (x - dx, y - dy).
     Mask {
         rect: IRect,
         cov: &'a [u8],
         fill: Fill<'a>,
         id: u64,
+        dx: i32,
+        dy: i32,
     },
+}
+
+impl<'a> Draw<'a> {
+    /// The same (dx, dy) further.
+    fn moved(self, dx: i32, dy: i32) -> Draw<'a> {
+        if (dx, dy) == (0, 0) {
+            return self;
+        }
+        match self {
+            Draw::Clear { color, clip } => Draw::Clear {
+                color,
+                clip: clip.moved(dx, dy),
+            },
+            Draw::FillRect { rect, color } => Draw::FillRect {
+                rect: rect.moved(dx, dy),
+                color,
+            },
+            Draw::Text {
+                x,
+                y,
+                px,
+                color,
+                text,
+                clip,
+            } => Draw::Text {
+                x: x.saturating_add(dx),
+                y: y.saturating_add(dy),
+                px,
+                color,
+                text,
+                clip: clip.moved(dx, dy),
+            },
+            Draw::Image {
+                image,
+                x,
+                y,
+                w,
+                h,
+                clip,
+            } => Draw::Image {
+                image,
+                x: x.saturating_add(dx),
+                y: y.saturating_add(dy),
+                w,
+                h,
+                clip: clip.moved(dx, dy),
+            },
+            Draw::Tris {
+                tris,
+                fill,
+                id,
+                dx: x,
+                dy: y,
+            } => Draw::Tris {
+                tris,
+                fill,
+                id,
+                dx: x + dx,
+                dy: y + dy,
+            },
+            Draw::Mask {
+                rect,
+                cov,
+                fill,
+                id,
+                dx: x,
+                dy: y,
+            } => Draw::Mask {
+                rect: rect.moved(dx, dy),
+                cov,
+                fill,
+                id,
+                dx: x + dx,
+                dy: y + dy,
+            },
+        }
+    }
 }
 
 /// What [`List::render`] works in, kept between frames.
@@ -2619,6 +2799,80 @@ mod tests {
             );
         }
         assert!(sc.cache().is_empty());
+    }
+
+    /// A shape that moves by whole pixels, or is drawn in several places,
+    /// is the kept one: the same pixels as made anew, cut by its clip or
+    /// not.
+    #[test]
+    fn kept_shapes_move() {
+        let stops = [(0xffff_0000, 0.0), (0xff00_00ff, 1.0)];
+        let frame = |at: f32| {
+            let mut l = List::new();
+            l.clear(rgb(0, 0, 40));
+            l.clip_rect(4.0, 6.0, 96.0, 54.0);
+            for (i, x) in [8.0, 52.0].into_iter().enumerate() {
+                l.save();
+                l.translate(x, at + 9.0 * i as f32);
+                // (a view's box: it cuts the card's fringe)
+                l.clip_rect(0.0, 0.0, 36.0, 20.0);
+                l.set_paint(&Paint {
+                    color: rgb(200, 60 * i as u8, 0),
+                    ..Paint::default()
+                });
+                l.round_rect(0.0, 0.0, 36.0, 20.0, 5.0, 5.0);
+                l.set_paint(&Paint::default());
+                l.set_gradient(Some((2.0, 0.0, 30.0, 0.0, &stops)));
+                l.path(
+                    false,
+                    &[verb::MOVE, verb::LINE, verb::LINE, verb::LINE],
+                    &[4.0, 3.0, 30.0, 6.0, 12.0, 17.0, 20.0, 2.0],
+                );
+                l.set_gradient(None);
+                l.set_paint(&Paint {
+                    color: rgb(255, 255, 255),
+                    style: Style::Stroke,
+                    width: 2.0,
+                    ..Paint::default()
+                });
+                l.oval(22.0, 8.0, 34.0, 18.0);
+                l.restore();
+            }
+            l
+        };
+        let mut sc = Scratch::default();
+        for (i, at) in [
+            10.0, 10.0, 10.0, 13.0, 21.0, -3.0, -4.0, 40.0, 41.0, 12.5, 12.5, 10.0, 11.0, 9.0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let l = frame(at);
+            let mut px = vec![0u32; 100 * 60];
+            l.play_with(&mut Surface::new(&mut px, 100, 60, 100).unwrap(), &mut sc);
+            assert!(px == play_list(&l, 100, 60), "frame {i}");
+            // the card, the path and the oval, once for the two places
+            // (and again while half a pixel off)
+            if i >= 2 {
+                assert_eq!(sc.cache().len(), 3, "frame {i}");
+            }
+        }
+        // the kept ones come with their numbers, wherever they are
+        let mut ids = [Vec::new(), Vec::new()];
+        for (n, at) in [17.0, 25.0].into_iter().enumerate() {
+            frame(at).render(100, 60, &mut sc, |d| match d {
+                Draw::Tris { id, dx, dy, .. } | Draw::Mask { id, dx, dy, .. } => {
+                    ids[n].push(id);
+                    assert_eq!((dx - 8) % 44, 0);
+                    assert!(dy == at as i32 || dy == at as i32 + 9);
+                }
+                _ => {}
+            });
+        }
+        assert_eq!(ids[0].len(), 6);
+        assert!(ids[0].iter().all(|&id| id != 0));
+        assert_eq!(ids[0], ids[1]);
+        assert_eq!(ids[0][..3], ids[0][3..]);
     }
 
     #[test]
