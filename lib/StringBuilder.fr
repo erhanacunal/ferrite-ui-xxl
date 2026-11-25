@@ -1,0 +1,89 @@
+namespace Ferrite;
+
+// Text put together piece by piece (C#'s StringBuilder): each `Append`
+// keeps its string, `ToString()` joins them once (and keeps the result as
+// the one piece), so building a text of n pieces costs one copy of it
+// instead of n. `Append` returns the builder: `b.Append("a").Append("b")`.
+// Numbers go in by their text: `b.Append($"{x:F2}")`.
+public class StringBuilder {
+    private string[] parts;
+    private int count;
+    private int length;
+
+    public StringBuilder(string value = null) {
+        parts = new string[8];
+        Append(value);
+    }
+
+    // chars (code points) so far
+    public int Length => length;
+
+    public StringBuilder Append(string s) {
+        if (s == null || s.Length == 0) {
+            return this;
+        }
+        if (count == parts.Length) {
+            string[] more = new string[count * 2];
+            for (int i = 0; i < count; i++) {
+                more[i] = parts[i];
+            }
+            parts = more;
+        }
+        parts[count] = s;
+        count++;
+        length += s.Length;
+        return this;
+    }
+
+    public StringBuilder AppendChar(char c) {
+        return Append("" + c);
+    }
+
+    // `s` (if any), then a line break
+    public StringBuilder AppendLine(string s = null) {
+        Append(s);
+        return Append("\n");
+    }
+
+    // `s` before the char at `index` (0..Length)
+    public StringBuilder Insert(int index, string s) {
+        string all = ToString();
+        Clear();
+        Append(all.Substring(0, index));
+        Append(s);
+        return Append(all.Substring(index, all.Length - index));
+    }
+
+    // `n` chars from `start` taken out
+    public StringBuilder Remove(int start, int n) {
+        string all = ToString();
+        Clear();
+        Append(all.Substring(0, start));
+        return Append(all.Substring(start + n, all.Length - start - n));
+    }
+
+    public StringBuilder Clear() {
+        for (int i = 0; i < count; i++) {
+            parts[i] = null;
+        }
+        count = 0;
+        length = 0;
+        return this;
+    }
+
+    public string ToString() {
+        if (count == 0) {
+            return "";
+        }
+        if (count > 1) {
+            string[] all = new string[count];
+            for (int i = 0; i < count; i++) {
+                all[i] = parts[i];
+                parts[i] = null;
+            }
+            parts[0] = string.Join("", all);
+            count = 1;
+        }
+        return parts[0];
+    }
+}

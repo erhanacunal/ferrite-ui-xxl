@@ -97,6 +97,29 @@ carry no state).
   char)`, `ToChars()`; static `string.Join(sep, parts)`,
   `string.FromChars(chars)`, `string.IsNullOrEmpty(s)`. `Debug.Log(string)`
   prints one.
+- **Interpolated strings** (`examples/format`): `$"x={x} y={p.Y:F2}"`,
+  C#'s: a hole `{e}` takes any value an `+` takes, and an object's
+  `ToString()` (a `string ToString()` with no parameters; a null object
+  gives ""); `{e:format}` is `e.ToString("format")`; `{e,width}` pads
+  the text with spaces on the left (`{e,-width}`: on the right; up to
+  1000); `{{` and `}}` write a brace; escapes as in `"..."`. A `,` or
+  `:` outside brackets ends the expression, so a `?:` goes in
+  parentheses; holes are evaluated left to right and the whole is one
+  `concat` (no instruction of its own). An interpolated string inside a
+  hole isn't read.
+- **Number formats:** `int.ToString(format = null)` /
+  `float.ToString(format = null)`, .NET's standard formats with the
+  invariant culture: `D`n (at least n digits, ints), `X`n / `x`n (hex,
+  ints, two's complement), `F`n (n decimals, 2 when absent), `N`n (the
+  same with `,` between thousands), `P`n (a percent), `G` (as without).
+  A half rounds away from zero (`2.5` F0 is `3`), a zero has no sign;
+  another format faults with `Format`.
+- **`StringBuilder`** (framework): `Append(string)` (null adds nothing),
+  `AppendChar(char)`, `AppendLine(string = null)`, `Insert(index, s)`,
+  `Remove(start, n)`, `Clear()`, `Length`, `ToString()`; each returns the
+  builder. It keeps the pieces and joins them once (`ToString()` keeps
+  the result as its one piece). No overloads: numbers go in as
+  `Append($"{n}")`.
 - **Methods of primitive types:** `x.M(args)` on an `int`, `float`, `bool`,
   `char` or `string` calls the static `M(x, args)` of its framework class
   (`Ferrite.Int`, `Float`, `Bool`, `Char`, `String`), and `int.Parse(s)`
@@ -469,7 +492,6 @@ carry no state).
 
 - The framework loaded once and shared by all processes (the boot image);
   permissions granted by the user at install, not just declared.
-- `byte[]` packed four per word, string formatting (`$"..."`),
-  `StringBuilder`.
+- `byte[]` packed four per word.
 - Exceptions (`try` / `catch` / `throw`), then generics.
 - Several compile errors per run, warnings.

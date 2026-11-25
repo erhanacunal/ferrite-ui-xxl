@@ -1,7 +1,7 @@
 //! Recursive-descent parser (C#-like syntax, docs/language.md).
 
 use crate::ast::*;
-use crate::lexer::{Tok, Token};
+use crate::lexer::{Piece, Tok, Token};
 use crate::{Diag, Pos};
 
 pub struct Parser {
@@ -57,6 +57,7 @@ impl Parser {
             Tok::Float(v) => format!("`{v}`"),
             Tok::Char(c) => format!("`'{}'`", char::from_u32(*c).unwrap_or('?')),
             Tok::Str(s) => format!("\"{s}\""),
+            Tok::Interp(_) => "an interpolated string".to_string(),
             Tok::Sym(s) => format!("`{s}`"),
             Tok::Eof => "end of file".to_string(),
         };
@@ -902,6 +903,7 @@ impl Parser {
                 | Tok::Float(_)
                 | Tok::Char(_)
                 | Tok::Str(_)
+                | Tok::Interp(_)
                 | Tok::Sym("int" | "bool" | "float" | "string" | "char")
                 | Tok::Sym("(" | "this" | "base" | "new" | "null" | "true" | "false" | "!" | "~")
         ) || keyword && matches!(self.peek_at(i + 1), Tok::Sym("-" | "+"))
@@ -951,6 +953,7 @@ impl Parser {
             Tok::Float(v) => ExprKind::Float(v),
             Tok::Char(c) => ExprKind::Char(c),
             Tok::Str(s) => ExprKind::Str(s),
+            Tok::Interp(pieces) => interp(pieces)?,
             // `int.Parse(s)`, `string.Join(...)`: the type's framework class
             Tok::Sym(k @ ("int" | "bool" | "float" | "string" | "char")) if self.is(".") => {
                 ExprKind::Name(k.to_string())
@@ -1094,4 +1097,60 @@ fn binop(s: &str) -> Option<(BinOp, u8)> {
         "%" => (BinOp::Rem, 10),
         _ => return None,
     })
+}
+
+/// `$"..."`: its text and holes as the parts of one concatenation. A hole
+/// `{e:format}` is `e.ToString(format)`; `{e,width}` pads that (or `e`'s
+/// text) with spaces on the left (`-width`: on the right).
+fn interp(pieces: Vec<Piece>) -> R<ExprKind> {
+    let mut parts = Vec::new();
+    for piece in pieces {
+        match piece {
+            Piece::Text(t) => parts.push(Expr {
+                kind: ExprKind::Str(t),
+                pos: Pos::default(),
+            }),
+            Piece::Hole {
+                toks,
+                align,
+                format,
+                pos,
+            } => {
+                let mut p = Parser::new(toks);
+                let mut e = p.expr()?;
+                if *p.peek() != Tok::Eof {
+                    return Err(p.unexpected("the end of the hole (`?:` goes in parentheses)"));
+                }
+                let call = |e: Expr, name: &str, args: Vec<Expr>| Expr {
+                    kind: ExprKind::Call(
+                        Box::new(Expr {
+                            kind: ExprKind::Field(Box::new(e), name.to_string()),
+                            pos,
+                        }),
+                        args,
+                    ),
+                    pos,
+                };
+                let lit = |kind: ExprKind| Expr { kind, pos };
+                if let Some(f) = format {
+                    e = call(e, "ToString", vec![lit(ExprKind::Str(f))]);
+                }
+                if let Some(w) = align {
+                    // the text of `e` (as a hole: null is ""), padded
+                    let text = Expr {
+                        kind: ExprKind::Interp(vec![e]),
+                        pos,
+                    };
+                    let (name, w) = if w < 0 { ("PadRight", -w) } else { ("PadLeft", w) };
+                    e = call(
+                        text,
+                        name,
+                        vec![lit(ExprKind::Int(w)), lit(ExprKind::Char(' ' as u32))],
+                    );
+                }
+                parts.push(e);
+            }
+        }
+    }
+    Ok(ExprKind::Interp(parts))
 }

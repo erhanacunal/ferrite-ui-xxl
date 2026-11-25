@@ -86,6 +86,118 @@ fn int_text(v: i32, buf: &mut [u8; 11]) -> &[u8] {
     &buf[i..]
 }
 
+/// A number for [`format_number`].
+#[derive(Clone, Copy)]
+enum Number {
+    Int(i32),
+    Float(f32),
+}
+
+/// A number's text by a format (.NET's standard numeric formats, the
+/// invariant culture): `G` as `ToString()`; `D`n at least n digits (ints);
+/// `X`n / `x`n hex, at least n digits (ints, two's complement); `F`n n
+/// decimals; `N`n the same with `,` between thousands; `P`n times 100,
+/// n decimals and `%` (n: 0..=99, `F` / `N` / `P` 2 when absent). A half
+/// rounds away from zero; a result of zero has no sign. None: not a
+/// format.
+fn format_number(n: Number, spec: &str) -> Option<String> {
+    use core::fmt::Write;
+    let mut cs = spec.chars();
+    let kind = cs.next()?;
+    let digits = cs.as_str();
+    let prec = if digits.is_empty() {
+        None
+    } else if digits.len() <= 2 && digits.bytes().all(|b| b.is_ascii_digit()) {
+        Some(digits.parse::<usize>().ok()?)
+    } else {
+        return None;
+    };
+    let mut out = String::new();
+    // the value exactly (an f32 and an i32 both fit an f64)
+    let x = match n {
+        Number::Int(v) => v as f64,
+        Number::Float(f) => {
+            if f.is_nan() {
+                return Some("NaN".into());
+            }
+            if f.is_infinite() {
+                return Some(if f < 0.0 { "-Infinity" } else { "Infinity" }.into());
+            }
+            f as f64
+        }
+    };
+    match (kind, n) {
+        ('G' | 'g', Number::Int(v)) if prec.is_none() => {
+            let _ = write!(out, "{v}");
+        }
+        ('G' | 'g', Number::Float(f)) if prec.is_none() => out = float_text(f),
+        ('D' | 'd', Number::Int(v)) => {
+            let p = prec.unwrap_or(1);
+            if v < 0 {
+                out.push('-');
+            }
+            let _ = write!(out, "{:0p$}", (v as i64).unsigned_abs());
+        }
+        ('X', Number::Int(v)) => {
+            let _ = write!(out, "{:0p$X}", v as u32, p = prec.unwrap_or(1));
+        }
+        ('x', Number::Int(v)) => {
+            let _ = write!(out, "{:0p$x}", v as u32, p = prec.unwrap_or(1));
+        }
+        ('F' | 'f', _) => out = fixed(x, prec.unwrap_or(2), false),
+        ('N' | 'n', _) => out = fixed(x, prec.unwrap_or(2), true),
+        ('P' | 'p', _) => {
+            out = fixed(x * 100.0, prec.unwrap_or(2), false);
+            out.push('%');
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// `x` with `p` decimals (a half away from zero), `,` between thousands
+/// when `group`; no sign when it is all zeros.
+fn fixed(x: f64, p: usize, group: bool) -> String {
+    use core::fmt::Write;
+    let mut exact = String::new();
+    // an f32's value has at most 149 decimals: these are exact
+    let _ = write!(exact, "{:.150}", x.abs());
+    let (int, frac) = exact.split_once('.').unwrap_or((&exact, ""));
+    let mut digits: Vec<u8> = int.bytes().chain(frac.bytes().take(p)).collect();
+    if frac.as_bytes().get(p).is_some_and(|&d| d >= b'5') {
+        let mut k = digits.len();
+        loop {
+            if k == 0 {
+                digits.insert(0, b'1');
+                break;
+            }
+            k -= 1;
+            if digits[k] == b'9' {
+                digits[k] = b'0';
+            } else {
+                digits[k] += 1;
+                break;
+            }
+        }
+    }
+    let whole = digits.len() - p;
+    let mut out = String::new();
+    if x < 0.0 && digits.iter().any(|&d| d != b'0') {
+        out.push('-');
+    }
+    for (i, &d) in digits[..whole].iter().enumerate() {
+        if group && i > 0 && (whole - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(d as char);
+    }
+    if p > 0 {
+        out.push('.');
+        out.extend(digits[whole..].iter().map(|&d| d as char));
+    }
+    out
+}
+
 /// A float's text, as `F2S` makes it.
 fn float_text(f: f32) -> String {
     use core::fmt::Write;
@@ -1595,5 +1707,44 @@ impl Vm {
         }
         self.frames.last_mut().unwrap().pc = next as u32;
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::{Number, format_number};
+
+    fn f(n: Number, spec: &str) -> String {
+        format_number(n, spec).unwrap_or_else(|| "?".into())
+    }
+
+    #[test]
+    fn numbers_by_format() {
+        use Number::{Float as F, Int as I};
+        assert_eq!(f(I(42), "D5"), "00042");
+        assert_eq!(f(I(-42), "D5"), "-00042");
+        assert_eq!(f(I(255), "X"), "FF");
+        assert_eq!(f(I(255), "x4"), "00ff");
+        assert_eq!(f(I(-1), "X"), "FFFFFFFF");
+        assert_eq!(f(I(1234567), "N0"), "1,234,567");
+        assert_eq!(f(I(-1234), "N"), "-1,234.00");
+        assert_eq!(f(I(5), "F3"), "5.000");
+        assert_eq!(f(F(12.3456), "F2"), "12.35");
+        assert_eq!(f(F(2.5), "F0"), "3");
+        assert_eq!(f(F(-2.5), "F0"), "-3");
+        assert_eq!(f(F(0.125), "F2"), "0.13");
+        assert_eq!(f(F(9.999), "F2"), "10.00");
+        assert_eq!(f(F(-0.001), "F2"), "0.00");
+        assert_eq!(f(F(1234.5), "N1"), "1,234.5");
+        assert_eq!(f(F(0.256), "P1"), "25.6%");
+        assert_eq!(f(F(1.5), "G"), "1.5");
+        assert_eq!(f(I(7), "g"), "7");
+        assert_eq!(f(F(f32::NAN), "F2"), "NaN");
+        // not formats
+        for bad in ["", "Q", "D1x", "F100", "D+2"] {
+            assert_eq!(f(I(1), bad), "?", "{bad}");
+        }
+        assert_eq!(f(F(1.0), "D"), "?");
+        assert_eq!(f(F(1.0), "X"), "?");
     }
 }

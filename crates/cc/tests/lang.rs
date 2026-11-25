@@ -1825,6 +1825,74 @@ fn string_methods() {
     );
 }
 
+/// `$"..."`: holes of every kind, widths, formats, `{{ }}`, an object's
+/// `ToString()` (null: ""), left-to-right order; number formats;
+/// `StringBuilder`.
+#[test]
+fn interpolated_strings_and_string_builders() {
+    let out = logs(
+        r#"
+        class Point {
+            public int X; public int Y;
+            public Point(int x, int y) { X = x; Y = y; }
+            public string ToString() { return $"({X}, {Y})"; }
+        }
+        class Program {
+            void Main() {
+                int n = 42; float f = 3.14159; bool b = true; char c = 'ğ';
+                string s = "dünya"; string none = null; Point p = new Point(1, -2); Point q = null;
+                Debug.Log($"merhaba {s}! n={n} f={f:F2} b={b} c={c}");
+                Debug.Log($"[{n,5}] [{n,-5}] [{f,8:F3}] [{s,7}] [{none}] [{none,3}]");
+                Debug.Log($"{n:D4} {255:X} {255:x4} {1234567:N0} {0.256:P1} {2.5:F0} {{lit}} \"q\"");
+                Debug.Log($"{p} [{q}] {p,10} {(n > 40 ? "big" : "small")} {n}{n} {new int[] {7}[0]}");
+                int i = 1;
+                Debug.Log($"{i}{i++}{i}");
+                Debug.Log($"" + $"plain" + n.ToString() + f.ToString("N3") + n.ToString("X2"));
+                StringBuilder sb = new StringBuilder("a");
+                for (int k = 0; k < 20; k++) { sb.Append($"{k},"); }
+                sb.AppendChar('ç').AppendLine("!").Insert(1, "<>").Remove(0, 1);
+                Debug.Log(sb.ToString());
+                Debug.Log($"{sb.Length} {sb.ToString().Length}");
+                Debug.Log(new StringBuilder().ToString() + "|" + sb.Clear().Append("x").Append(null).ToString() + sb.Length);
+            }
+        }"#,
+    );
+    assert_eq!(
+        out,
+        [
+            "merhaba dünya! n=42 f=3.14 b=true c=ğ",
+            "[   42] [42   ] [   3.142] [  dünya] [] [   ]",
+            "0042 FF 00ff 1,234,567 25.6% 3 {lit} \"q\"",
+            "(1, -2) []    (1, -2) big 4242 7",
+            "112",
+            "plain423.1422A",
+            "<>0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,ç!\n",
+            "55 55",
+            "|x1",
+        ]
+    );
+    let limits = Limits::default();
+    let f = |body: &str| {
+        fault(
+            &format!("class Program {{ void Main() {{ {body} }} }}"),
+            limits,
+        )
+    };
+    assert_eq!(f("Debug.Log($\"{1:Q}\");"), Fault::Format);
+    assert_eq!(f("Debug.Log($\"{1.5:D2}\");"), Fault::Format);
+    for (src, want) in [
+        ("Debug.Log($\"{}\");", "an empty `{}`"),
+        ("Debug.Log($\"a } b\");", "a `}` alone"),
+        ("Debug.Log($\"{1,x}\");", "a hole's width is a number"),
+        ("Debug.Log($\"{1 2}\");", "the end of the hole"),
+        ("Debug.Log($\"{1\");", "unterminated literal"),
+        ("Program p = null; Debug.Log($\"{p}\");", "has no `string ToString()`"),
+    ] {
+        let e = error(&format!("class Program {{ void Main() {{ {src} }} }}"));
+        assert!(e.contains(want), "{src}: {e}");
+    }
+}
+
 #[test]
 fn string_faults_and_errors() {
     let limits = Limits::default();

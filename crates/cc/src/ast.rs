@@ -189,6 +189,8 @@ pub enum ExprKind {
     /// `'a'`: a code point
     Char(u32),
     Str(String),
+    /// `$"..."`: the parts of one concatenation (text, holes)
+    Interp(Vec<Expr>),
     Bool(bool),
     Null,
     This,

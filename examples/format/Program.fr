@@ -1,0 +1,82 @@
+namespace FormatDemo;
+
+using Ferrite;
+
+// Interpolated strings and StringBuilder: numbers updated each frame by
+// their formats ($"{x:F2}", N0, X6, P0, D4), and a table put together
+// with a StringBuilder. Key q (or a message 0) quits.
+class Program {
+    Window window;
+    TextView[] values = new TextView[6];
+    TextView table;
+    int start;
+    int frames;
+
+    View Line(int i, string name) {
+        values[i] = new TextView("", size: 30, alignX: 1);
+        return new Row(children: new View[] {
+            new SizedBox(width: 220, child: new TextView(name, size: 30, color: 0xff90a4ae)),
+            new SizedBox(width: 300, child: values[i])
+        });
+    }
+
+    void Frame() {
+        frames++;
+        int ms = Looper.Millis() - start;
+        float t = ms / 1000.0;
+        float p = (ms % 5000) / 5000.0;
+        int color = 0xff0000 * (frames % 2) + (frames * 2654435 & 0xffff);
+        values[0].Text = $"{t:F2} s";
+        values[1].Text = $"{frames:N0}";
+        values[2].Text = $"{frames * 1234567:N0}";
+        values[3].Text = $"#{color & 0xffffff:X6}";
+        values[4].Text = $"{p:P0}";
+        values[5].Text = $"{frames % 10000:D4}";
+        Looper.PostFrame(() => Frame());
+    }
+
+    string Table() {
+        string[] names = new string[] { "Ankara", "İstanbul", "İzmir", "Bursa", "Antalya" };
+        int[] people = new int[] { 5803482, 15655924, 4479525, 3214571, 2722103 };
+        float[] area = new float[] { 25632.4, 5461.2, 11891.0, 10813.0, 20177.0 };
+        StringBuilder b = new StringBuilder();
+        int total = 0;
+        for (int i = 0; i < names.Length; i++) {
+            total += people[i];
+            b.Append($"{i + 1}. {names[i]}: {people[i]:N0} people, ");
+            b.AppendLine($"{people[i] / area[i]:N1} a km²");
+        }
+        b.Append($"Together {total:N0}, {names.Length} cities");
+        return b.ToString();
+    }
+
+    void On(int what, int arg, string text) {
+        if (what == 0 || (Input.IsKey(what) && arg == 'q')) {
+            Looper.Quit();
+        }
+    }
+
+    void Main() {
+        table = new TextView(Table(), size: 24, color: 0xffcfd8dc);
+        window = new Window(new Container(
+            color: 0xff11171a,
+            padding: 32,
+            child: new Column(
+                crossAxis: CrossAxis.Start,
+                spacing: 14,
+                children: new View[] {
+                    new TextView("$\"{x:F2}\" and StringBuilder", size: 40),
+                    Line(0, "F2"),
+                    Line(1, "N0"),
+                    Line(2, "N0 (big)"),
+                    Line(3, "X6"),
+                    Line(4, "P0"),
+                    Line(5, "D4"),
+                    new SizedBox(height: 16),
+                    table
+                })));
+        window.Handler = On;
+        start = Looper.Millis();
+        Frame();
+    }
+}

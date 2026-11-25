@@ -135,6 +135,9 @@ Working branch: `main`.
   the FreeType License (FTL, credit in the docs), not its GPL option.
 - `lib/*.fr` — the framework (namespace `Ferrite`), its own library module
   (`ferrite.framework`); apps import from it and the loader links them.
+  `String.fr`, `Numbers.fr` (`ToString(format)`: the VM's `Format`
+  intrinsics), `StringBuilder.fr`; `$"..."` is the compiler's (lexer:
+  `Tok::Interp`, parser: `interp`, codegen: `interp` into one `concat`).
   Views are here, in the language (`View.fr`, `ViewGroup.fr`, `Layout.fr`:
   Flutter's layout protocol and layouts (`Row`, `Column`, `Expanded`,
   `Padding`, `Stack`, ...) on the one retained tree, `Widgets.fr` with

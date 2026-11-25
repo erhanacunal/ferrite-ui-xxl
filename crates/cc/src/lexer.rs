@@ -13,7 +13,24 @@ pub enum Tok {
     Str(String),
     /// a keyword or punctuation, as written
     Sym(&'static str),
+    /// `$"..."`: its text and its holes, in order
+    Interp(Vec<Piece>),
     Eof,
+}
+
+/// A part of an interpolated string.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Piece {
+    /// text (escapes and `{{` / `}}` resolved)
+    Text(String),
+    /// `{expr,align:format}`: the expression's tokens (ending with `Eof`),
+    /// the width (negative: on the left) and the format, as written
+    Hole {
+        toks: Vec<Token>,
+        align: Option<i64>,
+        format: Option<String>,
+        pos: Pos,
+    },
 }
 
 const KEYWORDS: &[&str] = &[
@@ -63,15 +80,37 @@ const PUNCT: &[&str] = &[
     "-", "*", "/", "%", "<", ">", "!", "~", "&", "|", "^", "[", "]", ":", "?",
 ];
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct Token {
     pub tok: Tok,
     pub pos: Pos,
 }
 
+/// A `\` escape's character (`e` the byte after the `\`).
+fn escape(e: u8) -> Option<char> {
+    Some(match e {
+        b'n' => '\n',
+        b't' => '\t',
+        b'r' => '\r',
+        b'0' => '\0',
+        b'\\' => '\\',
+        b'"' => '"',
+        b'\'' => '\'',
+        _ => return None,
+    })
+}
+
+const BAD_ESCAPE: &str = "unknown escape (`\\n \\t \\r \\0 \\\\ \\\" \\'`)";
+
 pub fn lex(file: u16, src: &str) -> Result<Vec<Token>, Diag> {
+    lex_at(file, src, 1, 1)
+}
+
+/// The tokens of `src`, which starts at `line`, `col` of the file.
+fn lex_at(file: u16, src: &str, line: u32, col: u32) -> Result<Vec<Token>, Diag> {
     let b = src.as_bytes();
     let mut out = Vec::new();
-    let (mut i, mut line, mut col) = (0usize, 1u32, 1u32);
+    let (mut i, mut line, mut col) = (0usize, line, col);
     let pos = |line, col| Pos { file, line, col };
     while i < b.len() {
         let ch = b[i];
@@ -118,6 +157,16 @@ pub fn lex(file: u16, src: &str) -> Result<Vec<Token>, Diag> {
         }
         let p = pos(line, col);
         let start = i;
+        if b[i..].starts_with(b"$\"") {
+            let (pieces, end) = interpolated(file, src, i, line, col)?;
+            col += src[i..end].chars().count() as u32;
+            i = end;
+            out.push(Token {
+                tok: Tok::Interp(pieces),
+                pos: p,
+            });
+            continue;
+        }
         if ch.is_ascii_alphabetic() || ch == b'_' {
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                 i += 1;
@@ -153,21 +202,7 @@ pub fn lex(file: u16, src: &str) -> Result<Vec<Token>, Diag> {
                 }
                 let e = b.get(i).copied().unwrap_or(0);
                 i += 1;
-                text.push(match e {
-                    b'n' => '\n',
-                    b't' => '\t',
-                    b'r' => '\r',
-                    b'0' => '\0',
-                    b'\\' => '\\',
-                    b'"' => '"',
-                    b'\'' => '\'',
-                    _ => {
-                        return Err(Diag::new(
-                            p,
-                            "unknown escape (`\\n \\t \\r \\0 \\\\ \\\" \\'`)",
-                        ));
-                    }
-                });
+                text.push(escape(e).ok_or_else(|| Diag::new(p, BAD_ESCAPE))?);
             }
             let tok = if quote == b'"' {
                 Tok::Str(text)
@@ -265,4 +300,143 @@ pub fn lex(file: u16, src: &str) -> Result<Vec<Token>, Diag> {
         pos: pos(line, col),
     });
     Ok(out)
+}
+
+/// The interpolated string `$"..."` at `src[at..]` (at `line`, `col`):
+/// its pieces and where it ends.
+fn interpolated(
+    file: u16,
+    src: &str,
+    at: usize,
+    line: u32,
+    col: u32,
+) -> Result<(Vec<Piece>, usize), Diag> {
+    let b = src.as_bytes();
+    let p = Pos { file, line, col };
+    // the position of byte `k` (on the same line)
+    let at_byte = |k: usize| Pos {
+        col: col + src[at..k].chars().count() as u32,
+        ..p
+    };
+    let unterminated = |k: usize| {
+        let why = if b.get(k) == Some(&b'\n') {
+            "unterminated literal (a line break inside)"
+        } else {
+            "unterminated literal"
+        };
+        Diag::new(p, why)
+    };
+    let mut pieces = Vec::new();
+    let mut text = String::new();
+    let mut i = at + 2;
+    loop {
+        let Some(&c) = b.get(i).filter(|&&c| c != b'\n') else {
+            return Err(unterminated(i));
+        };
+        match c {
+            b'"' => {
+                i += 1;
+                break;
+            }
+            b'\\' => {
+                let e = b.get(i + 1).copied().unwrap_or(0);
+                text.push(escape(e).ok_or_else(|| Diag::new(p, BAD_ESCAPE))?);
+                i += 2;
+            }
+            b'{' if b.get(i + 1) == Some(&b'{') => {
+                text.push('{');
+                i += 2;
+            }
+            b'}' if b.get(i + 1) == Some(&b'}') => {
+                text.push('}');
+                i += 2;
+            }
+            b'}' => {
+                return Err(Diag::new(
+                    at_byte(i),
+                    "a `}` alone in an interpolated string (`}}` writes one)",
+                ));
+            }
+            b'{' => {
+                if !text.is_empty() {
+                    pieces.push(Piece::Text(core::mem::take(&mut text)));
+                }
+                let hp = at_byte(i);
+                let start = i + 1;
+                // the expression ends at a `,` or `:` outside brackets
+                // (`?:` goes in parentheses), or at the closing `}`
+                let (mut j, mut depth) = (start, 0i32);
+                let (mut comma, mut colon) = (None, None);
+                loop {
+                    let Some(&c) = b.get(j).filter(|&&c| c != b'\n') else {
+                        return Err(unterminated(j));
+                    };
+                    match c {
+                        b'"' | b'\'' if colon.is_none() => {
+                            // a literal inside: skipped
+                            j += 1;
+                            loop {
+                                match b.get(j) {
+                                    None | Some(b'\n') => return Err(unterminated(j)),
+                                    Some(b'\\') => j += 2,
+                                    Some(&q) if q == c => break,
+                                    _ => j += 1,
+                                }
+                            }
+                        }
+                        b'(' | b'[' | b'{' if colon.is_none() => depth += 1,
+                        b')' | b']' if colon.is_none() => depth -= 1,
+                        b'}' if depth > 0 && colon.is_none() => depth -= 1,
+                        b'}' => break,
+                        b',' if depth == 0 && comma.is_none() && colon.is_none() => {
+                            comma = Some(j)
+                        }
+                        b':' if depth == 0 && colon.is_none() => colon = Some(j),
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                let end = comma.or(colon).unwrap_or(j);
+                if src[start..end].trim().is_empty() {
+                    return Err(Diag::new(hp, "an empty `{}` in an interpolated string"));
+                }
+                let toks = lex_at(file, &src[start..end], line, at_byte(start).col)?;
+                let align = match comma {
+                    Some(k) => Some(
+                        src[k + 1..colon.unwrap_or(j)]
+                            .trim()
+                            .parse::<i64>()
+                            .ok()
+                            .filter(|v| v.abs() <= 1000)
+                            .ok_or_else(|| {
+                                Diag::new(
+                                    at_byte(k),
+                                    "a hole's width is a number up to 1000 (`{x,8}`; `{x,-8}`: on the left)",
+                                )
+                            })?,
+                    ),
+                    None => None,
+                };
+                let format = colon
+                    .map(|k| src[k + 1..j].to_string())
+                    .filter(|f| !f.is_empty());
+                pieces.push(Piece::Hole {
+                    toks,
+                    align,
+                    format,
+                    pos: hp,
+                });
+                i = j + 1;
+            }
+            _ => {
+                let n = src[i..].chars().next().unwrap().len_utf8();
+                text.push_str(&src[i..i + n]);
+                i += n;
+            }
+        }
+    }
+    if !text.is_empty() {
+        pieces.push(Piece::Text(text));
+    }
+    Ok((pieces, i))
 }

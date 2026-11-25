@@ -4,9 +4,17 @@ namespace Ferrite;
 public class Int {
     // decimal, surrounding white space allowed; else a `Format` fault
     public static extern int Parse(string s);
+    private static extern string Format(int v, string format);
 
-    public static string ToString(int v) {
-        return "" + v;
+    // `v.ToString("D4")`, also `$"{v:D4}"`: .NET's standard formats (the
+    // invariant culture): `D`n at least n digits, `X`n / `x`n hex, `F`n n
+    // decimals, `N`n the same with `,` between thousands, `P`n a percent,
+    // `G` as without; another faults with `Format`.
+    public static string ToString(int v, string format = null) {
+        if (format == null) {
+            return "" + v;
+        }
+        return Format(v, format);
     }
 
     public static int Abs(int v) {
@@ -24,9 +32,15 @@ public class Int {
 
 public class Float {
     public static extern float Parse(string s);
+    private static extern string Format(float v, string format);
 
-    public static string ToString(float v) {
-        return "" + v;
+    // `v.ToString("F2")`, also `$"{v:F2}"`: `F`n, `N`n, `P`n, `G` as an
+    // int's (a half rounds away from zero).
+    public static string ToString(float v, string format = null) {
+        if (format == null) {
+            return "" + v;
+        }
+        return Format(v, format);
     }
 }
 

@@ -1055,6 +1055,16 @@ opaque.
   by their translation) and `Insert`. The frame clock was the panel's
   vsync already (`Vm::vsync`). Left: a faded group as one layer, a clip
   that turns (both in gfx and the GPU player).
+- 2026-11-25: string formatting (the user's choice: interpolation and
+  `StringBuilder`). `$"..."` is lexed into text and holes (each hole's
+  expression lexed on its own, at its column), the parser makes
+  `{e:f}` into `e.ToString(f)` and `{e,w}` into `PadLeft` / `PadRight`
+  of the hole's text, the compiler joins the parts in one `concat` (an
+  object's `ToString()` called on the way, null ""): no new instruction.
+  Number formats are VM intrinsics (`Int.Format` / `Float.Format`, .NET's
+  D, X, F, N, P, G; a half away from zero from the f32's exact decimals);
+  `StringBuilder` is the framework's, in the language (pieces joined once
+  by `string.Join`). `examples/format`.
 - 2026-11-25: view layers (the user's choice among layers, clips that
   aren't rectangles and the language's next items). `View.Layer`, a
   node's `layer`: gfx plays the node's list (and its nodes) in software
@@ -1087,5 +1097,5 @@ opaque.
    changes). Later
    for speed: inlining small methods (constructors and accessors that only
    move fields), a generational collector.
-2. Packed `byte[]`, string interpolation, `StringBuilder`.
+2. Packed `byte[]` (interpolation and `StringBuilder`: done).
 3. Multicast delegates / events.

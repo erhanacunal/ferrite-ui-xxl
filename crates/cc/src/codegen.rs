@@ -2152,6 +2152,7 @@ impl<'a> Gen<'a> {
                 fx.emit_ri(op::CONST, r, *c as i32);
                 Ok(Val::temp(Ty::Char, r))
             }
+            ExprKind::Interp(parts) => self.interp(fx, parts, pos),
             ExprKind::Str(text) => {
                 let i = self.intern(text);
                 let i = u16::try_from(i)
@@ -2895,6 +2896,72 @@ impl<'a> Gen<'a> {
             Some(ps) => self.concat(fx, &ps, pos),
             None => Ok(acc.0),
         }
+    }
+
+    /// `$"..."`: the texts of its parts in one `concat` (32 parts at a
+    /// time), an object's its `ToString()` (null: "").
+    fn interp(&mut self, fx: &mut Fx, parts: &[Expr], pos: Pos) -> R<Val> {
+        match parts {
+            [] => {
+                let e = Expr {
+                    kind: ExprKind::Str(String::new()),
+                    pos,
+                };
+                return self.expr(fx, &e);
+            }
+            [e] if matches!(e.kind, ExprKind::Str(_)) => return self.expr(fx, e),
+            _ => {}
+        }
+        let mut ps: Vec<(Val, Pos)> = Vec::with_capacity(parts.len());
+        for e in parts {
+            // values read so far stay as they were (`$"{i}{i++}"`)
+            for (v, _) in ps.iter_mut() {
+                *v = fx.stabilize(*v, e, pos)?;
+            }
+            let v = self.expr(fx, e)?;
+            let v = self.text_of(fx, v, e.pos)?;
+            if ps.len() == 32 {
+                let head = self.concat(fx, &ps, pos)?;
+                ps = vec![(head, pos)];
+            }
+            ps.push((v, e.pos));
+        }
+        self.concat(fx, &ps, pos)
+    }
+
+    /// An object's text for a hole: its `ToString()`, "" for null; other
+    /// values as they are (`concat` takes them).
+    fn text_of(&mut self, fx: &mut Fx, v: Val, pos: Pos) -> R<Val> {
+        let Ty::Class(c) = v.ty else {
+            return Ok(v);
+        };
+        if self.classes[c].is_delegate {
+            return Ok(v);
+        }
+        let Some(mi) = self.lookup_method(c, "ToString").filter(|&m| {
+            let m = &self.methods[m];
+            !m.is_static && m.params.is_empty() && m.ret == Ty::Str
+        }) else {
+            return Err(Diag::new(
+                pos,
+                format!(
+                    "`{}` has no `string ToString()` to put in a string",
+                    self.ty_name(v.ty)
+                ),
+            ));
+        };
+        let i = self.intern("");
+        let i = u16::try_from(i).map_err(|_| Diag::new(pos, "too many strings in the module"))?;
+        let r = fx.temp(true, pos)?;
+        fx.emit_rc(op::SCONST, r, i);
+        let end = fx.label();
+        fx.jump(op::JZ, Some(v.reg), end);
+        let t = self.invoke(fx, mi, Some(v.reg), &[], false, pos)?;
+        fx.mov(r, t.reg);
+        fx.release(t);
+        fx.bind(end);
+        fx.release(v);
+        Ok(Val::temp(Ty::Str, r))
     }
 
     /// The texts of `parts` (strings, null as "", numbers, chars, bools)
@@ -4277,7 +4344,7 @@ fn writes_locals(e: &Expr) -> bool {
         ExprKind::Binary(_, a, b) => writes_locals(a) || writes_locals(b),
         ExprKind::Cond(a, b, c) => writes_locals(a) || writes_locals(b) || writes_locals(c),
         ExprKind::Call(c, args) => writes_locals(c) || args.iter().any(writes_locals),
-        ExprKind::New(_, args) => args.iter().any(writes_locals),
+        ExprKind::New(_, args) | ExprKind::Interp(args) => args.iter().any(writes_locals),
         _ => false,
     }
 }
@@ -4407,7 +4474,9 @@ impl Capture {
                 self.expr(c);
                 args.iter().for_each(|a| self.expr(a));
             }
-            ExprKind::New(_, args) => args.iter().for_each(|a| self.expr(a)),
+            ExprKind::New(_, args) | ExprKind::Interp(args) => {
+                args.iter().for_each(|a| self.expr(a))
+            }
             ExprKind::NewArray { len, init, .. } => {
                 if let Some(l) = len {
                     self.expr(l);

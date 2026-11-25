@@ -12,7 +12,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use ferrite_format::{Kind, MethodDef, TypeRef};
 
-use crate::{Fault, Vm, builtin, read_str};
+use crate::{Fault, Number, Vm, builtin, format_number, read_str};
 
 /// Set in `Native::id` for an intrinsic (the rest: its index in `TABLE`).
 pub const BIT: u32 = 0x8000_0000;
@@ -36,6 +36,8 @@ enum Op {
     ToChars,
     ParseInt,
     ParseFloat,
+    FormatInt,
+    FormatFloat,
     IsDigit,
     IsLetter,
     IsWhiteSpace,
@@ -144,6 +146,8 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (STR, "ToChars", Op::ToChars, &[S], CS),
     ("Ferrite.Int", "Parse", Op::ParseInt, &[S], I),
     ("Ferrite.Float", "Parse", Op::ParseFloat, &[S], F),
+    ("Ferrite.Int", "Format", Op::FormatInt, &[I, S], S),
+    ("Ferrite.Float", "Format", Op::FormatFloat, &[F, S], S),
     (CHR, "IsDigit", Op::IsDigit, &[C], B),
     (CHR, "IsLetter", Op::IsLetter, &[C], B),
     (CHR, "IsWhiteSpace", Op::IsWhiteSpace, &[C], B),
@@ -376,6 +380,16 @@ impl Vm {
                     .parse::<f32>()
                     .map_err(|_| Fault::Format)?
                     .to_bits()
+            }
+            Op::FormatInt | Op::FormatFloat => {
+                let n = if matches!(op, Op::FormatInt) {
+                    Number::Int(a(0) as i32)
+                } else {
+                    Number::Float(f32::from_bits(a(0)))
+                };
+                let spec = self.text(a(1))?;
+                let s = format_number(n, &spec).ok_or(Fault::Format)?;
+                self.new_string(s.as_bytes())?
             }
             Op::IsDigit => ch(a(0)).is_ascii_digit() as u32,
             Op::IsLetter => ch(a(0)).is_alphabetic() as u32,
