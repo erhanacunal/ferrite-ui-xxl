@@ -155,7 +155,8 @@ pub(crate) fn key(op: &Op, m: &Matrix, clip: IRect, paint: &Paint) -> Option<(u6
 
 /// A part of what an op rendered to.
 pub(crate) enum Piece {
-    Tris(Vec<Vtx>),
+    /// triangles, and their number for the player
+    Tris(Vec<Vtx>, u64),
     /// a rectangle's coverage, and its number for the player
     Mask(IRect, Vec<u8>, u64),
 }
@@ -178,7 +179,7 @@ pub struct Cache {
     seen: Vec<u64>,
     frame: u32,
     bytes: usize,
-    /// masks numbered so far
+    /// pieces numbered so far
     ids: u64,
     /// what the op being rendered makes, to keep
     capture: Option<(u64, Vec<Piece>)>,
@@ -224,10 +225,16 @@ impl Cache {
         }
     }
 
-    /// The op being rendered made these triangles.
-    pub(crate) fn tris(&mut self, tris: &[Vtx]) {
-        if let Some((_, pieces)) = &mut self.capture {
-            pieces.push(Piece::Tris(tris.to_vec()));
+    /// The op being rendered made these triangles: their number for the
+    /// player (0: not kept).
+    pub(crate) fn tris(&mut self, tris: &[Vtx]) -> u64 {
+        match &mut self.capture {
+            Some((_, pieces)) => {
+                self.ids += 1;
+                pieces.push(Piece::Tris(tris.to_vec(), self.ids));
+                self.ids
+            }
+            None => 0,
         }
     }
 
@@ -255,7 +262,7 @@ impl Cache {
             let bytes = pieces
                 .iter()
                 .map(|p| match p {
-                    Piece::Tris(t) => core::mem::size_of_val(&t[..]),
+                    Piece::Tris(t, _) => core::mem::size_of_val(&t[..]),
                     Piece::Mask(_, c, _) => c.len(),
                 })
                 .sum::<usize>()

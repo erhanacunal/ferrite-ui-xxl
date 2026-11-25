@@ -62,7 +62,9 @@ Working branch: `main`.
   frame; `GET /api/screen[?scale=N]` a BMP of it), `gpu.rs` (the Mali-400
   player: a list as `ui_flat` quads, a glyph atlas, image textures, in
   strips of 1024 tiles; `Damage`: only the tiles whose draws changed are
-  rendered, so whatever changes a draw's pixels must change its number; self-tested at start, else the software player;
+  rendered, so whatever changes a draw's pixels must change its number; `Shape`:
+  a kept draw's vertices and numbers, so what they depend on must be in
+  its name; self-tested at start, else the software player;
   `POST /api/gpu?on=0|1` switches it, the two agree to rounding),
   `shaders.rs` (generated from `shaders/*.vert|frag` by the HAL's
   `tools/shaderc` in WSL: `shaderc.py -o src/shaders.rs shaders/ui_flat.vert

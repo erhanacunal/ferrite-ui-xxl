@@ -519,7 +519,7 @@ impl List {
                 h,
                 clip,
             } => image(s, clip, img, x, y, w, h),
-            Draw::Tris { tris, fill } => raster::tris(s, tris, &fill),
+            Draw::Tris { tris, fill, .. } => raster::tris(s, tris, &fill),
             Draw::Mask {
                 rect, cov, fill, ..
             } => raster::mask(s, rect, cov, &fill),
@@ -581,7 +581,11 @@ impl List {
                     continue;
                 };
                 let kept = cache.replay(key, |piece| match piece {
-                    cache::Piece::Tris(tris) => f(Draw::Tris { tris, fill }),
+                    cache::Piece::Tris(tris, id) => f(Draw::Tris {
+                        tris,
+                        fill,
+                        id: *id,
+                    }),
                     cache::Piece::Mask(rect, cov, id) => f(Draw::Mask {
                         rect: *rect,
                         cov,
@@ -928,11 +932,12 @@ fn emit_mesh(sc: &mut Scratch, st: &State, f: &mut impl FnMut(Draw<'_>)) {
     if !clip_mesh(sc, st.clip) {
         return;
     }
-    sc.cache.tris(&sc.clipped);
+    let id = sc.cache.tris(&sc.clipped);
     if let Some(fill) = fill_of(st, &mut sc.baked) {
         f(Draw::Tris {
             tris: &sc.clipped,
             fill,
+            id,
         });
     }
 }
@@ -1243,6 +1248,7 @@ fn image_under(
         f(Draw::Tris {
             tris: &sc.clipped,
             fill: Fill::Image(image, to_image),
+            id: 0,
         });
     }
 }
@@ -1486,7 +1492,15 @@ pub enum Draw<'a> {
         clip: IRect,
     },
     /// a shape: triangles (three [`Vtx`] each, inside the clip)
-    Tris { tris: &'a [Vtx], fill: Fill<'a> },
+    ///
+    /// `id`: 0, or a number that stays with these triangles from frame to
+    /// frame while the shape is drawn the same way (a player may keep
+    /// what it made of them).
+    Tris {
+        tris: &'a [Vtx],
+        fill: Fill<'a>,
+        id: u64,
+    },
     /// a path's fill (a stroke, text under a matrix that bends them):
     /// `rect`'s pixels covered by `cov` (its width a row, 0..=255; inside
     /// the clip)

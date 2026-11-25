@@ -521,11 +521,30 @@ platform port, so the render tree is ported once, onto the new view model.
   strips again (1.2 ms of the views' 2.7), and in matrix turned text's
   coverage (3.4 + 0.8 ms).
 
+- 2026-11-25: the GPU player keeps what a draw came to. gfx numbers the
+  triangles it keeps (`Draw::Tris`'s `id`, as a mask's); the player
+  (`Shape`) keeps their vertices and their numbers for `Damage` by that
+  and the fill, and a text's quads by its string, place, colour and clip
+  from the second frame in a row: drawn again, they aren't converted or
+  numbered. A frame is a list of items (vertices an attribute each, in
+  the frame or in a kept shape); only the triangles reaching the tiles
+  rendered are picked (`gather`) and written once, straight into the GPU
+  frame's memory (the HAL's `MeshBuilder::attribute_with`), instead of
+  every triangle into its strip and from there into the mesh. Up to 1024
+  changed tiles anywhere are one GPU frame of the whole screen instead of
+  one a strip (the tiles then share polygon lists, which costs less than
+  the frames did); the HAL writes the four PPs' tile streams in one walk
+  (`mali::tile_streams`). Board, GPU = software as before (within 4):
+  `examples/views` a tap's frame 2.6 -> 1.65 ms (strips 1.81 -> 0.95: the
+  GPU's run 0.83 -> 0.58, picking 0.49 -> 0.07, streams 0.24 -> 0.07;
+  258 tiles, 1 GPU frame instead of 4.5), `examples/matrix` 10.0 -> 7.8
+  ms (strips 3.75 -> 2.85). What is left of a views frame: the GPU 0.58,
+  the changed arc's vertices and numbers and the kept shapes' numbers
+  0.55, the list's walk 0.15.
+
 ## Next steps
 
-1. Views next: the player keeping an unchanged shape's vertices (and a
-   strip's meshes) instead of making them again each frame (now the
-   largest part of a views frame); scrolling (`ScrollView`: a
+1. Views next: scrolling (`ScrollView`: a
    node's offset, a fling), more widgets (image, check box, slider, text
    input with the keyboard), gravity and alignment, focus and keys,
    animations (a view's translation / alpha / scale as node properties,

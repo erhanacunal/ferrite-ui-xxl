@@ -26,6 +26,13 @@
 //! A coverage gfx keeps from frame to frame (`Draw::Mask`'s `id`) keeps
 //! its texture here.
 //!
+//! What doesn't change isn't made again either ([`Shape`]): the vertices
+//! and the numbers of a shape gfx keeps (`Draw::Tris`'s `id`) and of a
+//! text drawn again are kept as they were made, and a frame's triangles
+//! are copied only into the strips that are rendered, those reaching the
+//! tiles that are (`Player::gather`): a frame that changes little costs
+//! its list's walk and a number a draw.
+//!
 //! [`start`] brings the GPU up (the heap mapped: the framebuffers, textures
 //! and atlas are heap memory; the clock raised to 400 MHz) and runs a
 //! self-test; any failure leaves the display on the software player.
@@ -50,6 +57,9 @@ use crate::shaders::{UI_FLAT, UI_SOLID};
 /// `gpu::MAX_TILES` tiles share polygon list blocks).
 const FRAME_TILES: usize = 1024;
 const TILE: usize = mali::TILE;
+/// Up to this many changed tiles, anywhere on the screen, are one GPU
+/// frame.
+const ONE_FRAME_TILES: usize = 1024;
 /// Side of the glyph atlas, texels (ARGB: 4 MiB). Texel coordinates are
 /// exact across 1280 texels (the self-test).
 const ATLAS: usize = 1024;
@@ -405,22 +415,101 @@ struct Vert {
     color: [f32; 4],
 }
 
-/// Triangles in a row of one texture: a strip's vertices `from..to` (one
-/// draw).
+/// Triangles in a row of one texture: a strip's pieces `from..to`, `verts`
+/// vertices in all (one draw).
 struct Run {
     tex: Tex,
     from: usize,
     to: usize,
+    verts: usize,
 }
 
-/// What one GPU frame draws: the triangles that reach its lines, in the
-/// list's order, as the attributes the mesh takes (y from its first line).
+/// Vertices `from..to` of the frame's item `item`.
+struct Piece {
+    item: usize,
+    from: usize,
+    to: usize,
+}
+
+/// What a draw came to, kept while it is drawn every frame: its triangles
+/// and what it adds to [`Damage`] (numbers and boxes).
+struct Shape {
+    verts: Verts,
+    adds: Vec<(u64, [f32; 4])>,
+    /// its [`Item`]'s
+    small: bool,
+    b: [f32; 4],
+}
+
+/// Triangles of one texture in the frame, in the list's order: `from..to`
+/// of the frame's vertices, or of the kept shape's.
+struct Item {
+    tex: Tex,
+    /// plain and small: may go on in a text's draw (`Player::ran`)
+    small: bool,
+    /// the box around them (left, top, right, bottom)
+    b: [f32; 4],
+    from: usize,
+    to: usize,
+    kept: Option<Arc<Shape>>,
+}
+
+/// What one GPU frame draws: the triangles that reach its tiles, in the
+/// list's order, where they are (copied once, into the frame's meshes).
 #[derive(Default)]
 struct Strip {
+    pieces: Vec<Piece>,
+    runs: Vec<Run>,
+    verts: usize,
+}
+
+/// Vertices as a mesh takes them: an attribute each.
+#[derive(Default)]
+struct Verts {
     pos: Vec<[f32; 2]>,
     uv: Vec<[f32; 2]>,
     color: Vec<[f32; 4]>,
-    runs: Vec<Run>,
+}
+
+impl Verts {
+    fn len(&self) -> usize {
+        self.pos.len()
+    }
+
+    fn clear(&mut self) {
+        self.pos.clear();
+        self.uv.clear();
+        self.color.clear();
+    }
+
+    fn push(&mut self, v: Vert) {
+        self.pos.push(v.pos);
+        self.uv.push(v.uv);
+        self.color.push(v.color);
+    }
+
+    /// Those from `at` on, taken out.
+    fn split_off(&mut self, at: usize) -> Verts {
+        Verts {
+            pos: self.pos.split_off(at),
+            uv: self.uv.split_off(at),
+            color: self.color.split_off(at),
+        }
+    }
+}
+
+/// The `pieces`' values (`of` gives a piece's) into `out`, in order.
+fn fill<'a, const N: usize>(
+    out: &mut [[f32; N]],
+    pieces: &[Piece],
+    of: impl Fn(&Piece) -> &'a [[f32; N]],
+) {
+    let mut at = 0;
+    for p in pieces {
+        let v = of(p);
+        out[at..at + v.len()].copy_from_slice(v);
+        at += v.len();
+    }
 }
 
 /// GPU time of the frames played, µs summed (for the display's log line).
@@ -442,6 +531,14 @@ pub struct Times {
     pub clean_us: u64,
     /// tiles rendered (the others were as the frame has them)
     pub tiles: u64,
+    /// of the strips, MCT counts: picking a strip's triangles, the tiles'
+    /// streams, the meshes and draws
+    pub gather: u64,
+    pub streams: u64,
+    pub meshes: u64,
+    /// draws that were kept ones, and that weren't
+    pub kept: u64,
+    pub made: u64,
 }
 
 /// What [`Times::render`] and [`Times::draw`] are split by.
@@ -470,14 +567,25 @@ pub struct Player {
     frame: u32,
     serials: u64,
     damage: Damage,
-    /// a strip's triangles that reach the tiles rendered
-    culled: Strip,
+    /// the strip being drawn: the triangles that reach the tiles rendered
+    mesh: Strip,
     /// a shape's triangles' numbers and boxes (`ran`)
     parts: Vec<(u64, [f32; 4])>,
-    /// the triangles of the draw being built (then sorted into `strips`)
-    verts: Vec<Vert>,
-    /// the screen's strips, each `lines` high
-    strips: Vec<Strip>,
+    /// the frame: its triangles in order, and the vertices of those not
+    /// kept
+    items: Vec<Item>,
+    verts: Verts,
+    /// the draw being built: its first item, what it added to `damage`
+    first: usize,
+    adds: Vec<(u64, [f32; 4])>,
+    /// what draws came to, by a number of the draw, and the frame each was
+    /// last drawn in: gone when not drawn
+    shapes: BTreeMap<u64, (Arc<Shape>, u32)>,
+    /// the texts not kept of the last frame (sorted) and of this one: one
+    /// drawn two frames in a row is kept
+    last: Vec<u64>,
+    seen: Vec<u64>,
+    /// a strip's height
     lines: usize,
     /// what the frame starts as (opaque): black, or the list's last
     /// whole-screen CLEAR. The GPU clears each strip to it; a strip
@@ -574,10 +682,15 @@ pub fn start(mct: Mct, first: &Framebuffer, pmic: Max77686) -> Option<Player> {
         frame: 0,
         serials: 0,
         damage: Damage::default(),
-        culled: Strip::default(),
+        mesh: Strip::default(),
         parts: Vec::new(),
-        verts: Vec::new(),
-        strips: Vec::new(),
+        items: Vec::new(),
+        verts: Verts::default(),
+        first: 0,
+        adds: Vec::new(),
+        shapes: BTreeMap::new(),
+        last: Vec::new(),
+        seen: Vec::new(),
         lines: TILE,
         clear: 0xff00_0000,
         scratch: Scratch::default(),
@@ -651,7 +764,18 @@ impl Player {
         let began = Mct::new().count();
         let mut result = Ok(());
         let across = w.div_ceil(TILE);
-        for k in 0..self.strips.len() {
+        // few tiles changed: the screen as one GPU frame of those (the
+        // tiles share polygon lists then, but a frame costs more than
+        // that)
+        let all = across * h.div_ceil(TILE);
+        let (n, b) = self.damage.strip(address, self.clear, 0, all);
+        let one = n <= ONE_FRAME_TILES && n < all;
+        if one && n > 0 {
+            self.times.tiles += n as u64;
+            result = self.strip(w, 0, h, Some(b.map(|t| (t * TILE) as f32)));
+        }
+        let strips = if one { 0 } else { h.div_ceil(lines) };
+        for k in 0..strips {
             let y = k * lines;
             let y1 = (y + lines).min(h);
             // the tiles that aren't what the buffer holds
@@ -664,7 +788,7 @@ impl Player {
             }
             self.times.tiles += n as u64;
             let part = (n < count).then(|| b.map(|t| (t * TILE) as f32));
-            result = self.strip(k, w, y, y1, part);
+            result = self.strip(w, y, y1, part);
             if result.is_err() {
                 break;
             }
@@ -701,10 +825,7 @@ impl Player {
     /// The list as triangles on a `w` x `h` screen (`List::render`), the
     /// textures it needs made.
     fn build(&mut self, list: &List, w: usize, h: usize) -> Result<(), Fail> {
-        self.verts.clear();
         self.damage.begin(w, h);
-        self.strips
-            .resize_with(h.div_ceil(self.lines), Strip::default);
         self.forget();
         self.used_gradients = 0;
         self.used_masks = 0;
@@ -740,12 +861,17 @@ impl Player {
         self.scratch = sc;
         let frame = self.frame;
         self.kept.retain(|_, k| k.1 == frame);
-        self.times.verts += self.strips.iter().map(|s| s.pos.len() as u64).sum::<u64>();
+        self.shapes.retain(|_, s| s.1 == frame);
+        core::mem::swap(&mut self.last, &mut self.seen);
+        self.last.sort_unstable();
+        self.seen.clear();
         result
     }
 
     /// One thing of the list as triangles.
     fn draw(&mut self, d: Draw<'_>, screen: IRect) -> Result<(), Fail> {
+        self.first = self.items.len();
+        self.adds.clear();
         match d {
             Draw::Clear { color, clip } => {
                 if clip == screen {
@@ -766,6 +892,19 @@ impl Player {
                 text,
                 clip,
             } => {
+                // as it was drawn before: its glyphs' quads as they are
+                let mut hash = Hash::new(5 + (self.atlas.emptied << 8));
+                hash.words(&[x as u32, y as u32, px as u32, color]);
+                hash.words(&[clip.x0, clip.y0, clip.x1, clip.y1].map(|v| v as u32));
+                hash.bytes(text.as_bytes());
+                let name = hash.get();
+                if self.again(name, Tex::Atlas) {
+                    return Ok(());
+                }
+                let keep = self.last.binary_search(&name).is_ok();
+                if !keep {
+                    self.seen.push(name);
+                }
                 let color = premultiplied(color);
                 let mut full = false;
                 let mut quads = Vec::new();
@@ -793,6 +932,9 @@ impl Player {
                 }
                 for (r, uv) in quads {
                     self.quad(r, uv, color, Tex::Atlas, clip);
+                }
+                if keep {
+                    self.keep(name);
                 }
             }
             Draw::Image {
@@ -853,29 +995,54 @@ impl Player {
                 let uv = [0.0, 0.0, w / m.w as f32, h / m.h as f32];
                 self.quad(r, uv, color, tex, screen);
             }
-            Draw::Tris { tris, fill } => {
+            Draw::Tris { tris, fill, id } => {
                 let white = WHITE as f32 / 2.0 / ATLAS as f32;
+                // triangles gfx keeps, filled as before: the vertices made
+                // of them then
+                let name = |kind: u32, key: u64| {
+                    let mut hash = Hash::new(id);
+                    hash.words(&[kind, key as u32, (key >> 32) as u32]);
+                    hash.get()
+                };
                 match fill {
                     Fill::Solid(c) => {
                         let key = c as u64;
+                        let name = name(6, key);
+                        if id != 0 && self.again(name, Tex::None) {
+                            return Ok(());
+                        }
                         let c = premultiplied(c);
                         let at = self.verts.len();
-                        self.verts.extend(tris.iter().map(|v| Vert {
-                            pos: [v.x, v.y],
-                            uv: [white, white],
-                            color: [c[0] * v.c, c[1] * v.c, c[2] * v.c, c[3] * v.c],
-                        }));
+                        for v in tris {
+                            self.verts.push(Vert {
+                                pos: [v.x, v.y],
+                                uv: [white, white],
+                                color: [c[0] * v.c, c[1] * v.c, c[2] * v.c, c[3] * v.c],
+                            });
+                        }
                         self.ran(Tex::None, at, key, true);
+                        if id != 0 {
+                            self.keep(name);
+                        }
                     }
                     Fill::Gradient(g) => {
                         let (k, key) = self.gradient(g)?;
+                        let name = name(7, key);
+                        if id != 0 && self.again(name, Tex::Gradient(k)) {
+                            return Ok(());
+                        }
                         let at = self.verts.len();
-                        self.verts.extend(tris.iter().map(|v| Vert {
-                            pos: [v.x, v.y],
-                            uv: [Baked::u(g.t(v.x, v.y)), 0.5],
-                            color: [v.c; 4],
-                        }));
+                        for v in tris {
+                            self.verts.push(Vert {
+                                pos: [v.x, v.y],
+                                uv: [Baked::u(g.t(v.x, v.y)), 0.5],
+                                color: [v.c; 4],
+                            });
+                        }
                         self.ran(Tex::Gradient(k), at, key, true);
+                        if id != 0 {
+                            self.keep(name);
+                        }
                     }
                     // an image under a matrix: each corner's place in it
                     Fill::Image(image, to_image) => {
@@ -886,14 +1053,14 @@ impl Player {
                         let key = hash.get();
                         let (iw, ih) = (image.width() as f32, image.height() as f32);
                         let at = self.verts.len();
-                        self.verts.extend(tris.iter().map(|v| {
+                        for v in tris {
                             let (u, t) = to_image.apply((v.x, v.y));
-                            Vert {
+                            self.verts.push(Vert {
                                 pos: [v.x, v.y],
                                 uv: [u / iw, t / ih],
                                 color: [v.c; 4],
-                            }
-                        }));
+                            });
+                        }
                         self.ran(tex, at, key, true);
                     }
                 }
@@ -1005,12 +1172,9 @@ impl Player {
         hash.floats(&[x0, y0, x1, y1, u(x0), v(y0), u(x1), v(y1)]);
         hash.floats(&color);
         let at = self.verts.len();
-        self.verts.extend(corners(
-            vert(x0, y0),
-            vert(x1, y0),
-            vert(x0, y1),
-            vert(x1, y1),
-        ));
+        for v in corners(vert(x0, y0), vert(x1, y0), vert(x0, y1), vert(x1, y1)) {
+            self.verts.push(v);
+        }
         self.ran(tex, at, hash.get(), false);
     }
 
@@ -1030,55 +1194,103 @@ impl Player {
     /// Nothing drawn so far.
     fn forget(&mut self) {
         self.damage.now.fill(0);
-        for s in &mut self.strips {
-            s.pos.clear();
-            s.uv.clear();
-            s.color.clear();
-            s.runs.clear();
-        }
+        self.items.clear();
+        self.verts.clear();
+        self.first = 0;
     }
 
-    /// The triangles in `verts` from `at` on (of one texture) into the
-    /// strips they reach: joined to a strip's last run if it is of that
-    /// texture, else a new one. For [`Damage`], `key` is their number
-    /// (all in one box), or (`each`) their fill's: each triangle then has
-    /// its own number and box, so a shape that changes in one place
-    /// changes only the tiles there.
+    /// The draw numbered `name`, if it is kept: what it came to then goes
+    /// into the frame (sampling `tex`) and its numbers into [`Damage`].
+    fn again(&mut self, name: u64, tex: Tex) -> bool {
+        let Some((shape, used)) = self.shapes.get_mut(&name) else {
+            return false;
+        };
+        *used = self.frame;
+        self.times.kept += 1;
+        let shape = shape.clone();
+        for &(key, b) in &shape.adds {
+            self.damage.add(key, b);
+        }
+        self.items.push(Item {
+            tex,
+            small: shape.small,
+            b: shape.b,
+            from: 0,
+            to: shape.verts.len(),
+            kept: Some(shape),
+        });
+        true
+    }
+
+    /// The draw just built is kept as `name`: its triangles (if they are
+    /// one item) out of the frame's vertices into a [`Shape`].
+    fn keep(&mut self, name: u64) {
+        if self.items.len() != self.first + 1 {
+            return;
+        }
+        let item = &mut self.items[self.first];
+        if item.kept.is_some() || item.to != self.verts.len() {
+            return;
+        }
+        let verts = self.verts.split_off(item.from);
+        (item.from, item.to) = (0, verts.len());
+        let shape = Arc::new(Shape {
+            verts,
+            adds: self.adds.clone(),
+            small: item.small,
+            b: item.b,
+        });
+        item.kept = Some(shape.clone());
+        self.shapes.insert(name, (shape, self.frame));
+    }
+
+    /// The triangles in `verts` from `at` on (of one texture) are an item
+    /// of the frame (the draw's last, if they go on from it). For
+    /// [`Damage`], `key` is their number (all in one box), or (`each`)
+    /// their fill's: each triangle then has its own number and box, so a
+    /// shape that changes in one place changes only the tiles there.
     fn ran(&mut self, tex: Tex, at: usize, key: u64, each: bool) {
-        let lines = self.lines as f32;
-        let around = |vs: &[Vert]| {
+        let to = self.verts.len();
+        if at >= to {
+            return;
+        }
+        let around = |vs: &[[f32; 2]]| {
             let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-            for v in vs {
-                let [x, y] = v.pos;
+            for &[x, y] in vs {
                 b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
             }
             b
         };
+        let all;
         if !each {
-            self.damage.add(key, around(&self.verts[at..]));
+            all = around(&self.verts.pos[at..]);
+            self.damage.add(key, all);
+            self.adds.push((key, all));
         } else {
             // each triangle's number and box, once
             let mut parts = core::mem::take(&mut self.parts);
             parts.clear();
-            let mut all = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+            let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
             let mut apart = 0;
-            for t in self.verts[at..].chunks_exact(3) {
+            let (pos, color) = (&self.verts.pos[at..], &self.verts.color[at..]);
+            for (t, c) in pos.chunks_exact(3).zip(color.chunks_exact(3)) {
                 let mut hash = Hash::new(key);
-                for v in t {
+                for (p, c) in t.iter().zip(c) {
                     // (the colour's alpha has the coverage; the texel is
                     // the place's)
-                    hash.floats(&[v.pos[0], v.pos[1], v.color[3]]);
+                    hash.floats(&[p[0], p[1], c[3]]);
                 }
-                let b = around(t);
-                all = [
-                    all[0].min(b[0]),
-                    all[1].min(b[1]),
-                    all[2].max(b[2]),
-                    all[3].max(b[3]),
+                let tb = around(t);
+                b = [
+                    b[0].min(tb[0]),
+                    b[1].min(tb[1]),
+                    b[2].max(tb[2]),
+                    b[3].max(tb[3]),
                 ];
-                apart += Damage::tiles(b);
-                parts.push((hash.get(), b));
+                apart += Damage::tiles(tb);
+                parts.push((hash.get(), tb));
             }
+            all = b;
             // each in its own box, unless the boxes together are much
             // more than the shape's (a large shape's fan: every triangle
             // across all of it): then one number in the shape's
@@ -1086,63 +1298,125 @@ impl Player {
                 for &(k, b) in &parts {
                     self.damage.add(k, b);
                 }
+                self.adds.extend_from_slice(&parts);
             } else {
                 let mut hash = Hash::new(key);
                 for &(k, _) in &parts {
                     hash.word(k as u32);
                     hash.word((k >> 32) as u32);
                 }
-                self.damage.add(hash.get(), all);
+                let k = hash.get();
+                self.damage.add(k, all);
+                self.adds.push((k, all));
             }
             self.parts = parts;
         }
         // a small plain shape after text goes on in the text's draw, as
         // the atlas's white: a draw of its own costs more than its texels
         let small = tex == Tex::None && {
-            let twice: f32 = self.verts[at..]
+            let twice: f32 = self.verts.pos[at..]
                 .chunks_exact(3)
                 .map(|t| {
-                    let (a, b, c) = (t[0].pos, t[1].pos, t[2].pos);
+                    let (a, b, c) = (t[0], t[1], t[2]);
                     ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs()
                 })
                 .sum();
             twice < 2.0 * PLAIN_PIXELS
         };
-        let Some(last) = self.strips.len().checked_sub(1) else {
-            return;
-        };
-        for t in self.verts[at..].chunks_exact(3) {
-            let (a, b) = (
-                t[0].pos[1].min(t[1].pos[1]).min(t[2].pos[1]),
-                t[0].pos[1].max(t[1].pos[1]).max(t[2].pos[1]),
-            );
-            // (a float as usize: below 0 is 0)
-            let (first, end) = (
-                ((a / lines) as usize).min(last),
-                ((b / lines) as usize).min(last),
-            );
-            for (k, s) in self.strips[first..=end].iter_mut().enumerate() {
-                let top = (first + k) as f32 * lines;
-                if b <= top || a >= top + lines {
-                    continue;
+        self.times.made += 1;
+        let goes_on = self.items.len() > self.first;
+        match self.items.last_mut() {
+            Some(i)
+                if goes_on && i.kept.is_none() && i.tex == tex && i.small == small && i.to == at =>
+            {
+                i.to = to;
+                i.b = [
+                    i.b[0].min(all[0]),
+                    i.b[1].min(all[1]),
+                    i.b[2].max(all[2]),
+                    i.b[3].max(all[3]),
+                ];
+            }
+            _ => self.items.push(Item {
+                tex,
+                small,
+                b: all,
+                from: at,
+                to,
+                kept: None,
+            }),
+        }
+    }
+
+    /// The frame's triangles that reach the box `b` of the screen (left,
+    /// top, right, bottom), into `mesh`: joined to the last run if it is
+    /// of their texture, else a new one.
+    fn gather(&self, mesh: &mut Strip, b: [f32; 4]) {
+        mesh.pieces.clear();
+        mesh.runs.clear();
+        mesh.verts = 0;
+        for (k, item) in self.items.iter().enumerate() {
+            let ib = item.b;
+            if ib[2] <= b[0] || ib[0] >= b[2] || ib[3] <= b[1] || ib[1] >= b[3] {
+                continue;
+            }
+            let first = mesh.pieces.len();
+            if ib[0] >= b[0] && ib[1] >= b[1] && ib[2] <= b[2] && ib[3] <= b[3] {
+                // all of it
+                mesh.pieces.push(Piece {
+                    item: k,
+                    from: item.from,
+                    to: item.to,
+                });
+            } else {
+                // the triangles that do, a row of them a piece
+                let pos = match &item.kept {
+                    Some(shape) => &shape.verts.pos,
+                    None => &self.verts.pos,
+                };
+                let mut row = item.from;
+                for i in (item.from..item.to).step_by(3) {
+                    let t = &pos[i..i + 3];
+                    let lo = |c: usize| t[0][c].min(t[1][c]).min(t[2][c]);
+                    let hi = |c: usize| t[0][c].max(t[1][c]).max(t[2][c]);
+                    if hi(0) <= b[0] || lo(0) >= b[2] || hi(1) <= b[1] || lo(1) >= b[3] {
+                        if row < i {
+                            mesh.pieces.push(Piece {
+                                item: k,
+                                from: row,
+                                to: i,
+                            });
+                        }
+                        row = i + 3;
+                    }
                 }
-                let from = s.pos.len();
-                for v in t {
-                    s.pos.push([v.pos[0], v.pos[1] - top]);
-                    s.uv.push(v.uv);
-                    s.color.push(v.color);
-                }
-                match s.runs.last_mut() {
-                    Some(r) if r.tex == tex || (small && r.tex == Tex::Atlas) => r.to = from + 3,
-                    _ => s.runs.push(Run {
-                        tex,
-                        from,
-                        to: from + 3,
-                    }),
+                if row < item.to {
+                    mesh.pieces.push(Piece {
+                        item: k,
+                        from: row,
+                        to: item.to,
+                    });
                 }
             }
+            let to = mesh.pieces.len();
+            let verts: usize = mesh.pieces[first..].iter().map(|p| p.to - p.from).sum();
+            if verts == 0 {
+                continue;
+            }
+            mesh.verts += verts;
+            match mesh.runs.last_mut() {
+                Some(r) if r.tex == item.tex || (item.small && r.tex == Tex::Atlas) => {
+                    r.to = to;
+                    r.verts += verts;
+                }
+                _ => mesh.runs.push(Run {
+                    tex: item.tex,
+                    from: first,
+                    to,
+                    verts,
+                }),
+            }
         }
-        self.verts.truncate(at);
     }
 
     /// A texture of `g`'s texels for this frame: its index, and a number
@@ -1210,88 +1484,97 @@ impl Player {
         Ok(())
     }
 
-    /// One GPU frame: strip `k`'s triangles, over lines `y0..y1`, full
-    /// width (whole: the GPU clips them to the frame). `part`: only the
-    /// tiles of `damage.keep` are rendered, all in this box of the strip
-    /// (pixels), and only the triangles that reach it are sent.
+    /// One GPU frame: the triangles that reach lines `y0..y1`, full width
+    /// (whole: the GPU clips them to the frame). `part`: only the tiles of
+    /// `damage.keep` are rendered, all in this box of the strip (pixels),
+    /// and only the triangles that reach it are sent.
     fn strip(
         &mut self,
-        k: usize,
         w: usize,
         y0: usize,
         y1: usize,
         part: Option<[f32; 4]>,
     ) -> Result<(), Fail> {
         let scale = [2.0 / w as f32, 2.0 / (y1 - y0) as f32];
-        let mut culled = core::mem::take(&mut self.culled);
-        if let Some(b) = part {
-            let s = &self.strips[k];
-            culled.pos.clear();
-            culled.uv.clear();
-            culled.color.clear();
-            culled.runs.clear();
-            for run in &s.runs {
-                let from = culled.pos.len();
-                for i in (run.from..run.to).step_by(3) {
-                    let t = &s.pos[i..i + 3];
-                    let lo = |c: usize| t[0][c].min(t[1][c]).min(t[2][c]);
-                    let hi = |c: usize| t[0][c].max(t[1][c]).max(t[2][c]);
-                    if hi(0) <= b[0] || lo(0) >= b[2] || hi(1) <= b[1] || lo(1) >= b[3] {
-                        continue;
-                    }
-                    culled.pos.extend_from_slice(t);
-                    culled.uv.extend_from_slice(&s.uv[i..i + 3]);
-                    culled.color.extend_from_slice(&s.color[i..i + 3]);
-                }
-                if culled.pos.len() > from {
-                    culled.runs.push(Run {
-                        tex: run.tex,
-                        from,
-                        to: culled.pos.len(),
-                    });
-                }
-            }
-        }
+        let top = y0 as f32;
+        let reach = match part {
+            Some(b) => [b[0], b[1] + top, b[2], b[3] + top],
+            None => [f32::MIN, top, f32::MAX, y1 as f32],
+        };
+        let mct = Mct::new();
+        let t0 = mct.count();
+        let mut mesh = core::mem::take(&mut self.mesh);
+        self.gather(&mut mesh, reach);
+        self.times.verts += mesh.verts as u64;
+        let t1 = mct.count();
         let mut frame = self.gpu.frame(Area::new(0, y0, w, y1 - y0), self.clear);
         if part.is_some() {
             let keep = &self.damage.keep;
             frame.only(|i| keep[i]);
         }
+        let t2 = mct.count();
+        self.times.gather += t1 - t0;
+        self.times.streams += t2 - t1;
         let mut result = Ok(());
-        let s = if part.is_some() {
-            &culled
-        } else {
-            &self.strips[k]
+        let s = &mesh;
+        // where a piece's vertices are
+        let (items, verts) = (&self.items, &self.verts);
+        let of = |p: &Piece| match &items[p.item].kept {
+            Some(shape) => &shape.verts,
+            None => verts,
         };
         // nothing here: a rectangle of the clear (a GPU frame without a
         // draw leaves the buffer as it was)
-        let white = WHITE as f32 / 2.0 / ATLAS as f32;
         let (r, b) = (w as f32, (y1 - y0) as f32);
         let blank = (
             corners([0.0, 0.0], [r, 0.0], [0.0, b], [r, b]),
-            [[white, white]; 6],
             [premultiplied(self.clear); 6],
         );
         for i in 0..s.runs.len().max(1) {
-            let (tex, pos, uv, color) = match s.runs.get(i) {
+            let run = s.runs.get(i);
+            let tex = run.map_or(Tex::None, |r| r.tex);
+            let plain = tex == Tex::None;
+            // the vertices straight into the frame's memory
+            let builder = frame.mesh(if plain { &self.plain } else { &self.flat });
+            let builder = match run {
                 Some(run) => {
-                    let at = run.from..run.to;
-                    (run.tex, &s.pos[at.clone()], &s.uv[at.clone()], &s.color[at])
+                    let pieces = &s.pieces[run.from..run.to];
+                    let builder = builder
+                        .attribute_with("pos", run.verts, |out| {
+                            if top == 0.0 {
+                                return fill(out, pieces, |p| &of(p).pos[p.from..p.to]);
+                            }
+                            let mut at = 0;
+                            for p in pieces {
+                                for v in &of(p).pos[p.from..p.to] {
+                                    out[at] = [v[0], v[1] - top];
+                                    at += 1;
+                                }
+                            }
+                        })
+                        .attribute_with("color", run.verts, |out| {
+                            fill(out, pieces, |p| &of(p).color[p.from..p.to])
+                        });
+                    if plain {
+                        builder
+                    } else {
+                        builder.attribute_with("uv", run.verts, |out| {
+                            fill(out, pieces, |p| &of(p).uv[p.from..p.to])
+                        })
+                    }
                 }
-                None => (Tex::None, &blank.0[..], &blank.1[..], &blank.2[..]),
+                None => builder
+                    .attribute("pos", &blank.0)
+                    .attribute("color", &blank.1),
             };
-            if tex == Tex::None {
-                let drawn = frame
-                    .mesh(&self.plain)
-                    .attribute("pos", pos)
-                    .attribute("color", color)
-                    .build()
-                    .map(|mesh| {
-                        frame
-                            .draw(&mesh)
-                            .uniform("scale", &scale)
-                            .blend(Blend::Premultiplied);
-                    });
+            let built = builder.build();
+            if plain {
+                let drawn = built.map(|mesh| {
+                    frame
+                        .draw(&mesh)
+                        .uniform("scale", &scale)
+                        .blend(Blend::Premultiplied);
+                });
                 if let Err(e) = drawn {
                     result = Err(Fail::Gpu(e));
                     break;
@@ -1344,30 +1627,23 @@ impl Player {
             // and unchanged until the frame is shown (the atlas and the
             // gradients change only in `build`, textures go only after the
             // frames).
-            let drawn = unsafe { frame.texture_at(addr, tw, th, stride, format, filter) }.and_then(
-                |texture| {
+            let drawn = built.and_then(|mesh| {
+                unsafe { frame.texture_at(addr, tw, th, stride, format, filter) }.map(|texture| {
                     frame
-                        .mesh(&self.flat)
-                        .attribute("pos", pos)
-                        .attribute("uv", uv)
-                        .attribute("color", color)
-                        .build()
-                        .map(|mesh| {
-                            frame
-                                .draw(&mesh)
-                                .uniform("scale", &scale)
-                                .texture("t", &texture)
-                                .blend(Blend::Premultiplied);
-                        })
-                },
-            );
+                        .draw(&mesh)
+                        .uniform("scale", &scale)
+                        .texture("t", &texture)
+                        .blend(Blend::Premultiplied);
+                })
+            });
             if let Err(e) = drawn {
                 result = Err(Fail::Gpu(e));
                 break;
             }
         }
+        self.times.meshes += mct.count() - t2;
         let started = result.and_then(|()| frame.start().map_err(Fail::Gpu));
-        self.culled = culled;
+        self.mesh = mesh;
         // the PPs draw it while the next strip is put together and goes
         // through the GP (`play` waits for the last)
         let t = started?;

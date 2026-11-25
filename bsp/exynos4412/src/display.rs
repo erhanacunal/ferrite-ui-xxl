@@ -246,15 +246,20 @@ pub async fn task(mut d: Display) {
             if t.frames > 0 {
                 let each = |c: u64| c / COUNTS_PER_US / u64::from(frames);
                 say!(
-                    "display: us a frame: render {:?}, draw {:?} ({:?}), strips {} (GPU run {}, clean {}), {} vertices, {} tiles",
+                    "display: us a frame: render {:?}, draw {:?} ({:?}), strips {} (gather {}, streams {}, meshes {}, GPU run {}, clean {}), {} vertices, {} tiles, {} draws kept, {} made",
                     t.render.map(each),
                     t.draw.map(each),
                     gpu::KINDS,
                     each(t.strips),
+                    each(t.gather),
+                    each(t.streams),
+                    each(t.meshes),
                     t.run_us / u64::from(frames),
                     t.clean_us / u64::from(frames),
                     t.verts / u64::from(frames),
-                    t.tiles / u64::from(frames)
+                    t.tiles / u64::from(frames),
+                    t.kept / u64::from(frames),
+                    t.made / u64::from(frames)
                 );
             }
             (frames, busy, since) = (0, 0, Instant::now());
