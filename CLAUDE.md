@@ -23,7 +23,8 @@ Working branch: `main`.
 - `crates/gfx` — display lists (`List`: a frame as `u32` words) and the
   software player into a `Target` (`no_std`). The VM records an app's
   `Ferrite.Screen` calls into one; the board / `fr run --screen` play it.
-  `List::render` works out the state (clip stack, paint, gradient) and
+  `List::render` works out the state (clip stack, matrix, paint, gradient: a
+  player gets pixels) and
   turns shapes into anti-aliased triangles (`tess.rs`: a 1 px coverage
   fringe, area-true curves) for both players: the software one fills them
   (`raster.rs`), the GPU draws them, so the two agree to rounding. A

@@ -2,7 +2,8 @@ namespace Ferrite;
 
 // How shapes are drawn (Android's Paint): a color (0xAARRGGBB; Alpha is
 // its top byte), filled and / or stroked, the stroke's width (0: one
-// pixel) and how its open ends look, and a LinearGradient in place of the
+// pixel), how its open ends and its corners look (a miter longer than 4
+// half widths is cut as a bevel), and a LinearGradient in place of the
 // color (the color's alpha still applies).
 public class Paint {
     // Style
@@ -13,11 +14,16 @@ public class Paint {
     public static int CapButt => 0;
     public static int CapRound => 1;
     public static int CapSquare => 2;
+    // StrokeJoin
+    public static int JoinMiter => 0;
+    public static int JoinRound => 1;
+    public static int JoinBevel => 2;
 
     public int Color { get; set; } = 0xFF000000;
     public int Style { get; set; }
     public float StrokeWidth { get; set; }
     public int StrokeCap { get; set; }
+    public int StrokeJoin { get; set; }
     public LinearGradient Shader { get; set; }
 
     public int Alpha {

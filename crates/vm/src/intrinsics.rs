@@ -73,6 +73,9 @@ enum Op {
     Save,
     Restore,
     PathData,
+    Translate,
+    Scale,
+    Rotate,
 }
 
 /// A parameter / return type: kind and array dimensions.
@@ -146,7 +149,7 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
         &[R, I, I, I, I],
         V,
     ),
-    (SCREEN, "SetPaint", Op::SetPaint, &[I, I, F, I], V),
+    (SCREEN, "SetPaint", Op::SetPaint, &[I, I, F, I, I], V),
     (
         SCREEN,
         "SetGradient",
@@ -170,6 +173,9 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (SCREEN, "Save", Op::Save, &[], V),
     (SCREEN, "PathData", Op::PathData, &[IS, I, FS, I, I], V),
     (SCREEN, "Restore", Op::Restore, &[], V),
+    (SCREEN, "Translate", Op::Translate, &[F, F], V),
+    (SCREEN, "Scale", Op::Scale, &[F, F], V),
+    (SCREEN, "Rotate", Op::Rotate, &[F], V),
     (IMAGE, "Decode", Op::ImageDecode, &[R, S], B),
     (IMAGE, "WidthOf", Op::ImageWidth, &[R], I),
     (IMAGE, "HeightOf", Op::ImageHeight, &[R], I),
@@ -375,7 +381,7 @@ impl Vm {
                 0
             }
             Op::SetPaint => {
-                use ferrite_gfx::{Cap, Paint, Style};
+                use ferrite_gfx::{Cap, Join, Paint, Style};
                 let style = match a(1) {
                     1 => Style::Stroke,
                     2 => Style::FillAndStroke,
@@ -385,6 +391,11 @@ impl Vm {
                     1 => Cap::Round,
                     2 => Cap::Square,
                     _ => Cap::Butt,
+                };
+                let join = match a(4) {
+                    1 => Join::Round,
+                    2 => Join::Bevel,
+                    _ => Join::Miter,
                 };
                 let width = f32::from_bits(a(2));
                 let p = Paint {
@@ -396,6 +407,7 @@ impl Vm {
                         0.0
                     },
                     cap,
+                    join,
                 };
                 self.drawing()?.set_paint(&p);
                 0
@@ -470,6 +482,19 @@ impl Vm {
             }
             Op::Save => {
                 self.drawing()?.save();
+                0
+            }
+            Op::Translate | Op::Scale => {
+                let (x, y) = (f32::from_bits(a(0)), f32::from_bits(a(1)));
+                let l = self.drawing()?;
+                match op {
+                    Op::Translate => l.translate(x, y),
+                    _ => l.scale(x, y),
+                }
+                0
+            }
+            Op::Rotate => {
+                self.drawing()?.rotate(f32::from_bits(a(0)));
                 0
             }
             Op::Restore => {

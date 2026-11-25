@@ -1,0 +1,206 @@
+namespace MatrixDemo;
+
+using Ferrite;
+
+// The Canvas's matrix and stroke joins: a card turning about its middle
+// (its gradient and text with it), text at every angle, an image turned and
+// stretched, zigzags with miter / round / bevel corners, a clock drawn in
+// its own coordinates, and a stroke under a scale that is wider one way. It
+// animates; a touch pauses it, key q (or a message) quits.
+class Program {
+    int phase;
+    bool running = true;
+    Paint p = new Paint();
+    Image star;
+    Path zigzag = new Path();
+    Path triangle = new Path();
+
+    void Card(float x, float y, float w, float h, string title) {
+        p.Shader = null;
+        p.Style = Paint.Fill;
+        p.Color = 0xff263238;
+        Screen.DrawRoundRect(x, y, x + w, y + h, 18, 18, p);
+        Screen.DrawText((int)x + 24, (int)y + 40, title, 22, 0xffb0bec5);
+    }
+
+    void Turning() {
+        Card(40, 40, 380, 340, "Rotate: shape, gradient, text");
+        Screen.Save();
+        Screen.Translate(230, 225);
+        Screen.Rotate(phase);
+        Paint g = new Paint();
+        g.Shader = new LinearGradient(-110, 0, 110, 0, new int[] { 0xffff7043, 0xffab47bc, 0xff29b6f6 }, null);
+        Screen.DrawRoundRect(-110, -60, 110, 60, 16, 16, g);
+        p.Style = Paint.Stroke;
+        p.StrokeWidth = 3;
+        p.Color = 0xffffffff;
+        Screen.DrawRoundRect(-110, -60, 110, 60, 16, 16, p);
+        Screen.DrawText(-74, 12, "ferrite", 44, 0xffffffff);
+        Screen.Restore();
+    }
+
+    void Fan() {
+        Card(450, 40, 380, 340, "Text at every angle");
+        for (int i = 0; i < 12; i++) {
+            Screen.Save();
+            Screen.RotateAt(i * 30 + phase / 2, 640, 225);
+            int c = 0xff80cbc4;
+            if (i % 3 == 0) { c = 0xffffd54f; }
+            Screen.DrawText(670, 232, "Ferrite", 22, c);
+            Screen.Restore();
+        }
+    }
+
+    void Images() {
+        Card(860, 40, 380, 340, "Image: turned, stretched");
+        if (star == null) { return; }
+        Screen.Save();
+        Screen.RotateAt(phase, 960, 190);
+        Screen.DrawImage(star, 912, 142);
+        Screen.Restore();
+        Screen.Save();
+        Screen.Translate(1140, 190);
+        Screen.Rotate(-phase / 2);
+        Screen.Scale(1.8, 0.9);
+        Screen.DrawImage(star, -48, -48);
+        Screen.Restore();
+        // by whole pixels and upright: as it is
+        Screen.Save();
+        Screen.Translate(1002, 250);
+        Screen.DrawImage(star, 0, 0);
+        Screen.Restore();
+    }
+
+    void Joins() {
+        Card(40, 410, 380, 350, "Joins: miter, round, bevel");
+        p.Style = Paint.Stroke;
+        p.StrokeWidth = 18;
+        p.StrokeCap = Paint.CapButt;
+        int[] colors = new int[] { 0xffef5350, 0xff66bb6a, 0xff42a5f5 };
+        for (int j = 0; j < 3; j++) {
+            p.StrokeJoin = j;
+            p.Color = colors[j];
+            Screen.Save();
+            Screen.Translate(70, 480 + j * 62);
+            Screen.DrawPath(zigzag, p);
+            Screen.Translate(250, 0);
+            Screen.DrawPath(triangle, p);
+            Screen.Restore();
+        }
+        // a rectangle's corners
+        p.StrokeWidth = 12;
+        for (int j = 0; j < 3; j++) {
+            p.StrokeJoin = j;
+            p.Color = colors[j];
+            Screen.DrawRect(80 + j * 110, 680, 150 + j * 110, 730, p);
+        }
+        p.StrokeJoin = Paint.JoinMiter;
+    }
+
+    void Clock() {
+        Card(450, 410, 380, 350, "A clock in its own coordinates");
+        Screen.Save();
+        // the dial is drawn 100 units across, about (0, 0)
+        Screen.Translate(640, 600);
+        Screen.Scale(1.4, 1.4);
+        p.Style = Paint.Fill;
+        p.Color = 0xffeceff1;
+        Screen.DrawCircle(0, 0, 100, p);
+        p.Style = Paint.Stroke;
+        p.StrokeCap = Paint.CapRound;
+        p.Color = 0xff455a64;
+        for (int i = 0; i < 60; i++) {
+            Screen.Save();
+            Screen.Rotate(i * 6);
+            if (i % 5 == 0) {
+                p.StrokeWidth = 3;
+                Screen.DrawLine(0, -92, 0, -80, p);
+            } else {
+                p.StrokeWidth = 0;
+                Screen.DrawLine(0, -92, 0, -86, p);
+            }
+            Screen.Restore();
+        }
+        Screen.Save();
+        Screen.Rotate(phase / 12.0);
+        p.StrokeWidth = 6;
+        Screen.DrawLine(0, 10, 0, -50, p);
+        Screen.Restore();
+        Screen.Save();
+        Screen.Rotate(phase);
+        p.StrokeWidth = 3;
+        p.Color = 0xffe53935;
+        Screen.DrawLine(0, 16, 0, -78, p);
+        Screen.Restore();
+        p.Style = Paint.Fill;
+        Screen.DrawCircle(0, 0, 5, p);
+        Screen.Restore();
+        p.StrokeCap = Paint.CapButt;
+    }
+
+    void Stretched() {
+        Card(860, 410, 380, 350, "A stroke under Scale(2.4, 0.8)");
+        Screen.Save();
+        Screen.ClipRect(870, 460, 1230, 750);
+        Screen.Translate(1050, 600);
+        Screen.Rotate(phase / 3);
+        Screen.Scale(2.4, 0.8);
+        p.Style = Paint.Stroke;
+        p.StrokeWidth = 14;
+        p.StrokeJoin = Paint.JoinRound;
+        p.Color = 0xc0ffb300;
+        Screen.DrawCircle(0, 0, 50, p);
+        p.Color = 0xc04fc3f7;
+        Screen.DrawRect(-30, -30, 30, 30, p);
+        p.StrokeWidth = 0;
+        p.Color = 0xffffffff;
+        Screen.DrawLine(-60, 0, 60, 0, p);
+        Screen.DrawLine(0, -60, 0, 60, p);
+        Screen.Restore();
+        p.StrokeJoin = Paint.JoinMiter;
+    }
+
+    void Draw() {
+        Screen.Clear(0xff11171a);
+        Turning();
+        Fan();
+        Images();
+        Joins();
+        Clock();
+        Stretched();
+        Screen.Show();
+    }
+
+    void Tick() {
+        if (!running) { return; }
+        phase = (phase + 1) % 4320;
+        Draw();
+        Looper.PostDelayed(16, Tick);
+    }
+
+    void On(int what, int arg, string text) {
+        if (Input.IsDown(what)) {
+            running = !running;
+            if (running) { Tick(); }
+        }
+        // key q, or a plain message (`fr send`; a line of stdin under `fr run`)
+        if (what == 0 || (Input.IsKey(what) && arg == 'q')) { Looper.Quit(); }
+    }
+
+    void Main() {
+        star = Image.Load("star.png");
+        zigzag.MoveTo(0, 30);
+        zigzag.LineTo(40, 0);
+        zigzag.LineTo(80, 30);
+        zigzag.LineTo(120, 0);
+        zigzag.LineTo(160, 30);
+        zigzag.LineTo(200, 0);
+        triangle.MoveTo(0, 30);
+        triangle.LineTo(30, 0);
+        triangle.LineTo(60, 30);
+        triangle.Close();
+        phase = 20;
+        Looper.SetHandler(On);
+        Tick();
+    }
+}

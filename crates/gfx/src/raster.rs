@@ -65,12 +65,12 @@ pub fn tris(s: &mut impl Target, tris: &[Vtx], fill: &Fill) {
                         }
                         s.blend(x as usize, row as usize, &cov[..n], *color);
                     }
-                    Fill::Gradient(g) => {
+                    _ => {
                         let out = &mut px[..n];
                         s.read(x as usize, row as usize, out);
                         for (i, p) in out.iter_mut().enumerate() {
                             let xc = (x as usize + i) as f32 + 0.5;
-                            *p = over(*p, g.sample(g.t(xc, yc)), at(i));
+                            *p = over(*p, fill.sample(xc, yc), at(i));
                         }
                         s.write(x as usize, row as usize, out);
                     }
@@ -100,13 +100,13 @@ pub fn mask(s: &mut impl Target, r: crate::IRect, cov: &[u8], fill: &Fill) {
                     }
                     s.blend(x, y, out, *color);
                 }
-                Fill::Gradient(g) => {
+                _ => {
                     let out = &mut px[..part.len()];
                     s.read(x, y, out);
                     let yc = y as f32 + 0.5;
                     for (k, (p, &c)) in out.iter_mut().zip(part).enumerate() {
                         let xc = (x + k) as f32 + 0.5;
-                        *p = over(*p, g.sample(g.t(xc, yc)), c as f32 / 255.0);
+                        *p = over(*p, fill.sample(xc, yc), c as f32 / 255.0);
                     }
                     s.write(x, y, out);
                 }

@@ -14,7 +14,16 @@
 //! Coordinates are pixels, anything outside the surface (or the clip)
 //! clipped: `i32` for the first ops, `f32` (its bits in a word) for the
 //! Canvas ones (Android's `Canvas` core: shapes drawn with the current
-//! paint, `clipRect`, `save` / `restore`).
+//! paint, `clipRect`, `save` / `restore`, the matrix).
+//!
+//! The matrix ([`Matrix`]: `translate` / `scale` / `rotate`, saved and
+//! restored with the clip) moves everything drawn after it but a CLEAR:
+//! shapes and paths exactly (a stroke's width with them, a hairline stays
+//! a pixel; a gradient moves along), a FILL_RECT as a shape, text at the
+//! size the matrix scales it to (turned or sheared: its glyphs resampled
+//! into coverage), an image off the pixel grid as a shape filled with it
+//! (the nearest pixel), a CLIP_RECT as the box around where its rectangle
+//! lands (the clip stays a rectangle of pixels).
 //!
 //! The encoding is a stream of `u32` words: an op, then its operands.
 //!
@@ -24,10 +33,11 @@
 //! | [`op::FILL_RECT`] | x, y, width, height, color |
 //! | [`op::TEXT`] | x, y (the baseline), size (px per em), color, byte length, the UTF-8 bytes packed 4 a word (little-endian) |
 //! | [`op::IMAGE`] | index (into the list's [`List::images`]), x, y, width, height |
-//! | [`op::SAVE`] | (the clip onto a stack) |
-//! | [`op::RESTORE`] | (the clip saved last back; none saved: nothing) |
+//! | [`op::SAVE`] | (the clip and the matrix onto a stack) |
+//! | [`op::RESTORE`] | (those saved last back; none saved: nothing) |
 //! | [`op::CLIP_RECT`] | left, top, right, bottom (f32; the clip is cut to it, edges rounded to pixels) |
-//! | [`op::PAINT`] | color, flags ([`Paint::flags`]), stroke width (f32): the shapes' paint from here on |
+//! | [`op::CONCAT`] | six f32 ([`Matrix`]'s values): put before the matrix there is |
+//! | [`op::PAINT`] | color, flags ([`Paint::flags`]: style, cap, join), stroke width (f32): the shapes' paint from here on |
 //! | [`op::SHADER`] | stop count n; 0: none, else x0, y0, x1, y1 (f32) and n (color, position f32): a linear gradient in place of the paint's color |
 //! | [`op::RECT`] | left, top, right, bottom (f32) |
 //! | [`op::ROUND_RECT`] | left, top, right, bottom, rx, ry (f32) |
@@ -54,12 +64,14 @@ use alloc::vec::Vec;
 use libm::floorf;
 
 mod mask;
+pub mod matrix;
 pub mod paint;
 mod raster;
 pub mod tess;
 
+pub use matrix::Matrix;
 pub use paint::{Baked, Fill, Gradient, Paint, Style};
-pub use tess::{Cap, Vtx};
+pub use tess::{Cap, Join, Vtx};
 
 /// The ops of a [`List`].
 pub mod op {
@@ -78,6 +90,7 @@ pub mod op {
     pub const ARC: u32 = 13;
     pub const LINE: u32 = 14;
     pub const PATH: u32 = 15;
+    pub const CONCAT: u32 = 16;
 }
 
 /// A PATH's verbs (each followed by its points' coordinates, f32).
@@ -177,9 +190,11 @@ pub struct List {
     /// again while they stay)
     paint: Option<[u32; 3]>,
     shader: Option<Vec<u32>>,
-    /// whether a clip is in force, and at each SAVE not yet restored
+    /// whether a clip, a matrix is in force, and at each SAVE not yet
+    /// restored
     clipped: bool,
-    saves: Vec<bool>,
+    moved: bool,
+    saves: Vec<(bool, bool)>,
 }
 
 impl List {
@@ -190,6 +205,7 @@ impl List {
             paint: None,
             shader: None,
             clipped: false,
+            moved: false,
             saves: Vec::new(),
         }
     }
@@ -209,7 +225,7 @@ impl List {
     }
 
     pub fn clear(&mut self, color: u32) {
-        if !self.clipped && self.saves.is_empty() {
+        if !self.clipped && !self.moved && self.saves.is_empty() {
             // everything before it is covered
             self.words.clear();
             self.images.clear();
@@ -228,16 +244,42 @@ impl List {
         true
     }
 
-    /// The clip onto the stack ([`restore`](Self::restore) takes it back).
+    /// The clip and the matrix onto the stack ([`restore`](Self::restore)
+    /// takes them back).
     pub fn save(&mut self) {
-        self.saves.push(self.clipped);
+        self.saves.push((self.clipped, self.moved));
         self.words.push(op::SAVE);
     }
 
     pub fn restore(&mut self) {
-        if let Some(c) = self.saves.pop() {
-            self.clipped = c;
+        if let Some((c, m)) = self.saves.pop() {
+            (self.clipped, self.moved) = (c, m);
             self.words.push(op::RESTORE);
+        }
+    }
+
+    /// `m` before the matrix there is: what is drawn from here on goes
+    /// through `m`, then through that.
+    pub fn concat(&mut self, m: &Matrix) {
+        if !m.is_identity() && self.floats(op::CONCAT, &m.0) {
+            self.moved = true;
+        }
+    }
+
+    /// What is drawn from here on, moved by (dx, dy).
+    pub fn translate(&mut self, dx: f32, dy: f32) {
+        self.concat(&Matrix::translate(dx, dy));
+    }
+
+    /// Scaled by sx, sy from (0, 0).
+    pub fn scale(&mut self, sx: f32, sy: f32) {
+        self.concat(&Matrix::scale(sx, sy));
+    }
+
+    /// Turned by `degrees` clockwise about (0, 0).
+    pub fn rotate(&mut self, degrees: f32) {
+        if degrees.is_finite() {
+            self.concat(&Matrix::rotate(degrees));
         }
     }
 
@@ -432,7 +474,8 @@ impl List {
     }
 
     /// What the list draws on a `w` x `h` screen, in order, the state
-    /// (clip, paint) worked out and shapes as triangles: for a player.
+    /// (clip, matrix, paint) worked out and shapes as triangles: for a
+    /// player.
     pub fn render(&self, w: usize, h: usize, sc: &mut Scratch, mut f: impl FnMut(Draw<'_>)) {
         let screen = IRect {
             x0: 0,
@@ -440,22 +483,33 @@ impl List {
             x1: w.min(i32::MAX as usize) as i32,
             y1: h.min(i32::MAX as usize) as i32,
         };
-        let mut clip = screen;
         sc.stack.clear();
-        let mut paint = Paint::default();
-        let mut shader: Option<Gradient> = None;
+        // (one baked for a list that is gone could pass for this one's)
+        sc.baked = None;
+        let mut st = State {
+            clip: screen,
+            paint: Paint::default(),
+            shader: None,
+            m: Matrix::IDENTITY,
+            inv: Some(Matrix::IDENTITY),
+        };
         for op in self.ops() {
-            // a shape's outline: into sc.contour, closed or not, and its
-            // half thickness (a wider stroke closes its hole)
+            // a shape's outline: into sc.contour (its own coordinates),
+            // closed or not, and its half thickness (a wider stroke
+            // closes its hole)
             let mut shape: Option<(bool, f32)> = None;
             let mut line = false;
             sc.contour.clear();
+            let tol = tess::TOLERANCE / st.m.stretch().max(1e-6);
             match op {
                 Op::Clear(c) => {
                     // over black
                     let color = blend(0, c, alpha(c)) | 0xff00_0000;
-                    if !clip.is_empty() {
-                        f(Draw::Clear { color, clip });
+                    if !st.clip.is_empty() {
+                        f(Draw::Clear {
+                            color,
+                            clip: st.clip,
+                        });
                     }
                 }
                 Op::FillRect {
@@ -465,15 +519,37 @@ impl List {
                     h: rh,
                     color,
                 } => {
-                    let r = IRect::of(
-                        x as i64,
-                        y as i64,
-                        x as i64 + rw as i64,
-                        y as i64 + rh as i64,
-                    )
-                    .meet(clip);
-                    if !r.is_empty() && alpha(color) != 0 {
-                        f(Draw::FillRect { rect: r, color });
+                    if alpha(color) == 0 {
+                        continue;
+                    }
+                    if st.m.is_identity() {
+                        let r = IRect::of(
+                            x as i64,
+                            y as i64,
+                            x as i64 + rw as i64,
+                            y as i64 + rh as i64,
+                        )
+                        .meet(st.clip);
+                        if !r.is_empty() {
+                            f(Draw::FillRect { rect: r, color });
+                        }
+                    } else if st.inv.is_some() {
+                        // under a matrix: a shape of that color
+                        let (l, t) = (x as f32, y as f32);
+                        let (r, b) = (l + rw as f32, t + rh as f32);
+                        sc.contour
+                            .extend_from_slice(&[(l, t), (r, t), (r, b), (l, b)]);
+                        let flat = State {
+                            paint: Paint {
+                                color,
+                                ..Paint::default()
+                            },
+                            shader: None,
+                            ..st
+                        };
+                        sc.mesh.clear();
+                        fill_shape(sc, &st.m, false);
+                        emit_mesh(sc, &flat, &mut f);
                     }
                 }
                 Op::Text {
@@ -483,48 +559,69 @@ impl List {
                     color,
                     text,
                 } => {
-                    if !clip.is_empty() && alpha(color) != 0 {
+                    if st.clip.is_empty() || alpha(color) == 0 {
+                        continue;
+                    }
+                    if st.m.is_identity() {
                         f(Draw::Text {
                             x,
                             y,
                             px,
                             color,
                             text,
-                            clip,
+                            clip: st.clip,
                         });
+                    } else if st.inv.is_some() {
+                        text_under(sc, &st, x, y, px, color, text, &mut f);
                     }
                 }
                 Op::Image { image, x, y, w, h } => {
-                    if !clip.is_empty() && w > 0 && h > 0 {
+                    if st.clip.is_empty() || w <= 0 || h <= 0 {
+                        continue;
+                    }
+                    if st.m.is_identity() {
                         f(Draw::Image {
                             image,
                             x,
                             y,
                             w,
                             h,
-                            clip,
+                            clip: st.clip,
                         });
+                    } else if let Some(inv) = &st.inv {
+                        image_under(sc, &st, inv, image, [x, y, w, h], &mut f);
                     }
                 }
-                Op::Save => sc.stack.push(clip),
+                Op::Save => sc.stack.push((st.clip, st.m)),
                 Op::Restore => {
-                    if let Some(c) = sc.stack.pop() {
-                        clip = c;
+                    if let Some((c, m)) = sc.stack.pop() {
+                        (st.clip, st.m) = (c, m);
+                        st.inv = m.invert();
                     }
                 }
                 Op::ClipRect(r) => {
                     let round =
                         |v: f32| floorf(v + 0.5).clamp(i32::MIN as f32, i32::MAX as f32) as i64;
-                    let r = sorted(r);
-                    clip = clip.meet(IRect::of(
-                        round(r[0]),
-                        round(r[1]),
-                        round(r[2]),
-                        round(r[3]),
-                    ));
+                    // where the rectangle lands; turned, the box around it
+                    let [l, t, r, b] = bounds(
+                        [(r[0], r[1]), (r[2], r[1]), (r[2], r[3]), (r[0], r[3])]
+                            .iter()
+                            .map(|p| st.m.apply(*p)),
+                    );
+                    st.clip = st
+                        .clip
+                        .meet(IRect::of(round(l), round(t), round(r), round(b)));
                 }
-                Op::Paint(p) => paint = p,
-                Op::Shader(g) => shader = g,
+                Op::Concat(c) => {
+                    st.m = st.m.concat(&c);
+                    st.inv = if st.m.is_finite() {
+                        st.m.invert()
+                    } else {
+                        None
+                    };
+                }
+                Op::Paint(p) => st.paint = p,
+                Op::Shader(g) => st.shader = g,
                 Op::Rect(r) => {
                     let [l, t, r, b] = sorted(r);
                     sc.contour
@@ -533,13 +630,13 @@ impl List {
                 }
                 Op::RoundRect(r, rx, ry) => {
                     let [l, t, r, b] = sorted(r);
-                    tess::round_rect(&mut sc.contour, l, t, r, b, rx, ry);
+                    tess::round_rect(&mut sc.contour, l, t, r, b, rx, ry, tol);
                     shape = Some((true, (r - l).min(b - t) / 2.0));
                 }
                 Op::Oval(r) => {
                     let [l, t, r, b] = sorted(r);
                     let (rx, ry) = ((r - l) / 2.0, (b - t) / 2.0);
-                    tess::oval(&mut sc.contour, l + rx, t + ry, rx, ry);
+                    tess::oval(&mut sc.contour, l + rx, t + ry, rx, ry, tol);
                     shape = Some((true, rx.min(ry)));
                 }
                 Op::Arc {
@@ -553,13 +650,14 @@ impl List {
                     let (cx, cy) = (l + rx, t + ry);
                     let rad = core::f32::consts::PI / 180.0;
                     if sweep.abs() >= 360.0 {
-                        tess::oval(&mut sc.contour, cx, cy, rx, ry);
+                        tess::oval(&mut sc.contour, cx, cy, rx, ry, tol);
                         shape = Some((true, rx.min(ry)));
                     } else if sweep != 0.0 {
                         if center {
                             sc.contour.push((cx, cy));
                         }
-                        tess::arc(&mut sc.contour, cx, cy, rx, ry, start * rad, sweep * rad);
+                        let (a0, sw) = (start * rad, sweep * rad);
+                        tess::arc(&mut sc.contour, cx, cy, rx, ry, a0, sw, tol);
                         // without its centre, filled as a chord, stroked open
                         shape = Some((center, 0.0));
                     }
@@ -569,78 +667,112 @@ impl List {
                     line = true;
                 }
                 Op::Path { even_odd, words } => {
-                    if !clip.is_empty() {
-                        draw_path(sc, clip, &paint, &shader, even_odd, words, &mut f);
+                    if !st.clip.is_empty() && st.inv.is_some() {
+                        draw_path(sc, &st, even_odd, words, &mut f);
                     }
                 }
             }
-            if shape.is_none() && !line {
+            if (shape.is_none() && !line) || st.inv.is_none() || st.clip.is_empty() {
                 continue;
             }
             sc.mesh.clear();
-            let width = if paint.width > 0.0 { paint.width } else { 1.0 };
-            let hw = width / 2.0;
-            let Scratch {
-                mesh,
-                contour,
-                grown,
-                ..
-            } = sc;
+            let paint = st.paint;
+            // half the stroke's width in the shape's units (a hairline:
+            // a pixel's)
+            let hw = if paint.width > 0.0 {
+                paint.width / 2.0
+            } else {
+                0.5 / st.m.mean_scale().max(1e-6)
+            };
             match shape {
-                None => mesh.stroke(contour, width, false, paint.cap),
+                None => stroke_shape(sc, &st, false, &mut f),
                 Some((closed, thick)) => match paint.style {
-                    Style::Fill => mesh.fill_convex(contour),
-                    Style::Stroke if closed && hw >= thick => {
-                        mesh.grow(contour, hw, grown);
-                        mesh.fill_convex(grown);
+                    Style::Fill => fill_shape(sc, &st.m, false),
+                    // a stroke that leaves no hole, a fill with its
+                    // stroke: the outline moved out, filled (each pixel
+                    // once)
+                    Style::Stroke | Style::FillAndStroke
+                        if closed && (paint.style == Style::FillAndStroke || hw >= thick) =>
+                    {
+                        sc.mesh.tol = tol;
+                        sc.mesh.grow(&sc.contour, hw, paint.join, &mut sc.grown);
+                        sc.mesh.tol = tess::TOLERANCE;
+                        fill_shape(sc, &st.m, true);
                     }
-                    Style::Stroke => mesh.stroke(contour, width, closed, paint.cap),
-                    Style::FillAndStroke if closed => {
-                        mesh.grow(contour, hw, grown);
-                        mesh.fill_convex(grown);
-                    }
+                    Style::Stroke => stroke_shape(sc, &st, closed, &mut f),
                     Style::FillAndStroke => {
-                        mesh.fill_convex(contour);
-                        mesh.stroke(contour, width, false, paint.cap);
+                        fill_shape(sc, &st.m, false);
+                        stroke_shape(sc, &st, false, &mut f);
                     }
                 },
             }
-            emit_mesh(sc, clip, &paint, &shader, &mut f);
+            emit_mesh(sc, &st, &mut f);
         }
     }
+}
+
+/// What [`List::render`] keeps track of.
+#[derive(Clone, Copy)]
+struct State<'a> {
+    clip: IRect,
+    paint: Paint,
+    shader: Option<Gradient<'a>>,
+    m: Matrix,
+    /// from pixels back; None: the matrix flattens everything onto a
+    /// line, nothing shows
+    inv: Option<Matrix>,
+}
+
+/// A gradient baked: its stops' address, the paint's alpha and the matrix
+/// (inverted) it was baked for.
+type BakedFor = (usize, u8, Matrix, Baked);
+
+/// left, top, right, bottom around `pts`.
+fn bounds(pts: impl Iterator<Item = tess::P>) -> [f32; 4] {
+    let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    for p in pts {
+        b = [b[0].min(p.0), b[1].min(p.1), b[2].max(p.0), b[3].max(p.1)];
+    }
+    b
+}
+
+/// The pixels a box (left, top, right, bottom) touches.
+fn pixels(b: [f32; 4]) -> IRect {
+    let c = |v: f32| v.clamp(i32::MIN as f32, i32::MAX as f32) as i64;
+    IRect::of(
+        c(floorf(b[0])),
+        c(floorf(b[1])),
+        c(libm::ceilf(b[2])),
+        c(libm::ceilf(b[3])),
+    )
 }
 
 /// What the paint fills with: its color, or its gradient (baked into
 /// `baked` unless it is already); None if that draws nothing.
-fn fill_of<'s>(
-    paint: &Paint,
-    shader: &Option<Gradient>,
-    baked: &'s mut Option<(usize, u8, Baked)>,
-) -> Option<Fill<'s>> {
-    match shader {
+fn fill_of<'s>(st: &State, baked: &'s mut Option<BakedFor>) -> Option<Fill<'s>> {
+    match &st.shader {
         Some(g) => {
-            let key = (g.stops.as_ptr() as usize, alpha(paint.color));
-            if baked.as_ref().is_none_or(|b| (b.0, b.1) != key) {
-                *baked = Some((key.0, key.1, Baked::new(g, key.1)));
+            let inv = st.inv?;
+            let key = (g.stops.as_ptr() as usize, alpha(st.paint.color));
+            if baked
+                .as_ref()
+                .is_none_or(|b| (b.0, b.1) != key || b.2 != inv)
+            {
+                *baked = Some((key.0, key.1, inv, Baked::new(g, key.1, &inv)));
             }
-            baked.as_ref().map(|(_, _, b)| Fill::Gradient(b))
+            baked.as_ref().map(|b| Fill::Gradient(&b.3))
         }
-        None if alpha(paint.color) == 0 => None,
-        None => Some(Fill::Solid(paint.color)),
+        None if alpha(st.paint.color) == 0 => None,
+        None => Some(Fill::Solid(st.paint.color)),
     }
 }
 
-/// `sc.mesh`'s triangles cut to `clip`, drawn with the paint.
-fn emit_mesh(
-    sc: &mut Scratch,
-    clip: IRect,
-    paint: &Paint,
-    shader: &Option<Gradient>,
-    f: &mut impl FnMut(Draw<'_>),
-) {
+/// `sc.mesh`'s triangles (pixels) cut to the clip into `sc.clipped`:
+/// whether any are left.
+fn clip_mesh(sc: &mut Scratch, clip: IRect) -> bool {
     sc.clipped.clear();
     if clip.is_empty() {
-        return;
+        return false;
     }
     tess::clip(
         &sc.mesh.tris,
@@ -650,10 +782,14 @@ fn emit_mesh(
         clip.y1 as f32,
         &mut sc.clipped,
     );
-    if sc.clipped.is_empty() {
-        return;
-    }
-    if let Some(fill) = fill_of(paint, shader, &mut sc.baked) {
+    !sc.clipped.is_empty()
+}
+
+/// `sc.mesh`'s triangles cut to the clip, drawn with the paint.
+fn emit_mesh(sc: &mut Scratch, st: &State, f: &mut impl FnMut(Draw<'_>)) {
+    if clip_mesh(sc, st.clip)
+        && let Some(fill) = fill_of(st, &mut sc.baked)
+    {
         f(Draw::Tris {
             tris: &sc.clipped,
             fill,
@@ -661,13 +797,291 @@ fn emit_mesh(
     }
 }
 
-/// A PATH's contours into `pts`, each `ranges` entry one (start, end,
-/// closed). Lines before any move start at the last point (at first
-/// (0, 0)); after a close, at the closed contour's start.
-fn flatten(words: &[u32], pts: &mut Vec<tess::P>, ranges: &mut Vec<(usize, usize, bool)>) {
+/// The inside of `sc.contour` (or `sc.grown`), convex, moved to pixels by
+/// `m`: more triangles in `sc.mesh`.
+fn fill_shape(sc: &mut Scratch, m: &Matrix, grown: bool) {
+    let src = if grown { &sc.grown } else { &sc.contour };
+    sc.dev.clear();
+    sc.dev.extend(src.iter().map(|p| m.apply(*p)));
+    sc.mesh.fill_convex(&sc.dev);
+}
+
+/// The width in pixels of the paint's stroke when it can be worked out
+/// on the pixels: a hairline (a pixel whatever the matrix), or under a
+/// matrix that keeps shapes. None: one that bends them (the stroke is
+/// wider one way than the other).
+fn stroke_width(st: &State) -> Option<f32> {
+    if st.paint.width <= 0.0 {
+        return Some(1.0);
+    }
+    st.m.uniform().map(|s| st.paint.width * s)
+}
+
+/// The stroke along `sc.dev`'s `sc.ranges` (pixels), `width` wide: more
+/// triangles in `sc.mesh`.
+fn stroke_device(sc: &mut Scratch, st: &State, width: f32) {
+    for &(a, b, closed) in &sc.ranges {
+        sc.mesh
+            .stroke(&sc.dev[a..b], width, closed, st.paint.cap, st.paint.join);
+    }
+}
+
+/// The stroke along `sc.contour`'s `sc.ranges` (the shape's coordinates)
+/// under a matrix that bends shapes: its exact outline there, moved to
+/// pixels, drawn as coverage ([`mask`]).
+fn stroke_bent(sc: &mut Scratch, st: &State, f: &mut impl FnMut(Draw<'_>)) {
+    let p = &st.paint;
+    sc.mesh.clear();
+    sc.mesh.fringe = 0.0;
+    sc.mesh.tol = tess::TOLERANCE / st.m.stretch().max(1e-6);
+    for &(a, b, closed) in &sc.ranges {
+        sc.mesh
+            .stroke(&sc.contour[a..b], p.width, closed, p.cap, p.join);
+    }
+    (sc.mesh.fringe, sc.mesh.tol) = (tess::FRINGE, tess::TOLERANCE);
+    // each triangle the same way round: where they overlap, the non-zero
+    // rule still gives one layer
+    sc.dev.clear();
+    for t in sc.mesh.tris.chunks_exact(3) {
+        let [a, b, c] = [t[0], t[1], t[2]].map(|v| st.m.apply((v.x, v.y)));
+        let area = (b.0 - a.0) * (c.1 - a.1) - (c.0 - a.0) * (b.1 - a.1);
+        if area > 0.0 {
+            sc.dev.extend_from_slice(&[a, b, c]);
+        } else if area < 0.0 {
+            sc.dev.extend_from_slice(&[a, c, b]);
+        }
+    }
+    sc.mesh.clear();
+    let tris: Vec<&[tess::P]> = sc.dev.chunks_exact(3).collect();
+    if let Some(rect) = cover(&tris, st.clip, false, &mut sc.acc, &mut sc.mask)
+        && let Some(fill) = fill_of(st, &mut sc.baked)
+    {
+        f(Draw::Mask {
+            rect,
+            cov: &sc.mask,
+            fill,
+        });
+    }
+}
+
+/// The paint's stroke along `sc.contour` (one outline, closed or not).
+fn stroke_shape(sc: &mut Scratch, st: &State, closed: bool, f: &mut impl FnMut(Draw<'_>)) {
+    sc.ranges.clear();
+    sc.ranges.push((0, sc.contour.len(), closed));
+    match stroke_width(st) {
+        Some(width) => {
+            sc.dev.clear();
+            sc.dev.extend(sc.contour.iter().map(|p| st.m.apply(*p)));
+            stroke_device(sc, st, width);
+        }
+        None => {
+            // what there is so far (a fill) first
+            emit_mesh(sc, st, f);
+            stroke_bent(sc, st, f);
+        }
+    }
+}
+
+/// The contours' coverage over their box in `clip` into `out` (the box:
+/// None if nothing of it is in the clip).
+fn cover(
+    contours: &[&[tess::P]],
+    clip: IRect,
+    even_odd: bool,
+    acc: &mut Vec<f32>,
+    out: &mut Vec<u8>,
+) -> Option<IRect> {
+    if contours.is_empty() {
+        return None;
+    }
+    let r = pixels(bounds(contours.iter().flat_map(|c| c.iter().copied()))).meet(clip);
+    if r.is_empty() {
+        return None;
+    }
+    mask::coverage(contours, r, even_odd, acc, out);
+    Some(r)
+}
+
+/// Text under a matrix: upright and scaled one way, text of the size it
+/// comes to; else its glyphs (of that size) resampled through the matrix
+/// into coverage.
+#[allow(clippy::too_many_arguments)]
+fn text_under(
+    sc: &mut Scratch,
+    st: &State,
+    x: i32,
+    y: i32,
+    px: i32,
+    color: u32,
+    text: &str,
+    f: &mut impl FnMut(Draw<'_>),
+) {
+    let m = &st.m.0;
+    let size = floorf(px as f32 * st.m.mean_scale() + 0.5);
+    if px <= 0 || !(1.0..=4096.0).contains(&size) {
+        return;
+    }
+    let at = st.m.apply((x as f32, y as f32));
+    let whole = |v: f32| floorf(v + 0.5).clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+    if st.m.upright() && m[0] > 0.0 && (m[0] - m[4]).abs() <= 1e-5 * m[0] {
+        f(Draw::Text {
+            x: whole(at.0),
+            y: whole(at.1),
+            px: size as i32,
+            color,
+            text,
+            clip: st.clip,
+        });
+        return;
+    }
+    // a glyph's place (from the baseline's start, at `size`) to pixels
+    let k = px as f32 / size;
+    let g = Matrix([m[0] * k, m[1] * k, at.0, m[3] * k, m[4] * k, at.1]);
+    let Some(back) = g.invert() else {
+        return;
+    };
+    // a glyph's bitmap and half a texel around it (what its samples reach)
+    let frame = |gl: &ferrite_text::Glyph, pen: i32| {
+        let (l, t) = ((pen + gl.left as i32) as f32, -(gl.top as f32));
+        let (r, b) = (l + gl.width as f32, t + gl.rows as f32);
+        let b = [l - 0.5, t - 0.5, r + 0.5, b + 0.5];
+        pixels(bounds(
+            [(b[0], b[1]), (b[2], b[1]), (b[2], b[3]), (b[0], b[3])]
+                .iter()
+                .map(|p| g.apply(*p)),
+        ))
+    };
+    let size = size as i32;
+    let cov = &mut sc.mask;
+    let rect = ferrite_text::with(|e| {
+        let mut all: Option<IRect> = None;
+        e.layout(text, size, |_, gl, pen| {
+            if gl.width > 0 && gl.rows > 0 {
+                let r = frame(gl, pen);
+                all = Some(all.map_or(r, |a| a.join(r)));
+            }
+        });
+        let all = all?.meet(st.clip);
+        if all.is_empty() {
+            return None;
+        }
+        let w = (all.x1 - all.x0) as usize;
+        cov.clear();
+        cov.resize(w * (all.y1 - all.y0) as usize, 0);
+        e.layout(text, size, |_, gl, pen| {
+            if gl.width == 0 || gl.rows == 0 {
+                return;
+            }
+            let r = frame(gl, pen).meet(all);
+            let (gw, gh) = (gl.width as i32, gl.rows as i32);
+            // texel (i, j)'s centre at (i, j) here
+            let (ox, oy) = ((pen + gl.left as i32) as f32 + 0.5, 0.5 - gl.top as f32);
+            let texel = |i: i32, j: i32| -> f32 {
+                if i < 0 || j < 0 || i >= gw || j >= gh {
+                    0.0
+                } else {
+                    gl.coverage[(j * gw + i) as usize] as f32
+                }
+            };
+            for py in r.y0..r.y1 {
+                let row = (py - all.y0) as usize * w;
+                for px in r.x0..r.x1 {
+                    let (u, v) = back.apply((px as f32 + 0.5, py as f32 + 0.5));
+                    let (u, v) = (u - ox, v - oy);
+                    let (i, j) = (floorf(u), floorf(v));
+                    let (fu, fv) = (u - i, v - j);
+                    let (i, j) = (i as i32, j as i32);
+                    if i < -1 || j < -1 || i >= gw || j >= gh {
+                        continue;
+                    }
+                    let top = texel(i, j) * (1.0 - fu) + texel(i + 1, j) * fu;
+                    let bottom = texel(i, j + 1) * (1.0 - fu) + texel(i + 1, j + 1) * fu;
+                    let c = (top * (1.0 - fv) + bottom * fv + 0.5) as u8;
+                    let at = &mut cov[row + (px - all.x0) as usize];
+                    *at = (*at).max(c);
+                }
+            }
+        });
+        Some(all)
+    });
+    if let Some(rect) = rect {
+        f(Draw::Mask {
+            rect,
+            cov: &sc.mask,
+            fill: Fill::Solid(color),
+        });
+    }
+}
+
+/// An image under a matrix: still on whole pixels and upright, an image
+/// there; else its rectangle as a shape filled with it.
+fn image_under(
+    sc: &mut Scratch,
+    st: &State,
+    inv: &Matrix,
+    image: &Arc<Image>,
+    [x, y, w, h]: [i32; 4],
+    f: &mut impl FnMut(Draw<'_>),
+) {
+    let m = &st.m.0;
+    let (l, t) = (x as f32, y as f32);
+    let (r, b) = (l + w as f32, t + h as f32);
+    let (p0, p1) = (st.m.apply((l, t)), st.m.apply((r, b)));
+    let whole = |v: f32| (v - floorf(v + 0.5)).abs() < 1e-3 && v.abs() < 1e9;
+    if st.m.upright()
+        && m[0] > 0.0
+        && m[4] > 0.0
+        && [p0.0, p0.1, p1.0, p1.1].iter().all(|v| whole(*v))
+    {
+        let n = |v: f32| floorf(v + 0.5) as i32;
+        let (w, h) = (n(p1.0) - n(p0.0), n(p1.1) - n(p0.1));
+        if w > 0 && h > 0 {
+            f(Draw::Image {
+                image,
+                x: n(p0.0),
+                y: n(p0.1),
+                w,
+                h,
+                clip: st.clip,
+            });
+        }
+        return;
+    }
+    sc.contour.clear();
+    sc.contour
+        .extend_from_slice(&[(l, t), (r, t), (r, b), (l, b)]);
+    sc.mesh.clear();
+    fill_shape(sc, &st.m, false);
+    // a pixel back to the rectangle, then to the image's pixels
+    let to_image = Matrix::scale(
+        image.width() as f32 / w as f32,
+        image.height() as f32 / h as f32,
+    )
+    .concat(&Matrix::translate(-l, -t))
+    .concat(inv);
+    if clip_mesh(sc, st.clip) {
+        f(Draw::Tris {
+            tris: &sc.clipped,
+            fill: Fill::Image(image, to_image),
+        });
+    }
+}
+
+/// A PATH's contours through `m` into `pts`, each `ranges` entry one
+/// (start, end, closed), curves as chords within `tol` of them. Lines
+/// before any move start at the last point (at first (0, 0)); after a
+/// close, at the closed contour's start.
+fn flatten(
+    words: &[u32],
+    m: &Matrix,
+    tol: f32,
+    pts: &mut Vec<tess::P>,
+    ranges: &mut Vec<(usize, usize, bool)>,
+) {
     pts.clear();
     ranges.clear();
-    let (mut start, mut cur, mut first) = (None::<usize>, (0.0, 0.0), (0.0, 0.0));
+    let origin = m.apply((0.0, 0.0));
+    let (mut start, mut cur, mut first) = (None::<usize>, origin, origin);
     let mut i = 0;
     while i < words.len() {
         let v = words[i];
@@ -675,7 +1089,7 @@ fn flatten(words: &[u32], pts: &mut Vec<tess::P>, ranges: &mut Vec<(usize, usize
         let Some(c) = words.get(i + 1..i + 1 + n) else {
             break;
         };
-        let p = |k: usize| (f32::from_bits(c[2 * k]), f32::from_bits(c[2 * k + 1]));
+        let p = |k: usize| m.apply((f32::from_bits(c[2 * k]), f32::from_bits(c[2 * k + 1])));
         i += 1 + n;
         if v == verb::MOVE {
             if let Some(s) = start.take() {
@@ -701,8 +1115,8 @@ fn flatten(words: &[u32], pts: &mut Vec<tess::P>, ranges: &mut Vec<(usize, usize
         }
         match v {
             verb::LINE => pts.push(p(0)),
-            verb::QUAD => mask::quad(pts, cur, p(0), p(1)),
-            _ => mask::cubic(pts, cur, p(0), p(1), p(2)),
+            verb::QUAD => mask::quad(pts, cur, p(0), p(1), tol),
+            _ => mask::cubic(pts, cur, p(0), p(1), p(2), tol),
         }
         cur = *pts.last().unwrap_or(&cur);
     }
@@ -753,60 +1167,58 @@ fn convex(c: &[tess::P]) -> bool {
 
 /// A PATH filled and / or stroked as the paint says: a convex contour's
 /// fill as triangles, any other as coverage ([`mask`]); strokes as
-/// triangles along each contour.
-#[allow(clippy::too_many_arguments)]
+/// triangles along each contour (as coverage under a matrix that bends
+/// shapes). The matrix moves its points; curves are flattened on the
+/// pixels.
 fn draw_path(
     sc: &mut Scratch,
-    clip: IRect,
-    paint: &Paint,
-    shader: &Option<Gradient>,
+    st: &State,
     even_odd: bool,
     words: &[u32],
     f: &mut impl FnMut(Draw<'_>),
 ) {
-    flatten(words, &mut sc.contour, &mut sc.ranges);
+    let paint = &st.paint;
+    flatten(words, &st.m, mask::TOLERANCE, &mut sc.dev, &mut sc.ranges);
     if matches!(paint.style, Style::Fill | Style::FillAndStroke) {
         let fills: Vec<&[tess::P]> = sc
             .ranges
             .iter()
-            .map(|&(a, b, _)| &sc.contour[a..b])
+            .map(|&(a, b, _)| &sc.dev[a..b])
             .filter(|c| c.len() >= 3)
             .collect();
         if fills.len() == 1 && convex(fills[0]) {
             sc.mesh.clear();
             sc.mesh.fill_convex(fills[0]);
-            emit_mesh(sc, clip, paint, shader, f);
-        } else if !fills.is_empty() {
-            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-            for p in fills.iter().flat_map(|c| c.iter()) {
-                (x0, y0, x1, y1) = (x0.min(p.0), y0.min(p.1), x1.max(p.0), y1.max(p.1));
-            }
-            let r = IRect::of(
-                floorf(x0) as i64,
-                floorf(y0) as i64,
-                libm::ceilf(x1) as i64,
-                libm::ceilf(y1) as i64,
-            )
-            .meet(clip);
-            if !r.is_empty() {
-                mask::coverage(&fills, r, even_odd, &mut sc.acc, &mut sc.mask);
-                if let Some(fill) = fill_of(paint, shader, &mut sc.baked) {
-                    f(Draw::Mask {
-                        rect: r,
-                        cov: &sc.mask,
-                        fill,
-                    });
-                }
-            }
+            emit_mesh(sc, st, f);
+        } else if let Some(rect) = cover(&fills, st.clip, even_odd, &mut sc.acc, &mut sc.mask)
+            && let Some(fill) = fill_of(st, &mut sc.baked)
+        {
+            f(Draw::Mask {
+                rect,
+                cov: &sc.mask,
+                fill,
+            });
         }
     }
     if matches!(paint.style, Style::Stroke | Style::FillAndStroke) {
-        let width = if paint.width > 0.0 { paint.width } else { 1.0 };
-        sc.mesh.clear();
-        for &(a, b, closed) in &sc.ranges {
-            sc.mesh.stroke(&sc.contour[a..b], width, closed, paint.cap);
+        match stroke_width(st) {
+            Some(width) => {
+                sc.mesh.clear();
+                stroke_device(sc, st, width);
+                emit_mesh(sc, st, f);
+            }
+            None => {
+                let tol = mask::TOLERANCE / st.m.stretch().max(1e-6);
+                flatten(
+                    words,
+                    &Matrix::IDENTITY,
+                    tol,
+                    &mut sc.contour,
+                    &mut sc.ranges,
+                );
+                stroke_bent(sc, st, f);
+            }
         }
-        emit_mesh(sc, clip, paint, shader, f);
     }
 }
 
@@ -856,6 +1268,16 @@ impl IRect {
             y1: self.y1.min(o.y1),
         }
     }
+
+    /// The box around both.
+    fn join(&self, o: IRect) -> IRect {
+        IRect {
+            x0: self.x0.min(o.x0),
+            y0: self.y0.min(o.y0),
+            x1: self.x1.max(o.x1),
+            y1: self.y1.max(o.y1),
+        }
+    }
 }
 
 /// One thing to draw ([`List::render`]), clipped (or with its clip).
@@ -883,8 +1305,9 @@ pub enum Draw<'a> {
     },
     /// a shape: triangles (three [`Vtx`] each, inside the clip)
     Tris { tris: &'a [Vtx], fill: Fill<'a> },
-    /// a path's fill: `rect`'s pixels covered by `cov` (its width a row,
-    /// 0..=255; inside the clip)
+    /// a path's fill (a stroke, text under a matrix that bends them):
+    /// `rect`'s pixels covered by `cov` (its width a row, 0..=255; inside
+    /// the clip)
     Mask {
         rect: IRect,
         cov: &'a [u8],
@@ -897,11 +1320,14 @@ pub enum Draw<'a> {
 pub struct Scratch {
     mesh: tess::Mesh,
     clipped: Vec<Vtx>,
+    /// an outline in its own coordinates, moved out by a stroke, on the
+    /// pixels
     contour: Vec<tess::P>,
     grown: Vec<tess::P>,
-    /// the last gradient baked: (its stops' address, the paint's alpha)
-    baked: Option<(usize, u8, Baked)>,
-    stack: Vec<IRect>,
+    dev: Vec<tess::P>,
+    /// the last gradient baked
+    baked: Option<BakedFor>,
+    stack: Vec<(IRect, Matrix)>,
     ranges: Vec<(usize, usize, bool)>,
     acc: Vec<f32>,
     mask: Vec<u8>,
@@ -936,6 +1362,7 @@ pub enum Op<'a> {
     Restore,
     /// left, top, right, bottom
     ClipRect([f32; 4]),
+    Concat(Matrix),
     Paint(Paint),
     Shader(Option<Gradient<'a>>),
     Rect([f32; 4]),
@@ -1016,6 +1443,10 @@ impl<'a> Iterator for Ops<'a> {
             op::SAVE => (Op::Save, 1),
             op::RESTORE => (Op::Restore, 1),
             op::CLIP_RECT => (Op::ClipRect(fs(1)?), 5),
+            op::CONCAT => {
+                let ([a, b, c, d], e, f) = (fs(1)?, f32_(5)?, f32_(6)?);
+                (Op::Concat(Matrix([a, b, c, d, e, f])), 7)
+            }
             op::PAINT => (Op::Paint(Paint::from_words(arg(1)?, arg(2)?, f32_(3)?)?), 4),
             op::SHADER => match arg(1)? as usize {
                 0 => (Op::Shader(None), 2),
@@ -1479,7 +1910,8 @@ mod tests {
     #[test]
     fn shapes_cover_their_area_once() {
         let half = 0x80ff_0000;
-        let shapes: [(&str, fn(&mut List)); 6] = [
+        type Shape = (&'static str, fn(&mut List));
+        let shapes: [Shape; 6] = [
             ("circle", |l| l.oval(20.0, 20.0, 60.0, 60.0)),
             ("round rect", |l| {
                 l.round_rect(10.5, 12.25, 70.0, 50.0, 8.0, 5.0)
@@ -1493,7 +1925,7 @@ mod tests {
                     color: 0x80ff_0000,
                     style: Style::Stroke,
                     width: 6.0,
-                    cap: Cap::Butt,
+                    ..Paint::default()
                 });
                 l.oval(10.0, 10.0, 70.0, 70.0)
             }),
@@ -1503,6 +1935,7 @@ mod tests {
                     style: Style::Stroke,
                     width: 5.0,
                     cap: Cap::Round,
+                    ..Paint::default()
                 });
                 l.line(10.0, 15.0, 65.0, 60.0)
             }),
@@ -1570,6 +2003,270 @@ mod tests {
                 || (10..20).contains(&(i % 40)) && (10..20).contains(&(i / 40)))
         );
         assert_eq!(l.words()[0], op::PAINT);
+    }
+
+    fn red_paint() -> Paint {
+        Paint {
+            color: 0xffff_0000,
+            ..Paint::default()
+        }
+    }
+
+    #[test]
+    fn matrix_moves_shapes() {
+        // moved by whole pixels: the same pixels, crisp
+        let mut l = List::new();
+        l.set_paint(&red_paint());
+        l.save();
+        l.translate(5.0, 7.0);
+        l.rect(0.0, 0.0, 10.0, 10.0);
+        l.restore();
+        // the matrix back: at its own place
+        l.rect(30.0, 30.0, 32.0, 32.0);
+        let px = play_list(&l, 40, 40);
+        let at = |x: usize, y: usize| px[y * 40 + x];
+        assert_eq!(
+            (at(5, 7), at(14, 16), at(4, 7), at(15, 16)),
+            (0xff0000, 0xff0000, 0, 0)
+        );
+        assert_eq!((at(31, 31), at(36, 38)), (0xff0000, 0));
+        assert_eq!(red(&px), 104.0);
+        // twice the size from (0, 0): a circle of radius 20, round
+        let mut l = List::new();
+        l.set_paint(&red_paint());
+        l.scale(2.0, 2.0);
+        l.oval(10.0, 10.0, 30.0, 30.0);
+        let want = core::f32::consts::PI * 400.0;
+        let ink = red(&play_list(&l, 80, 80));
+        assert!((ink - want).abs() / want < 0.01, "{ink}");
+        // a quarter turn about (20, 20): 20 x 10 becomes 10 x 20, on the
+        // pixels
+        let mut l = List::new();
+        l.set_paint(&red_paint());
+        l.translate(20.0, 20.0);
+        l.rotate(90.0);
+        l.translate(-20.0, -20.0);
+        l.rect(10.0, 15.0, 30.0, 25.0);
+        l.fill_rect(10, 15, 20, 10, 0xff00_00ff);
+        let px = play_list(&l, 40, 40);
+        let at = |x: usize, y: usize| px[y * 40 + x];
+        // the FILL_RECT went the same way, over it
+        assert_eq!(
+            (at(15, 10), at(24, 29), at(14, 20), at(20, 9)),
+            (0xff, 0xff, 0, 0)
+        );
+        assert_eq!(px.iter().filter(|p| **p == 0xff).count(), 200);
+        // turned by 30 degrees: the same area
+        let mut l = List::new();
+        l.set_paint(&red_paint());
+        l.translate(40.0, 40.0);
+        l.rotate(30.0);
+        l.rect(-20.0, -10.0, 20.0, 10.0);
+        let ink = red(&play_list(&l, 80, 80));
+        assert!((ink - 800.0).abs() < 4.0, "{ink}");
+        // a matrix that flattens everything: nothing, and no fault
+        let mut l = List::new();
+        l.set_paint(&red_paint());
+        l.scale(0.0, 1.0);
+        l.rect(0.0, 0.0, 10.0, 10.0);
+        l.text(0, 10, 10, 0xffff_ffff, "a");
+        l.fill_rect(0, 0, 5, 5, 0xffff_ffff);
+        l.translate(f32::NAN, 0.0);
+        assert!(play_list(&l, 20, 20).iter().all(|p| *p == 0));
+        assert_eq!(l.words().iter().filter(|w| **w == op::CONCAT).count(), 1);
+        // a clear under a matrix covers the screen all the same, and
+        // keeps what came before it (the matrix)
+        let mut l = List::new();
+        l.translate(10.0, 0.0);
+        l.clear(0xff00_ff00);
+        l.fill_rect(0, 0, 1, 1, 0xffff_0000);
+        let px = play_list(&l, 20, 2);
+        assert_eq!((px[0], px[10], px[11]), (0x00ff00, 0xff0000, 0x00ff00));
+    }
+
+    #[test]
+    fn matrix_strokes_and_clips() {
+        let stroke = |width: f32| Paint {
+            style: Style::Stroke,
+            width,
+            ..red_paint()
+        };
+        // twice the size: a stroke twice as wide
+        let mut l = List::new();
+        l.set_paint(&stroke(2.0));
+        l.scale(2.0, 2.0);
+        l.line(5.0, 10.0, 25.0, 10.0);
+        let ink = red(&play_list(&l, 80, 40));
+        assert!((ink - 160.0).abs() < 1.0, "{ink}");
+        // a hairline stays a pixel
+        let mut l = List::new();
+        l.set_paint(&stroke(0.0));
+        l.scale(4.0, 4.0);
+        l.line(2.0, 2.625, 12.0, 2.625);
+        let px = play_list(&l, 80, 40);
+        assert!((red(&px) - 40.0).abs() < 1.0, "{}", red(&px));
+        assert_eq!(px[10 * 80 + 20], 0xff0000);
+        // three times as tall only: a line across is 6 thick, one down
+        // still 2 (its ends where the matrix puts them)
+        let mut l = List::new();
+        l.set_paint(&stroke(2.0));
+        l.scale(1.0, 3.0);
+        l.line(10.0, 5.0, 30.0, 5.0);
+        l.line(50.0, 2.0, 50.0, 12.0);
+        let px = play_list(&l, 80, 40);
+        let at = |x: usize, y: usize| px[y * 80 + x];
+        assert_eq!(
+            (at(20, 12), at(20, 17), at(20, 11), at(20, 18)),
+            (0xff0000, 0xff0000, 0, 0)
+        );
+        assert_eq!(
+            (at(49, 20), at(50, 20), at(48, 20), at(51, 20)),
+            (0xff0000, 0xff0000, 0, 0)
+        );
+        assert!((red(&px) - (120.0 + 60.0)).abs() < 1.0, "{}", red(&px));
+        // round joins and caps under it: an ellipse's worth, no holes
+        let mut l = List::new();
+        l.set_paint(&Paint {
+            cap: Cap::Round,
+            join: Join::Round,
+            color: 0x80ff_0000,
+            ..stroke(4.0)
+        });
+        l.scale(1.0, 2.0);
+        l.path(
+            false,
+            &[verb::MOVE, verb::LINE, verb::LINE],
+            &[10.0, 5.0, 40.0, 5.0, 40.0, 15.0],
+        );
+        let px = play_list(&l, 60, 40);
+        let max = px.iter().map(|p| p >> 16 & 255).max().unwrap();
+        assert!((120..=129).contains(&max), "{max}");
+        // 40 of line 4 wide (156: the corner counted once), half a disk
+        // of radius 2 at each end, a quarter at the corner's outside,
+        // all twice as tall
+        let want = (156.0 + core::f32::consts::PI * 5.0) * 2.0 * 128.0 / 255.0;
+        assert!((red(&px) - want).abs() < 3.0, "{} {want}", red(&px));
+        // a clip moves with the matrix; turned, the box around it
+        let mut l = List::new();
+        l.set_paint(&red_paint());
+        l.translate(10.0, 10.0);
+        l.clip_rect(0.0, 0.0, 5.0, 5.0);
+        l.rect(-100.0, -100.0, 100.0, 100.0);
+        let px = play_list(&l, 40, 40);
+        assert_eq!(red(&px), 25.0);
+        assert_eq!(px[12 * 40 + 12], 0xff0000);
+        // a gradient moves along with what it fills
+        let stops = [(0xffff_0000, 0.0), (0xff00_00ff, 1.0)];
+        let mut l = List::new();
+        l.set_paint(&Paint::default());
+        l.set_gradient(Some((0.0, 0.0, 10.0, 0.0, &stops)));
+        l.rect(0.0, 0.0, 10.0, 4.0);
+        l.translate(20.0, 0.0);
+        l.rect(0.0, 0.0, 10.0, 4.0);
+        // turned a quarter: it runs down
+        l.translate(20.0, 0.0);
+        l.rotate(90.0);
+        l.rect(0.0, -4.0, 10.0, 0.0);
+        let px = play_list(&l, 60, 10);
+        for x in 0..10 {
+            assert_eq!(px[60 + x], px[60 + 20 + x]);
+        }
+        assert_ne!(px[60 + 1], px[60 + 8]);
+        let down = |y: usize| px[y * 60 + 41];
+        assert!(
+            down(0) >> 16 & 255 > 200 && down(9) & 255 > 200,
+            "{:x} {:x}",
+            down(0),
+            down(9)
+        );
+        assert_eq!(px[60 + 40], px[60 + 43]);
+    }
+
+    #[test]
+    fn matrix_moves_text_and_images() {
+        let lit = |px: &[u32]| px.iter().map(|p| (p & 255) as f32 / 255.0).sum::<f32>();
+        // moved: the same pixels as drawn there
+        let mut a = List::new();
+        a.text(13, 34, 20, 0xffff_ffff, "Hg");
+        let mut b = List::new();
+        b.translate(10.0, 4.0);
+        b.text(3, 30, 20, 0xffff_ffff, "Hg");
+        let (pa, pb) = (play_list(&a, 60, 60), play_list(&b, 60, 60));
+        assert_eq!(pa, pb);
+        // twice the size: as text of twice the size
+        let mut a = List::new();
+        a.text(6, 60, 40, 0xffff_ffff, "Hg");
+        let mut b = List::new();
+        b.scale(2.0, 2.0);
+        b.text(3, 30, 20, 0xffff_ffff, "Hg");
+        assert_eq!(play_list(&a, 80, 80), play_list(&b, 80, 80));
+        // a quarter turn about its start: as much ink, now going down
+        // from there
+        let mut b = List::new();
+        b.translate(30.0, 5.0);
+        b.rotate(90.0);
+        b.text(0, 0, 20, 0xffff_ffff, "Hg");
+        let pb = play_list(&b, 60, 60);
+        let (ia, ib) = (lit(&pa), lit(&pb));
+        assert!((ia - ib).abs() / ia < 0.03, "{ia} {ib}");
+        let ink_in = |x: core::ops::Range<usize>, y: core::ops::Range<usize>| {
+            y.flat_map(|y| x.clone().map(move |x| (x, y)))
+                .filter(|&(x, y)| pb[y * 60 + x] != 0)
+                .count()
+        };
+        // the H's stems run across now, above the baseline: to its right
+        assert!(ink_in(30..50, 5..40) > 100);
+        assert_eq!(ink_in(0..22, 0..60) + ink_in(52..60, 0..60), 0);
+        // turned a little: about as much ink, clipped where the clip is
+        let mut b = List::new();
+        b.clip_rect(0.0, 0.0, 60.0, 30.0);
+        b.translate(13.0, 34.0);
+        b.rotate(-20.0);
+        b.text(0, 0, 20, 0xffff_ffff, "Hg");
+        let pb = play_list(&b, 60, 60);
+        assert!(pb[30 * 60..].iter().all(|p| *p == 0));
+        assert!(lit(&pb) > ia * 0.7, "{}", lit(&pb));
+
+        // an image: red | blue, 2 x 1, drawn 8 x 4
+        let img = Arc::new(Image::new(2, 1, vec![0xffff0000, 0xff0000ff]));
+        // moved by whole pixels: an image still
+        let mut l = List::new();
+        l.translate(4.0, 2.0);
+        l.image(&img, 0, 0, 8, 4);
+        let mut images = 0;
+        l.render(20, 20, &mut Scratch::default(), |d| {
+            images += matches!(
+                d,
+                Draw::Image {
+                    x: 4,
+                    y: 2,
+                    w: 8,
+                    h: 4,
+                    ..
+                }
+            ) as u32;
+        });
+        assert_eq!(images, 1);
+        // a quarter turn: red above blue, 4 x 8
+        let mut l = List::new();
+        l.translate(10.0, 2.0);
+        l.rotate(90.0);
+        l.image(&img, 0, 0, 8, 4);
+        let px = play_list(&l, 20, 20);
+        let at = |x: usize, y: usize| px[y * 20 + x];
+        assert_eq!(
+            (at(6, 2), at(9, 5), at(6, 6), at(9, 9)),
+            (0xff0000, 0xff0000, 0xff, 0xff)
+        );
+        assert_eq!((at(5, 4), at(10, 4), at(7, 1), at(7, 10)), (0, 0, 0, 0));
+        // half a pixel over: its edges at half coverage
+        let mut l = List::new();
+        l.translate(4.5, 0.0);
+        l.image(&img, 0, 0, 8, 4);
+        let px = play_list(&l, 20, 4);
+        assert_eq!(px[20 + 6], 0xff0000);
+        assert!((px[20 + 4] >> 16).abs_diff(128) < 3, "{:x}", px[20 + 4]);
+        assert!((px[20 + 12] & 255).abs_diff(128) < 3, "{:x}", px[20 + 12]);
     }
 
     #[test]

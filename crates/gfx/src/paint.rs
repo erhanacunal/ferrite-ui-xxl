@@ -1,9 +1,14 @@
 //! How shapes are drawn (Android's `Paint`): a color, fill or stroke, the
-//! stroke's width and ends; and linear gradients (`LinearGradient`),
-//! baked into 256 premultiplied texels that both players sample the same
-//! way (the GPU as a texture, bilinear, clamped to its ends).
+//! stroke's width, ends and corners; and linear gradients
+//! (`LinearGradient`), baked into 256 premultiplied texels that both
+//! players sample the same way (the GPU as a texture, bilinear, clamped to
+//! its ends).
 
-use crate::tess::Cap;
+use alloc::sync::Arc;
+
+use crate::Image;
+use crate::matrix::Matrix;
+use crate::tess::{Cap, Join};
 
 /// Fill the shape, stroke its outline, or both (Android's `Paint.Style`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,23 +26,26 @@ pub struct Paint {
     /// a stroke's width in pixels; 0 is a hairline (one pixel)
     pub width: f32,
     pub cap: Cap,
+    pub join: Join,
 }
 
 impl Default for Paint {
-    /// Android's: opaque black, filled, a hairline with butt ends.
+    /// Android's: opaque black, filled, a hairline with butt ends and
+    /// mitered corners.
     fn default() -> Paint {
         Paint {
             color: 0xff00_0000,
             style: Style::Fill,
             width: 0.0,
             cap: Cap::Butt,
+            join: Join::Miter,
         }
     }
 }
 
 impl Paint {
-    /// Style and cap as one word (the PAINT op's): style in bits 0-1, cap
-    /// in 2-3.
+    /// Style, cap and join as one word (the PAINT op's): style in bits
+    /// 0-1, cap in 2-3, join in 4-5.
     pub fn flags(&self) -> u32 {
         let s = match self.style {
             Style::Fill => 0,
@@ -49,7 +57,12 @@ impl Paint {
             Cap::Round => 1,
             Cap::Square => 2,
         };
-        s | c << 2
+        let j = match self.join {
+            Join::Miter => 0,
+            Join::Round => 1,
+            Join::Bevel => 2,
+        };
+        s | c << 2 | j << 4
     }
 
     /// From the PAINT op's words; None if the flags are not a paint's.
@@ -66,17 +79,25 @@ impl Paint {
             2 => Cap::Square,
             _ => return None,
         };
-        (flags >> 4 == 0 && width.is_finite()).then_some(Paint {
+        let join = match flags >> 4 & 3 {
+            0 => Join::Miter,
+            1 => Join::Round,
+            2 => Join::Bevel,
+            _ => return None,
+        };
+        (flags >> 6 == 0 && width.is_finite()).then_some(Paint {
             color,
             style,
             width: width.max(0.0),
             cap,
+            join,
         })
     }
 }
 
-/// A linear gradient as recorded: from (x0, y0) to (x1, y1), its stops as
-/// (color, position 0..=1) word pairs, positions rising.
+/// A linear gradient as recorded: from (x0, y0) to (x1, y1) (in the
+/// coordinates of what is drawn with it: the matrix moves it along), its
+/// stops as (color, position 0..=1) word pairs, positions rising.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Gradient<'a> {
     pub x0: f32,
@@ -94,11 +115,10 @@ pub const TEXELS: usize = 256;
 #[derive(Clone, Debug)]
 pub struct Baked {
     pub texels: [u32; TEXELS],
-    x0: f32,
-    y0: f32,
-    /// the axis over its length squared: t = (p - p0) . d
-    dx: f32,
-    dy: f32,
+    /// t at a pixel (x, y) = gx x + gy y + g0
+    gx: f32,
+    gy: f32,
+    g0: f32,
 }
 
 /// `c` with its alpha times `k` / 255, premultiplied.
@@ -118,9 +138,10 @@ fn parts(c: u32) -> [f32; 4] {
 }
 
 impl Baked {
-    /// `g` at the paint's `alpha` (0..=255). Colors are interpolated
-    /// straight, then premultiplied (Skia's default).
-    pub fn new(g: &Gradient, alpha: u8) -> Baked {
+    /// `g` at the paint's `alpha` (0..=255), drawn under the matrix whose
+    /// inverse is `inv` (pixels back to the gradient's coordinates). Colors
+    /// are interpolated straight, then premultiplied (Skia's default).
+    pub fn new(g: &Gradient, alpha: u8, inv: &Matrix) -> Baked {
         let stops: alloc::vec::Vec<(u32, f32)> = g
             .stops
             .chunks_exact(2)
@@ -149,18 +170,20 @@ impl Baked {
         } else {
             (0.0, 0.0)
         };
+        // t = (inv p - p0) . d, d the axis over its length squared
+        let i = &inv.0;
         Baked {
             texels,
-            x0: g.x0,
-            y0: g.y0,
-            dx,
-            dy,
+            gx: i[0] * dx + i[3] * dy,
+            gy: i[1] * dx + i[4] * dy,
+            g0: (i[2] - g.x0) * dx + (i[5] - g.y0) * dy,
         }
     }
 
-    /// Where (x, y) falls along it: 0 at its start, 1 at its end.
+    /// Where the pixel position (x, y) falls along it: 0 at its start, 1
+    /// at its end.
     pub fn t(&self, x: f32, y: f32) -> f32 {
-        (x - self.x0) * self.dx + (y - self.y0) * self.dy
+        x * self.gx + y * self.gy + self.g0
     }
 
     /// The texture coordinate of `t`: the first texel's centre at 0, the
@@ -188,4 +211,38 @@ pub enum Fill<'a> {
     /// ARGB, straight alpha
     Solid(u32),
     Gradient(&'a Baked),
+    /// an image under a matrix: a pixel position through the matrix gives
+    /// the image's pixel there (the nearest; past its edges, the edge's)
+    Image(&'a Arc<Image>, Matrix),
+}
+
+/// `p` (ARGB, straight alpha) premultiplied.
+pub fn premultiplied(p: u32) -> u32 {
+    match p >> 24 {
+        255 => p,
+        0 => 0,
+        a => {
+            let m = |s: u32| ((((p >> s) & 0xff) * a + 127) / 255) << s;
+            a << 24 | m(16) | m(8) | m(0)
+        }
+    }
+}
+
+impl Fill<'_> {
+    /// What it gives the pixel whose centre is (x, y): premultiplied ARGB.
+    pub fn sample(&self, x: f32, y: f32) -> u32 {
+        match self {
+            Fill::Solid(c) => premultiplied(*c),
+            Fill::Gradient(g) => g.sample(g.t(x, y)),
+            Fill::Image(img, m) => {
+                let (u, v) = m.apply((x, y));
+                let at = |v: f32, n: u32| (libm::floorf(v).max(0.0) as u32).min(n - 1) as usize;
+                let (w, h) = (img.width(), img.height());
+                if w == 0 || h == 0 {
+                    return 0;
+                }
+                premultiplied(img.pixels()[at(v, h) * w as usize + at(u, w)])
+            }
+        }
+    }
 }

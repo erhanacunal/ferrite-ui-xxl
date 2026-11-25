@@ -12,7 +12,7 @@
 //! itself.
 
 use alloc::vec::Vec;
-use libm::{acosf, ceilf, cosf, sinf, sqrtf};
+use libm::{acosf, atan2f, ceilf, cosf, sinf, sqrtf};
 
 /// A triangle corner: where, and the coverage there (0..=1).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -24,8 +24,11 @@ pub struct Vtx {
 
 pub type P = (f32, f32);
 
-/// How far a curve's chords may stray from it, pixels.
-const TOLERANCE: f32 = 0.2;
+/// How far a curve's chords may stray from it, pixels (under a matrix:
+/// over its stretch, in the shape's own units).
+pub const TOLERANCE: f32 = 0.2;
+/// Half the width of an edge's fringe, pixels.
+pub const FRINGE: f32 = 0.5;
 /// The longest a miter may be, in half widths (Android's default miter
 /// limit, 4): sharper corners are cut there.
 const MITER_LIMIT: f32 = 4.0;
@@ -42,20 +45,22 @@ fn len(d: P) -> f32 {
     sqrtf(d.0 * d.0 + d.1 * d.1)
 }
 
-/// Chords for `sweep` radians of a circle of radius `r`.
-pub fn segments(r: f32, sweep: f32) -> usize {
+/// Chords for `sweep` radians of a circle of radius `r`, none further
+/// than `tol` from it.
+pub fn segments(r: f32, sweep: f32, tol: f32) -> usize {
     let sweep = sweep.abs();
-    if r <= TOLERANCE {
+    if r <= tol {
         return ((sweep / (core::f32::consts::PI / 2.0)) as usize).max(1);
     }
-    let step = 2.0 * acosf(1.0 - TOLERANCE / r);
+    let step = 2.0 * acosf(1.0 - tol / r);
     (ceilf(sweep / step) as usize).clamp(1, 1024)
 }
 
 /// Points of the ellipse at (cx, cy), radii rx, ry, from angle `a0` over
 /// `sweep` (radians; positive is clockwise on the screen), both ends in.
-pub fn arc(out: &mut Vec<P>, cx: f32, cy: f32, rx: f32, ry: f32, a0: f32, sweep: f32) {
-    let n = segments(rx.max(ry), sweep);
+#[allow(clippy::too_many_arguments)]
+pub fn arc(out: &mut Vec<P>, cx: f32, cy: f32, rx: f32, ry: f32, a0: f32, sweep: f32, tol: f32) {
+    let n = segments(rx.max(ry), sweep, tol);
     let k = chord_scale(sweep / n as f32);
     for i in 0..=n {
         let a = a0 + sweep * i as f32 / n as f32;
@@ -64,9 +69,9 @@ pub fn arc(out: &mut Vec<P>, cx: f32, cy: f32, rx: f32, ry: f32, a0: f32, sweep:
 }
 
 /// A whole ellipse's contour (not closed: the last point isn't the first).
-pub fn oval(out: &mut Vec<P>, cx: f32, cy: f32, rx: f32, ry: f32) {
+pub fn oval(out: &mut Vec<P>, cx: f32, cy: f32, rx: f32, ry: f32, tol: f32) {
     let tau = core::f32::consts::TAU;
-    let n = segments(rx.max(ry), tau).max(8);
+    let n = segments(rx.max(ry), tau, tol).max(8);
     let k = chord_scale(tau / n as f32);
     for i in 0..n {
         let a = tau * i as f32 / n as f32;
@@ -88,7 +93,8 @@ fn chord_scale(step: f32) -> f32 {
 
 /// A rectangle's contour with corners of radii rx, ry (clamped to half
 /// its sides, as Android does).
-pub fn round_rect(out: &mut Vec<P>, l: f32, t: f32, r: f32, b: f32, rx: f32, ry: f32) {
+#[allow(clippy::too_many_arguments)]
+pub fn round_rect(out: &mut Vec<P>, l: f32, t: f32, r: f32, b: f32, rx: f32, ry: f32, tol: f32) {
     let rx = rx.clamp(0.0, (r - l) / 2.0);
     let ry = ry.clamp(0.0, (b - t) / 2.0);
     if rx <= 0.0 || ry <= 0.0 {
@@ -97,10 +103,10 @@ pub fn round_rect(out: &mut Vec<P>, l: f32, t: f32, r: f32, b: f32, rx: f32, ry:
     }
     use core::f32::consts::{FRAC_PI_2, PI};
     let start = out.len();
-    arc(out, r - rx, t + ry, rx, ry, -FRAC_PI_2, FRAC_PI_2);
-    arc(out, r - rx, b - ry, rx, ry, 0.0, FRAC_PI_2);
-    arc(out, l + rx, b - ry, rx, ry, FRAC_PI_2, FRAC_PI_2);
-    arc(out, l + rx, t + ry, rx, ry, PI, FRAC_PI_2);
+    arc(out, r - rx, t + ry, rx, ry, -FRAC_PI_2, FRAC_PI_2, tol);
+    arc(out, r - rx, b - ry, rx, ry, 0.0, FRAC_PI_2, tol);
+    arc(out, l + rx, b - ry, rx, ry, FRAC_PI_2, FRAC_PI_2, tol);
+    arc(out, l + rx, t + ry, rx, ry, PI, FRAC_PI_2, tol);
     dedupe(out, start, true);
 }
 
@@ -193,12 +199,62 @@ fn miters(pts: &[P], closed: bool, side: f32, out: &mut Vec<P>) {
     }
 }
 
+/// Whether a corner's miter is too long (past [`MITER_LIMIT`]) for the
+/// edges' normals `a`, `b`: its length is 1 / cos(half the turn).
+fn past_limit(a: P, b: P) -> bool {
+    2.0 > MITER_LIMIT * MITER_LIMIT * (1.0 + a.0 * b.0 + a.1 * b.1)
+}
+
+/// Point `k` of `steps` chords from normal `a` to normal `b` around `p`
+/// at distance `r` (`side` -1: on the other side): the ends on the
+/// normals, the ones between out for the chords' area.
+fn fan(p: P, a: P, b: P, side: f32, r: f32, steps: usize, k: usize) -> P {
+    if k == 0 {
+        return add(p, a, side * r);
+    }
+    if k == steps {
+        return add(p, b, side * r);
+    }
+    let delta = atan2f(a.0 * b.1 - a.1 * b.0, a.0 * b.0 + a.1 * b.1);
+    let ang = atan2f(a.1, a.0) + delta * k as f32 / steps as f32;
+    let scale = chord_scale(delta / steps as f32);
+    add(p, (cosf(ang), sinf(ang)), side * r * scale)
+}
+
+/// The chords of a corner's join from normal `a` to `b` at distance `r`.
+fn join_steps(join: Join, a: P, b: P, r: f32, tol: f32) -> usize {
+    match join {
+        Join::Round => {
+            let delta = atan2f(a.0 * b.1 - a.1 * b.0, a.0 * b.0 + a.1 * b.1);
+            segments(r, delta, tol)
+        }
+        _ => 1,
+    }
+}
+
 /// Triangles in `tris` (three [`Vtx`] each), with scratch room.
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct Mesh {
     pub tris: Vec<Vtx>,
+    /// Half the width of the edges' fringe ([`FRINGE`]); 0: none, the
+    /// shape's exact outline (for coverage worked out from the triangles).
+    pub fringe: f32,
+    /// How far chords may stray from round caps and joins.
+    pub tol: f32,
     pts: Vec<P>,
     ms: Vec<P>,
+}
+
+impl Default for Mesh {
+    fn default() -> Mesh {
+        Mesh {
+            tris: Vec::new(),
+            fringe: FRINGE,
+            tol: TOLERANCE,
+            pts: Vec::new(),
+            ms: Vec::new(),
+        }
+    }
 }
 
 impl Mesh {
@@ -241,11 +297,16 @@ impl Mesh {
             let thick = (a.abs() / 2.0 / (x1 - x0).max(y1 - y0))
                 .min(x1 - x0)
                 .min(y1 - y0);
-            let inset = (thick / 2.0).min(0.5);
-            let cov = thick.min(1.0);
+            let f = self.fringe;
+            let inset = (thick / 2.0).min(f);
+            let cov = if f > 0.0 {
+                (thick / (2.0 * f)).min(1.0)
+            } else {
+                1.0
+            };
             let n = pts.len();
             let inner = |i: usize| v(add(pts[i], ms[i], -inset), cov);
-            let outer = |i: usize| v(add(pts[i], ms[i], 0.5), 0.0);
+            let outer = |i: usize| v(add(pts[i], ms[i], f), 0.0);
             for i in 1..n - 1 {
                 self.tri(inner(0), inner(i), inner(i + 1));
             }
@@ -258,19 +319,41 @@ impl Mesh {
         self.pts = pts;
     }
 
-    /// The contour moved `d` to its outside (a fill-and-stroke's outline).
-    pub fn grow(&mut self, contour: &[P], d: f32, out: &mut Vec<P>) {
+    /// The contour moved `d` to its outside (a fill-and-stroke's outline),
+    /// its corners that stick out joined by `join`.
+    pub fn grow(&mut self, contour: &[P], d: f32, join: Join, out: &mut Vec<P>) {
         let mut ms = core::mem::take(&mut self.ms);
-        let a = area2(contour);
-        miters(contour, true, if a < 0.0 { -1.0 } else { 1.0 }, &mut ms);
+        let side = if area2(contour) < 0.0 { -1.0 } else { 1.0 };
+        miters(contour, true, side, &mut ms);
         out.clear();
-        out.extend(contour.iter().zip(&ms).map(|(&p, &m)| add(p, m, d)));
+        let n = contour.len();
+        for i in 0..n {
+            let p = contour[i];
+            let (a, b) = (
+                normal(contour[(i + n - 1) % n], p),
+                normal(p, contour[(i + 1) % n]),
+            );
+            let (a, b) = ((a.0 * side, a.1 * side), (b.0 * side, b.1 * side));
+            // sticking out: the outside normals turn the contour's way
+            let out_turn = (a.0 * b.1 - a.1 * b.0) * side > 0.0;
+            let one = !out_turn
+                || (join == Join::Miter && !past_limit(a, b))
+                || d * len((b.0 - a.0, b.1 - a.1)) < self.tol;
+            if one {
+                out.push(add(p, ms[i], d));
+                continue;
+            }
+            let steps = join_steps(join, a, b, d, self.tol);
+            out.extend((0..=steps).map(|k| fan(p, a, b, 1.0, d, steps, k)));
+        }
         self.ms = ms;
     }
 
     /// A line `width` wide along `contour`, closed or open (then ended by
-    /// `cap`); a width under a pixel is a pixel wide at that coverage.
-    pub fn stroke(&mut self, contour: &[P], width: f32, closed: bool, cap: Cap) {
+    /// `cap`), its corners joined by `join`; a width under a pixel is a
+    /// pixel wide at that coverage.
+    pub fn stroke(&mut self, contour: &[P], width: f32, closed: bool, cap: Cap, join: Join) {
+        let (f, tol) = (self.fringe, self.tol);
         let mut pts = core::mem::take(&mut self.pts);
         pts.clear();
         pts.extend_from_slice(contour);
@@ -281,11 +364,11 @@ impl Mesh {
         if pts.len() == 1 {
             // a dot: its cap all round
             let p = pts[0];
+            let h = hw.max(f);
             match cap {
                 Cap::Butt => {}
-                Cap::Round => self.disk(p, hw.max(0.5)),
+                Cap::Round => self.disk(p, h),
                 Cap::Square => {
-                    let h = hw.max(0.5);
                     let sq = [
                         (p.0 - h, p.1 - h),
                         (p.0 + h, p.1 - h),
@@ -312,10 +395,10 @@ impl Mesh {
         if !closed {
             match cap {
                 Cap::Square => {
-                    // out by half the width, less the half pixel the
-                    // end's fringe straddles it by
-                    pts[0] = add(pts[0], t0, hw - 0.5);
-                    pts[n - 1] = add(pts[n - 1], t1, hw - 0.5);
+                    // out by half the width, less what the end's fringe
+                    // straddles it by
+                    pts[0] = add(pts[0], t0, hw - f);
+                    pts[n - 1] = add(pts[n - 1], t1, hw - f);
                 }
                 Cap::Butt => {
                     // the end's fringe straddles it
@@ -323,7 +406,7 @@ impl Mesh {
                         .windows(2)
                         .map(|w| len((w[1].0 - w[0].0, w[1].1 - w[0].1)))
                         .sum();
-                    let k = (total / 4.0).min(0.5);
+                    let k = (total / 4.0).min(f);
                     pts[0] = add(pts[0], t0, -k);
                     pts[n - 1] = add(pts[n - 1], t1, -k);
                 }
@@ -331,49 +414,90 @@ impl Mesh {
             }
         }
         let mut ms = core::mem::take(&mut self.ms);
-        let side = if closed && area2(&pts) < 0.0 {
-            -1.0
-        } else {
-            1.0
+        miters(&pts, closed, 1.0, &mut ms);
+        let thin = hw < f;
+        // a corner that isn't one mitered row: the normals of the edges
+        // into and out of it, and the side it sticks out on (1: the
+        // normals', -1 the other)
+        let joint = |i: usize| -> Option<(P, P, f32)> {
+            if thin || (!closed && (i == 0 || i == n - 1)) {
+                return None;
+            }
+            let (a, b) = (
+                normal(pts[(i + n - 1) % n], pts[i]),
+                normal(pts[i], pts[(i + 1) % n]),
+            );
+            if join == Join::Miter && !past_limit(a, b) {
+                return None;
+            }
+            // too slight a turn to show
+            if hw * len((b.0 - a.0, b.1 - a.1)) < tol {
+                return None;
+            }
+            let cross = a.0 * b.1 - a.1 * b.0;
+            Some((a, b, if cross > 0.0 { 1.0 } else { -1.0 }))
         };
-        miters(&pts, closed, side, &mut ms);
-        // the rows across the line at each point, from one side's outer
-        // edge to the other's
-        let thin = hw < 0.5;
-        let across = |i: usize, out: &mut [Vtx; 4]| -> usize {
+        // the row across the line at a point, from one side's outer edge
+        // to the other's: where the edge before it ends, or the one after
+        // it starts (the same but at a joint's outside)
+        let row = |i: usize, after: bool, out: &mut [Vtx; 4]| -> usize {
             let (p, m) = (pts[i], ms[i]);
             if thin {
-                out[0] = v(add(p, m, 1.0), 0.0);
-                out[1] = v(p, 2.0 * hw);
-                out[2] = v(add(p, m, -1.0), 0.0);
-                3
-            } else {
-                out[0] = v(add(p, m, hw + 0.5), 0.0);
-                out[1] = v(add(p, m, hw - 0.5), 1.0);
-                out[2] = v(add(p, m, 0.5 - hw), 1.0);
-                out[3] = v(add(p, m, -0.5 - hw), 0.0);
-                4
+                out[0] = v(add(p, m, 2.0 * f), 0.0);
+                out[1] = v(p, hw / f);
+                out[2] = v(add(p, m, -2.0 * f), 0.0);
+                return 3;
             }
+            let (mut plus, mut minus) = (m, m);
+            if let Some((a, b, o)) = joint(i) {
+                let e = if after { b } else { a };
+                if o > 0.0 {
+                    plus = e;
+                } else {
+                    minus = e;
+                }
+            }
+            out[0] = v(add(p, plus, hw + f), 0.0);
+            out[1] = v(add(p, plus, hw - f), 1.0);
+            out[2] = v(add(p, minus, f - hw), 1.0);
+            out[3] = v(add(p, minus, -f - hw), 0.0);
+            4
         };
         let (mut a, mut b) = ([v((0.0, 0.0), 0.0); 4], [v((0.0, 0.0), 0.0); 4]);
         let segs = if closed { n } else { n - 1 };
         for i in 0..segs {
-            let k = across(i, &mut a);
-            across((i + 1) % n, &mut b);
+            let k = row(i, true, &mut a);
+            row((i + 1) % n, false, &mut b);
             for r in 0..k - 1 {
                 self.quad(a[r], b[r], b[r + 1], a[r + 1]);
             }
         }
+        // the joints' outsides: a fan from the inside corner
+        for i in 0..n {
+            let Some((na, nb, o)) = joint(i) else {
+                continue;
+            };
+            let p = pts[i];
+            let c = v(add(p, ms[i], -o * (hw - f)), 1.0);
+            let steps = join_steps(join, na, nb, hw + f, tol);
+            let at = |k: usize, r: f32, c: f32| v(fan(p, na, nb, o, r, steps, k), c);
+            for k in 0..steps {
+                let (i0, i1) = (at(k, hw - f, 1.0), at(k + 1, hw - f, 1.0));
+                let (o0, o1) = (at(k, hw + f, 0.0), at(k + 1, hw + f, 0.0));
+                self.tri(c, i0, i1);
+                self.quad(i0, i1, o1, o0);
+            }
+        }
         if !closed {
             for (i, t) in [(0, t0), (n - 1, t1)] {
-                let k = across(i, &mut a);
+                let k = row(i, i == 0, &mut a);
                 match cap {
                     Cap::Round => self.half_disk(pts[i], ms[i], t, hw),
                     _ => {
                         for r in 0..k - 1 {
                             let (p, q) = (a[r], a[r + 1]);
-                            let p2 = v(add((p.x, p.y), t, 1.0), 0.0);
-                            let q2 = v(add((q.x, q.y), t, 1.0), 0.0);
+                            let p2 = v(add((p.x, p.y), t, 2.0 * f), 0.0);
+                            let q2 = v(add((q.x, q.y), t, 2.0 * f), 0.0);
                             self.quad(p, q, q2, p2);
                         }
                     }
@@ -387,21 +511,22 @@ impl Mesh {
     /// A disk of radius `r` at `c`.
     fn disk(&mut self, c: P, r: f32) {
         let mut pts = Vec::new();
-        oval(&mut pts, c.0, c.1, r, r);
+        oval(&mut pts, c.0, c.1, r, r, self.tol);
         self.fill_convex(&pts);
     }
 
     /// The half disk of radius `hw` at an open line's end `c`, its flat
     /// side on the line's end row (normal `m`), bulging along `t`.
     fn half_disk(&mut self, c: P, m: P, t: P, hw: f32) {
+        let f = self.fringe;
         let ml = len(m).max(1e-6);
         let n = (m.0 / ml, m.1 / ml);
-        let segs = segments(hw + 0.5, core::f32::consts::PI).max(2);
-        let thin = hw < 0.5;
+        let segs = segments(hw + f, core::f32::consts::PI, self.tol).max(2);
+        let thin = hw < f;
         let (core_r, core_c, outer_r) = if thin {
-            (0.0, 2.0 * hw, 1.0)
+            (0.0, hw / f, 2.0 * f)
         } else {
-            (hw - 0.5, 1.0, hw + 0.5)
+            (hw - f, 1.0, hw + f)
         };
         // the inner points out for the chords' area (the ends stay on
         // the line's sides)
@@ -420,6 +545,16 @@ impl Mesh {
             self.quad(i0, i1, o1, o0);
         }
     }
+}
+
+/// How a stroke's corners look (Android's `Paint.Join`): the sides
+/// carried on to a point (a corner sharper than the miter limit, 4, is
+/// cut as a bevel), rounded, or cut straight across.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Join {
+    Miter,
+    Round,
+    Bevel,
 }
 
 /// How an open line ends (Android's `Paint.Cap`).
@@ -524,7 +659,7 @@ mod tests {
         // a circle of radius 20: pi r^2
         m.clear();
         let mut c = Vec::new();
-        oval(&mut c, 50.0, 50.0, 20.0, 20.0);
+        oval(&mut c, 50.0, 50.0, 20.0, 20.0, TOLERANCE);
         m.fill_convex(&c);
         let want = core::f32::consts::PI * 400.0;
         assert!(
@@ -534,7 +669,7 @@ mod tests {
         );
         // a ring 4 wide around it: 2 pi r w
         m.clear();
-        m.stroke(&c, 4.0, true, Cap::Butt);
+        m.stroke(&c, 4.0, true, Cap::Butt, Join::Miter);
         let want = core::f32::consts::TAU * 20.0 * 4.0;
         assert!(
             (ink(&m.tris) - want).abs() / want < 0.02,
@@ -543,7 +678,13 @@ mod tests {
         );
         // a hairline 0.5 wide, 10 long: 5; butt ends exact
         m.clear();
-        m.stroke(&[(0.0, 0.0), (10.0, 0.0)], 0.5, false, Cap::Butt);
+        m.stroke(
+            &[(0.0, 0.0), (10.0, 0.0)],
+            0.5,
+            false,
+            Cap::Butt,
+            Join::Miter,
+        );
         assert!((ink(&m.tris) - 5.0).abs() < 0.3, "{}", ink(&m.tris));
         // 3 wide, 10 long, butt / square / round
         for (cap, want) in [
@@ -552,7 +693,7 @@ mod tests {
             (Cap::Round, 30.0 + core::f32::consts::PI * 2.25),
         ] {
             m.clear();
-            m.stroke(&[(0.0, 0.0), (10.0, 0.0)], 3.0, false, cap);
+            m.stroke(&[(0.0, 0.0), (10.0, 0.0)], 3.0, false, cap, Join::Miter);
             assert!(
                 (ink(&m.tris) - want).abs() < 0.4,
                 "{cap:?} {}",
@@ -563,6 +704,68 @@ mod tests {
         m.clear();
         m.fill_convex(&[(0.0, 0.0), (10.0, 0.0), (10.0, 0.3), (0.0, 0.3)]);
         assert!((ink(&m.tris) - 3.0).abs() < 1.0, "{}", ink(&m.tris));
+    }
+
+    #[test]
+    fn joins() {
+        // a corner: 20 along, 20 down, 4 wide
+        let l = [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0)];
+        let pi = core::f32::consts::PI;
+        // the miter's square corner, cut across, a quarter disk
+        let wants = [
+            (Join::Miter, 160.0),
+            (Join::Bevel, 158.0),
+            (Join::Round, 156.0 + pi),
+        ];
+        for fringe in [FRINGE, 0.0] {
+            for (join, want) in wants {
+                let mut m = Mesh::new();
+                m.fringe = fringe;
+                m.stroke(&l, 4.0, false, Cap::Butt, join);
+                assert!(
+                    (ink(&m.tris) - want).abs() < 0.4,
+                    "{join:?} {fringe} {}",
+                    ink(&m.tris)
+                );
+            }
+        }
+        // the other way round the corner, and closed (three corners of a
+        // triangle with legs 30: the bevels take 3 x 2 off where they are
+        // right angles... the sharp ones are past the miter limit at 45
+        // degrees? no: 1 / sin(22.5) = 2.6, kept)
+        let mut m = Mesh::new();
+        m.stroke(
+            &[(20.0, 20.0), (20.0, 0.0), (0.0, 0.0)],
+            4.0,
+            false,
+            Cap::Butt,
+            Join::Bevel,
+        );
+        assert!((ink(&m.tris) - 158.0).abs() < 0.4, "{}", ink(&m.tris));
+        // a spike sharper than the limit (4): a bevel instead of a miter
+        // (which would add over 16 half widths of point)
+        let spike = [(0.0, 0.0), (40.0, 2.0), (0.0, 4.0)];
+        m.clear();
+        m.stroke(&spike, 4.0, false, Cap::Butt, Join::Miter);
+        let far = m.tris.iter().map(|p| p.x).fold(0.0, f32::max);
+        assert!(far < 44.0, "{far}");
+        // a square grown by 5 with round corners: its area, the sides'
+        // strips, a disk
+        let sq = [(10.0, 10.0), (30.0, 10.0), (30.0, 30.0), (10.0, 30.0)];
+        let mut out = Vec::new();
+        m.grow(&sq, 5.0, Join::Round, &mut out);
+        m.clear();
+        m.fill_convex(&out);
+        let want = 400.0 + 4.0 * 100.0 + pi * 25.0;
+        assert!(
+            (ink(&m.tris) - want).abs() / want < 0.01,
+            "{}",
+            ink(&m.tris)
+        );
+        m.grow(&sq, 5.0, Join::Bevel, &mut out);
+        assert_eq!(out.len(), 8);
+        m.grow(&sq, 5.0, Join::Miter, &mut out);
+        assert_eq!(out, [(5.0, 5.0), (35.0, 5.0), (35.0, 35.0), (5.0, 35.0)]);
     }
 
     #[test]

@@ -179,11 +179,23 @@ carry no state).
   useCenter)` / `DrawLine(x0, y0, x1, y1)`, each with a `Paint`: `Color`,
   `Alpha`, `Style` (`Paint.Fill`, `Stroke`, `FillAndStroke`),
   `StrokeWidth` (0 a hairline), `StrokeCap` (`Paint.CapButt`, `CapRound`,
-  `CapSquare`; joins are miters), `Shader` (`new LinearGradient(x0, y0,
+  `CapSquare`), `StrokeJoin` (`Paint.JoinMiter`, the default: a corner
+  whose miter is longer than 4 half widths is cut; `JoinRound`,
+  `JoinBevel`), `Shader` (`new LinearGradient(x0, y0,
   x1, y1, colors, positions or null)`, clamped, times the paint's alpha).
   `Screen.ClipRect(l, t, r, b)` cuts what follows (rounded to pixels),
-  `Save()` / `Restore()` take the clip back; a `Clear` under a clip fills
-  the clip. `Screen.DrawPath(path, paint)`: a `Path` of `MoveTo`,
+  `Save()` / `Restore()` take the clip and the matrix back; a `Clear`
+  under a clip fills the clip. The matrix, as Android's Canvas:
+  `Screen.Translate(dx, dy)`, `Scale(sx, sy)`, `Rotate(degrees)`
+  (clockwise, about (0, 0); `ScaleAt(sx, sy, px, py)` and
+  `RotateAt(degrees, px, py)` about a point) change where everything
+  drawn after them lands, in its own coordinates (the last one called
+  acts first), a `Clear` apart: shapes, paths and their gradients exactly
+  (a stroke's width scales, a hairline stays one pixel), `FillRect`,
+  text (at the size the matrix makes it; turned, its glyphs are
+  resampled), images (off the pixel grid or turned: the nearest pixel,
+  edges anti-aliased); a `ClipRect` under a `Rotate` is the box around
+  the turned rectangle (`examples/matrix`). `Screen.DrawPath(path, paint)`: a `Path` of `MoveTo`,
   `LineTo`, `QuadTo`, `CubicTo`, `Close` (and `AddRect` / `AddCircle(...,
   Path.CW | Path.CCW)`, `Reset`), filled by its `FillType`
   (`Path.Winding`, the default, or `Path.EvenOdd`), any outline, holes

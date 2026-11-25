@@ -2607,6 +2607,73 @@ fn canvas_shapes() {
 }
 
 #[test]
+fn canvas_matrix_and_joins() {
+    let fw = framework();
+    let app = build_app(
+        r#"
+        class Program {
+            void Main() {
+                Screen.Clear(0xff000000);
+                Paint p = new Paint();
+                p.Color = 0xffff0000;
+                Screen.Save();
+                Screen.Translate(20, 10);
+                Screen.DrawRect(0, 0, 4, 4, p);
+                Screen.Scale(2, 2);
+                Screen.FillRect(4, 0, 2, 2, 0xff0000ff);
+                Screen.Restore();
+                Screen.DrawRect(0, 0, 2, 2, p);
+                Screen.Save();
+                Screen.RotateAt(90, 10, 30);
+                p.Color = 0xff00ff00;
+                Screen.DrawRect(4, 28, 16, 32, p);
+                Screen.Restore();
+                Screen.ScaleAt(2, 2, 40, 40);
+                p.Style = Paint.Stroke;
+                p.StrokeWidth = 3;
+                p.StrokeJoin = Paint.JoinBevel;
+                p.Color = 0xffffffff;
+                Screen.DrawRect(30, 30, 36, 36, p);
+                Debug.Print(p.StrokeJoin);
+                Screen.Show();
+            }
+        }
+        "#,
+        std::slice::from_ref(&fw),
+    )
+    .unwrap();
+    let mut vm = Vm::new(load(vec![fw, app]).unwrap(), Limits::default());
+    vm.screen = (40, 40);
+    let mut h = Rec::default();
+    vm.start().unwrap();
+    assert_eq!(vm.resume(&mut h, u64::MAX).unwrap(), Slice::Done);
+    assert_eq!(h.out, [2]);
+    let f = vm.take_frame().unwrap();
+    let mut px = vec![0u32; 40 * 40];
+    f.play(&mut ferrite_gfx::Surface::new(&mut px, 40, 40, 40).unwrap());
+    let at = |x: usize, y: usize| px[y * 40 + x];
+    // moved; then scaled too (the last called acts first); restored
+    assert_eq!(
+        (at(20, 10), at(23, 13), at(24, 13)),
+        (0xff0000, 0xff0000, 0)
+    );
+    assert_eq!((at(28, 10), at(31, 13), at(32, 12)), (0xff, 0xff, 0));
+    assert_eq!((at(1, 1), at(3, 3)), (0xff0000, 0));
+    // 12 x 4 turned a quarter about its middle: 4 x 12
+    assert_eq!(
+        (at(9, 25), at(10, 35), at(7, 30), at(12, 30)),
+        (0x00ff00, 0x00ff00, 0, 0)
+    );
+    // twice the size from (40, 40): the square from 20 to 32, its stroke
+    // 6 wide, its corners cut
+    assert_eq!(
+        (at(20, 26), at(26, 20), at(26, 26)),
+        (0xffffff, 0xffffff, 0)
+    );
+    assert_eq!((at(17, 17), at(19, 19)), (0, 0xffffff));
+}
+
+#[test]
 fn canvas_paths() {
     let fw = framework();
     let app = build_app(

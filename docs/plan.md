@@ -364,13 +364,46 @@ platform port, so the render tree is ported once, onto the new view model.
   their textures, flattening), over one vsync, so the example runs at 29
   frames a second (58 before the paths).
 
+- 2026-11-25: the Canvas's matrix and stroke joins. A CONCAT op (six
+  floats, put before the matrix there is; SAVE / RESTORE keep it with the
+  clip); `Screen.Translate` / `Scale` / `Rotate` (`ScaleAt`, `RotateAt`).
+  `List::render` works it out, the players see pixels as before: a
+  shape's outline is made in its own coordinates (curves flattened for
+  the matrix's stretch) and moved, then tessellated on the pixels (the
+  fringe stays a pixel); a stroke is that wide times the matrix's scale
+  when it keeps shapes (a hairline always a pixel), and under one that
+  bends them (`Scale(2, 1)`) its exact outline is made in its own
+  coordinates (the tessellator without a fringe), moved, and drawn as
+  coverage (the path fills' mask: non-zero over its triangles). A
+  gradient goes through the inverse (`Baked::t` is a plane over the
+  pixels); a FILL_RECT is a shape; text is text of the size the matrix
+  scales it to, and turned or sheared its glyphs are resampled (bilinear)
+  into a mask; an image off the grid is its rectangle's triangles filled
+  with it (`Fill::Image`: the nearest pixel through the inverse; the
+  GPU: its texture, a texel coordinate per corner); a CLIP_RECT is the
+  box around where it lands (the clip stays a rectangle). `Paint.StrokeJoin`
+  (miter, round, bevel; PAINT's flags bits 4-5): the tessellator's row
+  across a corner splits there, a fan from the inside corner fills the
+  outside; a miter past the limit (4) is a bevel (it was cut at 4 half
+  widths); a fill-and-stroke's grown outline takes the join too. Fixed
+  on the way: a baked gradient was kept between frames by its stops'
+  address (a later list at the same address could draw the earlier
+  one's colors). The board (`examples/matrix`: a turning card with a
+  gradient and text, twelve turned texts, turned and stretched images,
+  joins, a clock, strokes under `Scale(2.4, 0.8)`): GPU and software
+  within 3 per channel over the whole screen but 7 pixels of a turned
+  image (the nearest texel picked differently on a texel's edge); 23.5 ms
+  a frame (GP 1.1 + PP 4.4 ms, the rest on the CPU: the turned texts'
+  and bent strokes' masks), 29 frames a second.
+
 ## Next steps
 
 1. The display side next: less CPU building a GPU frame (~14 ms of the
-   canvas example's 24: profile; cache masks / tessellations of unchanged
-   shapes, keep vertex data per strip); stroke joins (round / bevel) and
-   transforms (translate / scale / rotate) of the Canvas; filtered image
-   scaling; drawing into a cached buffer (blending reads the
+   canvas example's 24, ~18 of the matrix example's 23.5: profile; cache masks / tessellations of unchanged
+   shapes, keep vertex data per strip); filtered image
+   scaling (turned images are the nearest pixel: jagged inside); a clip
+   that isn't a rectangle (a `ClipRect` under a `Rotate`, `ClipPath`);
+   drawing into a cached buffer (blending reads the
    uncached framebuffer back) is decided with the views (2026-11-24: the
    user's call), as part of how views cache what they draw; the sim (a host window) for golden tests; then
    phase 5's windows and views (`View.OnDraw(Canvas)`, invalidate). Later

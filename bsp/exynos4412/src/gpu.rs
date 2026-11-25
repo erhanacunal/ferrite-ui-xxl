@@ -11,7 +11,8 @@
 //! coverage (gfx `tess`) times their colour; a gradient is a 256-texel
 //! texture of the frame, sampled bilinear; an image is a premultiplied copy
 //! of its pixels, made the first time it is drawn and kept while the image
-//! lives. The screen goes in full-width strips of at most [`FRAME_TILES`]
+//! lives (under a matrix that turns it: the triangles of its rectangle,
+//! each corner's place in it worked out through the matrix). The screen goes in full-width strips of at most [`FRAME_TILES`]
 //! tiles, one GPU frame each, the triangles whole (the GPU clips them).
 //!
 //! [`start`] brings the GPU up (the heap mapped: the framebuffers, textures
@@ -491,7 +492,7 @@ impl Player {
                 let k = self.mask(rect, cov, &fill)?;
                 let color = match fill {
                     Fill::Solid(c) => premultiplied(c),
-                    Fill::Gradient(_) => [1.0; 4],
+                    _ => [1.0; 4],
                 };
                 let r = [
                     rect.x0 as f32,
@@ -528,6 +529,21 @@ impl Player {
                         }));
                         self.ran(Tex::Gradient(k), at);
                     }
+                    // an image under a matrix: each corner's place in it
+                    Fill::Image(image, to_image) => {
+                        self.texture(image)?;
+                        let (iw, ih) = (image.width() as f32, image.height() as f32);
+                        let at = self.verts.len();
+                        self.verts.extend(tris.iter().map(|v| {
+                            let (u, t) = to_image.apply((v.x, v.y));
+                            Vert {
+                                pos: [v.x, v.y],
+                                uv: [u / iw, t / ih],
+                                color: [v.c; 4],
+                            }
+                        }));
+                        self.ran(Tex::Image(Arc::as_ptr(image) as usize), at);
+                    }
                 }
             }
         }
@@ -535,8 +551,9 @@ impl Player {
     }
 
     /// A path's coverage `cov` over `r` as this frame's texture: white x
-    /// coverage (the quad's colour then the paint's), or the gradient's
-    /// texel at each pixel's centre x coverage. Its index.
+    /// coverage (the quad's colour then the paint's), or what the fill
+    /// gives each pixel's centre (a gradient's texel) x coverage. Its
+    /// index.
     fn mask(&mut self, r: IRect, cov: &[u8], fill: &Fill) -> Result<usize, Fail> {
         let (w, h) = ((r.x1 - r.x0) as usize, (r.y1 - r.y0) as usize);
         if w > 4096 || h > 4096 {
@@ -569,11 +586,11 @@ impl Player {
                         *t = c as u32 * 0x0101_0101;
                     }
                 }
-                Fill::Gradient(g) => {
+                _ => {
                     let yc = (r.y0 as usize + row) as f32 + 0.5;
                     for (i, (t, &c)) in out.iter_mut().zip(line).enumerate() {
                         let xc = (r.x0 as usize + i) as f32 + 0.5;
-                        let s = g.sample(g.t(xc, yc));
+                        let s = fill.sample(xc, yc);
                         let ch = |sh: u32| (((s >> sh & 255) * c as u32 + 127) / 255) << sh;
                         *t = ch(24) | ch(16) | ch(8) | ch(0);
                     }

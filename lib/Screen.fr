@@ -10,8 +10,11 @@ namespace Ferrite;
 // Shapes as Android's Canvas draws them (anti-aliased, float pixels:
 // (0, 0) is the top left pixel's corner): DrawRect, DrawRoundRect,
 // DrawCircle, DrawOval, DrawArc, DrawLine, DrawPath with a Paint (color, fill /
-// stroke, stroke width and cap, a LinearGradient); ClipRect cuts what the
-// calls after it draw, Save / Restore take the clip back.
+// stroke, stroke width, cap and join, a LinearGradient); ClipRect cuts what
+// the calls after it draw. Translate / Scale / Rotate change the matrix:
+// where everything drawn after them lands (in its own coordinates, as on
+// Android: the last one called acts first), a Clear apart. Save / Restore
+// take the clip and the matrix back.
 public class Screen {
     public static extern int Width();
     public static extern int Height();
@@ -78,14 +81,36 @@ public class Screen {
     }
 
     // what is drawn from here on is cut to left, top, right, bottom (inside
-    // the clip there is: rounded to pixels)
+    // the clip there is: rounded to pixels; under a Rotate, the box around
+    // the turned rectangle)
     public static extern void ClipRect(float left, float top, float right, float bottom);
-    // the clip onto a stack; Restore takes it back
+    // the clip and the matrix onto a stack; Restore takes them back
     public static extern void Save();
     public static extern void Restore();
+    // what is drawn from here on is moved by (dx, dy)
+    public static extern void Translate(float dx, float dy);
+    // scaled by sx, sy from (0, 0) (a stroke's width and text's size with
+    // it; a StrokeWidth of 0 stays one pixel)
+    public static extern void Scale(float sx, float sy);
+    // turned by `degrees` clockwise about (0, 0)
+    public static extern void Rotate(float degrees);
+
+    // scaled from (px, py)
+    public static void ScaleAt(float sx, float sy, float px, float py) {
+        Translate(px, py);
+        Scale(sx, sy);
+        Translate(-px, -py);
+    }
+
+    // turned about (px, py)
+    public static void RotateAt(float degrees, float px, float py) {
+        Translate(px, py);
+        Rotate(degrees);
+        Translate(-px, -py);
+    }
 
     private static void Use(Paint paint) {
-        SetPaint(paint.Color, paint.Style, paint.StrokeWidth, paint.StrokeCap);
+        SetPaint(paint.Color, paint.Style, paint.StrokeWidth, paint.StrokeCap, paint.StrokeJoin);
         LinearGradient g = paint.Shader;
         if (g == null) {
             ClearGradient();
@@ -94,7 +119,7 @@ public class Screen {
         }
     }
 
-    private static extern void SetPaint(int color, int style, float width, int cap);
+    private static extern void SetPaint(int color, int style, float width, int cap, int join);
     private static extern void SetGradient(float x0, float y0, float x1, float y1, int[] colors, float[] positions);
     private static extern void ClearGradient();
     private static extern void Rect(float left, float top, float right, float bottom);

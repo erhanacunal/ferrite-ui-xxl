@@ -111,9 +111,10 @@ fn line(acc: &mut [f32], w: usize, h: usize, a: P, b: P) {
 }
 
 /// Points along a quadratic Bézier from `p0` (not included) to `p2`.
-pub fn quad(out: &mut Vec<P>, p0: P, p1: P, p2: P) {
+/// (its chords within `tol` of it).
+pub fn quad(out: &mut Vec<P>, p0: P, p1: P, p2: P, tol: f32) {
     let dd = len((p0.0 - 2.0 * p1.0 + p2.0, p0.1 - 2.0 * p1.1 + p2.1));
-    let n = (ceilf(libm::sqrtf(dd / (8.0 * TOLERANCE))) as usize).clamp(1, 256);
+    let n = (ceilf(libm::sqrtf(dd / (8.0 * tol))) as usize).clamp(1, 256);
     for i in 1..=n {
         let t = i as f32 / n as f32;
         let u = 1.0 - t;
@@ -125,10 +126,10 @@ pub fn quad(out: &mut Vec<P>, p0: P, p1: P, p2: P) {
 }
 
 /// Points along a cubic Bézier from `p0` (not included) to `p3`.
-pub fn cubic(out: &mut Vec<P>, p0: P, p1: P, p2: P, p3: P) {
+pub fn cubic(out: &mut Vec<P>, p0: P, p1: P, p2: P, p3: P, tol: f32) {
     let d1 = len((p0.0 - 2.0 * p1.0 + p2.0, p0.1 - 2.0 * p1.1 + p2.1));
     let d2 = len((p1.0 - 2.0 * p2.0 + p3.0, p1.1 - 2.0 * p2.1 + p3.1));
-    let n = (ceilf(libm::sqrtf(0.75 * d1.max(d2) / TOLERANCE)) as usize).clamp(1, 256);
+    let n = (ceilf(libm::sqrtf(0.75 * d1.max(d2) / tol)) as usize).clamp(1, 256);
     for i in 1..=n {
         let t = i as f32 / n as f32;
         let u = 1.0 - t;
@@ -143,7 +144,7 @@ pub fn cubic(out: &mut Vec<P>, p0: P, p1: P, p2: P, p3: P) {
 /// How far a curve's chords may stray from it, pixels (the chords lie
 /// inside a convex curve: its area shrinks by about 2/3 of this per pixel
 /// of its length).
-const TOLERANCE: f32 = 0.05;
+pub const TOLERANCE: f32 = 0.05;
 
 fn len(d: P) -> f32 {
     libm::sqrtf(d.0 * d.0 + d.1 * d.1)
@@ -212,6 +213,7 @@ mod tests {
             (30.0, 20.0 + k),
             (20.0 + k, 30.0),
             (20.0, 30.0),
+            TOLERANCE,
         );
         cubic(
             &mut c,
@@ -219,6 +221,7 @@ mod tests {
             (20.0 - k, 30.0),
             (10.0, 20.0 + k),
             (10.0, 20.0),
+            TOLERANCE,
         );
         cubic(
             &mut c,
@@ -226,6 +229,7 @@ mod tests {
             (10.0, 20.0 - k),
             (20.0 - k, 10.0),
             (20.0, 10.0),
+            TOLERANCE,
         );
         cubic(
             &mut c,
@@ -233,6 +237,7 @@ mod tests {
             (20.0 + k, 10.0),
             (30.0, 20.0 - k),
             (30.0, 20.0),
+            TOLERANCE,
         );
         coverage(&[&c], r, false, &mut acc, &mut out);
         let want = core::f32::consts::PI * 100.0;
