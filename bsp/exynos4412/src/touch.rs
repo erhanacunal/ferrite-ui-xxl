@@ -1,6 +1,6 @@
 //! The touch screen (CPU0): the Atmel mXT1664S on I2C5, its touches as
-//! messages to the window under the finger (`procs::send`: where it went
-//! down, the status bar or the app in front).
+//! messages to the window under the finger where it went down, in that
+//! window's coordinates (the window manager's hit test, `display::touch`).
 //!
 //! [`task`] sleeps on the CHG line's interrupt (low while the controller
 //! holds messages) and reads each message with an async I2C transfer. A T9
@@ -20,7 +20,7 @@ use exynos_4412_rs::drivers::mxt::{self, Message, Mxt};
 use exynos_4412_rs::drivers::timer::Mct;
 use exynos_4412_rs::embassy::eint::EintInput;
 
-use crate::display::PANEL;
+use crate::display::{self, PANEL};
 use crate::out::say;
 use crate::procs;
 
@@ -90,12 +90,24 @@ pub async fn task(t: Touch) {
         down[id] = touch.down();
         let x = scale(touch.x, t.x_range, PANEL.width);
         let y = scale(touch.y, t.y_range, PANEL.height);
-        let msg = procs::Msg {
-            what,
-            arg: (x | y << 12 | (id as u32) << 24) as i32,
-            text: None,
-        };
-        // no window, or its queue full: the touch is lost
-        let _ = procs::send(None, msg);
+        // no window there, or its queue full: the touch is lost
+        let _ = send(what, (x | y << 12 | (id as u32) << 24) as i32);
     }
+}
+
+/// A touch (`what` -2 down, -3 moved, -4 lifted; `arg` = x | y << 12 |
+/// finger << 24, on the screen) to the window it is on, in that window's
+/// coordinates: the pid it went to. Also `POST /api/send`'s touches
+/// without a pid.
+pub fn send(what: i32, arg: i32) -> Result<u32, &'static str> {
+    let (x, y, finger) = (arg & 0xfff, arg >> 12 & 0xfff, (arg >> 24) as usize & 0xf);
+    let (pid, x, y) = display::touch(what, x, y, finger).ok_or("no window there")?;
+    // (a finger off its window's side: at its edge)
+    let (x, y) = (x.clamp(0, 0xfff), y.clamp(0, 0xfff));
+    let msg = procs::Msg {
+        what,
+        arg: x | y << 12 | (finger as i32) << 24,
+        text: None,
+    };
+    procs::send(Some(pid), msg)
 }

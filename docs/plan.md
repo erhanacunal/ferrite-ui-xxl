@@ -207,7 +207,8 @@ opaque.
   (`?pid=` one window).
 - The HAL: the frame interrupt as an embassy wake on CPU0; maybe window
   0 placed like an overlay (two apps sliding side by side otherwise take
-  windows 1 and 2).
+  windows 1 and 2). Step 3 needed neither: one app moves over the other,
+  which stays on window 0.
 
 ### Steps
 
@@ -221,7 +222,7 @@ opaque.
    the frame interrupt and the frame clock. Done (2026-11-25, below);
    the windows' bookkeeping is in `procs.rs` until step 3's `crates/wm`.
 3. The manager: order, focus, switching between apps with slides and
-   fades (registers only).
+   fades (registers only). Done (2026-11-25, below): `crates/wm`.
 4. `SURFACE` and the GPU's composition: opening and closing by scale,
    the recent apps; the host's compositor with the sim.
 5. Phase 5's milestone: a launcher and two apps, switching; golden tests
@@ -858,6 +859,35 @@ opaque.
   lays out to the whole screen again; GPU = software within 3 (but the
   clock's digits, a second apart). Not done: a touch's coordinates are
   the screen's (both windows start at its corner).
+- 2026-11-25: the window manager, the compositor's step 3. `crates/wm`
+  (`no_std`, 16 tests on the host): the apps' windows a stack (a new one
+  on top, `raise` puts one there, one that ends leaves; the top one has
+  the focus), the newest status bar over them (its height the apps' top
+  inset). A change of the app in front is a `Transition` of one layer
+  over the app under it: in from the right or fading in, out to the right
+  or fading out, `fast_out_slow_in` over 300 ms, its clock started by its
+  first frame shown; a new one ends one running where it was going. The
+  `Scene` (layers: pid, place, size, plane alpha, whether it takes
+  touches) and `Scene::planes`: the bottom layer on FIMD window 0 when it
+  covers the screen as it is, the others on 1-4 (at rest: app 0, bar 1;
+  in a transition: the one under 0, the moving one 1, the bar 2), so the
+  HAL needed nothing new. Touches: the topmost layer that takes them under
+  the finger where it went down (not an app going away), until it lifts,
+  in that window's coordinates (as it is now, or as it was when it left
+  the screen); this replaces `procs`' `foreground` and finger table, and
+  messages without a pid go to the focus. Board: `display::WM`;
+  `display.rs` tells it the windows, shows its scene on the five windows
+  under one hold, every vsync while it moves (a frame where nothing moved
+  waits for the next vsync), keeps the surface of a window whose process
+  ended while it slides away, and the screenshot blends the windows by
+  their plane alpha. `POST /api/front?pid=N[&anim=slide|fade|none]`,
+  `fr front`, `apps` in `/api/status`; a touch over HTTP without a pid
+  goes through the hit test as the panel's do. Measured (GPU, 1000 MHz,
+  `examples/views` and `examples/animation`): each transition 16-19
+  frames in 275-310 ms (one per vsync: 17.4 in 300 ms at 58 Hz), the
+  animation app drawing a picture each frame meanwhile; screenshots in the
+  middle of a slide, a fade and a close as expected, the bar over all;
+  a tap on views' button counts (40 % to 30 %).
 
 ## Next steps
 

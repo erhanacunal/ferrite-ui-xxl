@@ -1,0 +1,13 @@
+[package]
+name = "ferrite-wm"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# The window manager: windows, their order, focus, touches by window,
+# transitions; the scene the compositor shows. `no_std` + alloc.
+[lib]
+name = "ferrite_wm"
+
+[dependencies]
+ferrite-format = { path = "../format" }

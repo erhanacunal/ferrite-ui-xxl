@@ -1,19 +1,25 @@
 //! The panel (CPU0): the windows' surfaces, composed by the FIMD
-//! (docs/plan.md, "Windows and the compositor", steps 1 and 2).
+//! (docs/plan.md, "Windows and the compositor", steps 1-3).
 //!
 //! [`init`] brings the LCD up at boot (FIMD, LVDS, backlight) showing a
 //! blank buffer. A window (a process that has shown a frame) has a
 //! [`Surface`]: two buffers of its size ([`window_size`]) and what the
-//! player keeps of its frames. [`task`] waits for a frame (`procs::FRAME`:
-//! a process's `Screen.Show()`, or the windows changed) and plays each
-//! shown window's newest list into its surface's buffer that isn't
-//! scanned (by the GPU, `gpu.rs`, or else the software player,
-//! `ferrite_gfx`). Nothing is copied or blended here: the FIMD scans the
-//! surfaces themselves, the app in front as its window 0 and the status
-//! bar as window 1 over it, and what a frame changes (a buffer, a window
-//! shown or hidden) is written under one hold of both windows' updates,
-//! so it appears at one vsync. A buffer is drawn again only once the FIMD
-//! scans the other one.
+//! player keeps of its frames. The window manager ([`WM`], `ferrite_wm`)
+//! orders the windows and says what the screen shows: a scene of layers
+//! (a window's place and plane alpha), which changes by itself while a
+//! transition runs. [`task`] waits for a frame (`procs::FRAME`: a
+//! process's `Screen.Show()`, the windows changed, an app raised), or for
+//! the next vsync while a transition runs, and plays each layer's newest
+//! list into its surface's buffer that isn't scanned (by the GPU,
+//! `gpu.rs`, or else the software player, `ferrite_gfx`). Nothing is
+//! copied or blended here: the FIMD scans the surfaces themselves, each
+//! layer on one of its windows (`Scene::planes`: at rest the app in front
+//! on window 0 and the status bar on 1 over it; while an app slides or
+//! fades, the one under it on 0, the moving one on 1, the bar on 2), and
+//! what a frame changes (a buffer, a place, an alpha, a window shown or
+//! hidden) is written under one hold of all the windows' updates, so it
+//! appears at one vsync. A buffer is drawn again only once the FIMD scans
+//! the other one.
 //!
 //! The FIMD's frame interrupt ([`on_interrupt`], at each vsync's start)
 //! wakes the waits here and is the frame clock: its time and the measured
@@ -25,8 +31,10 @@
 //! keeps its surface while it is one of the [`KEEP_HIDDEN`] shown last, so
 //! coming back to it is a switch (nothing new to draw) or the tiles that
 //! changed; an older one gives its buffers back ([`Display::free`]) and is
-//! played whole when it shows again. The status bar's height is the top
-//! inset of the apps (`procs::set_insets`) while it shows.
+//! played whole when it shows again. A window whose process ended keeps
+//! its surface while it is in the scene (sliding or fading away). The
+//! status bar's height is the top inset of the apps (`procs::set_insets`)
+//! while it shows.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -46,6 +54,7 @@ use exynos_4412_rs::smp::SpinLock;
 use exynos_4412_rs::soc;
 use ferrite_format::window;
 use ferrite_gfx::{List, Target};
+use ferrite_wm::{Anim, Manager, PLANES};
 
 use crate::gpu;
 use crate::out::say;
@@ -62,8 +71,17 @@ pub const BAR_HEIGHT: usize = 32;
 const BACKGROUND: u32 = rgb(16, 16, 24);
 /// Apps behind the one in front that keep their surface (8.2 MB each).
 const KEEP_HIDDEN: usize = 2;
-/// The FIMD window the status bar is on (the app: window 0).
-const BAR_WINDOW: usize = 1;
+/// The FIMD's windows, all of them (bit n: window n).
+const ALL_WINDOWS: u32 = (1 << PLANES) - 1;
+
+/// The window manager: [`task`] tells it the windows and shows its scene;
+/// the others ask it ([`focus`], [`touch`]) or [`raise`] an app. Never
+/// held together with `procs`' lock.
+pub static WM: SpinLock<Manager> = SpinLock::new(Manager::new(
+    PANEL.width as i32,
+    PANEL.height as i32,
+    BAR_HEIGHT as i32,
+));
 
 /// A window's size in pixels by its kind (`ferrite_format::window`): an
 /// app's is the screen, whatever lies over it.
@@ -74,26 +92,61 @@ pub fn window_size(kind: u16) -> (usize, usize) {
     }
 }
 
+/// The app in front (keys and messages without a pid go to it).
+pub fn focus() -> Option<u32> {
+    WM.lock().focus()
+}
+
+/// Puts app `pid` in front, coming by `anim`. False: it has no window.
+pub fn raise(pid: u32, anim: Anim) -> bool {
+    let raised = WM.lock().raise(pid, anim);
+    if raised {
+        procs::FRAME.signal(());
+    }
+    raised
+}
+
+/// Where a touch at (`x`, `y`) on the screen goes: the window under the
+/// finger where it went down, until it lifts, and the point in that
+/// window (`ferrite_wm::Manager::touch`).
+pub fn touch(what: i32, x: i32, y: i32, finger: usize) -> Option<(u32, i32, i32)> {
+    WM.lock().touch(what, x, y, finger)
+}
+
 /// A buffer the panel shows: where the CPU reads its pixels (0: none), its
-/// size and the screen line of its top.
+/// size, its place on the screen and its plane alpha.
 #[derive(Clone, Copy)]
 struct Layer {
     pixels: usize,
     width: usize,
     height: usize,
-    y: usize,
+    x: i32,
+    y: i32,
+    alpha: u8,
 }
 
 const NO_LAYER: Layer = Layer {
     pixels: 0,
     width: 0,
     height: 0,
+    x: 0,
     y: 0,
+    alpha: 0,
 };
 
-/// What the panel shows, from the bottom (window 0, the status bar): for
-/// [`screenshot`].
-static SCANNED: SpinLock<[Layer; 2]> = SpinLock::new([NO_LAYER; 2]);
+/// What the panel shows, its windows from the bottom: for [`screenshot`].
+static SCANNED: SpinLock<[Layer; PLANES]> = SpinLock::new([NO_LAYER; PLANES]);
+
+/// What a FIMD window shows: whose surface, which of its buffers (its
+/// address), where and how opaque.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Shown {
+    pid: u32,
+    address: usize,
+    x: i32,
+    y: i32,
+    alpha: u8,
+}
 
 /// Frames played by the GPU when it is up (else in software); HTTP
 /// `POST /api/gpu?on=0|1` switches it, for A/B screenshots and timing.
@@ -141,8 +194,10 @@ pub struct Display {
     surfaces: Vec<Surface>,
     /// buffers no surface has
     free: Vec<Framebuffer>,
-    /// the windows on the screen: the app (None: `blank`), the status bar
-    on: [Option<u32>; 2],
+    /// what each FIMD window shows (window 0's None: `blank`)
+    planes: [Option<Shown>; PLANES],
+    /// the windows in the scene shown last
+    on: Vec<u32>,
     clock: u32,
     gpu: Option<gpu::Player>,
     /// a failure was said (once)
@@ -164,7 +219,7 @@ pub fn init(mct: Mct, pmic: Max77686) -> Result<Display, display::Error> {
         core::hint::spin_loop();
     }
     display::set_brightness(BRIGHTNESS);
-    SCANNED.lock()[0] = layer(&blank);
+    SCANNED.lock()[0] = layer(&blank, 0, 0, 255);
     say!(
         "display: {}x{}, {} framebuffers",
         PANEL.width,
@@ -187,7 +242,8 @@ pub fn init(mct: Mct, pmic: Max77686) -> Result<Display, display::Error> {
         blank,
         surfaces: Vec::new(),
         free: Vec::new(),
-        on: [None; 2],
+        planes: [None; PLANES],
+        on: Vec::new(),
         clock: 0,
         gpu,
         told: false,
@@ -233,13 +289,23 @@ async fn vsync() {
     }
 }
 
-fn layer(fb: &Framebuffer) -> Layer {
+fn layer(fb: &Framebuffer, x: i32, y: i32, alpha: u8) -> Layer {
     Layer {
         pixels: fb.pixels().as_ptr() as usize,
         width: fb.width(),
         height: fb.height(),
-        y: 0,
+        x,
+        y,
+        alpha,
     }
+}
+
+/// Where the FIMD starts to scan an overlay of `fb` at (`x`, `y`): its
+/// first pixel on the screen (`Fimd::set_overlay` cuts what is left of or
+/// above it off).
+fn overlay_start(fb: &Framebuffer, x: i32, y: i32) -> u32 {
+    let (skip_x, skip_y) = ((-x).max(0) as usize, (-y).max(0) as usize);
+    (fb.address() + skip_y * fb.stride() + skip_x * 4) as u32
 }
 
 impl Display {
@@ -315,10 +381,11 @@ impl Display {
 
     /// The surfaces of windows that are gone (not in `live`), and of those
     /// not on the screen past the [`KEEP_HIDDEN`] shown last, given up:
-    /// their buffers free. Not those on the screen (the FIMD scans them).
+    /// their buffers free. Not those in the scene (the FIMD scans them, or
+    /// a transition is about to).
     fn free(&mut self, live: &[u32]) {
-        let on = self.on;
-        let shown = |s: &Surface| on.contains(&Some(s.pid));
+        let on = core::mem::take(&mut self.on);
+        let shown = |s: &Surface| on.contains(&s.pid);
         // when the hidden ones were last on the screen, the newest first:
         // those from `least` on stay
         let mut hidden: Vec<u32> = self
@@ -342,6 +409,7 @@ impl Display {
                 self.free.extend(s.buffers);
             }
         }
+        self.on = on;
     }
 }
 
@@ -363,9 +431,9 @@ fn buffer(width: usize, height: usize) -> Result<Framebuffer, display::Error> {
 }
 
 /// What the panel shows, every `scale`th pixel each way, as a 32-bit BMP:
-/// the buffers the FIMD scans, put together as it does (the status bar is
-/// opaque: its lines are its own). Any core; a frame switched meanwhile
-/// may tear it. None without a panel.
+/// the buffers the FIMD scans, put together as it does (each window over
+/// those below by its plane alpha; their pixels are opaque). Any core; a
+/// frame switched meanwhile may tear it. None without a panel.
 pub fn screenshot(scale: usize) -> Option<Vec<u8>> {
     let layers = *SCANNED.lock();
     if layers[0].pixels == 0 {
@@ -385,27 +453,37 @@ pub fn screenshot(scale: usize) -> Option<Vec<u8>> {
         out.extend_from_slice(&v.to_le_bytes());
     }
     for y in 0..h {
-        let sy = y * scale;
-        // the topmost layer with this line
-        let l = layers
-            .iter()
-            .rev()
-            .find(|l| l.pixels != 0 && sy >= l.y && sy - l.y < l.height)
-            .unwrap_or(&layers[0]);
-        let px = l.pixels as *const u32;
+        let sy = (y * scale) as i32;
         for x in 0..w {
-            let sx = x * scale;
-            let p = if sx < l.width && sy >= l.y && sy - l.y < l.height {
+            let sx = (x * scale) as i32;
+            let mut p = 0u32;
+            for l in layers.iter().filter(|l| l.pixels != 0) {
+                let (lx, ly) = (sx - l.x, sy - l.y);
+                if lx < 0 || ly < 0 || lx as usize >= l.width || ly as usize >= l.height {
+                    continue;
+                }
+                let px = l.pixels as *const u32;
                 // SAFETY: inside a scanned buffer (its size), which is
                 // never freed; read volatile, the display task may draw it.
-                unsafe { px.add((sy - l.y) * l.width + sx).read_volatile() }
-            } else {
-                0
-            };
+                let q = unsafe { px.add(ly as usize * l.width + lx as usize).read_volatile() };
+                p = mix(p, q, l.alpha);
+            }
             out.extend_from_slice(&(p & 0x00ff_ffff).to_le_bytes());
         }
     }
     Some(out)
+}
+
+/// `top` over `below` by `alpha` (both opaque).
+fn mix(below: u32, top: u32, alpha: u8) -> u32 {
+    if alpha == 255 {
+        return top;
+    }
+    let a = u32::from(alpha);
+    [0, 8, 16].iter().fold(0, |out, s| {
+        let (b, t) = (below >> s & 0xff, top >> s & 0xff);
+        out | ((t * a + b * (255 - a) + 127) / 255) << s
+    })
 }
 
 /// A framebuffer as what a list plays into. The pixels are written
@@ -449,64 +527,104 @@ pub async fn task(mut d: Display) {
     // waiting for the FIMD to scan a frame: MCT counts, and vsyncs
     let (mut switching, mut vsyncs) = (0u64, 0u32);
     let mut live = Vec::new();
+    let mut animating = false;
+    // a transition running: when it began, the frames it has shown, the
+    // pictures drawn meanwhile
+    let mut moving: Option<(Instant, u32, u32)> = None;
     loop {
-        procs::FRAME.wait().await;
+        if animating {
+            // the next frame of a transition now (the switch below waits
+            // for the vsync); a frame shown meanwhile is in what is read
+            procs::FRAME.reset();
+        } else {
+            procs::FRAME.wait().await;
+        }
         let windows = procs::windows();
         live.clear();
-        live.extend(windows.iter().map(|w| w.pid));
+        live.extend(windows.iter().map(|w| (w.pid, w.kind)));
+        let (scene, inset) = {
+            let mut wm = WM.lock();
+            wm.sync(&live);
+            (wm.scene(Instant::now().as_micros()), wm.inset_top())
+        };
+        animating = scene.animating;
         let redraw = REDRAW.swap(false, Ordering::Relaxed);
-        // the newest of each kind shows
-        let newest = |kind: u16| windows.iter().rev().find(|w| w.kind == kind);
-        let shown = [newest(window::APP), newest(window::STATUS_BAR)];
+        // each layer's picture: its newest list played into its surface (a
+        // window gone, going away, has its last one): pid, surface, new
         let t = mct.count();
-        let drawn = shown.map(|w| w.and_then(|w| d.draw(w, redraw)));
-        if drawn.iter().flatten().any(|d| d.1) {
+        let mut pics: Vec<(u32, usize, bool)> = Vec::new();
+        for pid in scene.pids() {
+            let pic = match windows.iter().find(|w| w.pid == pid) {
+                Some(w) => d.draw(w, redraw),
+                None => {
+                    let s = d.surfaces.iter().position(|s| s.pid == pid && s.shown.is_some());
+                    s.map(|i| (i, false))
+                }
+            };
+            pics.extend(pic.map(|(i, new)| (pid, i, new)));
+        }
+        if pics.iter().any(|p| p.2) {
             busy += mct.count() - t;
             frames += 1;
         }
-        // what changes on the screen: a new picture, or another window
-        let now = drawn.map(|x| x.map(|(i, _)| d.surfaces[i].pid));
-        let changes = [0, 1].map(|k| drawn[k].is_some_and(|x| x.1) || now[k] != d.on[k]);
-        if changes[0] || changes[1] {
-            let buffer_of =
-                |k: usize| drawn[k].map(|(i, new)| &d.surfaces[i].buffers[usize::from(new)]);
-            // both windows' registers at one vsync
-            let both = 1 | 1 << BAR_WINDOW;
-            d.fimd.hold_updates(both);
-            let mut ok = true;
-            if changes[0] {
-                ok &= d
-                    .fimd
-                    .show(buffer_of(0).unwrap_or(&d.blank))
-                    .inspect_err(|e| say!("display: {e:?}"))
-                    .is_ok();
+        // what each FIMD window is to show; those that change
+        let planes = scene.planes(PANEL.width as i32, PANEL.height as i32);
+        let pic = |pid: u32| pics.iter().find(|p| p.0 == pid).copied();
+        let buffer = |p: (u32, usize, bool)| &d.surfaces[p.1].buffers[usize::from(p.2)];
+        let want: [Option<(Shown, (u32, usize, bool))>; PLANES] = planes.map(|p| {
+            let p = p?;
+            let at = pic(p.pid)?;
+            let shown = Shown {
+                pid: p.pid,
+                address: buffer(at).address(),
+                x: p.x,
+                y: p.y,
+                alpha: p.alpha,
+            };
+            Some((shown, at))
+        });
+        let changes: [bool; PLANES] =
+            core::array::from_fn(|k| want[k].map(|w| w.0) != d.planes[k]);
+        let any = changes.iter().any(|&c| c);
+        let mut ok = true;
+        if any {
+            // all the windows' registers at one vsync
+            d.fimd.hold_updates(ALL_WINDOWS);
+            for k in (0..PLANES).filter(|&k| changes[k]) {
+                let r = match (k, want[k]) {
+                    (0, w) => d.fimd.show(w.map_or(&d.blank, |w| buffer(w.1))),
+                    (_, w) => {
+                        let overlay = w.map(|(s, at)| {
+                            let fb = buffer(at);
+                            Overlay {
+                                address: fb.address(),
+                                stride: fb.stride(),
+                                width: fb.width(),
+                                height: fb.height(),
+                                x: s.x,
+                                y: s.y,
+                                alpha: s.alpha,
+                            }
+                        });
+                        d.fimd.set_overlay(k, overlay.as_ref())
+                    }
+                };
+                ok &= r.inspect_err(|e| say!("display: {e:?}")).is_ok();
             }
-            if changes[1] {
-                let overlay = buffer_of(1).map(|fb| Overlay {
-                    address: fb.address(),
-                    stride: fb.stride(),
-                    width: fb.width(),
-                    height: fb.height(),
-                    x: 0,
-                    y: 0,
-                    alpha: 255,
-                });
-                ok &= d
-                    .fimd
-                    .set_overlay(BAR_WINDOW, overlay.as_ref())
-                    .inspect_err(|e| say!("display: {e:?}"))
-                    .is_ok();
-            }
-            d.fimd.release_updates(both);
+            d.fimd.release_updates(ALL_WINDOWS);
             // until the FIMD scans them (a window hidden: a vsync)
-            let want = [0, 1].map(|k| match (changes[k], buffer_of(k)) {
-                (true, Some(fb)) => Some(fb.address() as u32),
-                (true, None) if k == 0 => Some(d.blank.address() as u32),
-                _ => None,
+            let scans: [Option<u32>; PLANES] = core::array::from_fn(|k| match (k, want[k]) {
+                _ if !changes[k] => None,
+                (0, w) => Some(w.map_or(&d.blank, |w| buffer(w.1)).address() as u32),
+                (_, w) => w.map(|(s, at)| overlay_start(buffer(at), s.x, s.y)),
             });
             let there = || {
-                want[0].is_none_or(|a| d.fimd.scan_address() == a)
-                    && want[1].is_none_or(|a| d.fimd.overlay_scan_address(BAR_WINDOW) == a)
+                scans.iter().enumerate().all(|(k, a)| {
+                    a.is_none_or(|a| match k {
+                        0 => d.fimd.scan_address() == a,
+                        _ => d.fimd.overlay_scan_address(k) == a,
+                    })
+                })
             };
             let deadline = Instant::now() + SWITCH_TIMEOUT;
             let t = mct.count();
@@ -522,35 +640,58 @@ pub async fn task(mut d: Display) {
                 }
             }
             switching += mct.count() - t;
-            if ok {
-                let mut scanned = [layer(&d.blank), NO_LAYER];
-                for k in 0..2 {
-                    let Some((i, new)) = drawn[k] else {
-                        continue;
-                    };
-                    let s = &mut d.surfaces[i];
-                    if new {
-                        s.buffers.swap(0, 1);
-                        s.shown = shown[k].map(|w| w.frame.clone());
+        } else if animating {
+            // nothing moved this frame (the curve's slow end): the next one
+            vsync().await;
+        }
+        if ok {
+            // the new pictures are shown (or were drawn for a layer off
+            // the screen): their buffers are the front ones now
+            for &(pid, i, new) in &pics {
+                let s = &mut d.surfaces[i];
+                if new {
+                    s.buffers.swap(0, 1);
+                    s.shown = windows.iter().find(|w| w.pid == pid).map(|w| w.frame.clone());
+                }
+                if !d.on.contains(&pid) {
+                    d.clock += 1;
+                    s.used = d.clock;
+                }
+            }
+            if any {
+                let mut scanned = [NO_LAYER; PLANES];
+                scanned[0] = layer(&d.blank, 0, 0, 255);
+                for (k, w) in want.iter().enumerate() {
+                    if let Some((s, (_, i, _))) = *w {
+                        scanned[k] = layer(&d.surfaces[i].buffers[0], s.x, s.y, s.alpha);
                     }
-                    if now[k] != d.on[k] {
-                        d.clock += 1;
-                        s.used = d.clock;
-                    }
-                    scanned[k] = layer(&s.buffers[0]);
                 }
                 *SCANNED.lock() = scanned;
-                d.on = now;
+                d.planes = want.map(|w| w.map(|w| w.0));
+            }
+            d.on.clear();
+            d.on.extend(scene.pids());
+        }
+        if animating || moving.is_some() {
+            let m = moving.get_or_insert((Instant::now(), 0, 0));
+            m.1 += u32::from(any && ok);
+            m.2 += pics.iter().filter(|p| p.2).count() as u32;
+            if !animating {
+                say!(
+                    "display: a transition in {} ms, {} frames shown, {} pictures drawn",
+                    m.0.elapsed().as_millis(),
+                    m.1,
+                    m.2
+                );
+                moving = None;
             }
         }
-        d.free(&live);
-        // who is on the screen gets frames; the bar is over the apps' top
-        procs::set_shown(&d.on);
-        procs::set_insets(if d.on[1].is_some() {
-            BAR_HEIGHT as u32
-        } else {
-            0
-        });
+        let pids: Vec<u32> = live.iter().map(|w| w.0).collect();
+        d.free(&pids);
+        // who is in the scene gets frames; the bar is over the apps' top
+        let on: Vec<u32> = d.on.iter().copied().filter(|p| pids.contains(p)).collect();
+        procs::set_shown(&on);
+        procs::set_insets(inset as u32);
         if frames > 0 && since.elapsed() >= Duration::from_secs(10) {
             let t = d
                 .gpu

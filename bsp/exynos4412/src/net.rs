@@ -8,14 +8,15 @@
 //!
 //! | Request | Does |
 //! |---|---|
-//! | `GET /api/status` | JSON: the processes (running ones, the last ended ones: pid, app, instructions, result) |
+//! | `GET /api/status` | JSON: the processes (running ones, the last ended ones: pid, app, instructions, result), the apps' windows (`apps`: pids, the one in front last) |
 //! | `GET /api/screen[?scale=<n>]` | what the panel shows, a BMP (every `n`th pixel each way) |
 //! | `GET /api/packages` | JSON: installed packages (id, bytes) and the image's |
 //! | `PUT /api/packages/<id>` | installs a module (`.frx`): read, linked with what it requires (as a run would), saved |
 //! | `DELETE /api/packages/<id>` | removes an installed one |
 //! | `POST /api/run?app=<id>` | starts it as a new process (the others keep running); JSON `{"pid": n, "log": position}` |
 //! | `POST /api/stop[?pid=<n>]` | ends that process (or every one) |
-//! | `POST /api/send[?pid=<n>&what=<n>&arg=<n>]` | a message for that process's looper (default: the newest; `what`, `arg` 0), the body its text (none if empty) |
+//! | `POST /api/send[?pid=<n>&what=<n>&arg=<n>]` | a message for that process's looper (default: the app in front, a touch the window under it; `what`, `arg` 0), the body its text (none if empty) |
+//! | `POST /api/front?pid=<n>[&anim=slide\|fade\|none]` | puts that app's window in front (the window manager's `raise`; default: it slides in) |
 //! | `POST /api/boot?app=<id>` | the app to run at boot (`xxl/boot.txt`); empty: the image's |
 //! | `GET /api/log?from=<position>` | the output since then (`out`); headers `X-Next` (the position after it), `X-Running` (the running pids) |
 //! | `POST /api/restart[?fastboot=1]` | restarts the board |
@@ -516,6 +517,7 @@ GET /api/status | /api/packages | /api/log?from=N | /api/screen[?scale=N]\n\
 PUT /api/packages/<id> (a .frx) | DELETE /api/packages/<id>\n\
 POST /api/run?app=<id> | /api/stop[?pid=N] | /api/boot?app=<id> | /api/restart[?fastboot=1]\n\
 POST /api/send[?pid=N&what=N&arg=N] (the body: the text)\n\
+POST /api/front?pid=N[&anim=slide|fade|none] (an app's window in front)\n\
 PUT /api/firmware (a .bin: saved for uart_boot)\n\
 POST /api/gpu?on=0|1 (frames by the GPU or in software)\n";
 
@@ -644,9 +646,34 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
                 text: (!body.is_empty()).then(|| String::from_utf8_lossy(&body).into_owned()),
             };
             let pid = num("pid").map(|p| p as u32);
-            match procs::send(pid, msg) {
+            let sent = match pid {
+                // a touch: to the window under it
+                None if (-4..=-2).contains(&msg.what) => crate::touch::send(msg.what, msg.arg),
+                _ => procs::send(pid, msg),
+            };
+            match sent {
                 Ok(pid) => text(socket, "200 OK", &format!("sent to {pid}\n")).await,
                 Err(e) => text(socket, "404 Not Found", &format!("{e}\n")).await,
+            }
+        }
+        ("POST", "/api/front") => {
+            let pid = query(q, "pid").and_then(|v| v.parse::<u32>().ok());
+            let anim = match query(q, "anim") {
+                None => Some(ferrite_wm::Anim::Slide),
+                Some(a) => ferrite_wm::Anim::by_name(a),
+            };
+            let (Some(pid), Some(anim)) = (pid, anim) else {
+                return text(
+                    socket,
+                    "400 Bad Request",
+                    "POST /api/front?pid=N[&anim=slide|fade|none]\n",
+                )
+                .await;
+            };
+            if crate::display::raise(pid, anim) {
+                text(socket, "200 OK", &format!("{pid} in front\n")).await
+            } else {
+                text(socket, "404 Not Found", "no such app window\n").await
             }
         }
         ("POST", "/api/stop") => {
@@ -858,9 +885,16 @@ fn status_json() -> String {
             )
         })
         .collect();
+    let apps: Vec<String> = crate::display::WM
+        .lock()
+        .apps()
+        .iter()
+        .map(|p| p.to_string())
+        .collect();
     format!(
-        "{{\"processes\": [{}], \"log\": {}}}",
+        "{{\"processes\": [{}], \"apps\": [{}], \"log\": {}}}",
         list.join(", "),
+        apps.join(", "),
         out::position()
     )
 }

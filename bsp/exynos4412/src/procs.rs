@@ -19,10 +19,10 @@
 //!
 //! The windows (docs/plan.md, "Windows and the compositor"): a process
 //! that has shown a frame is one, of its app's kind
-//! (`ferrite_format::window`). The display task says which are on the
-//! screen ([`set_shown`]: the others' frames are held) and what the status
-//! bar covers of the apps ([`set_insets`]); a touch goes to the window
-//! under the finger where it went down, until it lifts ([`send`]).
+//! (`ferrite_format::window`); the window manager (`display::WM`) orders
+//! them. The display task says which are on the screen ([`set_shown`]: the
+//! others' frames are held) and what the status bar covers of the apps
+//! ([`set_insets`]). A message without a pid goes to the app in front.
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -85,9 +85,6 @@ pub static FRAME_US: AtomicU32 = AtomicU32::new(16_667);
 
 /// What the status bar covers of an app's top, in pixels ([`set_insets`]).
 static INSET_TOP: AtomicU32 = AtomicU32::new(0);
-
-/// Fingers a touch screen tells apart (`arg`'s bits 24-27).
-const FINGERS: usize = 16;
 
 /// A message for a process's looper (`Vm::deliver`).
 pub struct Msg {
@@ -153,10 +150,6 @@ struct Shared {
     /// the running ones'
     boxes: Vec<Mailbox>,
     last_pid: u32,
-    /// the windows on the screen: the app, the status bar
-    on: [Option<u32>; 2],
-    /// per finger down: the process its touch goes to (0: none)
-    fingers: [u32; FINGERS],
 }
 
 impl Shared {
@@ -164,32 +157,11 @@ impl Shared {
         self.boxes.iter_mut().find(|b| b.pid == pid)
     }
 
-    /// The foreground process: the newest app that has shown a frame, else
-    /// the newest app.
-    fn foreground(&self) -> Option<&Mailbox> {
+    /// The newest app (one started that hasn't shown a frame yet, before
+    /// the window manager knows it).
+    fn newest_app(&self) -> Option<u32> {
         let mut apps = self.boxes.iter().rev().filter(|b| b.kind == window::APP);
-        let drawn = apps.clone().find(|b| b.frame.is_some());
-        drawn.or(apps.next())
-    }
-
-    /// Who a touch (`what` -2 down, -3 moved, -4 lifted; `arg`'s y in bits
-    /// 12-23, finger in 24-27) goes to: the window under the finger where
-    /// it went down (the status bar over its lines, else the app in
-    /// front), until it lifts. Both windows start at the screen's corner:
-    /// the point is the window's as it is.
-    fn touched(&mut self, what: i32, arg: i32) -> Option<u32> {
-        let finger = (arg >> 24) as usize & (FINGERS - 1);
-        let y = (arg >> 12) as u32 & 0xfff;
-        if what == -2 {
-            let bar = self.on[1].filter(|_| y < INSET_TOP.load(Ordering::Relaxed));
-            let to = bar.or(self.on[0]).or(self.foreground().map(|b| b.pid));
-            self.fingers[finger] = to.unwrap_or(0);
-        }
-        let to = self.fingers[finger];
-        if what == -4 {
-            self.fingers[finger] = 0;
-        }
-        (to != 0).then_some(to)
+        apps.next().map(|b| b.pid)
     }
 
     /// `NEXT_WAKE` of core `at` after a change.
@@ -215,8 +187,6 @@ static SHARED: SpinLock<Shared> = SpinLock::new(Shared {
     procs: Vec::new(),
     boxes: Vec::new(),
     last_pid: 0,
-    on: [None; 2],
-    fingers: [0; FINGERS],
 });
 
 /// Asks for package `app` to run: its pid, or None when [`MAX`] run or
@@ -275,16 +245,15 @@ pub fn set_kind(pid: u32, kind: u16) {
     }
 }
 
-/// The display's: the windows on the screen now (the app, the status
-/// bar). A process whose window isn't gets no frames meanwhile.
-pub fn set_shown(on: &[Option<u32>; 2]) {
+/// The display's: the windows on the screen now. A process whose window
+/// isn't gets no frames meanwhile.
+pub fn set_shown(on: &[u32]) {
     let mut wake = Vec::new();
     {
         let mut s = SHARED.lock();
-        s.on = *on;
         let mut cores = 0u32;
         for b in s.boxes.iter_mut() {
-            let shown = b.frame.is_none() || on.contains(&Some(b.pid));
+            let shown = b.frame.is_none() || on.contains(&b.pid);
             if shown != b.shown {
                 b.shown = shown;
                 b.changed = true;
@@ -348,18 +317,17 @@ pub fn kill(pid: Option<u32>) {
     wake.into_iter().for_each(Waker::wake);
 }
 
-/// A message for process `pid`'s looper: the pid it went to. None: a
-/// touch to the window it is on (`Shared::touched`), anything else to the
-/// foreground (the newest app that has shown a frame, else the newest).
+/// A message for process `pid`'s looper: the pid it went to. None: to
+/// the app in front (the window manager's focus; before any app has a
+/// window, the newest).
 pub fn send(pid: Option<u32>, msg: Msg) -> Result<u32, &'static str> {
+    // (not under `SHARED`: the two locks are never held together)
+    let pid = pid.or_else(crate::display::focus);
     let (pid, waker) = {
         let mut s = SHARED.lock();
         let pid = match pid {
             Some(p) => p,
-            None if (-4..=-2).contains(&msg.what) => {
-                s.touched(msg.what, msg.arg).ok_or("no window there")?
-            }
-            None => s.foreground().ok_or("no process runs")?.pid,
+            None => s.newest_app().ok_or("no process runs")?,
         };
         let b = s.mailbox(pid).ok_or("no such process")?;
         if b.msgs.len() >= INBOX {

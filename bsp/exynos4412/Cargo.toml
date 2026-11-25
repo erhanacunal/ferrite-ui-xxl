@@ -20,6 +20,7 @@ ferrite-format = { path = "../../crates/format" }
 ferrite-vm = { path = "../../crates/vm" }
 ferrite-gfx = { path = "../../crates/gfx" }
 ferrite-text = { path = "../../crates/text" }
+ferrite-wm = { path = "../../crates/wm" }
 # HAL (MIT): startup, MMU, caches, console, timer, the TLSF heap.
 exynos_4412_rs = { path = "../../vendor/exynos_4412_rs/exynos_4412_rs", features = ["heap", "wifi-net"] }
 # USERDATA's journaled ext4 (`storage.rs`).

@@ -338,6 +338,7 @@ dependencies = [
  "ferrite-gfx",
  "ferrite-text",
  "ferrite-vm",
+ "ferrite-wm",
 ]
 
 [[package]]
@@ -378,6 +379,13 @@ dependencies = [
  "ferrite-image",
  "ferrite-text",
  "libm",
+]
+
+[[package]]
+name = "ferrite-wm"
+version = "0.1.0"
+dependencies = [
+ "ferrite-format",
 ]
 
 [[package]]

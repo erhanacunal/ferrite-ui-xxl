@@ -58,6 +58,12 @@ Working branch: `main`.
   `Vm::step` (`lib.rs`) for the rest and the reference semantics. `no_std` +
   alloc; must build for `armv7a-none-eabihf`. Feature `prof`: per-opcode
   counts and time (`fr run --prof`, firmware `-Prof`).
+- `crates/wm` — the window manager (`no_std`, tested on the host): the
+  apps' order (a stack, the one in front has the focus), the status bar,
+  transitions of the app in front (slide / fade, `fast_out_slow_in`, 300
+  ms: a layer's place and plane alpha only), the `Scene` it shows and
+  `Scene::planes` (which FIMD window shows which layer), touches by window
+  in its coordinates. The board's `display::WM`.
 - `crates/cc` — compiler (lexer, parser, `codegen.rs`, disassembler,
   `manifest.rs`, `package.rs`) and the `fr` command (`lib`, `build`, `run`,
   `dis`). Host only.
@@ -66,10 +72,13 @@ Working branch: `main`.
   into the image; `main.rs` runs apps as processes (`procs.rs`: a task each
   on CPU1-2's executors, mailboxes for their loopers; CPU0 keys/restarts),
   `display.rs` (CPU0: the panel; a surface per window, two buffers of the
-  window's size and the player's `Retained`: the newest app's list
-  played into its own, FIMD window 0 switched to it, the status bar's
+  window's size and the player's `Retained`; the window manager `WM`'s
+  scene each frame (each vsync while a transition runs): each layer's
+  newest list played into its surface, the FIMD's windows set to them
+  under one hold (at rest the app in front on window 0, the status bar's
   (`examples/statusbar`, in the image, run at boot; manifest `window =
-  "statusbar"`) on FIMD window 1 over it; the two apps behind keep
+  "statusbar"`) on window 1 over it; in a transition the app under on 0,
+  the moving one on 1, the bar on 2); the two apps behind keep
   theirs, older ones are played whole when they show again; the FIMD's
   frame interrupt (`on_interrupt`) is the frame clock: `procs::VSYNC_US` /
   `FRAME_US` to each VM, frames held for windows not on the screen;
@@ -86,8 +95,9 @@ Working branch: `main`.
   `tools/shaderc` in WSL: `shaderc.py -o src/shaders.rs shaders/ui_flat.vert
   shaders/ui_solid.vert`, then the header by hand; `ui_flat` is xl's,
   `ui_solid` the same without the texel, for plain colours), `touch.rs` (CPU0: mXT
-  touches as messages to the window under the finger: `procs::send`, which
-  also keeps the windows' state: kind, shown, insets),
+  touches as messages to the window under the finger, in its coordinates:
+  `display::touch`, the manager's hit test; `procs` keeps the windows'
+  state for the VMs: kind, shown, insets),
   `storage.rs` (USERDATA ext4: `xxl/packages/<id>.frx`, `xxl/boot.txt`;
   `system/` WiFi files shared with uart_boot and ferrite-ui-xl), `net.rs`
   (CPU3: WiFi + the HTTP API, table in its header), `apps.rs` (package
@@ -145,7 +155,8 @@ Working branch: `main`.
   installs the package and what it requires (the framework too), runs it
   and prints its output (seconds instead of a firmware over UART); apps
   run as processes side by side (`fr ps`, `fr stop [<pid>]`, `fr send
-  <text> [--pid N --what N --arg N]` a message to a looper, `fr packages`,
+  <text> [--pid N --what N --arg N]` a message to a looper, `fr front <pid>
+  [--anim slide|fade|none]` an app's window in front, `fr packages`,
   `fr boot [<id>]`, all `--host BOARD`)
   (`FERRITE_HOST` instead of `--host`). Board at home: 192.168.88.120.
   The board boots xxl (`ferrite/ferrite.bin` on USERDATA, 1000 MHz, the
