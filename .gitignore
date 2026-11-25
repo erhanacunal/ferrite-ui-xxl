@@ -2,3 +2,4 @@ target/
 .claude/
 *.frx
 private/
+bsp/exynos4412/version.txt

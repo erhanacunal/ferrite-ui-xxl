@@ -36,6 +36,7 @@ mod procs;
 mod shaders;
 mod storage;
 mod touch;
+mod version;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -79,7 +80,11 @@ extern "C" fn handle_irq(_frame: &mut ExceptionFrame) {
 
 fn main(_args: BootArgs) -> ! {
     // no `say!` before the heap and the MMU: it allocates and takes a lock
-    exynos_4412_rs::println!("\nferrite-xxl, image app {}", env!("FERRITE_APP_ID"));
+    exynos_4412_rs::println!(
+        "\nferrite-xxl {}, image app {}",
+        version::get(),
+        env!("FERRITE_APP_ID")
+    );
     let mct = Mct::new();
     mct.start();
     mmu::enable();

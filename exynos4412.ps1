@@ -101,7 +101,30 @@ finally {
 }
 rust-objcopy -O binary $Elf $Bin
 if ($LASTEXITCODE -ne 0) { Write-Error "objcopy failed." }
-Write-Host "  $Bin ($((Get-Item $Bin).Length) bytes)" -ForegroundColor Green
+
+# The version, yyyy.mm.dd.n (src/version.rs): the n-th image of the day
+# that differs from the one before, written over the marker's spaces.
+# version.txt keeps "<yyyy.mm.dd> <n> <SHA-256 of the image without it>".
+$VersionFile = Join-Path $BspDir 'version.txt'
+$Marker = 'FERRITE-VERSION:'
+$Bytes = [IO.File]::ReadAllBytes($Bin)
+# (Latin-1: a character a byte, at the same index)
+$At = [Text.Encoding]::GetEncoding(28591).GetString($Bytes).IndexOf($Marker, [StringComparison]::Ordinal)
+if ($At -lt 0) { Write-Error "No version marker in $Bin." }
+$At += $Marker.Length
+$Hash = (Get-FileHash -Algorithm SHA256 $Bin).Hash
+$Today = Get-Date -Format 'yyyy.MM.dd'
+$Day, $Count, $Last = if (Test-Path $VersionFile) { [IO.File]::ReadAllText($VersionFile).Trim() -split ' ' } else { '', '0', '' }
+if ($Last -ne $Hash) {
+    $Count = if ($Day -eq $Today) { [int]$Count + 1 } else { 1 }
+    $Day = $Today
+    [IO.File]::WriteAllText($VersionFile, "$Day $Count $Hash")
+}
+$Version = "$Day.$Count"
+$Text = [Text.Encoding]::ASCII.GetBytes($Version.PadRight(24))
+[Array]::Copy($Text, 0, $Bytes, $At, 24)
+[IO.File]::WriteAllBytes($Bin, $Bytes)
+Write-Host "  $Bin ($($Bytes.Length) bytes), version $Version" -ForegroundColor Green
 if ($Action -eq 'build') { return }
 
 if ($Action -eq 'uart') {

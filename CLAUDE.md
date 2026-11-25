@@ -159,6 +159,11 @@ Working branch: `main`.
   [--anim slide|fade|none]` an app's window in front, `fr packages`,
   `fr boot [<id>]`, all `--host BOARD`)
   (`FERRITE_HOST` instead of `--host`). Board at home: 192.168.88.120.
+  The firmware's version is `yyyy.mm.dd.n` (the n-th build of the day
+  whose image changed): the script writes it into `ferrite.bin` after the
+  build (`src/version.rs`'s marker; the count in the ignored
+  `bsp/exynos4412/version.txt`); the boot line, `GET /` and `/api/status`
+  show it, `fr firmware` prints the one it sends.
   The board boots xxl (`ferrite/ferrite.bin` on USERDATA, 1000 MHz, the
   image's app `examples/hello`); `fr firmware --host BOARD [file.bin]`
   replaces it (default: the last firmware build), keeping the previous one

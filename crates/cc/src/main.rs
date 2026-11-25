@@ -150,6 +150,13 @@ fn run(args: &[String]) -> Result<(), String> {
                     .join("../../bsp/exynos4412/target/armv7a-ferrite-eabihf/release/ferrite.bin")
             });
             let bin = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            // what exynos4412.ps1 wrote into it (bsp/exynos4412/src/version.rs)
+            let marker = b"FERRITE-VERSION:";
+            if let Some(at) = bin.windows(marker.len()).position(|w| w == marker) {
+                let v = bin.get(at + marker.len()..at + marker.len() + 24).unwrap_or(&[]);
+                let v = String::from_utf8_lossy(v);
+                println!("version {}", if v.trim().is_empty() { "dev" } else { v.trim() });
+            }
             return board::firmware(&host()?, &bin);
         }
         "boot" => {

@@ -8,7 +8,7 @@
 //!
 //! | Request | Does |
 //! |---|---|
-//! | `GET /api/status` | JSON: the processes (running ones, the last ended ones: pid, app, instructions, result), the apps' windows (`apps`: pids, the one in front last) |
+//! | `GET /api/status` | JSON: the firmware's version, the processes (running ones, the last ended ones: pid, app, instructions, result), the apps' windows (`apps`: pids, the one in front last) |
 //! | `GET /api/screen[?scale=<n>]` | what the panel shows, a BMP (every `n`th pixel each way) |
 //! | `GET /api/packages` | JSON: installed packages (id, bytes) and the image's |
 //! | `PUT /api/packages/<id>` | installs a module (`.frx`): read, linked with what it requires (as a run would), saved |
@@ -512,14 +512,18 @@ async fn json(socket: &mut TcpSocket<'_>, body: &str) -> TcpResult<()> {
 /// `POST /api/send`'s text, at most.
 const SEND_MAX: usize = 4096;
 
-const USAGE: &str = "ferrite-xxl\n\
-GET /api/status | /api/packages | /api/log?from=N | /api/screen[?scale=N]\n\
+const USAGE: &str = "GET /api/status | /api/packages | /api/log?from=N | /api/screen[?scale=N]\n\
 PUT /api/packages/<id> (a .frx) | DELETE /api/packages/<id>\n\
 POST /api/run?app=<id> | /api/stop[?pid=N] | /api/boot?app=<id> | /api/restart[?fastboot=1]\n\
 POST /api/send[?pid=N&what=N&arg=N] (the body: the text)\n\
 POST /api/front?pid=N[&anim=slide|fade|none] (an app's window in front)\n\
 PUT /api/firmware (a .bin: saved for uart_boot)\n\
 POST /api/gpu?on=0|1 (frames by the GPU or in software)\n";
+
+/// The first line says what runs: `ferrite-xxl <version>`.
+fn usage() -> String {
+    format!("ferrite-xxl {}\n{USAGE}", crate::version::get())
+}
 
 async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
     let mut buf = [0u8; HEAD_MAX];
@@ -552,7 +556,7 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
     const PKG: &str = "/api/packages/";
 
     match (method, path) {
-        ("GET", "/") => text(socket, "200 OK", USAGE).await,
+        ("GET", "/") => text(socket, "200 OK", &usage()).await,
         ("GET", "/api/status") => json(socket, &status_json()).await,
         ("GET", "/api/packages") => json(socket, &packages_json()).await,
         ("GET", "/api/screen") => {
@@ -714,8 +718,8 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
                 header(head, b"expect").is_some_and(|v| v.eq_ignore_ascii_case(b"100-continue"));
             firmware(socket, length, want, expect, &early).await
         }
-        ("GET", _) => text(socket, "404 Not Found", USAGE).await,
-        _ => text(socket, "405 Method Not Allowed", USAGE).await,
+        ("GET", _) => text(socket, "404 Not Found", &usage()).await,
+        _ => text(socket, "405 Method Not Allowed", &usage()).await,
     }
 }
 
@@ -892,7 +896,8 @@ fn status_json() -> String {
         .map(|p| p.to_string())
         .collect();
     format!(
-        "{{\"processes\": [{}], \"apps\": [{}], \"log\": {}}}",
+        "{{\"version\": \"{}\", \"processes\": [{}], \"apps\": [{}], \"log\": {}}}",
+        crate::version::get(),
         list.join(", "),
         apps.join(", "),
         out::position()
