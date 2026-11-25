@@ -93,7 +93,9 @@ Working branch: `main`.
   Views are here, in the language (`View.fr`, `ViewGroup.fr`, `Layout.fr`:
   Flutter's layout protocol and layouts (`Row`, `Column`, `Expanded`,
   `Padding`, `Stack`, ...) on the one retained tree, `Widgets.fr` with
-  `TextView`, `Button`, `Window`, `Canvas.fr`, `Scroll.fr`: `ScrollView`,
+  `TextView`, `Button`, `Window`, `Controls.fr`: `CheckBox`, `RadioButton`,
+  `Switch`, `Slider`, `ProgressBar`, `Divider`, `ImageView.fr`, `Canvas.fr`,
+  `Scroll.fr`: `ScrollView`,
   `Gesture.fr`: Flutter's constants and velocity tracker, from
   ferrite-ui-xl's `gesture.rs`);
   the VM keeps a render node per `View` object (`Vm::nodes`: its display

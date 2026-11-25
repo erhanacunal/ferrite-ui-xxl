@@ -3232,3 +3232,253 @@ fn velocity_tracker_fits_the_last_positions() {
     "#);
     assert_eq!(out, [375, -125, 36, 375, 0, 2000, 0, 0, 8000]);
 }
+
+/// The controls: a tap toggles a `CheckBox` / `Switch` (`OnChanged`, then
+/// `OnClick`) and chooses a `RadioButton` of its group; a `Slider` takes a
+/// tap, drags once the finger is past the slop (claiming the touch from
+/// the `ScrollView` around it) and keeps its value when the scroll takes
+/// the touch first.
+#[test]
+fn controls_toggle_choose_and_slide() {
+    let fw = framework();
+    let app = build_app(
+        r#"
+        class Program {
+            Window window;
+            ScrollView scroll;
+            CheckBox box;
+            RadioGroup group;
+            RadioButton a;
+            RadioButton b;
+            Switch sw;
+            Slider slider;
+            int changes;
+            int clicks;
+            int step;
+            int sy;
+            int at;
+            float last;
+
+            void Send(int what, int x, int y) {
+                Process.Send(Process.Id(), what, Input.Touch(x, y, 0), null);
+            }
+
+            // scrolled to the view: where its middle is on the screen
+            int Show(View v) {
+                scroll.Offset = v.Top;
+                return v.Top - scroll.Offset + v.Height / 2;
+            }
+
+            void Tap(View v) {
+                int y = Show(v);
+                Send(-2, v.Width / 2, y);
+                Send(-4, v.Width / 2, y);
+            }
+
+            void Main() {
+                box = new CheckBox("Box", onChanged: on => { changes++; });
+                box.OnClick = v => { clicks++; };
+                group = new RadioGroup(1, v => { Debug.Print(100 + v); });
+                a = new RadioButton("A", group, 1);
+                b = new RadioButton("B", group, 2);
+                sw = new Switch(value: true);
+                slider = new Slider(0, 0, 10, v => { last = v; }, steps: 10);
+                scroll = new ScrollView(new Column(
+                    crossAxis: CrossAxis.Start,
+                    children: new View[] { box, a, b, sw, slider }));
+                window = new Window(scroll);
+                Looper.PostDelayed(10, Next);
+            }
+
+            void Next() {
+                step++;
+                if (step == 1) {
+                    Debug.Print(box.Checked ? 1 : 0);
+                    Debug.Print(a.Checked ? 1 : 0);
+                    Debug.Print(b.Checked ? 1 : 0);
+                    Debug.Print(slider.Width);
+                    Debug.Print(sw.Width > a.Width - Screen.TextWidth("A", 24) ? 1 : 0);
+                    Tap(box);
+                } else if (step == 2) {
+                    Debug.Print(box.Checked ? 1 : 0);
+                    Debug.Print(changes * 10 + clicks);
+                    Tap(b);
+                } else if (step == 3) {
+                    Debug.Print(a.Checked ? 1 : 0);
+                    Debug.Print(b.Checked ? 1 : 0);
+                    Debug.Print(group.Value);
+                    // chosen already: nothing changes
+                    Tap(b);
+                } else if (step == 4) {
+                    Tap(sw);
+                } else if (step == 5) {
+                    Debug.Print(sw.Checked ? 1 : 0);
+                    group.Value = 1;
+                    Debug.Print(a.Checked ? 1 : 0);
+                    // the slider: 200 wide, its thumb's middle from 12 to
+                    // 188; a tap half way
+                    sy = Show(slider);
+                    at = scroll.Offset;
+                    Send(-2, 100, sy);
+                    Send(-4, 100, sy);
+                } else if (step == 6) {
+                    Debug.Print((int)(last * 10));
+                    Send(-2, 100, sy);
+                    // within the slop
+                    Send(-3, 110, sy);
+                } else if (step == 7) {
+                    Debug.Print(slider.Dragging ? 1 : 0);
+                    Debug.Print((int)slider.Value);
+                    Send(-3, 130, sy);
+                } else if (step == 8) {
+                    Debug.Print(slider.Dragging ? 1 : 0);
+                    Debug.Print((int)slider.Value);
+                    // up the screen too: the touch is the slider's
+                    Send(-3, 190, sy - 40);
+                } else if (step == 9) {
+                    Debug.Print(scroll.Offset == at ? 1 : 0);
+                    Debug.Print((int)slider.Value);
+                    Send(-4, 12, sy);
+                } else if (step == 10) {
+                    Debug.Print((int)slider.Value);
+                    Debug.Print(slider.Dragging ? 1 : 0);
+                    slider.Value = 3.4;
+                    Debug.Print((int)(slider.Value * 10));
+                    // a finger that goes up first scrolls: no tap
+                    Send(-2, 100, sy);
+                    Send(-3, 100, sy - 10);
+                    Send(-3, 100, sy - 30);
+                    Send(-4, 100, sy - 30);
+                } else {
+                    Debug.Print((int)slider.Value);
+                    Looper.Quit();
+                    return;
+                }
+                Looper.PostDelayed(10, Next);
+            }
+        }
+        "#,
+        std::slice::from_ref(&fw),
+    )
+    .unwrap();
+    let mut vm = Vm::new(load(vec![fw, app]).unwrap(), Limits::default());
+    vm.screen = (200, 60);
+    let mut h = Rec::default();
+    vm.run_main(&mut h).unwrap();
+    assert_eq!(
+        h.out,
+        [
+            0, 1, 0, 200, 1, // as made
+            1, 11, // the box ticked
+            102, 0, 1, 2, // B chosen
+            0, 101, 1,  // the switch off; A chosen from the program
+            50, // the tap
+            0, 5, 1, 7, 1, 10, // the drag
+            0, 0, 30, // lifted at the left; set to a step
+            3   // the scroll's touch
+        ]
+    );
+}
+
+/// An `ImageView`: as large as its picture, or as its `width` / `height`
+/// say, its shape kept where there is less room; the picture in its box
+/// by its `Fit`.
+#[test]
+fn image_view_sizes_and_fits() {
+    let fw = framework();
+    let mut app = build_app(
+        r#"
+        class Program {
+            Window window;
+            ImageView high;
+            ImageView wide;
+            ImageView empty;
+            ImageView late;
+            ImageView plain;
+            int step;
+
+            void Main() {
+                Image j = Image.Load("j.jpg");
+                high = new ImageView(j, height: 4);
+                wide = new ImageView(j, width: 100);
+                empty = new ImageView(width: 3, height: 5);
+                late = new ImageView();
+                window = new Window(new Column(
+                    crossAxis: CrossAxis.Start,
+                    children: new View[] { high, wide, empty, late }));
+                Looper.Post(Next);
+            }
+
+            void Next() {
+                step++;
+                if (step == 1) {
+                    Debug.Print(high.Width * 100 + high.Height);
+                    Debug.Print(wide.Width * 100 + wide.Height);
+                    Debug.Print(empty.Width * 100 + empty.Height);
+                    Debug.Print(late.Width * 100 + late.Height);
+                    late.Source = Image.Load("dot.png");
+                    Looper.Post(Next);
+                } else if (step == 2) {
+                    Debug.Print(late.Width * 100 + late.Height);
+                    // four across the screen: the dot stretched, the JPEG
+                    // (black left, white right) covering a square, inside
+                    // one, and as it is
+                    Image j = Image.Load("j.jpg");
+                    plain = new ImageView(j);
+                    View row = new Row(
+                        crossAxis: CrossAxis.Start,
+                        children: new View[] {
+                            new SizedBox(8, 8, new ImageView(late.Source, Fit.Fill)),
+                            new SizedBox(8, 8, new ImageView(j, Fit.Cover)),
+                            new SizedBox(8, 8, new ImageView(j, Fit.Contain)),
+                            plain
+                        });
+                    row.Background = 0xffff00ff;
+                    window = new Window(row);
+                    Looper.Post(Next);
+                } else {
+                    Debug.Print(plain.Left * 10000 + plain.Width * 100 + plain.Height);
+                    Looper.Quit();
+                }
+            }
+        }
+        "#,
+        std::slice::from_ref(&fw),
+    )
+    .unwrap();
+    let res = |name: &str, data: &[u8]| ferrite_format::module::Resource {
+        name: name.into(),
+        data: data.to_vec(),
+    };
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../image/testdata/");
+    app.resources = vec![
+        res("dot.png", &std::fs::read(format!("{dir}2x2.png")).unwrap()),
+        res("j.jpg", &std::fs::read(format!("{dir}16x8.jpg")).unwrap()),
+    ];
+    let mut vm = Vm::new(load(vec![fw, app]).unwrap(), Limits::default());
+    vm.screen = (40, 20);
+    let mut h = Rec::default();
+    vm.start().unwrap();
+    assert_eq!(vm.resume(&mut h, u64::MAX).unwrap(), Slice::Done);
+    assert_eq!(h.out, [804, 4020, 305, 0, 202, 241608]);
+    let f = vm.take_frame().unwrap();
+    let mut px = vec![0u32; 40 * 20];
+    f.play(&mut ferrite_gfx::Surface::new(&mut px, 40, 20, 40).unwrap());
+    let at = |x: usize, y: usize| px[y * 40 + x];
+    let dark = |x: usize, y: usize| at(x, y) & 0xff < 40 && at(x, y) >> 8 & 0xff < 40;
+    let light = |x: usize, y: usize| at(x, y) & 0xff > 215 && at(x, y) >> 8 & 0xff > 215;
+    let back = 0xff00ff;
+    // the dot's four pixels, each 4 x 4 (the transparent one shows the row)
+    assert_eq!(
+        (at(1, 1), at(6, 1), at(1, 6), at(6, 6)),
+        (0xff0000, 0x00ff00, 0x0000ff, back)
+    );
+    // covering: 16 x 8, its middle 8 shown
+    assert!(dark(9, 0) && dark(10, 7) && light(13, 0) && light(14, 7));
+    // inside: 8 x 4 in the middle of the height
+    assert_eq!((at(17, 1), at(22, 6)), (back, back));
+    assert!(dark(17, 2) && dark(18, 5) && light(22, 2) && light(22, 5));
+    // as it is, and nothing under it
+    assert!(dark(26, 1) && dark(30, 7) && light(34, 1) && light(38, 7));
+    assert_eq!((at(26, 8), at(26, 19)), (back, back));
+}

@@ -1,0 +1,455 @@
+namespace Ferrite;
+
+// Called when a CheckBox / RadioButton / Switch changes: its new state.
+public delegate void CheckHandler(bool value);
+// Called when a RadioGroup's choice changes: the chosen button's value.
+public delegate void SelectHandler(int value);
+// Called when a Slider's value changes.
+public delegate void ValueHandler(float value);
+
+// A mark that is on or off with a text after it (Android's
+// CompoundButton): the base of CheckBox, RadioButton and Switch. A tap
+// toggles it; OnChanged is called whenever Checked changes (set from the
+// program too). The mark is as high as the text's line, `padding` around
+// the two.
+public class CompoundButton : TextView {
+    private bool on;
+    private int padding;
+    private int accent;
+
+    public CheckHandler OnChanged { get; set; }
+
+    public bool Checked {
+        get { return on; }
+        set {
+            if (on != value) {
+                on = value;
+                Invalidate();
+                if (OnChanged != null) { OnChanged(on); }
+            }
+        }
+    }
+
+    // the mark's color when on
+    public int Color {
+        get { return accent; }
+        set {
+            if (accent != value) {
+                accent = value;
+                Invalidate();
+            }
+        }
+    }
+
+    public CompoundButton(string text = "", bool value = false, CheckHandler onChanged = null, int size = 24,
+        int padding = 8, int color = 0xff5c6bc0) : base(text, size) {
+        on = value;
+        this.padding = padding;
+        accent = color;
+        OnChanged = onChanged;
+        Clickable = true;
+    }
+
+    // the mark's height: the text's line
+    public int MarkSize => Screen.LineHeight(TextSize);
+
+    // how wide the mark is
+    public virtual int MarkWidth() {
+        return MarkSize;
+    }
+
+    // Draws the mark in the box at (x, y), width x height.
+    public virtual void DrawMark(Canvas canvas, float x, float y, float width, float height) { }
+
+    // What a tap does.
+    public virtual void Toggle() {
+        Checked = !Checked;
+    }
+
+    public override void PerformClick() {
+        Toggle();
+        base.PerformClick();
+    }
+
+    private int Gap() {
+        return Text.Length > 0 ? TextSize / 2 : 0;
+    }
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        int w = MarkWidth() + Gap();
+        if (Text.Length > 0) { w += Screen.TextWidth(Text, TextSize); }
+        SetSize(w + 2 * padding, MarkSize + 2 * padding);
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        if (Pressed) { canvas.FillRect(0, 0, Width, Height, 0x22ffffff); }
+        int s = MarkSize;
+        int w = MarkWidth();
+        DrawMark(canvas, padding, (Height - s) / 2, w, s);
+        if (Text.Length > 0) { DrawLabel(canvas, padding + w + Gap()); }
+    }
+}
+
+// A box with a tick when on (Android's CheckBox).
+public class CheckBox : CompoundButton {
+    private Paint paint = new Paint();
+    private Path tick = new Path();
+
+    public CheckBox(string text = "", bool value = false, CheckHandler onChanged = null, int size = 24,
+        int padding = 8, int color = 0xff5c6bc0) : base(text, value, onChanged, size, padding, color) { }
+
+    public override void DrawMark(Canvas canvas, float x, float y, float width, float height) {
+        float d = height * 0.1;
+        float l = x + d;
+        float t = y + d;
+        float s = height - 2 * d;
+        float r = s * 0.15;
+        paint.StrokeCap = Paint.CapRound;
+        paint.StrokeJoin = Paint.JoinRound;
+        if (!Checked) {
+            paint.Style = Paint.Stroke;
+            paint.StrokeWidth = 2;
+            paint.Color = 0xffb0bec5;
+            canvas.DrawRoundRect(l + 1, t + 1, l + s - 1, t + s - 1, r, r, paint);
+            return;
+        }
+        paint.Style = Paint.Fill;
+        paint.Color = Color;
+        canvas.DrawRoundRect(l, t, l + s, t + s, r, r, paint);
+        tick.Reset();
+        tick.MoveTo(l + s * 0.22, t + s * 0.52);
+        tick.LineTo(l + s * 0.42, t + s * 0.72);
+        tick.LineTo(l + s * 0.78, t + s * 0.3);
+        paint.Style = Paint.Stroke;
+        paint.StrokeWidth = s * 0.12;
+        paint.Color = 0xffffffff;
+        canvas.DrawPath(tick, paint);
+    }
+}
+
+// One choice among RadioButtons: the buttons made with the group show
+// which of their values is its Value; a tap on one chooses it. OnChanged is
+// called when the choice changes.
+public class RadioGroup {
+    private RadioButton[] buttons = new RadioButton[4];
+    private int count;
+    private int chosen;
+
+    public SelectHandler OnChanged { get; set; }
+
+    public int Value {
+        get { return chosen; }
+        set {
+            if (chosen != value) {
+                chosen = value;
+                for (int i = 0; i < count; i++) { buttons[i].Checked = buttons[i].Value == chosen; }
+                if (OnChanged != null) { OnChanged(chosen); }
+            }
+        }
+    }
+
+    public RadioGroup(int value = 0, SelectHandler onChanged = null) {
+        chosen = value;
+        OnChanged = onChanged;
+    }
+
+    // (a RadioButton made with the group adds itself)
+    public void Add(RadioButton button) {
+        if (count == buttons.Length) {
+            RadioButton[] more = new RadioButton[count * 2];
+            for (int i = 0; i < count; i++) { more[i] = buttons[i]; }
+            buttons = more;
+        }
+        buttons[count] = button;
+        count++;
+        button.Checked = button.Value == chosen;
+    }
+}
+
+// A circle with a dot when on (Android's RadioButton): one of the choices
+// of its RadioGroup, `value` the one it stands for. A tap chooses it (and
+// doesn't take the choice back).
+public class RadioButton : CompoundButton {
+    private Paint paint = new Paint();
+    private RadioGroup group;
+    private int choice;
+
+    public int Value => choice;
+
+    public RadioButton(string text = "", RadioGroup group = null, int value = 0, int size = 24, int padding = 8,
+        int color = 0xff5c6bc0) : base(text, false, null, size, padding, color) {
+        this.group = group;
+        choice = value;
+        if (group != null) { group.Add(this); }
+    }
+
+    public override void Toggle() {
+        if (group != null) {
+            group.Value = choice;
+        } else {
+            Checked = true;
+        }
+    }
+
+    public override void DrawMark(Canvas canvas, float x, float y, float width, float height) {
+        float cx = x + width / 2;
+        float cy = y + height / 2;
+        float r = height * 0.4 - 1;
+        paint.Style = Paint.Stroke;
+        paint.StrokeWidth = 2;
+        paint.Color = Checked ? Color : 0xffb0bec5;
+        canvas.DrawCircle(cx, cy, r, paint);
+        if (Checked) {
+            paint.Style = Paint.Fill;
+            canvas.DrawCircle(cx, cy, r * 0.55, paint);
+        }
+    }
+}
+
+// A track with a thumb at its right when on, at its left when off
+// (Android's Switch).
+public class Switch : CompoundButton {
+    private Paint paint = new Paint();
+
+    public Switch(string text = "", bool value = false, CheckHandler onChanged = null, int size = 24,
+        int padding = 8, int color = 0xff5c6bc0) : base(text, value, onChanged, size, padding, color) { }
+
+    public override int MarkWidth() {
+        return MarkSize * 7 / 4;
+    }
+
+    public override void DrawMark(Canvas canvas, float x, float y, float width, float height) {
+        float d = height * 0.08;
+        float h = height - 2 * d;
+        float r = h / 2;
+        paint.Style = Paint.Fill;
+        paint.Color = Checked ? Color : 0xff546e7a;
+        canvas.DrawRoundRect(x, y + d, x + width, y + d + h, r, r, paint);
+        paint.Color = Checked ? 0xffffffff : 0xffcfd8dc;
+        float cx = Checked ? x + width - r : x + r;
+        canvas.DrawCircle(cx, y + d + r, r - 3, paint);
+    }
+}
+
+// A value chosen along a track (Android's SeekBar, Flutter's Slider):
+// from `min` to `max`, in `steps` equal steps if given (0: any value). A
+// tap on the track puts the thumb there; a finger that moves more than
+// Gesture.TouchSlop sideways drags it (and claims the touch: a ScrollView
+// around it then doesn't scroll; one that scrolls first takes the touch
+// and the value stays). OnChanged is called whenever Value changes. As
+// wide as the room offered (240 where there is no limit).
+public class Slider : View {
+    private Paint paint = new Paint();
+    private float current;
+    private float low;
+    private float high;
+    private int steps;
+    private int accent;
+    private int thumb;
+    // a finger is on it; it drags the thumb; where it went down
+    private bool tracking;
+    private bool dragging;
+    private int start;
+
+    public ValueHandler OnChanged { get; set; }
+
+    public float Value {
+        get { return current; }
+        set {
+            float v = Fix(value);
+            if (v != current) {
+                current = v;
+                Invalidate();
+                if (OnChanged != null) { OnChanged(current); }
+            }
+        }
+    }
+
+    public float Min => low;
+    public float Max => high;
+    // a finger drags the thumb
+    public bool Dragging => dragging;
+
+    public int Color {
+        get { return accent; }
+        set {
+            if (accent != value) {
+                accent = value;
+                Invalidate();
+            }
+        }
+    }
+
+    // `thumb`: the thumb's radius; the view is four of them high
+    public Slider(float value = 0, float min = 0, float max = 1, ValueHandler onChanged = null, int steps = 0,
+        int thumb = 12, int color = 0xff5c6bc0) {
+        low = min;
+        high = max;
+        this.steps = steps;
+        this.thumb = thumb;
+        accent = color;
+        current = Fix(value);
+        OnChanged = onChanged;
+    }
+
+    // Another range (the value brought within it).
+    public void SetRange(float min, float max) {
+        low = min;
+        high = max;
+        Invalidate();
+        Value = current;
+    }
+
+    // within the range, on a step
+    private float Fix(float v) {
+        if (high <= low || v <= low) { return low; }
+        if (v >= high) { return high; }
+        if (steps > 0) {
+            float step = (high - low) / steps;
+            v = low + (int)((v - low) / step + 0.5) * step;
+        }
+        return v;
+    }
+
+    // the value under x
+    private float At(int x) {
+        int room = Width - 2 * thumb;
+        if (room <= 0) { return current; }
+        return low + (high - low) * View.Clamp(x - thumb, 0, room) / room;
+    }
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(maxWidth < View.Unbounded ? maxWidth : 240, 4 * thumb);
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        float y = Height / 2.0;
+        float x0 = thumb;
+        float x1 = Width - thumb;
+        float x = x0;
+        if (high > low) { x = x0 + (x1 - x0) * (current - low) / (high - low); }
+        paint.Style = Paint.Stroke;
+        paint.StrokeCap = Paint.CapRound;
+        paint.StrokeWidth = thumb / 3.0;
+        paint.Color = 0xff546e7a;
+        canvas.DrawLine(x0, y, x1, y, paint);
+        paint.Color = accent;
+        if (x > x0) { canvas.DrawLine(x0, y, x, y, paint); }
+        paint.Style = Paint.Fill;
+        if (tracking) {
+            // a halo under the finger
+            paint.Color = (accent & 0xffffff) | 0x44000000;
+            canvas.DrawCircle(x, y, thumb * 1.8, paint);
+            paint.Color = accent;
+        }
+        canvas.DrawCircle(x, y, thumb, paint);
+    }
+
+    public override bool OnTouch(int action, int x, int y) {
+        if (Input.IsDown(action)) {
+            tracking = true;
+            dragging = false;
+            start = x;
+            Invalidate();
+            return true;
+        }
+        if (!tracking) { return false; }
+        if (Input.IsMove(action)) {
+            if (!dragging && int.Abs(x - start) > Gesture.TouchSlop) {
+                dragging = true;
+                Claim();
+            }
+            if (dragging) { Value = At(x); }
+            return true;
+        }
+        // lifted (a tap, or the end of a drag), or taken away
+        tracking = false;
+        dragging = false;
+        Invalidate();
+        if (Input.IsUp(action)) { Value = At(x); }
+        return true;
+    }
+}
+
+// How far something has got (Android's ProgressBar, the horizontal one):
+// Value from 0 to 1 of a rounded bar, `height` high and as wide as the
+// room offered (200 where there is no limit).
+public class ProgressBar : View {
+    private Paint paint = new Paint();
+    private float progress;
+    private int height;
+    private int color;
+    private int trackColor;
+
+    public float Value {
+        get { return progress; }
+        set {
+            float v = value;
+            if (v < 0) { v = 0; }
+            if (v > 1) { v = 1; }
+            if (v != progress) {
+                progress = v;
+                Invalidate();
+            }
+        }
+    }
+
+    public ProgressBar(float value = 0, int height = 8, int color = 0xff5c6bc0, int trackColor = 0xff37474f) {
+        this.height = height;
+        this.color = color;
+        this.trackColor = trackColor;
+        Value = value;
+    }
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(maxWidth < View.Unbounded ? maxWidth : 200, height);
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        float r = Height / 2.0;
+        paint.Style = Paint.Fill;
+        paint.Color = trackColor;
+        canvas.DrawRoundRect(0, 0, Width, Height, r, r, paint);
+        if (progress <= 0) { return; }
+        // (never shorter than it is high: its ends stay round)
+        float w = Width * progress;
+        if (w < Height) { w = Height; }
+        if (w > Width) { w = Width; }
+        paint.Color = color;
+        canvas.DrawRoundRect(0, 0, w, Height, r, r, paint);
+    }
+}
+
+// A line between things (Flutter's Divider): `thickness` high and as wide
+// as the room offered, `indent` kept free at its two ends; `vertical`: a
+// line as high as the room offered (in a Row that has a height: a SizedBox
+// around it, or CrossAxis.Stretch in one).
+public class Divider : View {
+    private int thickness;
+    private int color;
+    private int indent;
+    private bool vertical;
+
+    public Divider(int thickness = 1, int color = 0x33ffffff, int indent = 0, bool vertical = false) {
+        this.thickness = thickness;
+        this.color = color;
+        this.indent = indent;
+        this.vertical = vertical;
+    }
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        if (vertical) {
+            SetSize(thickness, maxHeight < View.Unbounded ? maxHeight : 0);
+        } else {
+            SetSize(maxWidth < View.Unbounded ? maxWidth : 0, thickness);
+        }
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        if (vertical) {
+            canvas.FillRect(0, indent, Width, Height - 2 * indent, color);
+        } else {
+            canvas.FillRect(indent, 0, Width - 2 * indent, Height, color);
+        }
+    }
+}

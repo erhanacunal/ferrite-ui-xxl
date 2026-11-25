@@ -32,6 +32,9 @@ public class View {
 
     // called when the view is tapped (a view with one takes touches)
     public ClickHandler OnClick { get; set; }
+    // it takes touches without an OnClick too: a control that acts on a
+    // tap itself (PerformClick)
+    public bool Clickable { get; set; }
     // a finger is down on it
     public bool Pressed { get; private set; }
 
@@ -215,11 +218,11 @@ public class View {
         }
     }
 
-    // The default: a view with OnClick is pressed while a finger is on it
-    // and clicked when the finger lifts inside it (not when the touch is
-    // cancelled).
+    // The default: a view with OnClick (or Clickable) is pressed while a
+    // finger is on it and clicked when the finger lifts inside it (not
+    // when the touch is cancelled).
     public virtual bool OnTouch(int action, int x, int y) {
-        if (OnClick == null) { return false; }
+        if (OnClick == null && !Clickable) { return false; }
         bool inside = x >= 0 && y >= 0 && x < Width && y < Height;
         if (Input.IsDown(action)) {
             SetPressed(true);
@@ -228,11 +231,17 @@ public class View {
         } else if (Input.IsUp(action)) {
             bool was = Pressed;
             SetPressed(false);
-            if (was && inside) { OnClick(this); }
+            if (was && inside) { PerformClick(); }
         } else {
             SetPressed(false);
         }
         return true;
+    }
+
+    // The view was tapped: OnClick is called. A control does what a tap
+    // does to it here (and calls this one).
+    public virtual void PerformClick() {
+        if (OnClick != null) { OnClick(this); }
     }
 
     private void SetPressed(bool pressed) {

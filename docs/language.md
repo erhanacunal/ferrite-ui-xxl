@@ -204,15 +204,18 @@ carry no state).
   finger (`Input.X(arg)`, `Input.Y(arg)`, `Input.Finger(arg)`;
   `Input.IsTouch(what)` and the like). `examples/paint`.
 - **Views:** a retained tree of views, written in the language
-  (`lib/View.fr`, `ViewGroup.fr`, `Layout.fr`, `Widgets.fr`, `Canvas.fr`).
+  (`lib/View.fr`, `ViewGroup.fr`, `Layout.fr`, `Widgets.fr`, `Controls.fr`,
+  `ImageView.fr`, `Canvas.fr`).
   A `View` is a box that draws itself in `OnDraw(Canvas canvas)` (its own
   coordinates; `Canvas` has `Screen`'s drawing calls) and is drawn again
   only after `Invalidate()`: what it draws is recorded as its display list
   (a render node the VM keeps) and played each frame, cut to its box.
   `Background` (a color), `Visible`, `OnClick` (a `ClickHandler`: `void
   (View view)`; a view with one takes touches, is `Pressed` while a finger
-  is on it and clicked when it lifts inside), `OnTouch(action, x, y)` to
-  handle touches oneself. `ViewGroup`: `Add`, `AddAll(View[])`, `Remove`,
+  is on it and clicked when it lifts inside; `Clickable` makes a view take
+  them without one, and the tap calls the virtual `PerformClick()`, where
+  a control does its own), `OnTouch(action, x, y)` to handle touches
+  oneself. `ViewGroup`: `Add`, `AddAll(View[])`, `Remove`,
   `RemoveAll`, `ChildCount`, `ChildAt`, `Child` (the first); children are
   drawn in order over the group and a touch goes to the topmost one under
   the finger that takes it, and stays with it until the finger lifts.
@@ -267,6 +270,27 @@ carry no state).
   ms). `Looper.Millis()` is the time of the looper's turn (milliseconds;
   for differences), `Math.Exp`, `Math.Sqrt`, `Math.Abs` (floats).
   `examples/scroll`.
+- **Controls and pictures** (`examples/widgets`): `CheckBox(text, value,
+  onChanged, size, padding, color)`, `Switch(...)` the same and
+  `RadioButton(text, group, value, size, padding, color)` are
+  `CompoundButton`s (a `TextView` with a mark before its text: `Checked`,
+  `OnChanged`, a `CheckHandler`: `void (bool value)`, called whenever
+  `Checked` changes, `Color`, `Toggle()`; a mark of one's own overrides
+  `DrawMark(canvas, x, y, width, height)` and `MarkWidth()`). A
+  `RadioGroup(value, onChanged)` is the choice among the buttons made with
+  it (not a view): `Value` is the chosen button's value, `OnChanged` a
+  `SelectHandler`: `void (int value)`. `Slider(value, min, max, onChanged,
+  steps, thumb, color)`: `Value` (`OnChanged`, a `ValueHandler`: `void
+  (float value)`), `SetRange(min, max)`, `Dragging`; a tap puts the thumb
+  there, a finger past the touch slop sideways drags it and claims the
+  touch (inside a `ScrollView` the list then stays; a scroll that starts
+  first leaves the value). `ProgressBar(value, height, color, trackColor)`:
+  `Value` 0 .. 1. `Divider(thickness, color, indent, vertical)`.
+  `ImageView(image, fit, width, height)` (`Source`, `Fitting`) shows an
+  `Image` by a `Fit` (Flutter's `BoxFit`: `Contain`, the default, `Cover`,
+  `Fill`, `None`, `ScaleDown`), as large as the picture or as `width` /
+  `height` say (one given: the other by the picture's shape), smaller with
+  its shape kept where there is less room.
 - **Closures:** as C#, a lambda captures variables, not values: captured
   locals and parameters live in an environment object per scope (one per
   loop pass), shared by every lambda that uses them; `this` is captured too.

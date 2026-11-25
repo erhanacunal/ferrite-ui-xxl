@@ -68,11 +68,12 @@ public class TextView : View {
         DrawLabel(canvas);
     }
 
-    // the text, its line in the middle of the box's height
-    public void DrawLabel(Canvas canvas) {
+    // the text, its line in the middle of the box's height, in the box
+    // from `left` on
+    public void DrawLabel(Canvas canvas, int left = 0) {
         int line = Screen.LineHeight(size);
-        int x = 0;
-        if (centered) { x = (Width - Screen.TextWidth(text, size)) / 2; }
+        int x = left;
+        if (centered) { x = left + (Width - left - Screen.TextWidth(text, size)) / 2; }
         int y = (Height - line) / 2 + Screen.TextAscent(size);
         canvas.DrawText(x, y, text, size, color);
     }

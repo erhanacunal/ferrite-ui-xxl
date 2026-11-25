@@ -1,0 +1,129 @@
+namespace Ferrite;
+
+// How an ImageView's picture is put in its box (Flutter's BoxFit).
+public class Fit {
+    // as large as fits inside the box, its shape kept
+    public static int Contain => 0;
+    // as small as covers the box, its shape kept (what is outside is cut)
+    public static int Cover => 1;
+    // stretched to the box
+    public static int Fill => 2;
+    // its own size (what is outside the box is cut)
+    public static int None => 3;
+    // its own size, or smaller if that doesn't fit (as Contain)
+    public static int ScaleDown => 4;
+}
+
+// A picture (Android's ImageView, Flutter's Image): an Image in the
+// middle of the view's box, by `fit` (Fit; Contain unless said). The view
+// is as large as the picture, or `width` / `height` (one given: the other
+// by the picture's shape), made smaller with its shape kept where the
+// parent leaves less room. Without a picture it is `width` x `height`,
+// empty.
+public class ImageView : View {
+    private Image image;
+    private int fit;
+    private int width;
+    private int height;
+
+    public Image Source {
+        get { return image; }
+        set {
+            if (image != value) {
+                image = value;
+                Invalidate();
+                RequestLayout();
+            }
+        }
+    }
+
+    // a Fit
+    public int Fitting {
+        get { return fit; }
+        set {
+            if (fit != value) {
+                fit = value;
+                Invalidate();
+            }
+        }
+    }
+
+    public ImageView(Image image = null, int fit = 0, int width = -1, int height = -1) {
+        this.image = image;
+        this.fit = fit;
+        this.width = width;
+        this.height = height;
+    }
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        int iw = image == null ? 0 : image.Width;
+        int ih = image == null ? 0 : image.Height;
+        if (iw <= 0 || ih <= 0) {
+            SetSize(int.Max(width, 0), int.Max(height, 0));
+            return;
+        }
+        int w = iw;
+        int h = ih;
+        if (width >= 0 && height >= 0) {
+            w = width;
+            h = height;
+        } else if (width >= 0) {
+            w = width;
+            h = ih * width / iw;
+        } else if (height >= 0) {
+            h = height;
+            w = iw * height / ih;
+        }
+        // within the constraints, its shape kept while they allow
+        if (w > maxWidth) {
+            h = h * maxWidth / w;
+            w = maxWidth;
+        }
+        if (h > maxHeight) {
+            w = w * maxHeight / h;
+            h = maxHeight;
+        }
+        if (w < minWidth && w > 0) {
+            h = h * minWidth / w;
+            w = minWidth;
+        }
+        if (h < minHeight && h > 0) {
+            w = w * minHeight / h;
+            h = minHeight;
+        }
+        SetSize(w, h);
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        if (image == null) { return; }
+        int iw = image.Width;
+        int ih = image.Height;
+        if (iw <= 0 || ih <= 0 || Width <= 0 || Height <= 0) { return; }
+        int w = iw;
+        int h = ih;
+        int how = fit;
+        if (how == 4) { how = iw <= Width && ih <= Height ? 3 : 0; }
+        if (how == 2) {
+            w = Width;
+            h = Height;
+        } else if (how == 0 || how == 1) {
+            // the box is the narrower of the two shapes: its width decides
+            // what fits, its height what covers
+            bool narrow = Width * ih <= Height * iw;
+            if (narrow == (how == 0)) {
+                w = Width;
+                h = int.Max(1, ih * Width / iw);
+            } else {
+                h = Height;
+                w = int.Max(1, iw * Height / ih);
+            }
+        }
+        int x = (Width - w) / 2;
+        int y = (Height - h) / 2;
+        if (w == iw && h == ih) {
+            canvas.DrawImage(image, x, y);
+        } else {
+            canvas.DrawImageScaled(image, x, y, w, h);
+        }
+    }
+}

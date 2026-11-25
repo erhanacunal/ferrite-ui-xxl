@@ -1,0 +1,105 @@
+namespace WidgetsDemo;
+
+using Ferrite;
+
+// The framework's widgets on one scrolling page: a picture (ImageView,
+// each Fit by the radio buttons), check boxes, a switch that hides a
+// card, a slider and the progress bar that follows it. Message 1 scrolls
+// the page to its arg; key q (or message 0) quits.
+class Program {
+    Window window;
+    ScrollView scroll;
+    ImageView photo;
+    TextView status;
+    ProgressBar bar;
+    View extras;
+    int ticked = 1;
+
+    View Card(View child) {
+        return new Container(color: 0xff1c262b, radius: 12, padding: 16, child: child);
+    }
+
+    void Tick(bool on) {
+        ticked += on ? 1 : -1;
+        status.Text = ticked + " of 3 ticked";
+    }
+
+    void On(int what, int arg, string text) {
+        if (what == 1) {
+            scroll.Offset = arg;
+        } else if (what == 0 || (Input.IsKey(what) && arg == 'q')) {
+            Looper.Quit();
+        }
+    }
+
+    void Main() {
+        photo = new ImageView(Image.Load("photo.jpg"), fit: Fit.Cover);
+        status = new TextView("1 of 3 ticked", color: 0xffb0bec5);
+        bar = new ProgressBar(0.3);
+        TextView level = new TextView("30", size: 28);
+        RadioGroup fit = new RadioGroup(Fit.Cover, v => { photo.Fitting = v; });
+
+        extras = Card(new Row(
+            spacing: 16,
+            children: new View[] {
+                new ImageView(Image.Load("star.png"), height: 64),
+                new Expanded(new TextView("An ImageView with a height: its width by the picture's shape", size: 22))
+            }));
+
+        View page = new Column(
+            crossAxis: CrossAxis.Stretch,
+            spacing: 16,
+            children: new View[] {
+                new TextView("Widgets", size: 48),
+                Card(new Column(
+                    crossAxis: CrossAxis.Stretch,
+                    spacing: 8,
+                    children: new View[] {
+                        new SizedBox(height: 220, child: photo),
+                        new Row(
+                            spacing: 8,
+                            children: new View[] {
+                                new RadioButton("Contain", fit, Fit.Contain),
+                                new RadioButton("Cover", fit, Fit.Cover),
+                                new RadioButton("Fill", fit, Fit.Fill),
+                                new RadioButton("None", fit, Fit.None)
+                            })
+                    })),
+                Card(new Column(
+                    crossAxis: CrossAxis.Start,
+                    spacing: 4,
+                    children: new View[] {
+                        new CheckBox("Wi-Fi", true, Tick),
+                        new CheckBox("Bluetooth", false, Tick),
+                        new CheckBox("Location", false, Tick, color: 0xff00897b),
+                        new Divider(),
+                        status
+                    })),
+                Card(new Row(
+                    children: new View[] {
+                        new Expanded(new TextView("Show the star")),
+                        new Switch(value: true, onChanged: on => { extras.Visible = on; })
+                    })),
+                extras,
+                Card(new Column(
+                    crossAxis: CrossAxis.Stretch,
+                    spacing: 8,
+                    children: new View[] {
+                        new Row(
+                            spacing: 16,
+                            children: new View[] {
+                                new Expanded(new Slider(30, 0, 100, v => {
+                                    level.Text = "" + (int)v;
+                                    bar.Value = v / 100;
+                                }, steps: 20)),
+                                new SizedBox(width: 56, child: level)
+                            }),
+                        bar
+                    }))
+            });
+
+        scroll = new ScrollView(new Padding(page, all: 24));
+        window = new Window(new Container(color: 0xff11171a, child: scroll));
+        window.Handler = On;
+    }
+}

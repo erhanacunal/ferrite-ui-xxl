@@ -586,13 +586,27 @@ platform port, so the render tree is ported once, onto the new view model.
   a tap 1.7 ms; pixels as before on the host (one of `views` by 1), GPU =
   software within 2 / 4.
 
+- 2026-11-25: more widgets, in the language (`lib/Controls.fr`,
+  `lib/ImageView.fr`). `CompoundButton` (a `TextView` with a mark before
+  its text, `Checked` / `OnChanged`) under `CheckBox`, `RadioButton` (one
+  of a `RadioGroup`'s choices) and `Switch`, each only its `DrawMark`;
+  `Slider` (a tap, or a drag past the touch slop that claims the touch, so
+  it lives in a `ScrollView` as Flutter's does in the arena),
+  `ProgressBar`, `Divider`; `ImageView` with Flutter's `BoxFit` (`Fit`)
+  and its sizing (the picture's shape kept within the constraints).
+  `View`: `Clickable` and a virtual `PerformClick()`, so a control acts on
+  a tap without taking the app's `OnClick`. Nothing new in the VM or gfx.
+  `examples/widgets` (all of them on a scrolling page). Board: taps and a
+  drag sent over HTTP tick, choose, switch (the card it hides is laid out
+  away) and slide; the screen as the host's.
+
 ## Next steps
 
 1. Views next: a scroll frame's rest (the GPU's 2.4 ms of 4.35: every
    tile changes; the rows' damage adds), a scroll bar and overscroll, the full
    gesture set as recognizers (long press, double tap, scale) when
-   something needs them; more widgets (image, check box, slider, text
-   input with the keyboard), gravity and alignment, focus and keys,
+   something needs them; text input with a keyboard, a switch's and a
+   progress bar's animation, a disabled state, gravity and alignment, focus and keys,
    animations (a view's translation / alpha / scale as node properties,
    without recording it again), then windows: a surface per app, the
    compositor, the status bar, switching. The display side: the triangle count (~1.3 us each,
