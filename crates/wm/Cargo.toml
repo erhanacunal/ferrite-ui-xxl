@@ -11,3 +11,4 @@ name = "ferrite_wm"
 
 [dependencies]
 ferrite-format = { path = "../format" }
+ferrite-gfx = { path = "../gfx" }

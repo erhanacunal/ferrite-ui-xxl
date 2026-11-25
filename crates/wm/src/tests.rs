@@ -1,3 +1,5 @@
+use alloc::vec;
+
 use super::*;
 
 const W: i32 = 1280;
@@ -21,7 +23,7 @@ fn settle(m: &mut Manager, now: u64) -> Scene {
     // its last frame, where it ends
     m.scene(now + DURATION_US);
     let s = m.scene(now + DURATION_US);
-    assert!(!s.animating && m.transition().is_none());
+    assert!(!s.animating && !m.animating());
     s
 }
 
@@ -54,7 +56,7 @@ fn first_app_slides_in_over_the_background() {
     let s = m.scene(1000 + DURATION_US);
     assert!(!s.animating);
     assert_eq!(places(&s), [(1, 0, 255)]);
-    assert!(m.transition().is_none());
+    assert!(!m.animating());
 }
 
 #[test]
@@ -97,7 +99,7 @@ fn an_app_behind_ends_unseen() {
     m.open = Anim::None;
     m.sync(&[(1, APP), (2, APP)]);
     m.sync(&[(2, APP)]);
-    assert!(m.transition().is_none());
+    assert!(!m.animating());
     assert_eq!(places(&m.scene(0)), [(2, 0, 255)]);
 }
 
@@ -108,7 +110,7 @@ fn raise_fades_in() {
     m.sync(&[(1, APP), (2, APP), (3, APP)]);
     assert!(!m.raise(9, Anim::Fade));
     assert!(m.raise(3, Anim::Fade));
-    assert!(m.transition().is_none(), "already in front");
+    assert!(!m.animating(), "already in front");
     assert!(m.raise(1, Anim::Fade));
     assert_eq!(m.apps(), [2, 3, 1]);
     assert_eq!(m.focus(), Some(1));
@@ -120,6 +122,42 @@ fn raise_fades_in() {
     // at once
     assert!(m.raise(2, Anim::None));
     assert_eq!(places(&m.scene(0)), [(2, 0, 255)]);
+}
+
+#[test]
+fn raise_grows_from_the_middle() {
+    let mut m = wm();
+    m.open = Anim::None;
+    m.sync(&[(1, APP), (2, APP)]);
+    m.raise(1, Anim::Scale);
+    let s = m.scene(0);
+    let l = s.layers[1];
+    assert_eq!((l.pid, l.scale, l.alpha), (1, ZOOM, 0));
+    // centred
+    let (w, h) = l.shown_size();
+    assert_eq!((l.x * 2 + w, l.y * 2 + h), (W, H));
+    let l = m.scene(DURATION_US / 2).layers[1];
+    assert!(ZOOM < l.scale && l.scale < 1.0 && l.alpha > 0);
+    let l = m.scene(DURATION_US).layers[1];
+    assert_eq!((l.x, l.y, l.scale, l.alpha), (0, 0, 1.0, 255));
+}
+
+#[test]
+fn without_scaling_a_scale_fades() {
+    let mut m = wm();
+    m.can_scale = false;
+    m.open = Anim::None;
+    m.sync(&[(1, APP), (2, APP)]);
+    m.raise(1, Anim::Scale);
+    let l = m.scene(0).layers[1];
+    assert_eq!((l.x, l.scale, l.alpha), (0, 1.0, 0));
+    // the recent apps at once
+    m.scene(DURATION_US);
+    m.show_recents();
+    assert!(!m.animating());
+    assert!(m.scene(DURATION_US).layers.iter().all(|l| l.kind != APP || l.scale == CARD));
+    m.pick(2);
+    assert!(!m.animating());
 }
 
 #[test]
@@ -145,7 +183,6 @@ fn the_app_under_a_transition_ends() {
     m.scene(0);
     // 3 was under it: 2 is now
     m.sync(&[(1, APP), (2, APP)]);
-    assert_eq!(m.transition().unwrap().under, Some(2));
     assert_eq!(places(&m.scene(1)), [(2, 0, 255), (1, W, 255)]);
 }
 
@@ -158,48 +195,65 @@ fn the_coming_app_ends_during_its_transition() {
     m.sync(&[(1, APP), (2, APP)]);
     m.scene(0);
     m.sync(&[(1, APP)]);
-    let t = m.transition().unwrap();
-    assert!(!t.enter && t.pid == 2 && t.under == Some(1));
+    let s = m.scene(1);
+    assert_eq!(places(&s), [(1, 0, 255), (2, 0, 255)]);
+    assert!(!s.layers[1].input);
+    assert_eq!(places(&settle(&mut m, 2)), [(1, 0, 255)]);
+}
+
+fn at(pid: u32, x: i32, alpha: u8) -> Option<Plane> {
+    Some(Plane { pid, x, y: 0, alpha })
 }
 
 #[test]
-fn planes() {
+fn split_direct() {
     let mut m = wm();
     m.open = Anim::None;
     m.sync(&[(1, APP), (2, STATUS)]);
-    let at = |pid, x, alpha| Some(Plane { pid, x, y: 0, alpha });
     // at rest: the app on window 0, the bar on 1
-    assert_eq!(
-        m.scene(0).planes(W, H),
-        [at(1, 0, 255), at(2, 0, 255), None, None, None]
-    );
+    let s = m.scene(0).split(W, H);
+    assert!(s.composed.is_empty());
+    assert_eq!(s.planes, [at(1, 0, 255), at(2, 0, 255), None, None, None]);
     m.sync(&[(1, APP), (2, STATUS), (3, APP)]);
-    m.raise(3, Anim::Slide);
     m.raise(1, Anim::Slide);
     m.scene(0);
     // half way: the one under on window 0, the moving one on 1, the bar on 2
-    let x = m.scene(DURATION_US / 2).layers[1].x;
+    let s = m.scene(DURATION_US / 2);
+    let x = s.layers[1].x;
     assert_eq!(
-        m.scene(DURATION_US / 2).planes(W, H),
+        s.split(W, H).planes,
         [at(3, 0, 255), at(1, x, 255), at(2, 0, 255), None, None]
     );
     // off the screen: no window
     let mut m = wm();
     m.sync(&[(1, APP)]);
-    assert_eq!(m.scene(0).planes(W, H), [None; PLANES]);
+    assert_eq!(m.scene(0).split(W, H), Split::default());
     // the first app fading in over the background: not window 0
     let mut m = wm();
     m.open = Anim::Fade;
     m.sync(&[(1, APP)]);
     m.scene(0);
-    assert_eq!(
-        m.scene(DURATION_US / 2).planes(W, H)[..2],
-        [None, at(1, 0, m.scene(DURATION_US / 2).layers[0].alpha)]
-    );
+    let s = m.scene(DURATION_US / 2);
+    let a = s.layers[0].alpha;
+    assert_eq!(s.split(W, H).planes[..2], [None, at(1, 0, a)]);
 }
 
 #[test]
-fn too_many_layers_keep_the_top_ones() {
+fn split_composes_what_is_scaled_and_under_it() {
+    let mut m = wm();
+    m.open = Anim::None;
+    m.sync(&[(1, APP), (2, APP), (3, STATUS)]);
+    m.raise(1, Anim::Scale);
+    m.scene(0);
+    let s = m.scene(DURATION_US / 2).split(W, H);
+    let pids: Vec<u32> = s.composed.iter().map(|l| l.pid).collect();
+    assert_eq!(pids, [2, 1]);
+    // window 0 the composition, the bar over it
+    assert_eq!(s.planes, [None, at(3, 0, 255), None, None, None]);
+}
+
+#[test]
+fn too_many_layers_compose_the_lowest() {
     let layer = |pid, alpha| Layer {
         pid,
         kind: APP,
@@ -207,6 +261,7 @@ fn too_many_layers_keep_the_top_ones() {
         y: 0,
         width: W,
         height: H,
+        scale: 1.0,
         alpha,
         input: true,
     };
@@ -214,7 +269,9 @@ fn too_many_layers_keep_the_top_ones() {
         layers: (1..=7).map(|p| layer(p, 128)).collect(),
         animating: false,
     };
-    let pids: Vec<_> = s.planes(W, H).iter().map(|p| p.map(|p| p.pid)).collect();
+    let s = s.split(W, H);
+    assert_eq!(s.composed.len(), 3);
+    let pids: Vec<_> = s.planes.iter().map(|p| p.map(|p| p.pid)).collect();
     assert_eq!(pids, [None, Some(4), Some(5), Some(6), Some(7)]);
 }
 
@@ -269,6 +326,20 @@ fn touches_follow_a_moving_window() {
 }
 
 #[test]
+fn touches_on_a_scaled_window() {
+    let mut m = wm();
+    m.open = Anim::None;
+    m.sync(&[(1, APP), (2, APP)]);
+    m.raise(1, Anim::Scale);
+    m.scene(0);
+    let l = m.scene(DURATION_US / 4).layers[1];
+    // its middle is its window's middle
+    let (w, h) = l.shown_size();
+    let (x, y) = m.touch(-2, l.x + w / 2, l.y + h / 2, 0).map(|t| (t.1, t.2)).unwrap();
+    assert!((x - W / 2).abs() <= 2 && (y - H / 2).abs() <= 2, "{x}, {y}");
+}
+
+#[test]
 fn a_going_app_takes_no_touches() {
     let mut m = wm();
     m.open = Anim::None;
@@ -278,10 +349,161 @@ fn a_going_app_takes_no_touches() {
     assert_eq!(m.touch(-2, 10, 10, 0), Some((1, 10, 10)));
 }
 
+/// Manager with apps 1-3 (3 in front) and the bar (9), at rest.
+fn three() -> Manager {
+    let mut m = wm();
+    m.open = Anim::None;
+    m.sync(&[(9, STATUS), (1, APP), (2, APP), (3, APP)]);
+    m.scene(0);
+    m
+}
+
+#[test]
+fn recents_show_the_apps_as_cards() {
+    let mut m = three();
+    assert!(!wm().show_recents(), "no app");
+    assert!(m.show_recents());
+    assert!(m.recents());
+    // the app in front shrinks from the screen, the others fade in
+    let s = m.scene(0);
+    assert!(s.animating);
+    let pose = |s: &Scene, pid| *s.layers.iter().find(|l| l.pid == pid).unwrap();
+    assert_eq!(pose(&s, 3).scale, 1.0);
+    assert_eq!(pose(&s, 1).alpha, 0);
+    let s = settle(&mut m, 0);
+    // side by side, the one in front in the middle, the bar over them
+    let cards: Vec<Layer> = s.layers.iter().filter(|l| l.kind == APP).copied().collect();
+    assert_eq!(cards.len(), 3);
+    assert!(cards.iter().all(|l| l.scale == CARD && !l.input && l.alpha == 255));
+    let (cw, ch) = cards[2].shown_size();
+    assert_eq!((cards[2].x * 2 + cw, cards[2].y * 2 + ch), (W, H));
+    assert!(cards[0].x < cards[1].x && cards[1].x + cw < cards[2].x);
+    assert_eq!(s.layers.last().unwrap().pid, 9);
+    // all composed (scaled), the bar on a window
+    let split = s.split(W, H);
+    assert_eq!(split.composed.len(), 2, "the oldest is off the screen");
+    assert_eq!(split.planes[1], at(9, 0, 255));
+}
+
+#[test]
+fn recents_scroll_and_pick() {
+    let mut m = three();
+    m.show_recents();
+    let s = settle(&mut m, 0);
+    let x2 = s.layers[1].x;
+    // a drag to the right: the older ones come into view (no app gets it)
+    assert_eq!(m.touch(-2, 300, 400, 0), None);
+    assert_eq!(m.touch(-3, 500, 400, 0), None);
+    assert_eq!(m.touch(-4, 500, 400, 0), None);
+    let s = m.scene(1);
+    assert_eq!(s.layers[1].x, x2 + 200);
+    assert!(m.recents(), "a drag picks nothing");
+    // a tap on app 2's card: it grows to the screen, in front
+    let l = s.layers[1];
+    let (w, h) = l.shown_size();
+    m.touch(-2, l.x + w / 2, l.y + h / 2, 0);
+    m.touch(-4, l.x + w / 2 + 3, l.y + h / 2, 0);
+    assert!(!m.recents());
+    assert_eq!(m.apps(), [1, 3, 2]);
+    assert_eq!(m.focus(), Some(2));
+    let s = m.scene(10);
+    assert_eq!(s.layers[2].pid, 2, "on top of the others");
+    assert_eq!(s.layers[2].scale, CARD);
+    let s = settle(&mut m, 10);
+    assert_eq!(places(&s), [(2, 0, 255), (9, 0, 255)]);
+}
+
+#[test]
+fn recents_tap_beside_the_cards_goes_back() {
+    let mut m = three();
+    m.show_recents();
+    settle(&mut m, 0);
+    m.touch(-2, 640, 780, 0);
+    m.touch(-4, 640, 780, 0);
+    assert!(!m.recents());
+    assert_eq!(m.apps(), [1, 2, 3]);
+    // and over the bar: the bar's
+    let mut m = three();
+    m.show_recents();
+    settle(&mut m, 0);
+    assert_eq!(m.touch(-2, 10, 10, 0), Some((9, 10, 10)));
+}
+
+#[test]
+fn recents_raise_and_a_new_app() {
+    let mut m = three();
+    m.show_recents();
+    settle(&mut m, 0);
+    assert!(m.raise(1, Anim::Slide));
+    assert!(!m.recents());
+    assert_eq!(m.focus(), Some(1));
+    // a new app ends them as well
+    let mut m = three();
+    m.show_recents();
+    m.sync(&[(9, STATUS), (1, APP), (2, APP), (3, APP), (4, APP)]);
+    assert!(!m.recents());
+    assert_eq!(m.focus(), Some(4));
+    // an app ends: its card goes; the last one: no recent apps
+    let mut m = three();
+    m.show_recents();
+    settle(&mut m, 0);
+    m.sync(&[(9, STATUS), (1, APP), (3, APP)]);
+    assert!(m.recents());
+    assert_eq!(settle(&mut m, 1).layers.len(), 3);
+    m.sync(&[(9, STATUS)]);
+    assert!(!m.recents());
+}
+
+#[test]
+fn compose_draws_the_pictures() {
+    use ferrite_gfx::{Picture, Scratch, Surface};
+    let (w, h) = (40, 20);
+    let red = vec![0x00ff_0000u32; (w * h) as usize];
+    let blue = vec![0x0000_00ffu32; (w * h) as usize];
+    let layer = |pid, x, y, scale, alpha| Layer {
+        pid,
+        kind: APP,
+        x,
+        y,
+        width: w,
+        height: h,
+        scale,
+        alpha,
+        input: true,
+    };
+    // red at half its size at (4, 2), blue half seen over the background
+    let layers = [layer(1, 4, 2, 0.5, 255), layer(2, 30, 10, 1.0, 128)];
+    let list = compose(&layers, 0x10_2030, w, h);
+    let mut px = vec![0u32; (w * h) as usize];
+    let pictures = |id| {
+        let p = match id {
+            1 => &red,
+            2 => &blue,
+            _ => return None,
+        };
+        Picture::new(p, w as usize, h as usize, w as usize, true)
+    };
+    let mut s = Surface::new(&mut px, w as usize, h as usize, w as usize).unwrap();
+    list.play_over(&mut s, &mut Scratch::default(), &pictures);
+    let get = |x: i32, y: i32| px[(y * w + x) as usize] & 0xff_ffff;
+    assert_eq!(get(0, 0), 0x10_2030, "the background");
+    assert_eq!(get(5, 3), 0xff_0000);
+    assert_eq!(get(23, 11), 0xff_0000, "its last pixel");
+    assert_eq!(get(24, 12), 0x10_2030, "past it");
+    // half the background's, half blue
+    let b = get(35, 15);
+    let near = |v: u32, want: u32| v.abs_diff(want) <= 1;
+    assert!(near(b >> 16, 0x08) && near(b >> 8 & 0xff, 0x10) && near(b & 0xff, 0x97), "{b:06x}");
+    // under one that covers the screen: nothing but it
+    let all = [layer(2, 0, 0, 1.0, 255), layer(1, 0, 0, 1.0, 255)];
+    assert_eq!(compose(&all, 0, w, h).words(), compose(&all[1..], 0, w, h).words());
+}
+
 #[test]
 fn anim_names() {
     assert_eq!(Anim::by_name("fade"), Some(Anim::Fade));
     assert_eq!(Anim::by_name("slide"), Some(Anim::Slide));
+    assert_eq!(Anim::by_name("scale"), Some(Anim::Scale));
     assert_eq!(Anim::by_name("none"), Some(Anim::None));
     assert_eq!(Anim::by_name("spin"), None);
 }

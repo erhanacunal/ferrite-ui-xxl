@@ -16,7 +16,8 @@
 //! | `POST /api/run?app=<id>` | starts it as a new process (the others keep running); JSON `{"pid": n, "log": position}` |
 //! | `POST /api/stop[?pid=<n>]` | ends that process (or every one) |
 //! | `POST /api/send[?pid=<n>&what=<n>&arg=<n>]` | a message for that process's looper (default: the app in front, a touch the window under it; `what`, `arg` 0), the body its text (none if empty) |
-//! | `POST /api/front?pid=<n>[&anim=slide\|fade\|none]` | puts that app's window in front (the window manager's `raise`; default: it slides in) |
+//! | `POST /api/front?pid=<n>[&anim=slide\|fade\|scale\|none]` | puts that app's window in front (the window manager's `raise`; default: it slides in) |
+//! | `POST /api/recents` | the recent apps (the apps as cards: a drag scrolls, a tap puts one in front); while they show, back to the app in front |
 //! | `POST /api/boot?app=<id>` | the app to run at boot (`xxl/boot.txt`); empty: the image's |
 //! | `GET /api/log?from=<position>` | the output since then (`out`); headers `X-Next` (the position after it), `X-Running` (the running pids) |
 //! | `POST /api/restart[?fastboot=1]` | restarts the board |
@@ -516,7 +517,8 @@ const USAGE: &str = "GET /api/status | /api/packages | /api/log?from=N | /api/sc
 PUT /api/packages/<id> (a .frx) | DELETE /api/packages/<id>\n\
 POST /api/run?app=<id> | /api/stop[?pid=N] | /api/boot?app=<id> | /api/restart[?fastboot=1]\n\
 POST /api/send[?pid=N&what=N&arg=N] (the body: the text)\n\
-POST /api/front?pid=N[&anim=slide|fade|none] (an app's window in front)\n\
+POST /api/front?pid=N[&anim=slide|fade|scale|none] (an app's window in front)\n\
+POST /api/recents (the recent apps; again: back)\n\
 PUT /api/firmware (a .bin: saved for uart_boot)\n\
 POST /api/gpu?on=0|1 (frames by the GPU or in software)\n";
 
@@ -670,7 +672,7 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
                 return text(
                     socket,
                     "400 Bad Request",
-                    "POST /api/front?pid=N[&anim=slide|fade|none]\n",
+                    "POST /api/front?pid=N[&anim=slide|fade|scale|none]\n",
                 )
                 .await;
             };
@@ -678,6 +680,13 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
                 text(socket, "200 OK", &format!("{pid} in front\n")).await
             } else {
                 text(socket, "404 Not Found", "no such app window\n").await
+            }
+        }
+        ("POST", "/api/recents") => {
+            if crate::display::recents() {
+                text(socket, "200 OK", "recent apps\n").await
+            } else {
+                text(socket, "404 Not Found", "no app\n").await
             }
         }
         ("POST", "/api/stop") => {

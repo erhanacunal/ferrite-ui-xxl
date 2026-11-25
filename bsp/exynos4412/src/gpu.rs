@@ -836,9 +836,8 @@ impl Player {
         result
     }
 
-    /// The pictures SURFACE ops draw from now on, by id. (No list on the
-    /// board has a SURFACE yet: the compositor's GPU frames will, step 4.)
-    #[allow(dead_code)]
+    /// The pictures SURFACE ops draw from now on, by id (the compositor's:
+    /// the windows' front buffers, by pid).
     pub fn set_pictures(&mut self, pictures: BTreeMap<u32, Picture>) {
         self.pictures = pictures;
     }
@@ -1830,7 +1829,8 @@ impl Player {
                     let Some(p) = self.pictures.get(&id) else {
                         continue;
                     };
-                    (p.address, p.width, p.height, p.stride, Filter::Nearest)
+                    // (scaled: smooth; as it is, each pixel its texel's)
+                    (p.address, p.width, p.height, p.stride, Filter::Bilinear)
                 }
                 Tex::Gradient(k) => (
                     self.gradients[k].addr(),

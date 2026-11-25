@@ -1,7 +1,7 @@
-//! The window manager (docs/plan.md, "Windows and the compositor", step 3):
-//! which windows show, in what order, which one has the focus, where a
-//! touch goes and how a change of the app in front is animated. It decides;
-//! the compositor (the board's `display.rs`) shows what it says.
+//! The window manager (docs/plan.md, "Windows and the compositor", steps
+//! 3-4): which windows show, in what order, where and how large, which one
+//! has the focus, where a touch goes and how a change is animated. It
+//! decides; the compositor (the board's `display.rs`) shows what it says.
 //!
 //! A window is a process that has shown a frame, of its app's kind
 //! (`ferrite_format::window`). The apps are a stack: the top one is in
@@ -9,14 +9,21 @@
 //! another there, one that ends leaves it. The newest status bar lies over
 //! them along the top (its height: the apps' top inset).
 //!
-//! A change of the app in front is a [`Transition`] of one layer over the
-//! app under it: the one coming slides in from the right or fades in, the
-//! one going slides out to the right or fades out (Android's "open" and
-//! "close"), along [`fast_out_slow_in`] in [`DURATION_US`]. Only a layer's
-//! place and plane alpha change, so the FIMD shows it with no drawing: the
-//! [`Scene`]'s [`planes`](Scene::planes) say which FIMD window shows which
-//! layer (the bottom one, when it covers the screen, on window 0; the
-//! others over it).
+//! What the screen shows is a [`Scene`]: layers, each a window at a
+//! [`Pose`] (its corner, its scale, its alpha). A change is a move of
+//! layers from one pose to another along [`fast_out_slow_in`] in
+//! [`DURATION_US`]: the app coming slides in from the right, fades in or
+//! grows from the middle ([`Anim`]), over the one it covers; the one going
+//! does the opposite over the one it uncovers (Android's "open" and
+//! "close"). The recent apps ([`Manager::show_recents`]) are the apps as
+//! cards side by side, the one in front in the middle: a drag scrolls
+//! them, a tap on one puts it in front (it grows to the screen), a tap
+//! beside them the one that was.
+//!
+//! The compositor shows a layer that isn't scaled as it is, on a FIMD
+//! window (a move or a fade is register writes); the rest the GPU draws
+//! into the screen's buffer ([`Scene::split`], [`compose`]: a gfx list of
+//! SURFACE ops).
 //!
 //! Times are µs from any start (the board's `Instant`).
 
@@ -28,6 +35,10 @@ use alloc::vec::Vec;
 
 use ferrite_format::window;
 
+mod compose;
+
+pub use compose::compose;
+
 /// How long a transition takes.
 pub const DURATION_US: u64 = 300_000;
 /// FIMD windows: 0 at the bottom (a whole-screen buffer, no place or
@@ -35,6 +46,13 @@ pub const DURATION_US: u64 = 300_000;
 pub const PLANES: usize = 5;
 /// Fingers told apart (a touch's id).
 pub const FINGERS: usize = 16;
+/// A card's scale in the recent apps, and the room between two (px).
+pub const CARD: f32 = 0.5;
+pub const CARD_GAP: f32 = 48.0;
+/// The scale an app grows from or shrinks to ([`Anim::Scale`]).
+pub const ZOOM: f32 = 0.8;
+/// How far a finger goes before it drags rather than taps (px).
+pub const SLOP: i32 = 16;
 
 /// How the app in front changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +63,9 @@ pub enum Anim {
     Slide,
     /// its alpha up, or down
     Fade,
+    /// grows from [`ZOOM`] in the middle as it fades in; shrinks back as
+    /// it fades out
+    Scale,
 }
 
 impl Anim {
@@ -53,41 +74,122 @@ impl Anim {
             "none" => Some(Anim::None),
             "slide" => Some(Anim::Slide),
             "fade" => Some(Anim::Fade),
+            "scale" => Some(Anim::Scale),
             _ => None,
         }
     }
 }
 
-/// A change of the app in front, running.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Transition {
-    pub anim: Anim,
-    /// the app that comes (`enter`) or goes
-    pub pid: u32,
-    pub enter: bool,
-    /// the app under it (None: the background)
-    pub under: Option<u32>,
-    /// when its first frame was shown ([`Manager::scene`])
-    start: Option<u64>,
+/// Where a layer is: its corner on the screen, its scale (from the
+/// corner) and its alpha (0..=1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pose {
+    pub x: f32,
+    pub y: f32,
+    pub scale: f32,
+    pub alpha: f32,
 }
 
-/// A window shown: its place on the screen, its size and plane alpha.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl Pose {
+    /// The screen's, as it is.
+    pub const FULL: Pose = Pose {
+        x: 0.0,
+        y: 0.0,
+        scale: 1.0,
+        alpha: 1.0,
+    };
+
+    /// From this to `to` by `v` (0: this, 1: `to`).
+    pub fn lerp(&self, to: &Pose, v: f32) -> Pose {
+        let at = |a: f32, b: f32| a + (b - a) * v;
+        Pose {
+            x: at(self.x, to.x),
+            y: at(self.y, to.y),
+            scale: at(self.scale, to.scale),
+            alpha: at(self.alpha, to.alpha),
+        }
+    }
+
+    fn faded(self, alpha: f32) -> Pose {
+        Pose { alpha, ..self }
+    }
+}
+
+/// `v` to the nearest whole number.
+fn round(v: f32) -> i32 {
+    if v >= 0.0 {
+        (v + 0.5) as i32
+    } else {
+        (v - 0.5) as i32
+    }
+}
+
+/// A window shown: its place on the screen, its size, scale and plane
+/// alpha.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Layer {
     pub pid: u32,
     pub kind: u16,
     pub x: i32,
     pub y: i32,
+    /// the window's own size; on the screen times `scale`
     pub width: i32,
     pub height: i32,
+    pub scale: f32,
     pub alpha: u8,
-    /// touches go to it (not to an app that is going)
+    /// touches go to it (not to an app that is going, nor a card)
     pub input: bool,
 }
 
 impl Layer {
+    fn at(pid: u32, kind: u16, (width, height): (i32, i32), p: Pose, input: bool) -> Layer {
+        Layer {
+            pid,
+            kind,
+            x: round(p.x),
+            y: round(p.y),
+            width,
+            height,
+            scale: p.scale,
+            alpha: round(255.0 * p.alpha).clamp(0, 255) as u8,
+            input,
+        }
+    }
+
+    /// Its size on the screen.
+    pub fn shown_size(&self) -> (i32, i32) {
+        if self.scale == 1.0 {
+            return (self.width, self.height);
+        }
+        (
+            round(self.width as f32 * self.scale),
+            round(self.height as f32 * self.scale),
+        )
+    }
+
     fn contains(&self, x: i32, y: i32) -> bool {
-        x >= self.x && y >= self.y && x - self.x < self.width && y - self.y < self.height
+        let (w, h) = self.shown_size();
+        x >= self.x && y >= self.y && x - self.x < w && y - self.y < h
+    }
+
+    fn pose(&self) -> Pose {
+        Pose {
+            x: self.x as f32,
+            y: self.y as f32,
+            scale: self.scale,
+            alpha: self.alpha as f32 / 255.0,
+        }
+    }
+
+    /// Shown as it is: whole pixels, not scaled (a FIMD window can).
+    pub fn direct(&self) -> bool {
+        self.scale == 1.0
+    }
+
+    /// Anything of it on a `width` x `height` screen.
+    fn seen(&self, width: i32, height: i32) -> bool {
+        let (w, h) = self.shown_size();
+        self.alpha > 0 && self.x < width && self.y < height && self.x + w > 0 && self.y + h > 0
     }
 }
 
@@ -100,8 +202,19 @@ pub struct Plane {
     pub alpha: u8,
 }
 
+/// How a scene is shown ([`Scene::split`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Split {
+    /// the bottom layers the GPU draws into the screen's buffer, which
+    /// window 0 shows ([`compose`]); none: window 0 is `planes[0]`
+    pub composed: Vec<Layer>,
+    /// what each FIMD window shows (window 0's None: the composition, or
+    /// the background)
+    pub planes: [Option<Plane>; PLANES],
+}
+
 /// What the screen shows: the layers from the bottom.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scene {
     pub layers: Vec<Layer>,
     /// a transition runs: the next frame differs
@@ -109,31 +222,41 @@ pub struct Scene {
 }
 
 impl Scene {
-    /// Which FIMD window shows which layer: the bottom one on window 0 if
-    /// it covers the screen as it is (else window 0 shows the background),
-    /// the others on 1.. in order. Layers not seen (off the screen,
-    /// transparent) take none; past the windows there are, the lowest are
-    /// left out.
-    pub fn planes(&self, width: i32, height: i32) -> [Option<Plane>; PLANES] {
-        let mut out = [None; PLANES];
-        let seen = |l: &&Layer| {
-            l.alpha > 0 && l.x < width && l.y < height && l.x + l.width > 0 && l.y + l.height > 0
-        };
-        let mut layers: Vec<&Layer> = self.layers.iter().filter(seen).collect();
+    /// How a `width` x `height` screen shows it. Layers not seen (off the
+    /// screen, transparent) aren't in it. The FIMD shows a layer that isn't
+    /// scaled on a window: the bottom one on window 0 if it covers the
+    /// screen as it is, the others on 1.. in order. A scaled layer, and
+    /// those under it, the GPU composes into window 0's buffer, as it does
+    /// the lowest ones past the windows there are.
+    pub fn split(&self, width: i32, height: i32) -> Split {
+        let seen: Vec<Layer> = self
+            .layers
+            .iter()
+            .filter(|l| l.seen(width, height))
+            .copied()
+            .collect();
         let plane = |l: &Layer| Plane {
             pid: l.pid,
             x: l.x,
             y: l.y,
             alpha: l.alpha,
         };
-        if let Some(l) = layers.first()
-            && (l.x, l.y, l.width, l.height, l.alpha) == (0, 0, width, height, 255)
-        {
-            out[0] = Some(plane(l));
-            layers.remove(0);
-        }
-        let skip = layers.len().saturating_sub(PLANES - 1);
-        for (o, l) in out[1..].iter_mut().zip(&layers[skip..]) {
+        let mut out = Split::default();
+        let scaled = seen.iter().rposition(|l| !l.direct()).map_or(0, |i| i + 1);
+        let full = |l: &Layer| {
+            (l.x, l.y, l.width, l.height, l.alpha) == (0, 0, width, height, 255) && l.direct()
+        };
+        let over = if scaled == 0 && seen.first().is_some_and(full) && seen.len() <= PLANES {
+            out.planes[0] = Some(plane(&seen[0]));
+            &seen[1..]
+        } else if scaled == 0 && seen.len() < PLANES {
+            &seen[..]
+        } else {
+            let n = scaled.max(seen.len().saturating_sub(PLANES - 1));
+            out.composed = seen[..n].to_vec();
+            &seen[n..]
+        };
+        for (o, l) in out.planes[1..].iter_mut().zip(over) {
             *o = Some(plane(l));
         }
         out
@@ -178,6 +301,33 @@ fn cubic(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
     bezier(y1, y2, mid)
 }
 
+/// An app's layer in a transition.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Moving {
+    pid: u32,
+    from: Pose,
+    to: Pose,
+    input: bool,
+}
+
+/// A transition: the apps' layers (from the bottom) going from a pose to
+/// another.
+#[derive(Clone, Debug, PartialEq)]
+struct Move {
+    layers: Vec<Moving>,
+    /// when its first frame was shown ([`Manager::scene`])
+    start: Option<u64>,
+}
+
+/// A finger on the recent apps (no window's).
+#[derive(Clone, Copy, Debug)]
+struct Drag {
+    finger: usize,
+    x0: i32,
+    scroll0: f32,
+    moved: bool,
+}
+
 /// The windows and what the screen shows of them.
 pub struct Manager {
     width: i32,
@@ -187,14 +337,21 @@ pub struct Manager {
     apps: Vec<u32>,
     /// the status bars', the newest (shown) last
     bars: Vec<u32>,
-    transition: Option<Transition>,
+    moving: Option<Move>,
+    /// the recent apps show, scrolled by this much (px to the right)
+    recents: Option<f32>,
     /// how an app that starts comes, and how one that ends goes
     pub open: Anim,
     pub close: Anim,
+    /// a scaled layer can be shown at each frame's pace (the GPU composes
+    /// it); else a scale becomes a fade, and the recent apps come and go
+    /// at once
+    pub can_scale: bool,
     /// the last [`scene`](Self::scene)'s layers: what touches hit
     shown: Vec<Layer>,
-    /// per finger down: its window and the window's place then
-    fingers: [Option<(u32, i32, i32)>; FINGERS],
+    /// per finger down: its window, the window's place and scale then
+    fingers: [Option<(u32, i32, i32, f32)>; FINGERS],
+    drag: Option<Drag>,
 }
 
 impl Manager {
@@ -206,11 +363,14 @@ impl Manager {
             bar_height,
             apps: Vec::new(),
             bars: Vec::new(),
-            transition: None,
+            moving: None,
+            recents: None,
             open: Anim::Slide,
             close: Anim::Slide,
+            can_scale: true,
             shown: Vec::new(),
             fingers: [None; FINGERS],
+            drag: None,
         }
     }
 
@@ -241,9 +401,10 @@ impl Manager {
             match kind {
                 window::STATUS_BAR => self.bars.push(pid),
                 _ => {
+                    self.recents = None;
                     let under = self.apps.last().copied();
                     self.apps.push(pid);
-                    self.begin(self.open, pid, true, under);
+                    self.enter(self.open, pid, under);
                 }
             }
         }
@@ -256,45 +417,111 @@ impl Manager {
         };
         let front = i + 1 == self.apps.len();
         self.apps.remove(i);
-        if front {
+        if self.recents.is_some() {
+            // its card goes; none left: the recent apps too
+            if let Some(m) = &mut self.moving {
+                m.layers.retain(|l| l.pid != pid);
+            }
+            if self.apps.is_empty() {
+                self.recents = None;
+            }
+        } else if front {
             let under = self.apps.last().copied();
-            self.begin(self.close, pid, false, under);
-        } else if let Some(t) = &mut self.transition
-            && t.under == Some(pid)
-        {
+            self.leave(self.close, pid, under);
+        } else if let Some(m) = &mut self.moving {
             // what lies under the one moving now
-            t.under = self.apps.iter().rev().find(|&&p| p != t.pid).copied();
+            m.layers.retain(|l| l.pid != pid);
+            let top = m.layers.last().map(|l| l.pid);
+            if m.layers.len() == 1
+                && let Some(&under) = self.apps.iter().rev().find(|&&p| Some(p) != top)
+            {
+                m.layers.insert(0, still(under));
+            }
         }
     }
 
-    /// Puts app `pid` in front, coming by `anim`. False: no such app.
+    /// Puts app `pid` in front, coming by `anim` (from the recent apps: it
+    /// grows from its card). False: no such app.
     pub fn raise(&mut self, pid: u32, anim: Anim) -> bool {
         let Some(i) = self.apps.iter().position(|&p| p == pid) else {
             return false;
         };
-        if i + 1 < self.apps.len() {
+        if self.recents.is_some() {
+            self.pick(pid);
+        } else if i + 1 < self.apps.len() {
             let under = self.apps.last().copied();
             self.apps.remove(i);
             self.apps.push(pid);
-            self.begin(anim, pid, true, under);
+            self.enter(anim, pid, under);
         }
         true
     }
 
-    /// A transition from now on (one running ends where it is going).
-    fn begin(&mut self, anim: Anim, pid: u32, enter: bool, under: Option<u32>) {
-        self.transition = (anim != Anim::None).then_some(Transition {
-            anim,
+    /// `anim` as it can be shown ([`can_scale`](Self::can_scale)).
+    fn shown_as(&self, anim: Anim) -> Anim {
+        match anim {
+            Anim::Scale if !self.can_scale => Anim::Fade,
+            a => a,
+        }
+    }
+
+    /// How the recent apps come and go.
+    fn recents_anim(&self) -> Anim {
+        if self.can_scale { Anim::Scale } else { Anim::None }
+    }
+
+    /// Where an app is before it comes, or after it goes, by `anim`.
+    fn away(&self, anim: Anim) -> Pose {
+        match self.shown_as(anim) {
+            Anim::Slide => Pose {
+                x: self.width as f32,
+                ..Pose::FULL
+            },
+            Anim::Scale => Pose {
+                x: self.width as f32 * (1.0 - ZOOM) / 2.0,
+                y: self.height as f32 * (1.0 - ZOOM) / 2.0,
+                scale: ZOOM,
+                alpha: 0.0,
+            },
+            _ => Pose::FULL.faded(0.0),
+        }
+    }
+
+    /// App `pid` comes in front of `under` (a transition running ends
+    /// where it was going).
+    fn enter(&mut self, anim: Anim, pid: u32, under: Option<u32>) {
+        let mut layers: Vec<Moving> = under.map(still).into_iter().collect();
+        layers.push(Moving {
             pid,
-            enter,
-            under,
+            from: self.away(anim),
+            to: Pose::FULL,
+            input: true,
+        });
+        self.go(anim, layers);
+    }
+
+    /// App `pid` goes from in front of `under`.
+    fn leave(&mut self, anim: Anim, pid: u32, under: Option<u32>) {
+        let mut layers: Vec<Moving> = under.map(still).into_iter().collect();
+        layers.push(Moving {
+            pid,
+            from: Pose::FULL,
+            to: self.away(anim),
+            input: false,
+        });
+        self.go(anim, layers);
+    }
+
+    fn go(&mut self, anim: Anim, layers: Vec<Moving>) {
+        self.moving = (anim != Anim::None).then_some(Move {
+            layers,
             start: None,
         });
     }
 
-    /// The transition running, if any.
-    pub fn transition(&self) -> Option<&Transition> {
-        self.transition.as_ref()
+    /// Whether a transition runs.
+    pub fn animating(&self) -> bool {
+        self.moving.is_some()
     }
 
     /// The app in front: keys and messages go to it.
@@ -307,53 +534,123 @@ impl Manager {
         &self.apps
     }
 
+    /// Whether the recent apps show.
+    pub fn recents(&self) -> bool {
+        self.recents.is_some()
+    }
+
+    /// The `i`th app's card in the recent apps scrolled by `scroll`: the
+    /// one in front in the middle, the older ones to its left.
+    fn card(&self, i: usize, scroll: f32) -> Pose {
+        let (w, h) = (self.width as f32, self.height as f32);
+        let behind = (self.apps.len() - 1 - i) as f32;
+        Pose {
+            x: (w - w * CARD) / 2.0 - behind * (w * CARD + CARD_GAP) + scroll,
+            y: (h - h * CARD) / 2.0,
+            scale: CARD,
+            alpha: 1.0,
+        }
+    }
+
+    /// The pose app `pid` is shown at now (else the screen's).
+    fn now(&self, pid: u32) -> Pose {
+        let l = self.shown.iter().find(|l| l.pid == pid);
+        l.map_or(Pose::FULL, Layer::pose)
+    }
+
+    /// The recent apps: the app in front shrinks to its card, the others'
+    /// fade in beside it. False: no app.
+    pub fn show_recents(&mut self) -> bool {
+        if self.apps.is_empty() {
+            return false;
+        }
+        if self.recents.is_none() {
+            self.recents = Some(0.0);
+            let top = self.focus();
+            let layers = (0..self.apps.len())
+                .map(|i| {
+                    let (pid, to) = (self.apps[i], self.card(i, 0.0));
+                    let from = if Some(pid) == top { self.now(pid) } else { to.faded(0.0) };
+                    Moving {
+                        pid,
+                        from,
+                        to,
+                        input: false,
+                    }
+                })
+                .collect();
+            self.go(self.recents_anim(), layers);
+        }
+        true
+    }
+
+    /// Out of the recent apps with `pid` in front: its card grows to the
+    /// screen, the others fade where they are.
+    pub fn pick(&mut self, pid: u32) {
+        let Some(scroll) = self.recents.take() else {
+            return;
+        };
+        let Some(at) = self.apps.iter().position(|&p| p == pid) else {
+            return;
+        };
+        let mut layers: Vec<Moving> = (0..self.apps.len())
+            .filter(|&i| i != at)
+            .map(|i| {
+                let p = self.apps[i];
+                let from = self.now_or(p, self.card(i, scroll));
+                Moving {
+                    pid: p,
+                    from,
+                    to: from.faded(0.0),
+                    input: false,
+                }
+            })
+            .collect();
+        layers.push(Moving {
+            pid,
+            from: self.now_or(pid, self.card(at, scroll)),
+            to: Pose::FULL,
+            input: true,
+        });
+        self.apps.remove(at);
+        self.apps.push(pid);
+        self.go(self.recents_anim(), layers);
+    }
+
+    fn now_or(&self, pid: u32, or: Pose) -> Pose {
+        let l = self.shown.iter().find(|l| l.pid == pid);
+        l.map_or(or, Layer::pose)
+    }
+
     /// What the screen shows at `now` (the first frame of a transition
     /// starts its clock; its last one, where it ends, ends it).
     pub fn scene(&mut self, now: u64) -> Scene {
         let mut layers = Vec::new();
-        let (width, height) = (self.width, self.height);
-        let app = |pid: u32, x: i32, alpha: u8, input: bool| Layer {
-            pid,
-            kind: window::APP,
-            x,
-            y: 0,
-            width,
-            height,
-            alpha,
-            input,
-        };
+        let size = (self.width, self.height);
         let mut animating = false;
-        match &mut self.transition {
-            None => layers.extend(self.apps.last().map(|&p| app(p, 0, 255, true))),
-            Some(t) => {
-                let start = *t.start.get_or_insert(now);
-                let run = (now.saturating_sub(start) as f32 / DURATION_US as f32).min(1.0);
-                let v = fast_out_slow_in(run);
-                // where the moving one is: 0 in front, 1 away
-                let away = if t.enter { 1.0 - v } else { v };
-                let (x, alpha) = match t.anim {
-                    Anim::Slide => ((width as f32 * away + 0.5) as i32, 255),
-                    _ => (0, (255.0 * (1.0 - away) + 0.5) as u8),
-                };
-                layers.extend(t.under.map(|p| app(p, 0, 255, true)));
-                layers.push(app(t.pid, x, alpha, t.enter));
-                animating = run < 1.0;
-                if !animating {
-                    self.transition = None;
-                }
+        if let Some(m) = &mut self.moving {
+            let start = *m.start.get_or_insert(now);
+            let run = (now.saturating_sub(start) as f32 / DURATION_US as f32).min(1.0);
+            let v = fast_out_slow_in(run);
+            for l in &m.layers {
+                let p = l.from.lerp(&l.to, v);
+                layers.push(Layer::at(l.pid, window::APP, size, p, l.input));
             }
+            animating = run < 1.0;
+            if !animating {
+                self.moving = None;
+            }
+        } else if let Some(scroll) = self.recents {
+            for (i, &pid) in self.apps.iter().enumerate() {
+                let card = self.card(i, scroll);
+                layers.push(Layer::at(pid, window::APP, size, card, false));
+            }
+        } else if let Some(&top) = self.apps.last() {
+            layers.push(Layer::at(top, window::APP, size, Pose::FULL, true));
         }
         if let Some(&bar) = self.bars.last() {
-            layers.push(Layer {
-                pid: bar,
-                kind: window::STATUS_BAR,
-                x: 0,
-                y: 0,
-                width: self.width,
-                height: self.bar_height,
-                alpha: 255,
-                input: true,
-            });
+            let size = (self.width, self.bar_height);
+            layers.push(Layer::at(bar, window::STATUS_BAR, size, Pose::FULL, true));
         }
         self.shown.clone_from(&layers);
         Scene { layers, animating }
@@ -372,26 +669,77 @@ impl Manager {
     /// Where a touch goes (`what` -2 a finger down, -3 it moved, -4 it
     /// lifted; (`x`, `y`) on the screen): the window that takes input under
     /// the finger where it went down, until it lifts, and the point in that
-    /// window's place (as it is now, or as it was when it left the screen).
+    /// window (as it is placed now, or was when it left the screen). None:
+    /// no window there, or the recent apps took it (a drag scrolls them, a
+    /// tap picks an app).
     pub fn touch(&mut self, what: i32, x: i32, y: i32, finger: usize) -> Option<(u32, i32, i32)> {
         let f = finger % FINGERS;
         if what == -2 {
-            self.fingers[f] = self
-                .shown
-                .iter()
-                .rev()
-                .find(|l| l.input && l.alpha > 0 && l.contains(x, y))
-                .map(|l| (l.pid, l.x, l.y));
+            let hit = self.shown.iter().rev().find(|l| l.input && l.contains(x, y));
+            self.fingers[f] = hit.map(|l| (l.pid, l.x, l.y, l.scale));
+            if hit.is_none()
+                && self.drag.is_none()
+                && let Some(scroll) = self.recents
+            {
+                self.drag = Some(Drag {
+                    finger: f,
+                    x0: x,
+                    scroll0: scroll,
+                    moved: false,
+                });
+            }
         }
-        let (pid, ox, oy) = self.fingers[f].as_mut()?;
+        if let Some(d) = &mut self.drag
+            && d.finger == f
+        {
+            let dx = x - d.x0;
+            d.moved |= dx.abs() > SLOP;
+            let (moved, scroll) = (d.moved, d.scroll0 + dx as f32);
+            if what == -4 {
+                self.drag = None;
+            }
+            if self.recents.is_some() {
+                if moved {
+                    let w = self.width as f32;
+                    let most = (self.apps.len().max(1) - 1) as f32 * (w * CARD + CARD_GAP);
+                    self.recents = Some(scroll.clamp(0.0, most));
+                } else if what == -4 {
+                    self.tap(x, y);
+                }
+            }
+            return None;
+        }
+        let (pid, ox, oy, scale) = self.fingers[f].as_mut()?;
         if let Some(l) = self.shown.iter().find(|l| l.pid == *pid) {
-            (*ox, *oy) = (l.x, l.y);
+            (*ox, *oy, *scale) = (l.x, l.y, l.scale);
         }
-        let to = (*pid, x - *ox, y - *oy);
+        let at = |v: i32, o: i32| round((v - o) as f32 / *scale);
+        let to = (*pid, at(x, *ox), at(y, *oy));
         if what == -4 {
             self.fingers[f] = None;
         }
         Some(to)
+    }
+
+    /// A tap on the recent apps: the card under it in front, else the one
+    /// that was.
+    fn tap(&mut self, x: i32, y: i32) {
+        let card = self.shown.iter().rev().find(|l| {
+            l.kind == window::APP && self.apps.contains(&l.pid) && l.contains(x, y)
+        });
+        if let Some(pid) = card.map(|l| l.pid).or(self.focus()) {
+            self.pick(pid);
+        }
+    }
+}
+
+/// App `pid` staying in front of the screen (under one that moves).
+fn still(pid: u32) -> Moving {
+    Moving {
+        pid,
+        from: Pose::FULL,
+        to: Pose::FULL,
+        input: true,
     }
 }
 

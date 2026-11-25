@@ -224,7 +224,10 @@ opaque.
 3. The manager: order, focus, switching between apps with slides and
    fades (registers only). Done (2026-11-25, below): `crates/wm`.
 4. `SURFACE` and the GPU's composition: opening and closing by scale,
-   the recent apps; the host's compositor with the sim.
+   the recent apps; the host's compositor with the sim. Done but the sim
+   (2026-11-25, below): `ferrite_wm::compose` is the host's compositor
+   too (gfx's software player), tested there; a host window for it is
+   step 5's.
 5. Phase 5's milestone: a launcher and two apps, switching; golden tests
    per window and of the screen.
 
@@ -888,6 +891,42 @@ opaque.
   animation app drawing a picture each frame meanwhile; screenshots in the
   middle of a slide, a fade and a close as expected, the bar over all;
   a tap on views' button counts (40 % to 30 %).
+- 2026-11-25: a firmware version, `yyyy.mm.dd.n` (the n-th build of the
+  day whose image changed): `exynos4412.ps1` writes it into `ferrite.bin`
+  after the build over `src/version.rs`'s marker (a new number doesn't
+  make cargo build again), counting in the ignored
+  `bsp/exynos4412/version.txt`; the boot line, `GET /`, `/api/status`
+  and `fr firmware` show it.
+- 2026-11-25: the GPU's composition, the compositor's step 4. The window
+  manager's transitions are poses now (`Pose`: corner, scale, alpha):
+  each layer of a move goes from one to another, so a slide, a fade, a
+  scale (`Anim::Scale`: from 0.8 in the middle, fading in; back when it
+  goes) and the recent apps are one mechanism. The recent apps
+  (`show_recents`, `POST /api/recents`, `fr recents`): the apps as cards
+  at half their size side by side, the one in front in the middle (it
+  shrinks to its card, the others fade in), a drag scrolls them (no app
+  gets it), a tap on a card puts that app in front (it grows from the
+  card, the others fade where they are), a tap beside them the one that
+  was; the bar stays over them and takes its own touches. A touch on a
+  scaled window is in its own coordinates. `Scene::split`: an unscaled
+  layer on a FIMD window as before; a scaled one and those under it (and
+  the lowest past five windows) composed: `ferrite_wm::compose`, a gfx
+  list of the background and a node a layer (one SURFACE, the layer's
+  matrix and alpha), from the topmost layer that covers the screen;
+  tested on the host by gfx's software player. Board: the composition is
+  a surface of its own (pid 0, made when needed, its buffers back after),
+  played by the GPU from the windows' front buffers (`set_pictures`, a
+  serial a buffer for the damage, sampled bilinear) or else in software,
+  only when its layers or pictures changed; window 0 shows it, the
+  unscaled layers lie over it. Only the layers seen are drawn and get
+  frames (a card off the screen or an app covered waits). Without the
+  GPU a scale is a fade and the recent apps come at once (the software
+  player composes a frame in ~250 ms). Measured (GPU, 1000 MHz): a scale
+  16 frames in 310 ms, the recent apps in and a pick 14-19 frames in
+  241-310 ms; the recent apps with the animation example's card moving
+  58 frames a second, 4.9 ms a frame to draw (its own 1.9, the
+  composition ~2.7 ms, PP mostly); screenshots of a scale, the cards, a
+  drag and a pick as expected.
 
 ## Next steps
 

@@ -60,10 +60,13 @@ Working branch: `main`.
   counts and time (`fr run --prof`, firmware `-Prof`).
 - `crates/wm` — the window manager (`no_std`, tested on the host): the
   apps' order (a stack, the one in front has the focus), the status bar,
-  transitions of the app in front (slide / fade, `fast_out_slow_in`, 300
-  ms: a layer's place and plane alpha only), the `Scene` it shows and
-  `Scene::planes` (which FIMD window shows which layer), touches by window
-  in its coordinates. The board's `display::WM`.
+  transitions as layers moving between `Pose`s (corner, scale, alpha;
+  slide / fade / scale, `fast_out_slow_in`, 300 ms), the recent apps
+  (cards: drag, tap), the `Scene` it shows and `Scene::split` (an unscaled
+  layer on a FIMD window; a scaled one and those under it composed by
+  the GPU: `compose`, a gfx list of SURFACE nodes, the host's software
+  player the same), touches by window in its coordinates. The board's
+  `display::WM`.
 - `crates/cc` — compiler (lexer, parser, `codegen.rs`, disassembler,
   `manifest.rs`, `package.rs`) and the `fr` command (`lib`, `build`, `run`,
   `dis`). Host only.
@@ -78,7 +81,9 @@ Working branch: `main`.
   under one hold (at rest the app in front on window 0, the status bar's
   (`examples/statusbar`, in the image, run at boot; manifest `window =
   "statusbar"`) on window 1 over it; in a transition the app under on 0,
-  the moving one on 1, the bar on 2); the two apps behind keep
+  the moving one on 1, the bar on 2; scaled layers composed into the
+  composition surface (pid 0) by the GPU from the windows' front buffers,
+  on window 0; only seen layers are drawn and get frames); the two apps behind keep
   theirs, older ones are played whole when they show again; the FIMD's
   frame interrupt (`on_interrupt`) is the frame clock: `procs::VSYNC_US` /
   `FRAME_US` to each VM, frames held for windows not on the screen;
@@ -156,7 +161,8 @@ Working branch: `main`.
   and prints its output (seconds instead of a firmware over UART); apps
   run as processes side by side (`fr ps`, `fr stop [<pid>]`, `fr send
   <text> [--pid N --what N --arg N]` a message to a looper, `fr front <pid>
-  [--anim slide|fade|none]` an app's window in front, `fr packages`,
+  [--anim slide|fade|scale|none]` an app's window in front, `fr recents`
+  the recent apps (again: back), `fr packages`,
   `fr boot [<id>]`, all `--host BOARD`)
   (`FERRITE_HOST` instead of `--host`). Board at home: 192.168.88.120.
   The firmware's version is `yyyy.mm.dd.n` (the n-th build of the day

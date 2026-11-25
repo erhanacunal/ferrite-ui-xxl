@@ -9,7 +9,8 @@
 //! fr run   <package> --host H [-L DIR]...           install, run on the board, print its output
 //! fr stop [<pid>] --host H | fr ps --host H | fr boot [<id>] --host H | fr packages --host H
 //! fr send <text> [--pid N] [--what N] [--arg N] --host H    a message to a process's looper
-//! fr front <pid> [--anim slide|fade|none] --host H   that app's window in front
+//! fr front <pid> [--anim slide|fade|scale|none] --host H   that app's window in front
+//! fr recents --host H                               the recent apps (again: back)
 //! fr firmware [ferrite.bin] --host H                save a firmware for uart_boot to boot
 //! ```
 //!
@@ -102,7 +103,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--prof" => a.prof = true,
             "--screen" => a.screen = Some(it.next().ok_or("--screen needs a file")?.into()),
             "--host" => a.host = Some(it.next().ok_or("--host needs a board")?.clone()),
-            "--anim" => a.anim = Some(it.next().ok_or("--anim needs slide, fade or none")?.clone()),
+            "--anim" => a.anim = Some(it.next().ok_or("--anim needs slide, fade, scale or none")?.clone()),
             "--pid" | "--what" | "--arg" => {
                 let v = it.next().and_then(|v| v.parse::<i32>().ok());
                 let v = v.ok_or(format!("{x} needs a number"))?;
@@ -130,8 +131,9 @@ fn run(args: &[String]) -> Result<(), String> {
             return board::simple(&host()?, "POST", &path);
         }
         "ps" => return board::simple(&host()?, "GET", "/api/status"),
+        "recents" => return board::simple(&host()?, "POST", "/api/recents"),
         "front" => {
-            let pid = a.inputs.first().ok_or("fr front <pid> [--anim slide|fade|none]")?;
+            let pid = a.inputs.first().ok_or("fr front <pid> [--anim slide|fade|scale|none]")?;
             let mut path = format!("/api/front?pid={}", pid.display());
             if let Some(anim) = &a.anim {
                 path += &format!("&anim={anim}");

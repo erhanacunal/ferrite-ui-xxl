@@ -36,6 +36,7 @@
 //! status bar's height is the top inset of the apps (`procs::set_insets`)
 //! while it shows.
 
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::alloc::Layout;
@@ -71,6 +72,8 @@ pub const BAR_HEIGHT: usize = 32;
 const BACKGROUND: u32 = rgb(16, 16, 24);
 /// Apps behind the one in front that keep their surface (8.2 MB each).
 const KEEP_HIDDEN: usize = 2;
+/// The surface the GPU composes into (no process's: pids count from 1).
+const COMPOSITION: u32 = 0;
 /// The FIMD's windows, all of them (bit n: window n).
 const ALL_WINDOWS: u32 = (1 << PLANES) - 1;
 
@@ -110,7 +113,28 @@ pub fn raise(pid: u32, anim: Anim) -> bool {
 /// finger where it went down, until it lifts, and the point in that
 /// window (`ferrite_wm::Manager::touch`).
 pub fn touch(what: i32, x: i32, y: i32, finger: usize) -> Option<(u32, i32, i32)> {
-    WM.lock().touch(what, x, y, finger)
+    let to = WM.lock().touch(what, x, y, finger);
+    if to.is_none() {
+        // (the recent apps may have taken it: scrolled, or an app picked)
+        procs::FRAME.signal(());
+    }
+    to
+}
+
+/// The recent apps shown, or (when they are) the app that was in front
+/// again. False: no app.
+pub fn recents() -> bool {
+    let shown = {
+        let mut wm = WM.lock();
+        if wm.recents() {
+            let top = wm.focus();
+            top.is_some_and(|p| wm.raise(p, Anim::Scale))
+        } else {
+            wm.show_recents()
+        }
+    };
+    procs::FRAME.signal(());
+    shown
 }
 
 /// A buffer the panel shows: where the CPU reads its pixels (0: none), its
@@ -181,6 +205,8 @@ struct Surface {
     buffers: [Framebuffer; 2],
     /// the list `buffers[0]` holds
     shown: Option<Arc<List>>,
+    /// per buffer: a number its pixels change with (a SURFACE's picture)
+    serials: [u64; 2],
     /// the player's, of this window's frames
     kept: gpu::Retained,
     /// when it was last put on the screen ([`Display::clock`])
@@ -199,6 +225,11 @@ pub struct Display {
     /// the windows in the scene shown last
     on: Vec<u32>,
     clock: u32,
+    /// the last of the pictures' `serials`
+    serial: u64,
+    /// what the composition's front buffer holds: its layers and their
+    /// pictures' serials
+    composed: Vec<(ferrite_wm::Layer, u64)>,
     gpu: Option<gpu::Player>,
     /// a failure was said (once)
     told: bool,
@@ -245,6 +276,8 @@ pub fn init(mct: Mct, pmic: Max77686) -> Result<Display, display::Error> {
         planes: [None; PLANES],
         on: Vec::new(),
         clock: 0,
+        serial: 0,
+        composed: Vec::new(),
         gpu,
         told: false,
     })
@@ -332,6 +365,7 @@ impl Display {
             pid,
             buffers: [a, b],
             shown: None,
+            serials: [0; 2],
             kept: gpu::Retained::default(),
             used: 0,
         });
@@ -353,6 +387,8 @@ impl Display {
         if s.shown.as_ref().is_some_and(|a| Arc::ptr_eq(a, &w.frame)) && !redraw {
             return Some((i, false));
         }
+        self.serial += 1;
+        s.serials[1] = self.serial;
         let fb = &mut s.buffers[1];
         let on_gpu = match self.gpu.as_mut() {
             Some(g) if GPU.load(Ordering::Relaxed) => {
@@ -376,6 +412,95 @@ impl Display {
             w.frame.play_with(&mut Fb(fb), s.kept.scratch());
             fb.flush();
         }
+        Some((i, true))
+    }
+
+    /// `layers` composed ([`ferrite_wm::compose`]) into the
+    /// [`COMPOSITION`] surface, from the pictures in `pics` (pid, surface,
+    /// which buffer): its index, and whether it was drawn just now into
+    /// `buffers[1]` (else `buffers[0]` holds it: nothing moved, no picture
+    /// changed). None: no memory for it.
+    fn compose(
+        &mut self,
+        layers: &[ferrite_wm::Layer],
+        pics: &[(u32, usize, bool)],
+        redraw: bool,
+    ) -> Option<(usize, bool)> {
+        let pic = |pid: u32| pics.iter().find(|p| p.0 == pid).map(|p| (p.1, usize::from(p.2)));
+        let key: Vec<(ferrite_wm::Layer, u64)> = layers
+            .iter()
+            .filter_map(|l| {
+                let (j, b) = pic(l.pid)?;
+                Some((*l, self.surfaces[j].serials[b]))
+            })
+            .collect();
+        let Some(i) = self.surface(COMPOSITION, window::APP) else {
+            if !self.told {
+                say!("display: no memory to compose");
+                self.told = true;
+            }
+            return None;
+        };
+        if key == self.composed && !redraw {
+            return Some((i, false));
+        }
+        let list = ferrite_wm::compose(
+            layers,
+            BACKGROUND,
+            PANEL.width as i32,
+            PANEL.height as i32,
+        );
+        // the pictures, where they are (the surfaces stay put meanwhile)
+        let mut gpu_pictures = BTreeMap::new();
+        for &(l, serial) in &key {
+            let (j, b) = pic(l.pid)?;
+            let fb = &self.surfaces[j].buffers[b];
+            let p = gpu::Picture {
+                address: fb.address(),
+                width: fb.width(),
+                height: fb.height(),
+                stride: fb.stride(),
+                serial,
+            };
+            gpu_pictures.insert(l.pid, p);
+        }
+        self.serial += 1;
+        let serial = self.serial;
+        let (before, rest) = self.surfaces.split_at_mut(i);
+        let (s, after) = rest.split_first_mut()?;
+        s.serials[1] = serial;
+        let fb = &mut s.buffers[1];
+        let on_gpu = match self.gpu.as_mut() {
+            Some(g) if GPU.load(Ordering::Relaxed) => {
+                g.set_pictures(gpu_pictures);
+                let played = g.play(&list, fb, &mut s.kept);
+                if let Err(e) = &played
+                    && !self.told
+                {
+                    say!("display: GPU composition failed ({e:?}), in software");
+                    self.told = true;
+                }
+                played.is_ok()
+            }
+            _ => false,
+        };
+        if !on_gpu {
+            let other = |j: usize| match j.cmp(&i) {
+                core::cmp::Ordering::Less => before.get(j),
+                core::cmp::Ordering::Greater => after.get(j - i - 1),
+                core::cmp::Ordering::Equal => None,
+            };
+            let pictures = |id: u32| {
+                let (j, b) = pic(id)?;
+                let fb = &other(j)?.buffers[b];
+                let (w, h) = (fb.width(), fb.height());
+                ferrite_gfx::Picture::new(fb.pixels(), w, h, fb.stride() / 4, true)
+            };
+            s.kept.lost(fb);
+            list.play_over(&mut Fb(fb), s.kept.scratch(), &pictures);
+            fb.flush();
+        }
+        self.composed = key;
         Some((i, true))
     }
 
@@ -406,6 +531,9 @@ impl Display {
                 i += 1;
             } else {
                 let s = self.surfaces.swap_remove(i);
+                if s.pid == COMPOSITION {
+                    self.composed.clear();
+                }
                 self.free.extend(s.buffers);
             }
         }
@@ -544,16 +672,26 @@ pub async fn task(mut d: Display) {
         live.extend(windows.iter().map(|w| (w.pid, w.kind)));
         let (scene, inset) = {
             let mut wm = WM.lock();
+            // (the software player composes a frame in ~250 ms)
+            wm.can_scale = d.gpu.is_some() && GPU.load(Ordering::Relaxed);
             wm.sync(&live);
             (wm.scene(Instant::now().as_micros()), wm.inset_top())
         };
         animating = scene.animating;
         let redraw = REDRAW.swap(false, Ordering::Relaxed);
-        // each layer's picture: its newest list played into its surface (a
+        // what the FIMD shows itself, and what it can't (a scaled layer and
+        // those under it): by the GPU into the composition's buffer, on
+        // window 0. Only these are seen (not a layer off the screen, or
+        // under one that covers it)
+        let split = scene.split(PANEL.width as i32, PANEL.height as i32);
+        let seen: Vec<u32> = (split.composed.iter().map(|l| l.pid))
+            .chain(split.planes.iter().flatten().map(|p| p.pid))
+            .collect();
+        // each one's picture: its newest list played into its surface (a
         // window gone, going away, has its last one): pid, surface, new
         let t = mct.count();
         let mut pics: Vec<(u32, usize, bool)> = Vec::new();
-        for pid in scene.pids() {
+        for &pid in &seen {
             let pic = match windows.iter().find(|w| w.pid == pid) {
                 Some(w) => d.draw(w, redraw),
                 None => {
@@ -563,12 +701,25 @@ pub async fn task(mut d: Display) {
             };
             pics.extend(pic.map(|(i, new)| (pid, i, new)));
         }
+        let composed = match split.composed.is_empty() {
+            true => None,
+            false => d.compose(&split.composed, &pics, redraw),
+        };
+        pics.extend(composed.map(|(i, new)| (COMPOSITION, i, new)));
         if pics.iter().any(|p| p.2) {
             busy += mct.count() - t;
             frames += 1;
         }
         // what each FIMD window is to show; those that change
-        let planes = scene.planes(PANEL.width as i32, PANEL.height as i32);
+        let mut planes = split.planes;
+        if composed.is_some() {
+            planes[0] = Some(ferrite_wm::Plane {
+                pid: COMPOSITION,
+                x: 0,
+                y: 0,
+                alpha: 255,
+            });
+        }
         let pic = |pid: u32| pics.iter().find(|p| p.0 == pid).copied();
         let buffer = |p: (u32, usize, bool)| &d.surfaces[p.1].buffers[usize::from(p.2)];
         let want: [Option<(Shown, (u32, usize, bool))>; PLANES] = planes.map(|p| {
@@ -651,6 +802,7 @@ pub async fn task(mut d: Display) {
                 let s = &mut d.surfaces[i];
                 if new {
                     s.buffers.swap(0, 1);
+                    s.serials.swap(0, 1);
                     s.shown = windows.iter().find(|w| w.pid == pid).map(|w| w.frame.clone());
                 }
                 if !d.on.contains(&pid) {
@@ -671,6 +823,10 @@ pub async fn task(mut d: Display) {
             }
             d.on.clear();
             d.on.extend(scene.pids());
+            d.on.extend(composed.map(|_| COMPOSITION));
+        } else {
+            // (not shown: what its front buffer holds is the one before)
+            d.composed.clear();
         }
         if animating || moving.is_some() {
             let m = moving.get_or_insert((Instant::now(), 0, 0));
@@ -688,8 +844,9 @@ pub async fn task(mut d: Display) {
         }
         let pids: Vec<u32> = live.iter().map(|w| w.0).collect();
         d.free(&pids);
-        // who is in the scene gets frames; the bar is over the apps' top
-        let on: Vec<u32> = d.on.iter().copied().filter(|p| pids.contains(p)).collect();
+        // who is seen gets frames (one in the scene off the screen, or
+        // covered, waits); the bar is over the apps' top
+        let on: Vec<u32> = seen.iter().copied().filter(|p| pids.contains(p)).collect();
         procs::set_shown(&on);
         procs::set_insets(inset as u32);
         if frames > 0 && since.elapsed() >= Duration::from_secs(10) {
