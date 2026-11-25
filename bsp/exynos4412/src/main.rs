@@ -127,9 +127,12 @@ fn main(_args: BootArgs) -> ! {
             stop(&format!("CPU{core}: {e:?}"));
         }
     }
-    // the status bar (installed, or the image's), then the app
-    if boot != STATUS_BAR {
-        procs::run(STATUS_BAR);
+    // the status bar and the launcher (installed, or the image's), then
+    // the app
+    for system in [STATUS_BAR, LAUNCHER] {
+        if boot != system {
+            procs::run(system);
+        }
     }
     procs::run(&boot);
     embassy::run(|spawner| {
@@ -161,8 +164,9 @@ struct Proc {
     busy: u64,
 }
 
-/// The package run at boot besides the app: the status bar.
+/// The packages run at boot besides the app: the status bar, the launcher.
 const STATUS_BAR: &str = "ferrite.statusbar";
+const LAUNCHER: &str = "ferrite.launcher";
 
 /// Processes whose task runs (for the `[pid]` tags).
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
@@ -303,6 +307,43 @@ fn send_message(pid: u32, what: i32, arg: i32, text: Option<&str>) -> bool {
     procs::send(Some(pid), procs::Msg { what, arg, text }).is_ok()
 }
 
+/// `Ferrite.System` on the board: the packages, the processes, the window
+/// manager.
+struct BoardSystem;
+
+impl ferrite_vm::System for BoardSystem {
+    fn apps(&self) -> alloc::vec::Vec<(String, String)> {
+        apps::apps()
+    }
+
+    fn start(&self, id: &str) -> Option<u32> {
+        if let Some(pid) = procs::running_app(id) {
+            display::raise(pid, ferrite_wm::Anim::Scale);
+            return Some(pid);
+        }
+        if !apps::apps().iter().any(|a| a.0 == id) {
+            return None;
+        }
+        let pid = procs::run(id)?;
+        display::expect(pid, ferrite_wm::Anim::Scale);
+        Some(pid)
+    }
+
+    fn front(&self, pid: u32) -> bool {
+        display::raise(pid, ferrite_wm::Anim::Scale)
+    }
+
+    fn home(&self) {
+        display::home();
+    }
+
+    fn recents(&self) {
+        display::recents();
+    }
+}
+
+static SYSTEM: BoardSystem = BoardSystem;
+
 /// Wakes itself once: the task goes to the end of the run queue.
 async fn yield_now() {
     let mut yielded = false;
@@ -347,11 +388,12 @@ async fn keys_task() {
 /// Process `pid` of package `app`: loaded with what it requires, started.
 fn spawn(pid: u32, app: &str, mct: Mct) -> Result<Proc, String> {
     let t = mct.count();
-    let prog = apps::modules(app, None).and_then(apps::link)?;
+    let prog = apps::program(app)?;
     let mut vm = Vm::new(prog, Limits::default());
     vm.clock = Some(cpu::read_cycle_counter);
     vm.pid = pid;
     vm.send = Some(send_message);
+    vm.system = Some(&SYSTEM);
     // its window: of its kind's size
     let kind = vm.prog.window;
     let (w, h) = display::window_size(kind);

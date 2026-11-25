@@ -1,8 +1,10 @@
 //! Natives the VM implements itself: the methods of `string`, `char`, the
 //! parsers (`int.Parse`), the looper's queue and messages between
-//! processes and the screen's display list, declared `extern` in the
+//! processes, the system's services (`Vm::system`, with the permission
+//! `apps`) and the screen's display list, declared `extern` in the
 //! framework (`lib/String.fr`, `Char.fr`, `Int.fr`, `Float.fr`, `Looper.fr`,
-//! `Process.fr`, `Screen.fr`) and resolved before the host's natives.
+//! `Process.fr`, `System.fr`, `Screen.fr`) and resolved before the host's
+//! natives.
 //! Each has a fixed signature the loader checks, since the code trusts it
 //! (a returned handle must be a reference to the collector).
 
@@ -53,6 +55,12 @@ enum Op {
     Cos,
     ProcessId,
     Send,
+    SystemApps,
+    SystemLabel,
+    SystemStart,
+    SystemFront,
+    SystemHome,
+    SystemRecents,
     ScreenWidth,
     ScreenHeight,
     ScreenInset,
@@ -110,6 +118,7 @@ const STR: &str = "Ferrite.String";
 const CHR: &str = "Ferrite.Char";
 const LOOPER: &str = "Ferrite.Looper";
 const PROCESS: &str = "Ferrite.Process";
+const SYSTEM: &str = "Ferrite.System";
 const SCREEN: &str = "Ferrite.Screen";
 const IMAGE: &str = "Ferrite.Image";
 const VIEW: &str = "Ferrite.View";
@@ -152,6 +161,12 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     ("Ferrite.Math", "Cos", Op::Cos, &[F], F),
     (PROCESS, "Id", Op::ProcessId, &[], I),
     (PROCESS, "Send", Op::Send, &[I, I, I, S], B),
+    (SYSTEM, "Apps", Op::SystemApps, &[], SS),
+    (SYSTEM, "Label", Op::SystemLabel, &[S], S),
+    (SYSTEM, "Start", Op::SystemStart, &[S], I),
+    (SYSTEM, "Front", Op::SystemFront, &[I], B),
+    (SYSTEM, "Home", Op::SystemHome, &[], V),
+    (SYSTEM, "Recents", Op::SystemRecents, &[], V),
     (SCREEN, "Width", Op::ScreenWidth, &[], I),
     (SCREEN, "Height", Op::ScreenHeight, &[], I),
     (SCREEN, "Inset", Op::ScreenInset, &[I], I),
@@ -213,6 +228,15 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (IMAGE, "WidthOf", Op::ImageWidth, &[R], I),
     (IMAGE, "HeightOf", Op::ImageHeight, &[R], I),
 ];
+
+/// The permission intrinsic `id` (with `BIT`) needs: `Ferrite.System`'s
+/// `apps`.
+pub fn permission(id: u32) -> u32 {
+    match TABLE.get((id & !BIT) as usize) {
+        Some((SYSTEM, ..)) => ferrite_format::permissions::APPS,
+        _ => 0,
+    }
+}
 
 /// The intrinsic `class.method`, if `m` (static) has its signature: its id
 /// (with `BIT`); `Some(Err(()))` for the right name but the wrong signature.
@@ -295,23 +319,7 @@ impl Vm {
             Op::Split => {
                 let s = self.text(a(0))?;
                 let parts: Vec<&str> = s.split(ch(a(1))).collect();
-                let arr = self.alloc(builtin::ARRAY_REF, parts.len())?;
-                // the strings' allocations may collect: keep the array
-                self.pinned.push(arr);
-                let mut r = Ok(arr);
-                for (i, p) in parts.iter().enumerate() {
-                    match self.new_string(p.as_bytes()) {
-                        Ok(h) => {
-                            self.heap.set(arr, i, h);
-                        }
-                        Err(f) => {
-                            r = Err(f);
-                            break;
-                        }
-                    }
-                }
-                self.pinned.pop();
-                r?
+                self.new_strings(&parts)?
             }
             Op::CompareTo => {
                 let (s, v) = (self.text(a(0))?, self.text(a(1))?);
@@ -663,6 +671,35 @@ impl Vm {
                 }
                 0
             }
+            Op::SystemApps => {
+                let apps = self.system.map(|s| s.apps()).unwrap_or_default();
+                let ids: Vec<&str> = apps.iter().map(|a| a.0.as_str()).collect();
+                self.new_strings(&ids)?
+            }
+            Op::SystemLabel => {
+                let id = self.text(a(0))?;
+                let apps = self.system.map(|s| s.apps()).unwrap_or_default();
+                let label = apps.iter().find(|a| a.0 == id).map_or("", |a| a.1.as_str());
+                self.new_string(label.as_bytes())?
+            }
+            Op::SystemStart => {
+                let id = self.text(a(0))?;
+                let pid = self.system.and_then(|s| s.start(&id));
+                pid.map_or(-1, |p| p as i32) as u32
+            }
+            Op::SystemFront => self.system.is_some_and(|s| s.front(a(0))) as u32,
+            Op::SystemHome => {
+                if let Some(s) = self.system {
+                    s.home();
+                }
+                0
+            }
+            Op::SystemRecents => {
+                if let Some(s) = self.system {
+                    s.recents();
+                }
+                0
+            }
             Op::Send => {
                 let text = match a(3) {
                     0 => None,
@@ -671,6 +708,27 @@ impl Vm {
                 self.send_to(a(0), a(1) as i32, a(2) as i32, text.as_deref()) as u32
             }
         })
+    }
+
+    /// A new `string[]` of `parts`.
+    fn new_strings(&mut self, parts: &[&str]) -> Result<u32, Fault> {
+        let arr = self.alloc(builtin::ARRAY_REF, parts.len())?;
+        // the strings' allocations may collect: keep the array
+        self.pinned.push(arr);
+        let mut r = Ok(arr);
+        for (i, p) in parts.iter().enumerate() {
+            match self.new_string(p.as_bytes()) {
+                Ok(h) => {
+                    self.heap.set(arr, i, h);
+                }
+                Err(f) => {
+                    r = Err(f);
+                    break;
+                }
+            }
+        }
+        self.pinned.pop();
+        r
     }
 
     /// String `h` as text, null as "".

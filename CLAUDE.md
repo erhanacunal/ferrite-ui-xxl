@@ -71,8 +71,10 @@ Working branch: `main`.
   `manifest.rs`, `package.rs`) and the `fr` command (`lib`, `build`, `run`,
   `dis`). Host only.
 - `bsp/exynos4412` — the firmware (its own cargo workspace, custom target
-  `armv7a-ferrite-eabihf.json`: no frame pointers, build-std, `divide.rs`): `build.rs` compiles `lib/` and the image's app
-  into the image; `main.rs` runs apps as processes (`procs.rs`: a task each
+  `armv7a-ferrite-eabihf.json`: no frame pointers, build-std, `divide.rs`): `build.rs` compiles `lib/`, the image's app
+  and the system's packages (`SYSTEM`: status bar, launcher, two apps)
+  into the image; `main.rs`'s `BoardSystem` is `Ferrite.System`
+  (`Vm::system`: the apps, start, front, home, recents); `main.rs` runs apps as processes (`procs.rs`: a task each
   on CPU1-2's executors, mailboxes for their loopers; CPU0 keys/restarts),
   `display.rs` (CPU0: the panel; a surface per window, two buffers of the
   window's size and the player's `Retained`; the window manager `WM`'s
@@ -80,7 +82,9 @@ Working branch: `main`.
   newest list played into its surface, the FIMD's windows set to them
   under one hold (at rest the app in front on window 0, the status bar's
   (`examples/statusbar`, in the image, run at boot; manifest `window =
-  "statusbar"`) on window 1 over it; in a transition the app under on 0,
+  "statusbar"`) on window 1 over it; the launcher (`examples/launcher`,
+  `window = "launcher"`, in the image, run at boot after the bar) is
+  under the apps, `System.Home()` brings it in front; in a transition the app under on 0,
   the moving one on 1, the bar on 2; scaled layers composed into the
   composition surface (pid 0) by the GPU from the windows' front buffers,
   on window 0; only seen layers are drawn and get frames); the two apps behind keep

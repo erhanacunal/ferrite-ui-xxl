@@ -652,7 +652,10 @@ impl Program {
             let name = &self.method_names[gi as usize];
             // the VM's own natives first (string methods, parsers)
             self.natives[gi as usize] = match crate::intrinsics::resolve(class, name, m) {
-                Some(Ok(id)) if !instance => Native::open(id),
+                Some(Ok(id)) if !instance => Native {
+                    id,
+                    permission: crate::intrinsics::permission(id),
+                },
                 Some(_) => return Err(LoadError::BadMethod { method: gi }),
                 None => natives
                     .resolve(class, name)

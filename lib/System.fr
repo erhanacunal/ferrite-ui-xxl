@@ -1,0 +1,23 @@
+namespace Ferrite;
+
+// The system's services for a launcher and the status bar's buttons
+// (Android's ActivityManager / PackageManager, the little of them there
+// is): the apps there are, starting one, which one is in front. Each needs
+// the permission `apps` (package.toml: permissions = ["apps"]); without a
+// system (a run on the host) there are no apps and nothing starts.
+public class System {
+    // the package ids of the apps there are to start, in order (not
+    // libraries, nor the system's own windows)
+    public static extern string[] Apps();
+    // the label of app `id` (its manifest's; "" when it has none)
+    public static extern string Label(string id);
+    // starts app `id`, or puts it in front if it runs: its process id
+    // (-1: no such app, or no room for another process)
+    public static extern int Start(string id);
+    // puts process `pid`'s window in front: whether it has one
+    public static extern bool Front(int pid);
+    // the home screen (the launcher) in front
+    public static extern void Home();
+    // the recent apps; while they show, back to the app in front
+    public static extern void Recents();
+}

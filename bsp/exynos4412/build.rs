@@ -3,15 +3,26 @@
 //! `examples/hello`) into `bundle.bin`, which the firmware runs. Libraries
 //! the app requires besides the framework are `<id>.frx` files in the
 //! `FERRITE_LIBS` directories (`;`-separated). The status bar
-//! (`examples/statusbar`) goes in too: the firmware runs it at boot.
+//! (`examples/statusbar`) and the launcher (`examples/launcher`) go in too:
+//! the firmware runs them at boot; and two apps for the launcher to start
+//! (`SYSTEM`).
 //!
-//! bundle.bin: count u32, then each module (dependencies first, the status
-//! bar, the app last): length u32 + its `.frx` bytes.
+//! bundle.bin: count u32, then each module (dependencies first, the
+//! system's, the app last): length u32 + its `.frx` bytes.
 
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
 use ferrite_cc::package::{Libraries, build_package, requires_ids};
+
+/// The packages in every image besides the app (requiring only the
+/// framework).
+const SYSTEM: [&str; 4] = [
+    "examples/statusbar",
+    "examples/launcher",
+    "examples/animation",
+    "examples/views",
+];
 
 fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
@@ -34,8 +45,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=FERRITE_APP");
     println!("cargo:rerun-if-env-changed=FERRITE_LIBS");
     println!("cargo:rerun-if-env-changed=FERRITE_MHZ");
-    let bar = root.join("examples/statusbar");
-    for d in [&lib, &app, &bar].into_iter().chain(&dirs) {
+    let system: Vec<PathBuf> = SYSTEM.iter().map(|d| root.join(d)).collect();
+    for d in [&lib, &app].into_iter().chain(&system).chain(&dirs) {
         println!("cargo:rerun-if-changed={}", d.display());
     }
 
@@ -55,9 +66,11 @@ fn main() {
     let mut modules = libs
         .closure(&requires_ids(&app_mod))
         .unwrap_or_else(|e| fail(e));
-    let (bar_mod, bar_man) = build_package(&bar, Some(&libs)).unwrap_or_else(|e| fail(e));
-    if bar_man.id != man.id {
-        modules.push(bar_mod);
+    for d in &system {
+        let (m, sm) = build_package(d, Some(&libs)).unwrap_or_else(|e| fail(e));
+        if sm.id != man.id {
+            modules.push(m);
+        }
     }
     modules.push(app_mod);
 

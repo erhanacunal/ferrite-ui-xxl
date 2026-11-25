@@ -134,6 +134,22 @@ const HANDLER: &str = "Ferrite.MessageHandler";
 /// it was taken.
 pub type SendFn = fn(pid: u32, what: i32, arg: i32, text: Option<&str>) -> bool;
 
+/// `Vm::system`: the system's services `Ferrite.System` asks for (the
+/// board's packages, processes and window manager).
+pub trait System {
+    /// The apps there are to start: (package id, label), in order.
+    fn apps(&self) -> Vec<(String, String)>;
+    /// Starts app `id`, or puts its process in front if it runs: its pid
+    /// (None: no such app, or no room for a process).
+    fn start(&self, id: &str) -> Option<u32>;
+    /// Puts process `pid`'s window in front: whether it has one.
+    fn front(&self, pid: u32) -> bool;
+    /// The home screen (the launcher) in front.
+    fn home(&self);
+    /// The recent apps (while they show: back to the app in front).
+    fn recents(&self);
+}
+
 /// A queued message (`Vm::messages`).
 struct Message {
     /// `Vm::now` it runs at, at the earliest
@@ -291,6 +307,8 @@ pub struct Vm {
     pub pid: u32,
     /// how `Process.Send` reaches other processes (None: it can't)
     pub send: Option<SendFn>,
+    /// what `Ferrite.System` asks (None: no apps, nothing started)
+    pub system: Option<&'static dyn System>,
     /// the screen's size in pixels (`Screen.Width()`, `Height()`; the host
     /// sets it)
     pub screen: (u32, u32),
@@ -406,6 +424,7 @@ impl Vm {
             handler_slot: NONE,
             pid: 1,
             send: None,
+            system: None,
             screen: (1280, 800),
             drawing: ferrite_gfx::List::new(),
             shown: None,

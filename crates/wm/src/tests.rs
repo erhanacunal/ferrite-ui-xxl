@@ -454,6 +454,86 @@ fn recents_raise_and_a_new_app() {
     assert!(!m.recents());
 }
 
+const HOME: u16 = window::LAUNCHER;
+
+/// The launcher (1), apps 2 and 3 (3 in front), the bar (9), at rest.
+fn with_home() -> Manager {
+    let mut m = wm();
+    m.open = Anim::None;
+    m.sync(&[(9, STATUS), (1, HOME), (2, APP), (3, APP)]);
+    m.scene(0);
+    m
+}
+
+#[test]
+fn home_shrinks_the_app_away() {
+    let mut m = with_home();
+    assert_eq!(m.launcher(), Some(1));
+    assert!(m.home());
+    assert_eq!(m.focus(), Some(1));
+    assert_eq!(m.apps(), [2, 3, 1]);
+    let s = m.scene(0);
+    // the launcher under, the app going over it, the bar over both
+    assert_eq!(places(&s), [(1, 0, 255), (3, 0, 255), (9, 0, 255)]);
+    assert!(!s.layers[1].input);
+    let l = m.scene(DURATION_US / 2).layers[1];
+    assert!(l.scale < 1.0 && l.alpha < 255);
+    assert_eq!(places(&settle(&mut m, 0)), [(1, 0, 255), (9, 0, 255)]);
+    // in front already: nothing
+    assert!(m.home());
+    assert!(!m.animating());
+    // no launcher
+    assert!(!three().home());
+}
+
+#[test]
+fn the_launcher_is_no_card() {
+    let mut m = with_home();
+    m.home();
+    settle(&mut m, 0);
+    // from the launcher: it fades under the cards of 2 and 3
+    assert!(m.show_recents());
+    let s = m.scene(0);
+    assert_eq!(s.layers[0].pid, 1);
+    let s = settle(&mut m, 0);
+    let cards: Vec<u32> = s.layers.iter().filter(|l| l.scale == CARD).map(|l| l.pid).collect();
+    assert_eq!(cards, [2, 3]);
+    assert!(!s.pids().any(|p| p == 1));
+    // a tap beside them: back to the launcher, fading in
+    m.touch(-2, 640, 780, 0);
+    m.touch(-4, 640, 780, 0);
+    assert_eq!(m.focus(), Some(1));
+    let l = m.scene(10).layers[0];
+    assert_eq!((l.pid, l.alpha), (1, 0));
+    assert_eq!(places(&settle(&mut m, 10)), [(1, 0, 255), (9, 0, 255)]);
+    // only the launcher: no recent apps
+    let mut m = wm();
+    m.sync(&[(1, HOME)]);
+    assert!(!m.show_recents());
+    // the launcher ends
+    let mut m = with_home();
+    m.sync(&[(9, STATUS), (2, APP), (3, APP)]);
+    assert_eq!(m.launcher(), None);
+    assert!(!m.home());
+}
+
+#[test]
+fn an_expected_app_comes_as_asked() {
+    let mut m = with_home();
+    m.home();
+    settle(&mut m, 0);
+    m.open = Anim::Slide;
+    m.expect(4, Anim::Scale);
+    m.sync(&[(9, STATUS), (1, HOME), (2, APP), (3, APP), (4, APP)]);
+    let l = m.scene(0).layers[1];
+    assert_eq!((l.pid, l.scale), (4, ZOOM));
+    // the next one as `open` says
+    settle(&mut m, 0);
+    m.sync(&[(9, STATUS), (1, HOME), (2, APP), (3, APP), (4, APP), (5, APP)]);
+    let l = m.scene(DURATION_US * 2).layers[1];
+    assert_eq!((l.pid, l.x, l.scale), (5, W, 1.0));
+}
+
 #[test]
 fn compose_draws_the_pictures() {
     use ferrite_gfx::{Picture, Scratch, Surface};

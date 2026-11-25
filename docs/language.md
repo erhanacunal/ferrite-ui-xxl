@@ -43,11 +43,13 @@ carry no state).
   label = "Shapes"            # display name (optional)
   kind = "app"                # or "library" (default: app)
   permissions = ["storage"]   # an app's: internet, storage, location,
-                              # audio, settings, packages, windows
+                              # audio, settings, packages, windows,
+                              # apps
   window = "app"              # an app's window: "app" (default: the
-                              # screen's size, one in front) or
+                              # screen's size, one in front),
                               # "statusbar" (a strip along the top, over
-                              # the app); any but "app" needs the
+                              # the app) or "launcher" (the home screen,
+                              # under the apps); any but "app" needs the
                               # permission `windows`
 
   [requires]                  # libraries with minimum versions
@@ -163,6 +165,14 @@ carry no state).
   other processes, `fr send` (`POST /api/send`), the board's console keys
   (to the newest process), a local `fr run`'s stdin lines (`what` 0).
   `examples/echo`, `examples/ping`.
+- **The system's services** (`System`, the permission `apps`; a launcher
+  and the status bar's buttons): `System.Apps()` the package ids of the
+  apps there are to start, `System.Label(id)` one's label,
+  `System.Start(id)` starts it (or puts it in front if it runs: its pid,
+  -1 none), `System.Front(pid)` a window in front, `System.Home()` the
+  launcher in front, `System.Recents()` the recent apps (again: back).
+  Without a system (a local `fr run`) there are no apps.
+  `examples/launcher`, `examples/statusbar`.
 - **The screen (before views):** `Screen.Clear(color)`,
   `Screen.FillRect(x, y, w, h, color)` (0xAARRGGBB as on Android: 0xFF.. opaque, a lower alpha blended;
   clipped) record a frame,

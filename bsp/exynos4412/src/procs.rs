@@ -275,7 +275,7 @@ pub fn set_insets(top: u32) {
     {
         let mut s = SHARED.lock();
         let mut cores = 0u32;
-        for b in s.boxes.iter_mut().filter(|b| b.kind == window::APP) {
+        for b in s.boxes.iter_mut().filter(|b| b.kind != window::STATUS_BAR) {
             b.changed = true;
             cores |= 1 << b.at;
             wake.extend(b.waker.take());
@@ -381,8 +381,8 @@ pub fn take(pid: u32, seen: &mut u32) -> Mail {
     match s.mailbox(pid) {
         Some(b) if !b.msgs.is_empty() || b.changed => {
             let top = match b.kind {
-                window::APP => INSET_TOP.load(Ordering::Relaxed),
-                _ => 0,
+                window::STATUS_BAR => 0,
+                _ => INSET_TOP.load(Ordering::Relaxed),
             };
             let state = core::mem::take(&mut b.changed).then_some((b.shown, top));
             let (at, msgs) = (b.at, core::mem::take(&mut b.msgs));
@@ -486,6 +486,13 @@ pub fn running() -> usize {
         .iter()
         .filter(|p| p.running && p.kind == window::APP)
         .count()
+}
+
+/// The running process of package `app` (the newest), if one runs.
+pub fn running_app(app: &str) -> Option<u32> {
+    let s = SHARED.lock();
+    let p = s.procs.iter().rev().find(|p| p.running && !p.kill && p.app == app);
+    p.map(|p| p.pid)
 }
 
 /// Every process known: running ones and the last ended ones.

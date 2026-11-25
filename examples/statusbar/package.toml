@@ -1,5 +1,5 @@
 id = "ferrite.statusbar"
 version = 1
 label = "Status bar"
-permissions = ["windows"]
+permissions = ["windows", "apps"]
 window = "statusbar"

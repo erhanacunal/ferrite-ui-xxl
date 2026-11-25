@@ -83,9 +83,12 @@ pub mod permissions {
     pub const PACKAGES: u32 = 1 << 5;
     /// a window that isn't an app's (`window`: the status bar)
     pub const WINDOWS: u32 = 1 << 6;
+    /// list the apps, start them, put one in front (`Ferrite.System`: a
+    /// launcher, the status bar's buttons)
+    pub const APPS: u32 = 1 << 7;
 
     /// Manifest names, by bit.
-    pub const NAMES: [(&str, u32); 7] = [
+    pub const NAMES: [(&str, u32); 8] = [
         ("internet", INTERNET),
         ("storage", STORAGE),
         ("location", LOCATION),
@@ -93,6 +96,7 @@ pub mod permissions {
         ("settings", SETTINGS),
         ("packages", PACKAGES),
         ("windows", WINDOWS),
+        ("apps", APPS),
     ];
     pub const ALL: u32 = (1 << NAMES.len()) - 1;
 
@@ -109,12 +113,19 @@ pub mod window {
     pub const APP: u16 = 0;
     /// a strip along the top, over the app in front
     pub const STATUS_BAR: u16 = 1;
+    /// the home screen: an app's size, under the apps (`System.Home()`
+    /// brings it in front), not among the recent apps
+    pub const LAUNCHER: u16 = 2;
 
     /// the flags' bits it is in
     pub const MASK: u16 = 0xf;
 
     /// Manifest names, by value.
-    pub const NAMES: [(&str, u16); 2] = [("app", APP), ("statusbar", STATUS_BAR)];
+    pub const NAMES: [(&str, u16); 3] = [
+        ("app", APP),
+        ("statusbar", STATUS_BAR),
+        ("launcher", LAUNCHER),
+    ];
 
     pub fn by_name(name: &str) -> Option<u16> {
         NAMES.iter().find(|(n, _)| *n == name).map(|&(_, v)| v)

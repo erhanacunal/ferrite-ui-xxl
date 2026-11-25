@@ -59,9 +59,10 @@ pub fn valid_id(id: &str) -> bool {
 }
 
 /// Package `id`'s module: `extra` if it is that one (being installed), the
-/// installed one, else the image's. An installed one this firmware can't
-/// read (a module format older than it) gives way to the image's, if any.
-fn find(id: &str, extra: Option<(&str, &[u8])>) -> Result<Module, String> {
+/// installed one, else the image's (`image`: the image's first). An
+/// installed one this firmware can't read (a module format older than it)
+/// gives way to the image's, if any.
+fn find(id: &str, extra: Option<(&str, &[u8])>, image: bool) -> Result<Module, String> {
     let read = |b: &[u8]| Module::read(b).map_err(|e| format!("{id}: bad module ({e:?})"));
     if let Some((x, b)) = extra
         && x == id
@@ -69,7 +70,10 @@ fn find(id: &str, extra: Option<(&str, &[u8])>) -> Result<Module, String> {
         return read(b);
     }
     let bundled = bundled().into_iter().find(|(x, _)| x == id);
-    if let Some(b) = storage::read(storage::PACKAGES, &file_name(id), MODULE_MAX) {
+    if let Some(b) = (!image || bundled.is_none())
+        .then(|| storage::read(storage::PACKAGES, &file_name(id), MODULE_MAX))
+        .flatten()
+    {
         match (read(&b), &bundled) {
             (Err(e), Some(_)) => crate::out::say!("{e}: the image's instead"),
             (r, _) => return r,
@@ -81,8 +85,58 @@ fn find(id: &str, extra: Option<(&str, &[u8])>) -> Result<Module, String> {
     }
 }
 
+/// The apps there are to start (`System.Apps`): (id, label), the image's
+/// then the installed ones, not libraries nor the system's windows.
+pub fn apps() -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut add = |bytes: &[u8]| {
+        let Ok(m) = Module::read(bytes) else {
+            return;
+        };
+        let id = m.str(m.name).to_string();
+        if m.entry == ferrite_format::module::NONE
+            || m.window != ferrite_format::window::APP
+            || out.iter().any(|a| a.0 == id)
+        {
+            return;
+        }
+        let label = match m.label {
+            ferrite_format::module::NONE => id.clone(),
+            l => m.str(l).to_string(),
+        };
+        out.push((id, label));
+    };
+    for (_, b) in bundled() {
+        add(b);
+    }
+    for (name, _) in storage::list(storage::PACKAGES).unwrap_or_default() {
+        if name.ends_with(".frx")
+            && let Some(b) = storage::read(storage::PACKAGES, &name, MODULE_MAX)
+        {
+            add(&b);
+        }
+    }
+    out
+}
+
 /// `id` and everything it requires, dependencies first.
 pub fn modules(id: &str, extra: Option<(&str, &[u8])>) -> Result<Vec<Module>, String> {
+    modules_from(id, extra, false)
+}
+
+/// Package `id`'s program: its modules (the installed ones first), linked;
+/// if they don't link, the image's ones where it has them (an installed
+/// framework older than the image's system apps).
+pub fn program(id: &str) -> Result<Program, String> {
+    modules(id, None).and_then(link).or_else(|e| {
+        let p = modules_from(id, None, true).and_then(link).map_err(|_| e.clone())?;
+        crate::out::say!("{e}: the image's modules instead");
+        Ok(p)
+    })
+}
+
+/// `modules`, the image's first if `image`.
+fn modules_from(id: &str, extra: Option<(&str, &[u8])>, image: bool) -> Result<Vec<Module>, String> {
     let mut out: Vec<Module> = Vec::new();
     // depth first: (id, its requires taken yet)
     let mut stack: Vec<(String, Option<Module>)> = alloc::vec![(id.to_string(), None)];
@@ -100,7 +154,7 @@ pub fn modules(id: &str, extra: Option<(&str, &[u8])>) -> Result<Vec<Module>, St
                 if open.contains(&x) {
                     return Err(format!("packages require each other: {x}"));
                 }
-                let m = find(&x, extra)?;
+                let m = find(&x, extra, image)?;
                 let reqs: Vec<String> = m
                     .requires
                     .iter()

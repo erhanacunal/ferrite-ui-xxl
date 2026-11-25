@@ -6,8 +6,10 @@
 //! A window is a process that has shown a frame, of its app's kind
 //! (`ferrite_format::window`). The apps are a stack: the top one is in
 //! front and has the focus; a new one goes on top, [`Manager::raise`] puts
-//! another there, one that ends leaves it. The newest status bar lies over
-//! them along the top (its height: the apps' top inset).
+//! another there, one that ends leaves it. The launcher (the home screen)
+//! is one of them, but not among the recent apps: [`Manager::home`] puts it
+//! in front, the app that was shrinking away. The newest status bar lies
+//! over them along the top (its height: the apps' top inset).
 //!
 //! What the screen shows is a [`Scene`]: layers, each a window at a
 //! [`Pose`] (its corner, its scale, its alpha). A change is a move of
@@ -337,6 +339,10 @@ pub struct Manager {
     apps: Vec<u32>,
     /// the status bars', the newest (shown) last
     bars: Vec<u32>,
+    /// the launcher's (one of `apps`)
+    home: Option<u32>,
+    /// how apps about to show their first frame come ([`expect`](Self::expect))
+    expected: Vec<(u32, Anim)>,
     moving: Option<Move>,
     /// the recent apps show, scrolled by this much (px to the right)
     recents: Option<f32>,
@@ -363,6 +369,8 @@ impl Manager {
             bar_height,
             apps: Vec::new(),
             bars: Vec::new(),
+            home: None,
+            expected: Vec::new(),
             moving: None,
             recents: None,
             open: Anim::Slide,
@@ -401,17 +409,35 @@ impl Manager {
             match kind {
                 window::STATUS_BAR => self.bars.push(pid),
                 _ => {
+                    if kind == window::LAUNCHER {
+                        self.home = Some(pid);
+                    }
+                    let anim = match self.expected.iter().position(|e| e.0 == pid) {
+                        Some(i) => self.expected.swap_remove(i).1,
+                        None => self.open,
+                    };
                     self.recents = None;
                     let under = self.apps.last().copied();
                     self.apps.push(pid);
-                    self.enter(self.open, pid, under);
+                    self.enter(anim, pid, under);
                 }
             }
         }
     }
 
+    /// App `pid`, about to show its first frame, comes by `anim` (not
+    /// [`open`](Self::open)): one a launcher started grows.
+    pub fn expect(&mut self, pid: u32, anim: Anim) {
+        self.expected.retain(|e| e.0 != pid);
+        self.expected.push((pid, anim));
+    }
+
     fn remove(&mut self, pid: u32) {
         self.bars.retain(|&p| p != pid);
+        self.expected.retain(|e| e.0 != pid);
+        if self.home == Some(pid) {
+            self.home = None;
+        }
         let Some(i) = self.apps.iter().position(|&p| p == pid) else {
             return;
         };
@@ -422,7 +448,7 @@ impl Manager {
             if let Some(m) = &mut self.moving {
                 m.layers.retain(|l| l.pid != pid);
             }
-            if self.apps.is_empty() {
+            if self.cards().is_empty() {
                 self.recents = None;
             }
         } else if front {
@@ -534,6 +560,35 @@ impl Manager {
         &self.apps
     }
 
+    /// The launcher's window, if one shows.
+    pub fn launcher(&self) -> Option<u32> {
+        self.home
+    }
+
+    /// The apps among the recent ones (not the launcher), in order.
+    fn cards(&self) -> Vec<u32> {
+        self.apps.iter().copied().filter(|&p| Some(p) != self.home).collect()
+    }
+
+    /// The launcher in front: the app that was shrinks away over it (from
+    /// the recent apps: it fades in under their cards). False: no launcher.
+    pub fn home(&mut self) -> bool {
+        let Some(home) = self.home else {
+            return false;
+        };
+        if self.recents.is_some() {
+            self.pick(home);
+        } else if self.focus() != Some(home) {
+            let top = self.focus();
+            self.apps.retain(|&p| p != home);
+            self.apps.push(home);
+            if let Some(top) = top {
+                self.leave(Anim::Scale, top, Some(home));
+            }
+        }
+        true
+    }
+
     /// Whether the recent apps show.
     pub fn recents(&self) -> bool {
         self.recents.is_some()
@@ -543,7 +598,7 @@ impl Manager {
     /// one in front in the middle, the older ones to its left.
     fn card(&self, i: usize, scroll: f32) -> Pose {
         let (w, h) = (self.width as f32, self.height as f32);
-        let behind = (self.apps.len() - 1 - i) as f32;
+        let behind = (self.cards().len() - 1 - i) as f32;
         Pose {
             x: (w - w * CARD) / 2.0 - behind * (w * CARD + CARD_GAP) + scroll,
             y: (h - h * CARD) / 2.0,
@@ -561,24 +616,33 @@ impl Manager {
     /// The recent apps: the app in front shrinks to its card, the others'
     /// fade in beside it. False: no app.
     pub fn show_recents(&mut self) -> bool {
-        if self.apps.is_empty() {
+        let cards = self.cards();
+        if cards.is_empty() {
             return false;
         }
         if self.recents.is_none() {
             self.recents = Some(0.0);
             let top = self.focus();
-            let layers = (0..self.apps.len())
-                .map(|i| {
-                    let (pid, to) = (self.apps[i], self.card(i, 0.0));
-                    let from = if Some(pid) == top { self.now(pid) } else { to.faded(0.0) };
-                    Moving {
-                        pid,
-                        from,
-                        to,
-                        input: false,
-                    }
+            // the launcher in front: it fades under the cards
+            let mut layers: Vec<Moving> = (top.filter(|&t| Some(t) == self.home))
+                .map(|home| Moving {
+                    pid: home,
+                    from: Pose::FULL,
+                    to: Pose::FULL.faded(0.0),
+                    input: false,
                 })
+                .into_iter()
                 .collect();
+            for (i, &pid) in cards.iter().enumerate() {
+                let to = self.card(i, 0.0);
+                let from = if Some(pid) == top { self.now(pid) } else { to.faded(0.0) };
+                layers.push(Moving {
+                    pid,
+                    from,
+                    to,
+                    input: false,
+                });
+            }
             self.go(self.recents_anim(), layers);
         }
         true
@@ -587,32 +651,41 @@ impl Manager {
     /// Out of the recent apps with `pid` in front: its card grows to the
     /// screen, the others fade where they are.
     pub fn pick(&mut self, pid: u32) {
+        if !self.apps.contains(&pid) {
+            return;
+        }
         let Some(scroll) = self.recents.take() else {
             return;
         };
-        let Some(at) = self.apps.iter().position(|&p| p == pid) else {
-            return;
-        };
-        let mut layers: Vec<Moving> = (0..self.apps.len())
-            .filter(|&i| i != at)
-            .map(|i| {
-                let p = self.apps[i];
-                let from = self.now_or(p, self.card(i, scroll));
-                Moving {
-                    pid: p,
-                    from,
-                    to: from.faded(0.0),
-                    input: false,
-                }
-            })
-            .collect();
-        layers.push(Moving {
-            pid,
-            from: self.now_or(pid, self.card(at, scroll)),
-            to: Pose::FULL,
-            input: true,
-        });
-        self.apps.remove(at);
+        let cards = self.cards();
+        let mut layers: Vec<Moving> = Vec::new();
+        if Some(pid) == self.home {
+            // the launcher: it fades in under the cards
+            layers.push(Moving {
+                pid,
+                from: Pose::FULL.faded(0.0),
+                to: Pose::FULL,
+                input: true,
+            });
+        }
+        for (i, &p) in cards.iter().enumerate().filter(|c| *c.1 != pid) {
+            let from = self.now_or(p, self.card(i, scroll));
+            layers.push(Moving {
+                pid: p,
+                from,
+                to: from.faded(0.0),
+                input: false,
+            });
+        }
+        if let Some(at) = cards.iter().position(|&p| p == pid) {
+            layers.push(Moving {
+                pid,
+                from: self.now_or(pid, self.card(at, scroll)),
+                to: Pose::FULL,
+                input: true,
+            });
+        }
+        self.apps.retain(|&p| p != pid);
         self.apps.push(pid);
         self.go(self.recents_anim(), layers);
     }
@@ -641,7 +714,7 @@ impl Manager {
                 self.moving = None;
             }
         } else if let Some(scroll) = self.recents {
-            for (i, &pid) in self.apps.iter().enumerate() {
+            for (i, &pid) in self.cards().iter().enumerate() {
                 let card = self.card(i, scroll);
                 layers.push(Layer::at(pid, window::APP, size, card, false));
             }
@@ -701,7 +774,7 @@ impl Manager {
             if self.recents.is_some() {
                 if moved {
                     let w = self.width as f32;
-                    let most = (self.apps.len().max(1) - 1) as f32 * (w * CARD + CARD_GAP);
+                    let most = (self.cards().len().max(1) - 1) as f32 * (w * CARD + CARD_GAP);
                     self.recents = Some(scroll.clamp(0.0, most));
                 } else if what == -4 {
                     self.tap(x, y);
@@ -724,9 +797,8 @@ impl Manager {
     /// A tap on the recent apps: the card under it in front, else the one
     /// that was.
     fn tap(&mut self, x: i32, y: i32) {
-        let card = self.shown.iter().rev().find(|l| {
-            l.kind == window::APP && self.apps.contains(&l.pid) && l.contains(x, y)
-        });
+        let cards = self.cards();
+        let card = self.shown.iter().rev().find(|l| cards.contains(&l.pid) && l.contains(x, y));
         if let Some(pid) = card.map(|l| l.pid).or(self.focus()) {
             self.pick(pid);
         }

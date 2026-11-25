@@ -4,8 +4,10 @@ using Ferrite;
 
 // The status bar: an app like any other, its window a strip along the
 // screen's top, over the app in front (package.toml: window = "statusbar",
-// with the permission `windows`). The time since the board started, every
-// second; a touch on it is its own (counted, to show it).
+// with the permission `windows`). Home and Recents (System, the permission
+// `apps`): the home screen, the recent apps; the time since the board
+// started, every second; a touch elsewhere on it is its own (counted, to
+// show it).
 class Bar : Container {
     public Action Tapped;
 
@@ -39,8 +41,14 @@ class Program {
     void Main() {
         clock = new TextView(size: 20, color: 0xffeceff1);
         taps = new TextView(size: 20, color: 0xff90a4ae);
-        Bar bar = new Bar(new Row(spacing: 12, children: new View[] {
+        TextView home = new TextView("Home", size: 20, color: 0xffeceff1);
+        home.OnClick = v => System.Home();
+        TextView recents = new TextView("Recents", size: 20, color: 0xffeceff1);
+        recents.OnClick = v => System.Recents();
+        Bar bar = new Bar(new Row(spacing: 24, children: new View[] {
             new TextView("Ferrite", size: 20, color: 0xff4fc3f7),
+            home,
+            recents,
             new Spacer(),
             taps,
             clock,

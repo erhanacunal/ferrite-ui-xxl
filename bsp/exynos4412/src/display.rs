@@ -109,6 +109,18 @@ pub fn raise(pid: u32, anim: Anim) -> bool {
     raised
 }
 
+/// The launcher in front (`ferrite_wm::Manager::home`). False: none shows.
+pub fn home() -> bool {
+    let home = WM.lock().home();
+    procs::FRAME.signal(());
+    home
+}
+
+/// App `pid`, just started, grows in when it shows (a launcher's start).
+pub fn expect(pid: u32, anim: Anim) {
+    WM.lock().expect(pid, anim);
+}
+
 /// Where a touch at (`x`, `y`) on the screen goes: the window under the
 /// finger where it went down, until it lifts, and the point in that
 /// window (`ferrite_wm::Manager::touch`).

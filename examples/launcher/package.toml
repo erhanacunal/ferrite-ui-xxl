@@ -1,0 +1,5 @@
+id = "ferrite.launcher"
+version = 1
+label = "Launcher"
+permissions = ["windows", "apps"]
+window = "launcher"

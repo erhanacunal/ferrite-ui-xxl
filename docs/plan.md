@@ -229,7 +229,8 @@ opaque.
    too (gfx's software player), tested there; a host window for it is
    step 5's.
 5. Phase 5's milestone: a launcher and two apps, switching; golden tests
-   per window and of the screen.
+   per window and of the screen. The launcher and switching done
+   (2026-11-25, below); the golden tests and the sim next.
 
 ### Open
 
@@ -927,6 +928,28 @@ opaque.
   58 frames a second, 4.9 ms a frame to draw (its own 1.9, the
   composition ~2.7 ms, PP mostly); screenshots of a scale, the cards, a
   drag and a pick as expected.
+- 2026-11-25: the launcher, the compositor's step 5 begun. A window kind
+  `launcher` (`window::LAUNCHER`, with `windows`): an app's window the
+  window manager keeps among the apps but not among the recent apps;
+  `Manager::home` puts it in front, the app in front shrinking away over
+  it (from the recent apps it fades in under the cards); `expect(pid,
+  anim)`: an app a launcher started grows in (a scale) instead of
+  `open`'s slide. The system's services for apps, `Ferrite.System`
+  (`lib/System.fr`, VM intrinsics behind the permission `apps`, the new
+  `permissions::APPS`, through `Vm::system`, a `ferrite_vm::System`):
+  the apps there are (id, label), start one (or raise it), raise a pid,
+  home, the recent apps. Board: `BoardSystem` (`main.rs`; `apps::apps`:
+  the image's then the installed modules that are apps of window
+  `app`), the image carries the status bar, the launcher
+  (`examples/launcher`, `ferrite.launcher`: run at boot after the bar)
+  and two apps (`examples/animation`, `examples/views`); the status bar
+  has Home and Recents. A program whose installed modules don't link
+  (an installed framework older than the image's system apps) is loaded
+  from the image's (`apps::program`). On the board: the launcher's
+  tiles, a tap grows the app in (13-14 frames in 310-327 ms), Home
+  shrinks it away (18 frames in 292 ms), a second app from the launcher,
+  the recent apps with the two apps' cards and not the launcher, Home
+  from them back to the launcher; screenshots as expected.
 
 ## Next steps
 

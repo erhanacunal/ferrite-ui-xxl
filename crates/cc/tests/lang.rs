@@ -1670,6 +1670,70 @@ fn natives_check_permissions() {
     );
 }
 
+/// What `system_services` sees: (home, recents) calls.
+static SYSTEM_CALLS: std::sync::Mutex<(u32, u32)> = std::sync::Mutex::new((0, 0));
+
+struct FakeSystem;
+
+impl ferrite_vm::System for FakeSystem {
+    fn apps(&self) -> Vec<(String, String)> {
+        vec![("com.a".into(), "App A".into()), ("com.b".into(), "".into())]
+    }
+    fn start(&self, id: &str) -> Option<u32> {
+        (id == "com.a").then_some(7)
+    }
+    fn front(&self, pid: u32) -> bool {
+        pid == 7
+    }
+    fn home(&self) {
+        SYSTEM_CALLS.lock().unwrap().0 += 1;
+    }
+    fn recents(&self) {
+        SYSTEM_CALLS.lock().unwrap().1 += 1;
+    }
+}
+
+static FAKE_SYSTEM: FakeSystem = FakeSystem;
+
+#[test]
+fn system_services() {
+    let src = r#"class Program { void Main() {
+        string[] apps = System.Apps();
+        Debug.Print(apps.Length);
+        for (int i = 0; i < apps.Length; i++) { Debug.Log(apps[i] + "=" + System.Label(apps[i])); }
+        Debug.Log("[" + System.Label("none") + "]");
+        Debug.Print(System.Start("com.a"));
+        Debug.Print(System.Start("com.zz"));
+        Debug.Print(System.Front(7) ? 1 : 0);
+        Debug.Print(System.Front(8) ? 1 : 0);
+        System.Home();
+        System.Recents();
+        System.Recents();
+    } }"#;
+    let fw = framework();
+    let run_with = |perms: u32, system: bool| {
+        let app = build_pkg("com.app", src, std::slice::from_ref(&fw), perms, &[]).unwrap();
+        let mut vm = Vm::new(load(vec![fw.clone(), app]).unwrap(), Limits::default());
+        if system {
+            vm.system = Some(&FAKE_SYSTEM);
+        }
+        let mut host = Rec::default();
+        let r = vm.run_main(&mut host).map_err(|f| f.fault);
+        (host.out, host.log, r)
+    };
+    let (out, log, r) = run_with(permissions::APPS, true);
+    r.unwrap();
+    assert_eq!(out, [2, 7, -1, 1, 0]);
+    assert_eq!(log, ["com.a=App A", "com.b=", "[]"]);
+    assert_eq!(*SYSTEM_CALLS.lock().unwrap(), (1, 2));
+    // without a system: no apps, nothing starts
+    let (out, _, r) = run_with(permissions::APPS, false);
+    r.unwrap();
+    assert_eq!(out, [0, -1, -1, 0, 0]);
+    // without the permission: none of it
+    assert_eq!(run_with(0, true).2, Err(Fault::PermissionDenied));
+}
+
 #[test]
 fn chars() {
     let out = logs(
