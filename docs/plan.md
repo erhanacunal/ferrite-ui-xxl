@@ -1008,6 +1008,18 @@ opaque.
   `Input.Time()` gives it to the app: `ScrollView` tracks a finger's
   speed by its touches' times, not by when it handled them (a batch of
   moves handled in one turn made a fling's speed wrong).
+  Still sticking on the panel: a trace of the controller's messages
+  (`GET /api/touches`: the last 1024, ms, down / move / up, T9 status,
+  place, amplitude; the touch line at boot gives T7's intervals: 255,
+  free-running) showed no missed interrupt (6 backstop finds in 1500
+  messages) but two things of the mXT's. A lift is told 1-54 ms after
+  the last move (median ~25): the velocity tracker took a finger resting
+  more than 40 ms before its up as stopped, so many flings didn't start;
+  now 100 ms. And a light finger (amplitude 4-10) is lost mid-stroke: a
+  release, then a press again 1-24 ms later (15 of 93 strokes), which the
+  scroll took as a new touch (stopped, the slop again); now a lift is
+  held 30 ms in the touch task and a press of that finger meanwhile goes
+  on as a move (the up, when it is one, keeps its time).
 
 ## Next steps
 

@@ -49,7 +49,7 @@ public class VelocityTracker {
     }
 
     // Works out X, Y and the offsets as of `now`: zero when the finger
-    // has rested since its last position (more than 40 ms) or with less
+    // has rested since its last position (more than 100 ms) or with less
     // than three positions to go by.
     public void Estimate(int now) {
         X = 0;
@@ -74,7 +74,9 @@ public class VelocityTracker {
         }
         OffsetX = xs[head] - xs[oldest];
         OffsetY = ys[head] - ys[oldest];
-        if (n < 3 || now - newest > 40) { return; }
+        // (a lift is told up to ~50 ms after the finger's last move: the
+        // controller's; resting longer, it doesn't fling)
+        if (n < 3 || now - newest > 100) { return; }
         X = Slope(xs, n) * 10;
         Y = Slope(ys, n) * 10;
     }

@@ -568,6 +568,7 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
                 None => text(socket, "404 Not Found", "no display\n").await,
             }
         }
+        ("GET", "/api/touches") => text(socket, "200 OK", &crate::touch::trace_text()).await,
         ("GET", "/api/log") => {
             let from = query(q, "from").and_then(|v| v.parse().ok()).unwrap_or(0);
             let (t, next) = out::since(from);

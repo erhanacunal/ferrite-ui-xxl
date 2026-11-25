@@ -3347,8 +3347,11 @@ fn velocity_tracker_fits_the_last_positions() {
                 for (int i = 0; i <= 20; i++) { t.Add(5 * i, 0.25 * i * i, 0); }
                 t.Estimate(100);
                 Debug.Print((int)(t.X + 0.5));
-                // rested since
-                t.Estimate(141);
+                // a lift told late (the controller's: up to ~50 ms) still
+                // flings; rested since (more than 100 ms), not
+                t.Estimate(150);
+                Debug.Print((int)(t.X + 0.5) > 0 ? 1 : 0);
+                t.Estimate(201);
                 Debug.Print((int)t.X);
                 // two positions aren't enough
                 t.Reset();
@@ -3364,7 +3367,7 @@ fn velocity_tracker_fits_the_last_positions() {
             }
         }
     "#);
-    assert_eq!(out, [375, -125, 36, 375, 0, 2000, 0, 0, 8000]);
+    assert_eq!(out, [375, -125, 36, 375, 0, 2000, 1, 0, 0, 8000]);
 }
 
 /// The controls: a tap toggles a `CheckBox` / `Switch` (`OnChanged`, then
