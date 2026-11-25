@@ -1,12 +1,22 @@
 namespace Ferrite;
 
-// A line of text (Android's TextView): as large as its text unless its
-// parent says otherwise; the text at the left, or centered.
+// Text (Android's TextView): as large as its text unless its parent says
+// otherwise. Lines break at a '\n' and, where the parent's width is
+// less than the text's, between words (a word wider than a line, between
+// its characters); MaxLines (0: no limit) cuts it there, the last line
+// ending in "…". The lines are where AlignX says in the box's width
+// (-1 the left, 0 the middle, 1 the right: Android's gravity, Flutter's
+// TextAlign), the block of them where AlignY says in its height.
 public class TextView : View {
     private string text = "";
     private int size = 24;
     private int color = 0xffffffff;
-    private bool centered;
+    private float alignX = -1;
+    private float alignY = 0;
+    private int maxLines;
+    // the lines as last laid out (null: the text, one line)
+    private string[] lines;
+    private int lineCount;
 
     public string Text {
         get { return text; }
@@ -14,6 +24,7 @@ public class TextView : View {
             string t = value == null ? "" : value;
             if (t != text) {
                 text = t;
+                lines = null;
                 Invalidate();
                 RequestLayout();
             }
@@ -42,40 +53,147 @@ public class TextView : View {
         }
     }
 
-    // the text in the middle of the box, not at its left
-    public bool Centered {
-        get { return centered; }
+    // where a line is in the box's width: -1 left .. 0 middle .. 1 right
+    public float AlignX {
+        get { return alignX; }
         set {
-            if (centered != value) {
-                centered = value;
+            if (alignX != value) {
+                alignX = value;
                 Invalidate();
             }
         }
     }
 
-    public TextView(string text = "", int size = 24, int color = 0xffffffff, bool centered = false) {
+    // where the lines are in the box's height: -1 top .. 0 middle .. 1 bottom
+    public float AlignY {
+        get { return alignY; }
+        set {
+            if (alignY != value) {
+                alignY = value;
+                Invalidate();
+            }
+        }
+    }
+
+    // the text in the middle of the box's width (AlignX 0), not at its left
+    public bool Centered {
+        get { return alignX == 0; }
+        set { AlignX = value ? 0.0 : -1.0; }
+    }
+
+    // the most lines shown (0: all)
+    public int MaxLines {
+        get { return maxLines; }
+        set {
+            if (maxLines != value) {
+                maxLines = value;
+                Invalidate();
+                RequestLayout();
+            }
+        }
+    }
+
+    // the lines as laid out
+    public int LineCount => lines == null ? 1 : lineCount;
+
+    public string Line(int i) {
+        return lines == null ? text : lines[i];
+    }
+
+    public TextView(string text = "", int size = 24, int color = 0xffffffff, bool centered = false,
+        int maxLines = 0, float alignX = -1, float alignY = 0) {
         this.text = text == null ? "" : text;
         this.size = size;
         this.color = color;
-        this.centered = centered;
+        this.maxLines = maxLines;
+        this.alignX = centered ? 0.0 : alignX;
+        this.alignY = alignY;
     }
 
     public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
-        SetSize(Screen.TextWidth(text, size), Screen.LineHeight(size));
+        Break(maxWidth);
+        int w = 0;
+        for (int i = 0; i < lineCount; i++) { w = int.Max(w, Screen.TextWidth(lines[i], size)); }
+        SetSize(w, lineCount * Screen.LineHeight(size));
     }
 
     public override void OnDraw(Canvas canvas) {
         DrawLabel(canvas);
     }
 
-    // the text, its line in the middle of the box's height, in the box
-    // from `left` on
+    // the lines, as AlignX and AlignY put them in the box from `left` on
     public void DrawLabel(Canvas canvas, int left = 0) {
         int line = Screen.LineHeight(size);
-        int x = left;
-        if (centered) { x = left + (Width - left - Screen.TextWidth(text, size)) / 2; }
-        int y = (Height - line) / 2 + Screen.TextAscent(size);
-        canvas.DrawText(x, y, text, size, color);
+        int n = LineCount;
+        int top = View.Along(Height, n * line, alignY) + Screen.TextAscent(size);
+        for (int i = 0; i < n; i++) {
+            string l = Line(i);
+            int x = left + View.Along(Width - left, Screen.TextWidth(l, size), alignX);
+            canvas.DrawText(x, top + i * line, l, size, color);
+        }
+    }
+
+    // The lines for a box `room` pixels wide.
+    private void Break(int room) {
+        lineCount = 0;
+        lines = new string[4];
+        int from = 0;
+        for (int i = 0; i <= text.Length; i++) {
+            if (i == text.Length || text[i] == '\n') {
+                Paragraph(text.Substring(from, i - from), room);
+                from = i + 1;
+            }
+        }
+        if (maxLines > 0 && lineCount > maxLines) {
+            // the rest cut: "…" where it fits on the last line shown
+            string last = lines[maxLines - 1];
+            while (last.Length > 0 && Screen.TextWidth(last + "…", size) > room) {
+                last = last.Substring(0, last.Length - 1);
+            }
+            lines[maxLines - 1] = String.Trim(last) + "…";
+            lineCount = maxLines;
+        }
+    }
+
+    // a paragraph's lines: as many words on each as fit
+    private void Paragraph(string p, int room) {
+        if (Screen.TextWidth(p, size) <= room) {
+            Add(p);
+            return;
+        }
+        string line = "";
+        int start = 0;
+        for (int i = 0; i <= p.Length; i++) {
+            if (i < p.Length && p[i] != ' ') { continue; }
+            string word = p.Substring(start, i - start);
+            start = i + 1;
+            if (word.Length == 0) { continue; }
+            string with = line.Length == 0 ? word : line + " " + word;
+            if (Screen.TextWidth(with, size) <= room) {
+                line = with;
+                continue;
+            }
+            if (line.Length > 0) { Add(line); }
+            // a word wider than a line: as many characters as fit on each
+            while (Screen.TextWidth(word, size) > room && word.Length > 1) {
+                int k = 1;
+                while (k < word.Length && Screen.TextWidth(word.Substring(0, k + 1), size) <= room) { k++; }
+                Add(word.Substring(0, k));
+                word = word.Substring(k, word.Length - k);
+            }
+            line = word;
+        }
+        Add(line);
+    }
+
+    private void Add(string line) {
+        if (lineCount == lines.Length) {
+            string[] more = new string[lineCount * 2];
+            for (int i = 0; i < lineCount; i++) { more[i] = lines[i]; }
+            lines = more;
+        }
+        lines[lineCount] = line;
+        lineCount++;
     }
 }
 

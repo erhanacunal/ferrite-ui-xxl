@@ -302,6 +302,16 @@ carry no state).
   ms). `Looper.Millis()` is the time of the looper's turn (milliseconds;
   for differences), `Math.Exp`, `Math.Sqrt`, `Math.Abs` (floats).
   `examples/scroll`.
+- **Text's lines and alignment** (`examples/align`): `TextView(text,
+  size, color, centered, maxLines, alignX, alignY)` breaks its text at
+  '\n' and, where the parent's width is less than the text's, between
+  words (spaces between them as one; a word wider than a line between
+  its characters); `MaxLines` (0: all) cuts it, the last line ending in
+  "…"; it is as wide as its widest line (`LineCount`, `Line(i)`).
+  `AlignX` puts each line in the box's width and `AlignY` the lines in
+  its height, -1 (left / top) .. 0 (middle) .. 1 (right / bottom):
+  Android's gravity, Flutter's TextAlign (`Centered`: `AlignX` 0). A view
+  inside a larger box: `Align(child, x, y)` / `Center` / a `Stack`'s.
 - **Focus, keys, text input** (`examples/input`): a `Focusable` view
   takes the keys after `RequestFocus()` (`Focused`, `OnFocusChanged`,
   `ClearFocus()`, `View.Window`); a key (what -1: a character, or

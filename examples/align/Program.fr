@@ -1,0 +1,76 @@
+namespace AlignDemo;
+
+using Ferrite;
+
+// Text in its box: the nine places AlignX / AlignY give (Android's
+// gravity), and a paragraph broken into lines at the left, in the
+// middle, at the right, and cut at three lines. A tap on the paragraphs
+// makes them longer. Key q (or a message 0) quits.
+class Program {
+    Window window;
+    TextView[] paragraphs = new TextView[4];
+    string text = "Lines break between words where the box is narrower than the text, and each line sits where AlignX says.";
+
+    View Cell(float x, float y) {
+        string[] xs = new string[] { "left", "middle", "right" };
+        string[] ys = new string[] { "top", "middle", "bottom" };
+        string label = ys[(int)y + 1] + "\n" + xs[(int)x + 1];
+        return new Container(
+            width: 170,
+            height: 104,
+            color: 0xff263238,
+            radius: 10,
+            padding: 8,
+            child: new TextView(label, size: 22, alignX: x, alignY: y));
+    }
+
+    View Grid() {
+        View[] rows = new View[3];
+        for (int r = 0; r < 3; r++) {
+            View[] cells = new View[3];
+            for (int c = 0; c < 3; c++) { cells[c] = Cell(c - 1, r - 1); }
+            rows[r] = new Row(spacing: 12, children: cells);
+        }
+        return new Column(spacing: 12, shrink: true, children: rows);
+    }
+
+    View Paragraph(int i, float x, int lines) {
+        TextView t = new TextView(text, size: 22, maxLines: lines, alignX: x, color: 0xffcfd8dc);
+        paragraphs[i] = t;
+        return new Container(width: 270, color: 0xff1c262b, radius: 10, padding: 12, child: t);
+    }
+
+    void On(int what, int arg, string text) {
+        if (what == 0 || (Input.IsKey(what) && arg == 'q')) {
+            Looper.Quit();
+        }
+    }
+
+    void Main() {
+        Column right = new Column(spacing: 12, crossAxis: CrossAxis.Start, shrink: true, children: new View[] {
+            new Row(spacing: 12, crossAxis: CrossAxis.Start, children: new View[] {
+                Paragraph(0, -1, 0),
+                Paragraph(1, 0, 0)
+            }),
+            new Row(spacing: 12, crossAxis: CrossAxis.Start, children: new View[] {
+                Paragraph(2, 1, 0),
+                Paragraph(3, -1, 3)
+            })
+        });
+        GestureDetector longer = new GestureDetector(right, onTap: () => {
+            text = text + " More words.";
+            for (int i = 0; i < paragraphs.Length; i++) { paragraphs[i].Text = text; }
+        });
+        window = new Window(new Container(
+            color: 0xff11171a,
+            padding: 24,
+            child: new Column(
+                crossAxis: CrossAxis.Start,
+                spacing: 16,
+                children: new View[] {
+                    new TextView("Align", size: 48),
+                    new Row(spacing: 32, crossAxis: CrossAxis.Start, children: new View[] { Grid(), longer })
+                })));
+        window.Handler = On;
+    }
+}

@@ -3743,6 +3743,58 @@ fn focus_keys_and_text_fields() {
     );
 }
 
+/// A `TextView`'s lines: one where it fits; broken at '\n' and between
+/// words where the parent's width is less (spaces between them as one;
+/// a long word between its characters); `MaxLines` cuts it with "…"; as wide as its widest line.
+#[test]
+fn text_views_break_lines() {
+    let fw = framework();
+    let app = build_app(
+        r#"
+        class Program {
+            void Show(TextView t, int width) {
+                t.Layout(0, width, 0, View.Unbounded);
+                string s = t.LineCount + " " + (t.Height / Screen.LineHeight(t.TextSize)) + " " + (t.Width <= width) + ":";
+                for (int i = 0; i < t.LineCount; i++) { s = s + " [" + t.Line(i) + "]"; }
+                Debug.Log(s);
+            }
+
+            void Main() {
+                int w = Screen.TextWidth("aaa bbb", 20);
+                Show(new TextView("aaa bbb ccc", 20), 1000);
+                Show(new TextView("aaa bbb ccc", 20), w);
+                Show(new TextView("aaa\nbbb ccc", 20), 1000);
+                Show(new TextView("aaa  bbb ccc ddd", 20), w + 2);
+                Show(new TextView("aaaaaaaaaa b", 20), Screen.TextWidth("aaaa", 20));
+                Show(new TextView("aaa bbb ccc ddd eee", 20, maxLines: 2), w);
+                TextView t = new TextView("aaa bbb", 20, maxLines: 1);
+                Show(t, Screen.TextWidth("aaa b", 20));
+                t.Text = "x";
+                Show(t, 100);
+            }
+        }
+        "#,
+        std::slice::from_ref(&fw),
+    )
+    .unwrap();
+    let mut vm = Vm::new(load(vec![fw, app]).unwrap(), Limits::default());
+    let mut h = Rec::default();
+    vm.run_main(&mut h).unwrap();
+    assert_eq!(
+        h.log,
+        [
+            "1 1 true: [aaa bbb ccc]",
+            "2 2 true: [aaa bbb] [ccc]",
+            "2 2 true: [aaa] [bbb ccc]",
+            "2 2 true: [aaa bbb] [ccc ddd]",
+            "3 3 true: [aaaa] [aaaa] [aa b]",
+            "2 2 true: [aaa bbb] [ccc dd…]",
+            "1 1 true: [aaa…]",
+            "1 1 true: [x]"
+        ]
+    );
+}
+
 /// An `ImageView`: as large as its picture, or as its `width` / `height`
 /// say, its shape kept where there is less room; the picture in its box
 /// by its `Fit`.

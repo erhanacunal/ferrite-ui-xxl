@@ -1040,6 +1040,13 @@ opaque.
   of the content and the keyboard: one node more); `Enabled` (no taps,
   faded by its node's alpha). Golden `input`: the keyboard, typing on it,
   console keys, sending.
+- 2026-11-25: gravity and alignment. A view's place in a larger box was
+  there (`Align`, `Center`, `Stack`, the flex axes); the text's wasn't:
+  `TextView` breaks its text into lines (at '\n', between words where
+  the parent's width is less, a long word between characters;
+  `MaxLines` with "…") and puts them by `AlignX` / `AlignY` (Android's
+  gravity; `Centered` is `AlignX` 0). Short text, the usual case, is
+  measured once (it fits: one line). `examples/align`.
 
 ## Next steps
 
@@ -1047,7 +1054,7 @@ opaque.
    tile changes; the rows' damage adds); text input's rest (several
    lines, selection, copy and paste, a field kept in sight above the
    keyboard in a ScrollView, key repeat, Shift+Tab, the board's own
-   keys), gravity and alignment,
+   keys),
    animation's rest (a faded group as one layer, which needs drawing
    into a buffer; a clip that turns with its view; the frame clock from
    the panel's vsync instead of 16.7 ms; springs; a ripple on a press;

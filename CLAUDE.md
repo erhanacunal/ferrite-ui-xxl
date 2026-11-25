@@ -133,7 +133,8 @@ Working branch: `main`.
   Views are here, in the language (`View.fr`, `ViewGroup.fr`, `Layout.fr`:
   Flutter's layout protocol and layouts (`Row`, `Column`, `Expanded`,
   `Padding`, `Stack`, ...) on the one retained tree, `Widgets.fr` with
-  `TextView`, `Button`, `Window`, `Controls.fr`: `CheckBox`, `RadioButton`,
+  `TextView` (lines broken between words, `MaxLines`, `AlignX` /
+  `AlignY`), `Button`, `Window`, `Controls.fr`: `CheckBox`, `RadioButton`,
   `Switch`, `Slider`, `ProgressBar`, `Divider`, `ImageView.fr`, `Canvas.fr`,
   `Scroll.fr`: `ScrollView` (fling, Android 12's stretch past an end, a
   fading thumb), `Animation.fr`: `Animator`, Flutter's curves
