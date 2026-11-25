@@ -2771,8 +2771,10 @@ fn views_record_once_and_take_touches() {
 
             public Box(int color) {
                 this.color = color;
-                LayoutWidth = 10;
-                LayoutHeight = 10;
+            }
+
+            public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+                SetSize(10, 10);
             }
 
             public override void OnDraw(Canvas canvas) {
@@ -2790,24 +2792,23 @@ fn views_record_once_and_take_touches() {
         class Program {
             Box a;
             Box b;
+            View around;
             Window window;
             int clicks;
             int step;
             int tries;
 
             void Main() {
-                LinearLayout root = new LinearLayout(LinearLayout.Horizontal);
-                root.Padding = 2;
                 a = new Box(0xffff0000);
                 b = new Box(0xff00ff00);
-                b.Margin = 3;
+                around = new Padding(b, all: 3);
                 b.OnClick = v => {
                     clicks++;
                     b.Recolor(0xff0000ff);
                 };
-                root.Add(a);
-                root.Add(b);
-                window = new Window(root);
+                window = new Window(new Padding(
+                    all: 2,
+                    child: new Row(crossAxis: CrossAxis.Start, children: new View[] { a, around })));
                 Looper.Post(Next);
             }
 
@@ -2817,7 +2818,7 @@ fn views_record_once_and_take_touches() {
                     step = 1;
                     Debug.Print(a.Draws);
                     Debug.Print(b.Draws);
-                    Debug.Print(b.Left);
+                    Debug.Print(around.Left);
                     Debug.Print(b.Top);
                     Debug.Print(b.Width);
                     // a tap on b
@@ -2852,10 +2853,10 @@ fn views_record_once_and_take_touches() {
     let mut h = Rec::default();
     vm.start().unwrap();
     assert_eq!(vm.resume(&mut h, u64::MAX).unwrap(), Slice::Done);
-    // each drawn once; b laid out after a (2 + 10 + 3), its margin down;
-    // one click; a never drawn again, b for its press and its new color
-    assert_eq!(h.out, [1, 1, 15, 5, 10, 1, 1, 1]);
-    assert_eq!(vm.nodes_live(), 3);
+    // each drawn once; b's padding after a, b inside it; one click; a
+    // never drawn again, b for its press and its new color
+    assert_eq!(h.out, [1, 1, 10, 3, 10, 1, 1, 1]);
+    assert_eq!(vm.nodes_live(), 5);
     let f = vm.take_frame().unwrap();
     let mut px = vec![0u32; 40 * 20];
     f.play(&mut ferrite_gfx::Surface::new(&mut px, 40, 20, 40).unwrap());
@@ -2869,6 +2870,125 @@ fn views_record_once_and_take_touches() {
     assert_eq!(at(14, 5), 0);
     assert_eq!(at(25, 14), 0);
     assert_eq!(at(15, 4), 0);
+}
+
+#[test]
+fn layouts_give_constraints_and_take_sizes() {
+    let fw = framework();
+    let app = build_app(
+        r#"
+        class Tile : View {
+            int w;
+            int h;
+            public Tile(int w, int h) {
+                this.w = w;
+                this.h = h;
+            }
+            public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+                SetSize(w, h);
+            }
+        }
+
+        class Program {
+            Window window;
+            View first = new Tile(10, 10);
+            Wrapper rest = new Expanded(new Tile(1, 1));
+            View r2 = new Tile(10, 10);
+            View c = new Tile(4, 4);
+            View p = new Positioned(new Tile(5, 5), right: 1, bottom: 2);
+            View q = new Positioned(new Tile(5, 5), left: 3, right: 4, top: 0);
+            View row;
+            View sized;
+            View stack;
+            View loose = new Tile(7, 7);
+            View boxed = new Tile(1, 1);
+            View box;
+            int step;
+
+            void Main() {
+                row = new Row(mainAxis: MainAxis.SpaceBetween, children: new View[] { new Tile(10, 10), r2 });
+                sized = new SizedBox(height: 8, child: new Center(c));
+                stack = new Stack(new View[] { new Tile(30, 20), p, q });
+                window = new Window(new Column(
+                    crossAxis: CrossAxis.Stretch,
+                    spacing: 2,
+                    children: new View[] { first, rest, row, sized, stack }));
+                Looper.Post(Next);
+            }
+
+            void Next() {
+                if (step == 0) {
+                    step = 1;
+                    Debug.Print(first.Width);
+                    Debug.Print(rest.Top);
+                    Debug.Print(rest.Height);
+                    Debug.Print(rest.Child.Width);
+                    Debug.Print(row.Top);
+                    Debug.Print(r2.Left);
+                    Debug.Print(sized.Top);
+                    Debug.Print(c.Left);
+                    Debug.Print(c.Top);
+                    Debug.Print(stack.Top);
+                    Debug.Print(stack.Height);
+                    Debug.Print(p.Left);
+                    Debug.Print(p.Top);
+                    Debug.Print(q.Left);
+                    Debug.Print(q.Width);
+                    // one less: the room goes to the Expanded one
+                    first.Visible = false;
+                    Looper.Post(Next);
+                } else if (step == 1) {
+                    step = 2;
+                    Debug.Print(rest.Top);
+                    Debug.Print(rest.Height);
+                    // another tree: a row of what its children need, at
+                    // the bottom right; a Flexible child, a Container
+                    box = new Container(boxed, width: 20, padding: 3, margin: 1);
+                    window = new Window(new Align(
+                        x: 1,
+                        y: 1,
+                        child: new Row(
+                            shrink: true,
+                            spacing: 5,
+                            crossAxis: CrossAxis.End,
+                            children: new View[] { box, new Flexible(loose), new Spacer() })));
+                    Looper.Post(Next);
+                } else {
+                    View r = box.Parent;
+                    Debug.Print(r.Left);
+                    Debug.Print(r.Top);
+                    Debug.Print(box.Width);
+                    Debug.Print(box.Height);
+                    Debug.Print(boxed.Width);
+                    Debug.Print(boxed.Left);
+                    Debug.Print(loose.Parent.Left);
+                    Debug.Print(loose.Parent.Top);
+                    Looper.Quit();
+                }
+            }
+        }
+        "#,
+        std::slice::from_ref(&fw),
+    )
+    .unwrap();
+    let mut vm = Vm::new(load(vec![fw, app]).unwrap(), Limits::default());
+    vm.screen = (100, 60);
+    let mut h = Rec::default();
+    vm.start().unwrap();
+    assert_eq!(vm.resume(&mut h, u64::MAX).unwrap(), Slice::Done);
+    assert_eq!(
+        h.out,
+        [
+            // the column: 10 + 10 + 8 + 20 and four gaps of 2 leave 4
+            100, 12, 4, 100, 18, 90, 30, 48, 2, 40, 20, 94, 13, 3, 93,
+            // without the first: 10 and a gap more
+            0, 16,
+            // the row: 22 + 5 + 7 (of its share, 34) + 5 + the spacer's
+            // 34, at the bottom right (the box 2 + 6 + 1 high, the loose
+            // one 7)
+            27, 51, 22, 9, 14, 4, 27, 2
+        ]
+    );
 }
 
 #[test]

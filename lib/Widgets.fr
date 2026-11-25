@@ -1,7 +1,7 @@
 namespace Ferrite;
 
-// A line of text (Android's TextView): as large as its text and padding
-// unless its parent says otherwise; the text at the left, or centered.
+// A line of text (Android's TextView): as large as its text unless its
+// parent says otherwise; the text at the left, or centered.
 public class TextView : View {
     private string text = "";
     private int size = 24;
@@ -53,14 +53,15 @@ public class TextView : View {
         }
     }
 
-    public TextView(string text) {
+    public TextView(string text = "", int size = 24, int color = 0xffffffff, bool centered = false) {
         this.text = text == null ? "" : text;
+        this.size = size;
+        this.color = color;
+        this.centered = centered;
     }
 
-    public override void OnMeasure(int widthSpec, int heightSpec) {
-        int w = Screen.TextWidth(text, size) + 2 * Padding;
-        int h = Screen.LineHeight(size) + 2 * Padding;
-        SetMeasured(MeasureSpec.Resolve(w, widthSpec), MeasureSpec.Resolve(h, heightSpec));
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(Screen.TextWidth(text, size), Screen.LineHeight(size));
     }
 
     public override void OnDraw(Canvas canvas) {
@@ -70,7 +71,7 @@ public class TextView : View {
     // the text, its line in the middle of the box's height
     public void DrawLabel(Canvas canvas) {
         int line = Screen.LineHeight(size);
-        int x = Padding;
+        int x = 0;
         if (centered) { x = (Width - Screen.TextWidth(text, size)) / 2; }
         int y = (Height - line) / 2 + Screen.TextAscent(size);
         canvas.DrawText(x, y, text, size, color);
@@ -78,11 +79,13 @@ public class TextView : View {
 }
 
 // A text to tap (Android's Button): a rounded box, darker while a finger
-// is on it; OnClick is called when the finger lifts inside it.
+// is on it, `padding` around its text; OnClick is called when the finger
+// lifts inside it.
 public class Button : TextView {
     private Paint box = new Paint();
     private int face = 0xff3949ab;
     private int pressedFace = 0xff283593;
+    private int padding;
 
     // the box's color, and while pressed
     public int Color {
@@ -101,10 +104,16 @@ public class Button : TextView {
         }
     }
 
-    public Button(string text, ClickHandler onClick) : base(text) {
-        Padding = 16;
-        Centered = true;
+    public Button(string text = "", ClickHandler onClick = null, int size = 24, int padding = 16,
+        int color = 0xff3949ab, int pressedColor = 0xff283593) : base(text, size, centered: true) {
+        this.padding = padding;
+        face = color;
+        pressedFace = pressedColor;
         OnClick = onClick;
+    }
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(Screen.TextWidth(Text, TextSize) + 2 * padding, Screen.LineHeight(TextSize) + 2 * padding);
     }
 
     public override void OnDraw(Canvas canvas) {
@@ -115,8 +124,8 @@ public class Button : TextView {
 }
 
 // A tree of views on the screen (Android's Window and ViewRootImpl in
-// one): it gives the root the whole screen, and before each frame measures
-// and lays out the tree if a view asked (RequestLayout), has the views
+// one): it gives the root the whole screen, and before each frame lays
+// out the tree if a view asked (RequestLayout), has the views
 // that changed record their drawing again (Invalidate) and shows the
 // frame. Touches go to the view under the finger; other messages (keys,
 // Process.Send) to Handler.
@@ -148,10 +157,11 @@ public class Window {
     private void Traverse() {
         scheduled = false;
         if (content.LayoutRequested) {
+            // the screen, exactly
             int w = Screen.Width();
             int h = Screen.Height();
-            content.Measure(MeasureSpec.Make(w, MeasureSpec.Exactly), MeasureSpec.Make(h, MeasureSpec.Exactly));
-            content.Layout(0, 0, w, h);
+            content.Layout(w, w, h, h);
+            content.MoveTo(0, 0);
         }
         content.Update(canvas);
         content.Show();

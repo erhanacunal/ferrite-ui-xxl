@@ -79,8 +79,10 @@ Working branch: `main`.
   the FreeType License (FTL, credit in the docs), not its GPL option.
 - `lib/*.fr` — the framework (namespace `Ferrite`), its own library module
   (`ferrite.framework`); apps import from it and the loader links them.
-  Views are here, in the language (`View.fr`, `ViewGroup.fr` with the
-  layouts, `Widgets.fr` with `TextView`, `Button`, `Window`, `Canvas.fr`);
+  Views are here, in the language (`View.fr`, `ViewGroup.fr`, `Layout.fr`:
+  Flutter's layout protocol and layouts (`Row`, `Column`, `Expanded`,
+  `Padding`, `Stack`, ...) on the one retained tree, `Widgets.fr` with
+  `TextView`, `Button`, `Window`, `Canvas.fr`);
   the VM keeps a render node per `View` object (`Vm::nodes`: its display
   list and box; `View.Record` / `Recorded` / `Place` / `DrawNode` /
   `ShowNode` in `intrinsics.rs`), gfx plays a node inside a list

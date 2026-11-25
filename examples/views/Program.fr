@@ -18,8 +18,9 @@ class Gauge : View {
         }
     }
 
-    public override void OnMeasure(int widthSpec, int heightSpec) {
-        SetMeasured(MeasureSpec.Resolve(240, widthSpec), MeasureSpec.Resolve(240, heightSpec));
+    // 240 x 240, or what its parent makes of that
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(240, 240);
     }
 
     public override void OnDraw(Canvas canvas) {
@@ -40,7 +41,8 @@ class Gauge : View {
     }
 }
 
-// Views: a column of a title, a line of text, a dial and a row of buttons.
+// Views, laid out as in Flutter: a column of a title, a line of text, a
+// dial that takes the room left and a row of buttons sharing the width.
 // The buttons change the level; key q (or a message) quits.
 class Program {
     Window window;
@@ -54,48 +56,31 @@ class Program {
         status.Text = "Level " + level + " of 100";
     }
 
-    Button Key(string text, ClickHandler onClick) {
-        Button b = new Button(text, onClick);
-        b.TextSize = 30;
-        b.Weight = 1;
-        b.Margin = 8;
-        return b;
-    }
-
     void On(int what, int arg, string text) {
         if (what == 0 || (Input.IsKey(what) && arg == 'q')) { Looper.Quit(); }
     }
 
     void Main() {
-        LinearLayout root = new LinearLayout(LinearLayout.Vertical);
-        root.Background = 0xff11171a;
-        root.Padding = 24;
-
-        TextView title = new TextView("Views");
-        title.TextSize = 48;
-        root.Add(title);
-
-        status = new TextView("");
-        status.TextColor = 0xffb0bec5;
-        root.Add(status);
-
+        status = new TextView(color: 0xffb0bec5);
         gauge = new Gauge();
-        gauge.LayoutWidth = View.MatchParent;
-        gauge.Weight = 1;
-        gauge.Margin = 8;
-        gauge.Background = 0xff1c262b;
-        root.Add(gauge);
-
-        LinearLayout row = new LinearLayout(LinearLayout.Horizontal);
-        row.LayoutWidth = View.MatchParent;
-        row.Add(Key("- 10", v => Set(level - 10)));
-        row.Add(Key("+ 10", v => Set(level + 10)));
-        Button reset = Key("Reset", v => Set(40));
-        reset.Color = 0xff00897b;
-        reset.PressedColor = 0xff00695c;
-        row.Add(reset);
-        root.Add(row);
-
+        View root = new Container(
+            color: 0xff11171a,
+            padding: 24,
+            child: new Column(
+                crossAxis: CrossAxis.Stretch,
+                spacing: 16,
+                children: new View[] {
+                    new TextView("Views", size: 48),
+                    status,
+                    new Expanded(new Container(color: 0xff1c262b, radius: 12, child: gauge)),
+                    new Row(
+                        spacing: 16,
+                        children: new View[] {
+                            new Expanded(new Button("- 10", v => Set(level - 10), size: 30)),
+                            new Expanded(new Button("+ 10", v => Set(level + 10), size: 30)),
+                            new Expanded(new Button("Reset", v => Set(40), size: 30, color: 0xff00897b, pressedColor: 0xff00695c))
+                        })
+                }));
         Set(level);
         window = new Window(root);
         window.Handler = On;

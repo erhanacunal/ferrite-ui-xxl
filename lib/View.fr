@@ -3,65 +3,32 @@ namespace Ferrite;
 // Called when a view is tapped.
 public delegate void ClickHandler(View view);
 
-// How much room a parent offers a child it measures (Android's
-// MeasureSpec): a size and a mode in one int.
-public class MeasureSpec {
-    // any size
-    public static int Unspecified => 0;
-    // this size
-    public static int Exactly => 1;
-    // at most this size
-    public static int AtMost => 2;
-
-    public static int Make(int size, int mode) { return (size & 0x3fffffff) | (mode << 30); }
-    public static int Mode(int spec) { return spec >>> 30; }
-    public static int Size(int spec) { return spec & 0x3fffffff; }
-
-    // `wanted` as the spec allows
-    public static int Resolve(int wanted, int spec) {
-        int mode = Mode(spec);
-        int size = Size(spec);
-        if (mode == 1) { return size; }
-        if (mode == 2 && wanted > size) { return size; }
-        return wanted;
-    }
-}
-
-// A rectangle of the screen that draws itself and takes touches (Android's
-// View). A subclass draws in OnDraw(Canvas), in its own coordinates; what
-// it draws is recorded once, as the view's display list (its render node,
-// kept by the VM), and played every frame until Invalidate() asks for it
-// again: a view that didn't change, or only moved, isn't drawn again.
-// Sizes come from the parent: it calls Measure (the view answers in
-// OnMeasure with SetMeasured), then Layout with the view's box. A tree of
-// views is shown by a Window.
+// A rectangle of the screen that draws itself and takes touches. A
+// subclass draws in OnDraw(Canvas), in its own coordinates; what it draws
+// is recorded once, as the view's display list (its render node, kept by
+// the VM), and played every frame until Invalidate() asks for it again: a
+// view that didn't change, or only moved, isn't drawn again.
+//
+// Layout is Flutter's: constraints go down, sizes come up, the parent sets
+// the position. A parent calls child.Layout(minWidth, maxWidth, minHeight,
+// maxHeight); the child answers in OnLayout with SetSize (a size within
+// them; a group lays its own children out there the same way); the parent
+// then reads Width / Height and places the child with MoveTo. A limit of
+// View.Unbounded is no limit. A tree of views is shown by a Window.
 public class View {
-    // LayoutWidth / LayoutHeight besides a size in pixels
-    public static int MatchParent => -1;
-    public static int WrapContent => -2;
+    // a maximum that isn't one
+    public static int Unbounded => 0x3fffffff;
 
-    // the box in the parent's coordinates
+    // the box in the parent's coordinates: the size from the view's own
+    // layout, the place from its parent
     public int Left { get; private set; }
     public int Top { get; private set; }
     public int Width { get; private set; }
     public int Height { get; private set; }
-    // what OnMeasure answered
-    public int MeasuredWidth { get; private set; }
-    public int MeasuredHeight { get; private set; }
 
     public ViewGroup Parent { get; set; }
     // set on a tree's root by its Window
     public Window Root { get; set; }
-
-    // what the parent's layout goes by: a size in pixels, MatchParent or
-    // WrapContent; the room left around the view; its share of a
-    // LinearLayout's spare room
-    public int LayoutWidth { get; set; } = -2;
-    public int LayoutHeight { get; set; } = -2;
-    public int Margin { get; set; }
-    public float Weight { get; set; }
-    // room inside the box, around what the view draws
-    public int Padding { get; set; }
 
     // called when the view is tapped (a view with one takes touches)
     public ClickHandler OnClick { get; set; }
@@ -74,6 +41,11 @@ public class View {
     private bool dirty = true;
     private bool stale = true;
     private bool layoutRequested = true;
+    // the constraints of the last layout
+    private int minW;
+    private int maxW;
+    private int minH;
+    private int maxH;
 
     // a color filling the box under what OnDraw draws (0: none)
     public int Background {
@@ -127,40 +99,68 @@ public class View {
         }
     }
 
-    // The parent asks for the view's size within the specs.
-    public void Measure(int widthSpec, int heightSpec) {
-        OnMeasure(widthSpec, heightSpec);
+    public static int Clamp(int value, int low, int high) {
+        if (value < low) { return low; }
+        if (value > high) { return high; }
+        return value;
     }
 
-    // Answers with SetMeasured. The default: the padding alone, or what
-    // the specs say exactly.
-    public virtual void OnMeasure(int widthSpec, int heightSpec) {
-        SetMeasured(MeasureSpec.Resolve(2 * Padding, widthSpec), MeasureSpec.Resolve(2 * Padding, heightSpec));
+    // A maximum with `by` taken off it (no limit stays none).
+    public static int Deflate(int max, int by) {
+        if (max >= Unbounded) { return Unbounded; }
+        return max > by ? max - by : 0;
     }
 
-    public void SetMeasured(int width, int height) {
-        MeasuredWidth = width;
-        MeasuredHeight = height;
+    // Where something `size` long starts in `room`: `align` from -1 (the
+    // start) through 0 (the middle) to 1 (the end), as Flutter's Alignment.
+    public static int Along(int room, int size, float align) {
+        return (int)((room - size) * (align + 1) / 2);
     }
 
-    // The parent gives the view its box.
-    public void Layout(int left, int top, int width, int height) {
-        if (width != Width || height != Height) {
+    // The parent asks the view to size itself within the constraints
+    // (and to lay out what is inside it). Nothing to do when neither the
+    // constraints nor anything below changed.
+    public void Layout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        if (!layoutRequested && minWidth == minW && maxWidth == maxW && minHeight == minH && maxHeight == maxH) {
+            return;
+        }
+        minW = minWidth;
+        maxW = maxWidth;
+        minH = minHeight;
+        maxH = maxHeight;
+        layoutRequested = false;
+        int w = Width;
+        int h = Height;
+        OnLayout(minWidth, maxWidth, minHeight, maxHeight);
+        if (w != Width || h != Height) {
             // drawn for another size
             dirty = true;
             Stale();
         }
-        Left = left;
-        Top = top;
-        Width = width;
-        Height = height;
-        Place(this, left, top, width, height, true);
-        layoutRequested = false;
-        OnLayout();
+        Place(this, Left, Top, Width, Height, true);
     }
 
-    // A group places its children here.
-    public virtual void OnLayout() { }
+    // Answers with SetSize. The default: as small as allowed.
+    public virtual void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(0, 0);
+    }
+
+    // The view's size, brought within the constraints of its layout.
+    public void SetSize(int width, int height) {
+        Width = Clamp(width, minW, maxW);
+        Height = Clamp(height, minH, maxH);
+    }
+
+    // The parent places the view (its top left corner, in the parent's
+    // coordinates). Moving a view doesn't draw it again.
+    public void MoveTo(int left, int top) {
+        if (left != Left || top != Top) {
+            Left = left;
+            Top = top;
+            Place(this, left, top, Width, Height, true);
+            Stale();
+        }
+    }
 
     // Draws the view, (0, 0) its top left corner, Width x Height.
     public virtual void OnDraw(Canvas canvas) { }

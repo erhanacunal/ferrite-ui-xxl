@@ -488,6 +488,17 @@ platform port, so the render tree is ported once, onto the new view model.
   defaults, so a library's (the framework's) work from an app. For
   building view trees readably.
 
+- 2026-11-25: layout is Flutter's, on the retained tree (decided with
+  the user: its layout, not its three trees or `build`). Android's
+  two passes with `MeasureSpec`, `LayoutWidth` / `Margin` / `Weight` /
+  `Padding` and `FrameLayout` / `LinearLayout` are gone: one walk,
+  `Layout(minWidth, maxWidth, minHeight, maxHeight)` down, `SetSize` up,
+  `MoveTo` by the parent, skipped where neither the constraints nor the
+  subtree changed. `lib/Layout.fr`: `Wrapper`, `Padding`, `Align`,
+  `Center`, `SizedBox`, `Container`, `Flex` / `Row` / `Column` with
+  `Flexible` / `Expanded` / `Spacer`, `Stack` / `Positioned`; trees are
+  written as expressions with named arguments (`examples/views`).
+
 ## Next steps
 
 1. Views next: the player keeping what a node's list renders to

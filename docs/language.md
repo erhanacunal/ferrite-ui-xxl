@@ -203,36 +203,50 @@ carry no state).
   as messages: `what` -2 down, -3 moved, -4 lifted, `arg` the position and
   finger (`Input.X(arg)`, `Input.Y(arg)`, `Input.Finger(arg)`;
   `Input.IsTouch(what)` and the like). `examples/paint`.
-- **Views:** Android's view tree, written in the language (`lib/View.fr`,
-  `ViewGroup.fr`, `Widgets.fr`, `Canvas.fr`). A `View` is a box that draws
-  itself in `OnDraw(Canvas canvas)` (its own coordinates; `Canvas` has
-  `Screen`'s drawing calls) and is drawn again only after `Invalidate()`:
-  what it draws is recorded as its display list (a render node the VM
-  keeps) and played each frame, cut to its box. Sizes as on Android: the
-  parent calls `Measure(widthSpec, heightSpec)` (a `MeasureSpec`: `Make`,
-  `Mode`, `Size`, `Resolve`; modes `Unspecified`, `Exactly`, `AtMost`), the
-  view answers in `OnMeasure` with `SetMeasured(w, h)`, then gets its box
-  with `Layout(left, top, width, height)` (`Left`, `Top`, `Width`,
-  `Height`); `RequestLayout()` asks for both again. What the parent goes
-  by: `LayoutWidth` / `LayoutHeight` (pixels, `View.MatchParent`,
-  `View.WrapContent`, the default), `Margin`, `Weight`; `Padding` is the
-  view's own. `Background` (a color), `Visible`, `OnClick` (a
-  `ClickHandler`: `void (View view)`; a view with one takes touches, is
-  `Pressed` while a finger is on it and clicked when it lifts inside),
-  `OnTouch(action, x, y)` to handle touches oneself. `ViewGroup`: `Add`,
-  `Remove`, `RemoveAll`, `ChildCount`, `ChildAt`; children are drawn in
-  order over the group and a touch goes to the topmost one under the
-  finger that takes it, and stays with it until the finger lifts; a
-  layout of one's own overrides `OnMeasure` (`MeasureChild`, `ChildSpec`)
-  and `OnLayout`. `FrameLayout` (children on top of each other),
-  `LinearLayout(LinearLayout.Vertical | Horizontal)` (one after the other;
-  the room left over shared by `Weight`), `TextView(text)` (`Text`,
-  `TextSize`, `TextColor`, `Centered`), `Button(text, onClick)` (`Color`,
-  `PressedColor`). `new Window(root)` shows a tree on the whole screen:
-  each turn of the looper in which a view asked, it lays the tree out,
-  has the invalidated views draw and shows the frame; touches go to the
-  views, other messages to `window.Handler` (the window is the looper's
-  handler). `examples/views`.
+- **Views:** a retained tree of views, written in the language
+  (`lib/View.fr`, `ViewGroup.fr`, `Layout.fr`, `Widgets.fr`, `Canvas.fr`).
+  A `View` is a box that draws itself in `OnDraw(Canvas canvas)` (its own
+  coordinates; `Canvas` has `Screen`'s drawing calls) and is drawn again
+  only after `Invalidate()`: what it draws is recorded as its display list
+  (a render node the VM keeps) and played each frame, cut to its box.
+  `Background` (a color), `Visible`, `OnClick` (a `ClickHandler`: `void
+  (View view)`; a view with one takes touches, is `Pressed` while a finger
+  is on it and clicked when it lifts inside), `OnTouch(action, x, y)` to
+  handle touches oneself. `ViewGroup`: `Add`, `AddAll(View[])`, `Remove`,
+  `RemoveAll`, `ChildCount`, `ChildAt`, `Child` (the first); children are
+  drawn in order over the group and a touch goes to the topmost one under
+  the finger that takes it, and stays with it until the finger lifts.
+- **Layout:** Flutter's protocol on that one tree (no widget / element
+  trees, no `build`: the views are made once and changed through their
+  properties). Constraints go down, sizes come up, the parent sets the
+  position: a parent calls `child.Layout(minWidth, maxWidth, minHeight,
+  maxHeight)` (`View.Unbounded`: no limit), the child answers in its
+  `OnLayout(minWidth, maxWidth, minHeight, maxHeight)` with `SetSize(w,
+  h)` (brought within the constraints), the parent reads `Width` /
+  `Height` and places it with `MoveTo(left, top)`. `RequestLayout()` asks
+  for it again; a view whose constraints and subtree didn't change isn't
+  laid out again. What is a property of the child on Android is a view
+  around it: `Padding(child, all, horizontal, vertical, left, top, right,
+  bottom)`, `Center(child)`, `Align(child, x, y)` (-1 .. 1 each way),
+  `SizedBox(width, height, child)`, `Container(child, width, height,
+  padding, margin, color, radius)`, `Row` / `Column` / `Flex(direction,
+  ...)` `(children, spacing, mainAxis, crossAxis, shrink)` with `MainAxis`
+  (`Start`, `End`, `Center`, `SpaceBetween`, `SpaceAround`, `SpaceEvenly`)
+  and `CrossAxis` (`Start`, `End`, `Center`, the default, `Stretch`),
+  whose `Expanded(child, flex)` / `Flexible(child, flex, tight)` /
+  `Spacer(flex)` children share the room the others leave, `Stack(children,
+  x, y)` with `Positioned(child, left, top, right, bottom)`; `Wrapper` is
+  the base of a layout of one child. All parameters but a `Flex`'s
+  direction are optional: trees are written with named arguments,
+  `new Column(spacing: 8, children: new View[] { new TextView("a"), new
+  Expanded(b) })`. Widgets: `TextView(text, size, color, centered)`
+  (`Text`, `TextSize`, `TextColor`, `Centered`), `Button(text, onClick,
+  size, padding, color, pressedColor)` (`Color`, `PressedColor`). `new
+  Window(root)` shows a tree on the whole screen (the root is given
+  exactly the screen): each turn of the looper in which a view asked, it
+  lays the tree out, has the invalidated views draw and shows the frame;
+  touches go to the views, other messages to `window.Handler` (the window
+  is the looper's handler). `examples/views`.
 - **Closures:** as C#, a lambda captures variables, not values: captured
   locals and parameters live in an environment object per scope (one per
   loop pass), shared by every lambda that uses them; `this` is captured too.
