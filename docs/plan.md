@@ -235,10 +235,10 @@ opaque.
 
 ### Open
 
-- Views that cache what they draw (a faded group as one layer; the
-  user's call, 2026-11-24) need the same thing: a list played into a
-  buffer and drawn as one quad. `SURFACE` could serve both, a view's
-  layer being a surface the app's own list names; not decided here.
+- Views that cache what they draw: decided 2026-11-25 (the user: view
+  layers), done as `View.Layer` (below). Open: playing a layer on the
+  GPU (render to texture) instead of in software, worth it when layers
+  change often.
 - The CPU's part of a frame (`List::render`: 1-8 ms) is all on CPU0.
   When that is short, a window's list could be turned into triangles on
   its process's core, the GPU's frames still one after another.
@@ -1055,6 +1055,20 @@ opaque.
   by their translation) and `Insert`. The frame clock was the panel's
   vsync already (`Vm::vsync`). Left: a faded group as one layer, a clip
   that turns (both in gfx and the GPU player).
+- 2026-11-25: view layers (the user's choice among layers, clips that
+  aren't rectangles and the language's next items). `View.Layer`, a
+  node's `layer`: gfx plays the node's list (and its nodes) in software
+  into an image of its box, over black and over white (the software
+  player blends over opaque pixels; the two give each pixel's alpha),
+  keeps it in the `Scratch` while its lists' `Arc`s and its nodes'
+  fields stay, and draws it as an IMAGE would be under the node's matrix
+  and alpha: both players draw images already, the GPU keeps their
+  textures by `Arc`. Images under a matrix are now sampled bilinear in
+  both players (turned text in a layer was jagged). On the board
+  (`examples/layers`: discs and text turning and fading for ever): with
+  the layer 1.77 ms a frame to draw, made once; without, 2.83 ms (the
+  turned text a coverage mask each frame), and the overlaps show
+  through.
 
 ## Next steps
 
@@ -1063,16 +1077,14 @@ opaque.
    lines, selection, copy and paste, a field kept in sight above the
    keyboard in a ScrollView, key repeat, Shift+Tab, the board's own
    keys),
-   animation's rest (a faded group as one layer, which needs drawing
-   into a buffer; a clip that turns with its view). The display side: the triangle count (~1.3 us each,
+   animation's rest (a clip that turns with its view). The display side: the triangle count (~1.3 us each,
    CPU + GP + PP: small round shapes as cached coverage, like glyphs);
    turned text as glyph quads on the GPU (no mask: 4 ms of the matrix
-   example's 10); filtered image
-   scaling (turned images are the nearest pixel: jagged inside); a clip
+   example's 10); an upright scaled image filtered in the software
+   player too (the GPU's is); a clip
    that isn't a rectangle (a `ClipRect` under a `Rotate`, `ClipPath`);
-   drawing into a cached buffer (blending reads the
-   uncached framebuffer back) is decided with the views (2026-11-24: the
-   user's call), as part of how views cache what they draw. Later
+   layers on the GPU (a layer is played in software now, when it
+   changes). Later
    for speed: inlining small methods (constructors and accessors that only
    move fields), a generational collector.
 2. Packed `byte[]`, string interpolation, `StringBuilder`.

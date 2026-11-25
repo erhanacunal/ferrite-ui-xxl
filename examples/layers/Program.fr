@@ -1,0 +1,60 @@
+namespace LayersDemo;
+
+using Ferrite;
+
+// A group of overlapping shapes and text that turns and fades for ever.
+// With Layer on it is drawn as one picture: it fades as one (no shape
+// shows through the one over it) and each frame draws one image; off,
+// every shape is drawn on its own, faded on its own. Key q (or a message
+// 0) quits.
+class Program {
+    Window window;
+    Stack group;
+    TextView state;
+
+    View Disc(int x, int y, int color) {
+        return new Positioned(left: x, top: y,
+            child: new Container(width: 160, height: 160, radius: 80, color: color));
+    }
+
+    void On(int what, int arg, string text) {
+        if (what == 0 || (Input.IsKey(what) && arg == 'q')) {
+            Looper.Quit();
+        }
+    }
+
+    void Main() {
+        View[] parts = new View[] {
+            // (its size)
+            new Container(width: 360, height: 360),
+            Disc(0, 0, 0xffe53935),
+            Disc(100, 0, 0xff43a047),
+            Disc(50, 86, 0xff1e88e5),
+            new Positioned(left: 20, top: 260,
+                child: new TextView("One picture", size: 36)),
+            new Positioned(left: 20, top: 304,
+                child: new TextView("fades and turns as one", size: 24, color: 0xffb0bec5))
+        };
+        group = new Stack(children: parts);
+        group.Layer = true;
+        new Animator(0, 360, 6000, v => { group.Rotation = v; }, repeat: -1).Start();
+        new Animator(1, 0.35, 1500, v => { group.Alpha = v; }, Curves.EaseInOut, repeat: -1, reverse: true).Start();
+        state = new TextView("Layer on: the overlaps fade as one", color: 0xffb0bec5);
+        Switch layer = new Switch("Layer", value: true, onChanged: v => {
+            group.Layer = v;
+            state.Text = v ? "Layer on: the overlaps fade as one" : "Layer off: each shape fades on its own";
+        });
+        window = new Window(new Container(
+            color: 0xff11171a,
+            padding: 24,
+            child: new Column(
+                crossAxis: CrossAxis.Start,
+                spacing: 16,
+                children: new View[] {
+                    new Row(spacing: 32, children: new View[] { new TextView("Layers", size: 48), layer }),
+                    state,
+                    new Expanded(new Center(group))
+                })));
+        window.Handler = On;
+    }
+}

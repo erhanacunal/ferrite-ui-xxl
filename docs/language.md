@@ -302,6 +302,14 @@ carry no state).
   ms). `Looper.Millis()` is the time of the looper's turn (milliseconds;
   for differences), `Math.Exp`, `Math.Sqrt`, `Math.Abs` (floats).
   `examples/scroll`.
+- **Layers** (`examples/layers`): `View.Layer = true` (Android's hardware
+  layer) draws the view and all in it as one picture: played into an
+  image of its box (transparent where nothing is drawn), kept while
+  nothing in it changes, drawn under its translation, scale, rotation
+  and alpha (smoothed, bilinear). A group fades as one (an overlap doesn't
+  show what is under it) and an animated view draws one image a frame;
+  the cost is the image (4 bytes a pixel, at most 2048 a side) and
+  playing it again when something in it changes.
 - **Springs, ripples, layout changes** (`examples/motion`): `Spring(from,
   to, onUpdate, stiffness, damping, velocity, onEnd)` (Android's
   SpringAnimation: `StiffnessHigh` .. `VeryLow`, `BouncyHigh` ..

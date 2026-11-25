@@ -212,8 +212,9 @@ pub enum Fill<'a> {
     Solid(u32),
     Gradient(&'a Baked),
     /// an image under a matrix: a pixel position through the matrix gives
-    /// the image's pixel there (the nearest; past its edges, the edge's),
-    /// its alpha times the last / 255
+    /// the place in the image, its four nearest pixels' mix there
+    /// (bilinear, premultiplied; past its edges, the edge's), its alpha
+    /// times the last / 255
     Image(&'a Arc<Image>, Matrix, u8),
     /// a SURFACE's picture under a matrix, by its id: a pixel position
     /// through the matrix gives the place in the picture, (0, 0) its top
@@ -245,21 +246,17 @@ impl Fill<'_> {
             Fill::Gradient(g) => g.sample(g.t(x, y)),
             Fill::Image(img, m, a) => {
                 let (u, v) = m.apply((x, y));
-                let at = |v: f32, n: u32| (libm::floorf(v).max(0.0) as u32).min(n - 1) as usize;
-                let (w, h) = (img.width(), img.height());
+                let (w, h) = (img.width() as usize, img.height() as usize);
                 if w == 0 || h == 0 {
                     return 0;
                 }
-                premultiplied(crate::fade(
-                    img.pixels()[at(v, h) * w as usize + at(u, w)],
-                    *a,
-                ))
+                let px = img.pixels();
+                bilinear(u, v, w, h, |i, j| premultiplied(crate::fade(px[j * w + i], *a)))
             }
             Fill::Surface(..) => 0,
             Fill::Picture(pic, m, a) => {
                 let (u, v) = m.apply((x, y));
-                let at = |v: f32, n: usize| (libm::floorf(v).max(0.0) as usize).min(n - 1);
-                let p = pic.get(at(u, pic.width), at(v, pic.height));
+                let p = bilinear(u, v, pic.width, pic.height, |i, j| pic.get(i, j));
                 if *a == 255 {
                     return p;
                 }
@@ -269,4 +266,27 @@ impl Fill<'_> {
             }
         }
     }
+}
+
+/// The mix at (u, v) (pixels: (0.5, 0.5) the first pixel's centre) of
+/// the four pixels around it (premultiplied ARGB, `get(column, row)`),
+/// each by how near it is; past the edges, the edge's.
+fn bilinear(u: f32, v: f32, w: usize, h: usize, get: impl Fn(usize, usize) -> u32) -> u32 {
+    let (u, v) = (u - 0.5, v - 0.5);
+    let (fu, fv) = (libm::floorf(u), libm::floorf(v));
+    // how far past the first pixel, in 256ths
+    let (ku, kv) = (((u - fu) * 256.0) as u32, ((v - fv) * 256.0) as u32);
+    let at = |f: f32, d: i64, n: usize| (f as i64 + d).clamp(0, n as i64 - 1) as usize;
+    let (x0, x1, y0, y1) = (at(fu, 0, w), at(fu, 1, w), at(fv, 0, h), at(fv, 1, h));
+    if (ku, kv) == (0, 0) || (x0 == x1 && y0 == y1) {
+        return get(x0, y0);
+    }
+    let (p00, p10, p01, p11) = (get(x0, y0), get(x1, y0), get(x0, y1), get(x1, y1));
+    let mix = |s: u32| {
+        let c = |p: u32| p >> s & 255;
+        let top = c(p00) * (256 - ku) + c(p10) * ku;
+        let bottom = c(p01) * (256 - ku) + c(p11) * ku;
+        ((top * (256 - kv) + bottom * kv + (1 << 15)) >> 16) << s
+    };
+    mix(24) | mix(16) | mix(8) | mix(0)
 }

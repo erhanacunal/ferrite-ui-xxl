@@ -3870,6 +3870,44 @@ fn springs_and_layout_changes() {
     );
 }
 
+/// `View.Layer`: a group faded as one picture (red over blue shows no
+/// blue through it), unlike the same group without.
+#[test]
+fn layers_fade_as_one() {
+    let fw = framework();
+    let run = |layer: bool| {
+        let src = r#"
+        class Program {
+            Window window;
+            void Main() {
+                Stack group = new Stack(children: new View[] {
+                    new Container(width: 20, height: 10, color: 0xff0000ff),
+                    new Container(width: 10, height: 10, color: 0xffff0000)
+                });
+                group.Alpha = 0.5;
+                group.Layer = LAYER;
+                window = new Window(new Container(color: 0xffffffff, child: new Align(group, -1, -1)));
+                Looper.PostDelayed(50, () => Looper.Quit());
+            }
+        }"#
+        .replace("LAYER", if layer { "true" } else { "false" });
+        let app = build_app(&src, std::slice::from_ref(&fw)).unwrap();
+        let mut vm = Vm::new(load(vec![fw.clone(), app]).unwrap(), Limits::default());
+        vm.screen = (20, 10);
+        let mut h = Rec::default();
+        vm.run_main(&mut h).unwrap();
+        let f = vm.take_frame().unwrap();
+        let mut px = vec![0u32; 20 * 10];
+        f.play(&mut ferrite_gfx::Surface::new(&mut px, 20, 10, 20).unwrap());
+        (px[5 * 20 + 5], px[5 * 20 + 15])
+    };
+    // red and blue, half over white each
+    assert_eq!(run(true), (0xff7f7f, 0x7f7fff));
+    let (over, blue) = run(false);
+    assert_eq!(blue, 0x7f7fff);
+    assert_ne!(over, 0xff7f7f, "the blue shows through");
+}
+
 /// An `ImageView`: as large as its picture, or as its `width` / `height`
 /// say, its shape kept where there is less room; the picture in its box
 /// by its `Fit`.

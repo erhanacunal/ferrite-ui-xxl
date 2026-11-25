@@ -56,7 +56,12 @@
 //! box) comes after the move to the corner, and its alpha fades everything
 //! in it, each thing drawn on its own (no layer: where two overlap, the
 //! one under shows through the one over). Changing either plays the same
-//! list: an animation records nothing. The lists of a frame
+//! list: an animation records nothing. A node that is a layer (Android's
+//! hardware layer) is drawn as one picture instead: its list (and its
+//! nodes) played into an image of its box, transparent where nothing is
+//! drawn, kept while none of them changes ([`Scratch`]), and that image
+//! drawn under the node's matrix and alpha (a faded group fades as one;
+//! an animated view draws one image). The lists of a frame
 //! name nodes by id and the frame's list carries the table, a snapshot:
 //! a view that didn't change keeps its list (the same `Arc`) from frame to
 //! frame, one that only moved its list too.
@@ -225,6 +230,8 @@ pub struct Node {
     pub matrix: Matrix,
     /// 0 (nothing shows) ..= 255
     pub alpha: u8,
+    /// drawn as one picture of its box (a layer: see the module's header)
+    pub layer: bool,
 }
 
 impl Node {
@@ -239,8 +246,30 @@ impl Node {
             clip,
             matrix: Matrix::IDENTITY,
             alpha: 255,
+            layer: false,
         }
     }
+
+    /// The same: its list the same `Arc`, every field equal.
+    fn same(&self, o: &Node) -> bool {
+        Arc::ptr_eq(&self.list, &o.list)
+            && (self.x, self.y, self.width, self.height, self.clip, self.alpha, self.layer)
+                == (o.x, o.y, o.width, o.height, o.clip, o.alpha, o.layer)
+            && self.matrix == o.matrix
+    }
+}
+
+/// The most pixels a side of a layer may have (else the node is drawn as
+/// any other).
+pub const LAYER_MAX: i32 = 2048;
+
+/// A layer's picture as it was made ([`Scratch`]): what it was made of
+/// (the node, unplaced, then every node under it, in order) and the frame
+/// it was last drawn in.
+struct Layer {
+    of: Vec<Node>,
+    image: Arc<Image>,
+    used: u64,
 }
 
 /// What a SURFACE op draws, as the software player takes it: `height`
@@ -612,64 +641,7 @@ impl List {
         pictures: &dyn Fn(u32) -> Option<Picture<'p>>,
     ) {
         let (w, h) = s.size();
-        self.render(w, h, sc, |d| match d {
-            Draw::Clear { color, clip } => fill(s, clip, color),
-            Draw::FillRect { rect, color } => fill(s, rect, color),
-            Draw::Text {
-                x,
-                y,
-                px,
-                color,
-                text: t,
-                clip,
-            } => text(s, clip, x, y, px, color, t),
-            Draw::Image {
-                image: img,
-                x,
-                y,
-                w,
-                h,
-                alpha,
-                clip,
-            } => image(s, clip, img, x, y, w, h, alpha),
-            Draw::Surface {
-                id,
-                x,
-                y,
-                w,
-                h,
-                alpha,
-                clip,
-            } => {
-                if let Some(p) = pictures(id) {
-                    picture(s, clip, &p, x, y, w, h, alpha);
-                }
-            }
-            Draw::Tris {
-                tris,
-                fill: Fill::Surface(id, m, a),
-                dx,
-                dy,
-                ..
-            } => {
-                // the box's unit square to the picture's pixels
-                if let Some(p) = pictures(id) {
-                    let m = Matrix::scale(p.width as f32, p.height as f32).concat(&m);
-                    raster::tris(s, tris, &Fill::Picture(p, m, a), dx, dy);
-                }
-            }
-            Draw::Tris {
-                tris, fill, dx, dy, ..
-            } => raster::tris(s, tris, &fill, dx, dy),
-            Draw::Mask {
-                rect,
-                cov,
-                fill,
-                dx,
-                dy,
-                ..
-            } => raster::mask(s, rect, cov, &fill, dx, dy),
-        });
+        self.render(w, h, sc, |d| draw_soft(s, d, pictures));
     }
 
     /// What the list draws on a `w` x `h` screen, in order, the state
@@ -686,6 +658,7 @@ impl List {
         // (one baked for a list that is gone could pass for this one's)
         sc.baked = None;
         sc.cache.begin();
+        sc.frame += 1;
         let st = State {
             clip: screen,
             paint: Paint::default(),
@@ -696,11 +669,14 @@ impl List {
         };
         self.run(self, st, 0, sc, &mut f);
         sc.cache.store();
+        // the layers not drawn this frame
+        let frame = sc.frame;
+        sc.layers.retain(|_, l| l.used == frame);
     }
 
     /// This list's ops from state `st` (its own copy: the caller's stays),
     /// its NODE ops looked up in `root`'s table.
-    fn run<'a, F: FnMut(Draw<'_>)>(
+    fn run<'a, F: FnMut(Draw<'_>) + ?Sized>(
         &'a self,
         root: &'a List,
         mut st: State<'a>,
@@ -719,20 +695,7 @@ impl List {
             // are added to what comes out (`g`). So what a shape renders
             // to doesn't depend on where it is: a view that moves, or
             // the same shape in another place, is the kept one.
-            let (ox, oy) = st.m.whole();
-            let rs = if (ox, oy) == (0, 0) {
-                st
-            } else {
-                let m = &st.m.0;
-                State {
-                    clip: st.clip.moved(-ox, -oy),
-                    m: Matrix([m[0], m[1], m[2] - ox as f32, m[3], m[4], m[5] - oy as f32]),
-                    inv: st
-                        .inv
-                        .map(|i| i.concat(&Matrix::translate(ox as f32, oy as f32))),
-                    ..st
-                }
-            };
+            let (rs, ox, oy) = st.placed();
             let mut g = |d: Draw<'_>| f(d.moved(ox, oy));
             if rs.inv.is_some()
                 && !rs.clip.is_empty()
@@ -941,6 +904,19 @@ impl List {
                         inv: if m.is_finite() { m.invert() } else { None },
                         alpha: ((st.alpha as u32 * n.alpha as u32 + 127) / 255) as u8,
                     };
+                    if n.layer
+                        && (1..=LAYER_MAX).contains(&n.width)
+                        && (1..=LAYER_MAX).contains(&n.height)
+                    {
+                        if !clip.is_empty() && inner.inv.is_some() && inner.alpha != 0 {
+                            let image = layer(root, id, n, depth, sc);
+                            draw_layer(sc, &inner, &image, n.width, n.height, &mut *f);
+                        } else if let Some(l) = sc.layers.get_mut(&id) {
+                            // (not shown this frame, kept: still drawn)
+                            l.used = sc.frame;
+                        }
+                        continue;
+                    }
                     if !clip.is_empty() && inner.inv.is_some() && inner.alpha != 0 {
                         let saved = sc.stack.len();
                         n.list.run(root, inner, depth + 1, sc, &mut *f);
@@ -1076,6 +1052,27 @@ struct State<'a> {
     alpha: u8,
 }
 
+impl<'a> State<'a> {
+    /// The state without the whole pixels of the matrix's translation,
+    /// and those pixels: what is drawn in it is moved by them after.
+    fn placed(&self) -> (State<'a>, i32, i32) {
+        let (ox, oy) = self.m.whole();
+        if (ox, oy) == (0, 0) {
+            return (*self, 0, 0);
+        }
+        let m = &self.m.0;
+        let st = State {
+            clip: self.clip.moved(-ox, -oy),
+            m: Matrix([m[0], m[1], m[2] - ox as f32, m[3], m[4], m[5] - oy as f32]),
+            inv: self
+                .inv
+                .map(|i| i.concat(&Matrix::translate(ox as f32, oy as f32))),
+            ..*self
+        };
+        (st, ox, oy)
+    }
+}
+
 /// A gradient baked: its stops' address, the paint's alpha and the matrix
 /// (inverted) it was baked for.
 type BakedFor = (usize, u8, Matrix, Baked);
@@ -1123,6 +1120,127 @@ fn fill_of<'s>(st: &State, baked: &'s mut Option<BakedFor>) -> Option<Fill<'s>> 
         }
         None if alpha(fade(st.paint.color, st.alpha)) == 0 => None,
         None => Some(Fill::Solid(fade(st.paint.color, st.alpha))),
+    }
+}
+
+/// The nodes `list` draws (in `root`'s table), each followed by those
+/// under it, into `out`.
+fn nodes_under(root: &List, list: &List, depth: usize, out: &mut Vec<Node>) {
+    if depth >= NODE_DEPTH {
+        return;
+    }
+    for op in list.ops() {
+        if let Op::Node(id) = op
+            && let Some(n) = root.nodes.get(&id)
+        {
+            out.push(n.clone());
+            nodes_under(root, &n.list, depth + 1, out);
+        }
+    }
+}
+
+/// Layer `id`'s picture (node `n`): the kept one while nothing it is made
+/// of changed, else its list played into an image of its box. Played
+/// over black and over white (the software player blends over opaque
+/// pixels): where they differ, what was drawn lets the background through,
+/// which gives each pixel's alpha.
+fn layer(root: &List, id: u32, n: &Node, depth: usize, sc: &mut Scratch) -> Arc<Image> {
+    let mut of = Vec::new();
+    // the node itself, wherever it is and however it is drawn
+    let mut own = Node::new(n.list.clone(), 0, 0, n.width, n.height, false);
+    own.layer = true;
+    of.push(own);
+    nodes_under(root, &n.list, depth + 1, &mut of);
+    let frame = sc.frame;
+    if let Some(l) = sc.layers.get_mut(&id)
+        && l.of.len() == of.len()
+        && l.of.iter().zip(&of).all(|(a, b)| a.same(b))
+    {
+        l.used = frame;
+        return l.image.clone();
+    }
+    let (w, h) = (n.width as usize, n.height as usize);
+    let mut black = alloc::vec![0u32; w * h];
+    let mut white = alloc::vec![0x00ff_ffffu32; w * h];
+    {
+        let mut sb = Surface::new(&mut black, w, h, w).unwrap();
+        let mut sw = Surface::new(&mut white, w, h, w).unwrap();
+        let st = State {
+            clip: IRect {
+                x0: 0,
+                y0: 0,
+                x1: n.width,
+                y1: n.height,
+            },
+            paint: Paint::default(),
+            shader: None,
+            m: Matrix::IDENTITY,
+            inv: Some(Matrix::IDENTITY),
+            alpha: 255,
+        };
+        let none = |_| None;
+        let mut both = |d: Draw<'_>| {
+            draw_soft(&mut sb, d, &none);
+            draw_soft(&mut sw, d, &none);
+        };
+        let saved = sc.stack.len();
+        let baked = sc.baked.take();
+        n.list.run(root, st, depth + 1, sc, &mut both as &mut dyn FnMut(Draw<'_>));
+        sc.cache.store();
+        sc.stack.truncate(saved);
+        sc.baked = baked;
+    }
+    let pixels = black
+        .iter()
+        .zip(&white)
+        .map(|(&b, &wh)| {
+            let ch = |p: u32, k: u32| (p >> k) & 255;
+            // the background through: white less black, of green
+            let a = 255 - (ch(wh, 8) as i32 - ch(b, 8) as i32).clamp(0, 255) as u32;
+            if a == 0 {
+                return 0;
+            }
+            // over black: each channel times alpha; back to straight
+            let un = |k: u32| ((ch(b, k) * 255 + a / 2) / a).min(255);
+            a << 24 | un(16) << 16 | un(8) << 8 | un(0)
+        })
+        .collect();
+    let image = Arc::new(Image::new(n.width as u32, n.height as u32, pixels));
+    sc.layers.insert(
+        id,
+        Layer {
+            of,
+            image: image.clone(),
+            used: frame,
+        },
+    );
+    image
+}
+
+/// A layer's picture over its box, under the node's state `st` (as an
+/// IMAGE op at (0, 0) draws it).
+fn draw_layer<F: FnMut(Draw<'_>) + ?Sized>(
+    sc: &mut Scratch,
+    st: &State,
+    image: &Arc<Image>,
+    w: i32,
+    h: i32,
+    f: &mut F,
+) {
+    let (rs, ox, oy) = st.placed();
+    let mut g = |d: Draw<'_>| f(d.moved(ox, oy));
+    if rs.m.is_identity() {
+        g(Draw::Image {
+            image,
+            x: 0,
+            y: 0,
+            w,
+            h,
+            alpha: rs.alpha,
+            clip: rs.clip,
+        });
+    } else if let Some(inv) = &rs.inv {
+        image_under(sc, &rs, inv, Pixels::Image(image), [0, 0, w, h], &mut g);
     }
 }
 
@@ -1958,6 +2076,9 @@ pub struct Scratch {
     mask: Vec<u8>,
     /// what shapes rendered to, from frame to frame
     cache: Cache,
+    /// the layers' pictures, by node id; the frames rendered
+    layers: BTreeMap<u32, Layer>,
+    frame: u64,
 }
 
 impl Scratch {
@@ -2187,6 +2308,69 @@ pub trait Target {
 
 /// Pixels a row is drawn in at a time (a stack buffer).
 pub(crate) const SPAN: usize = 256;
+
+/// One of [`List::render`]'s draws into `s` (the software player), with
+/// the pictures SURFACE ops draw.
+fn draw_soft<'p>(s: &mut impl Target, d: Draw<'_>, pictures: &dyn Fn(u32) -> Option<Picture<'p>>) {
+    match d {
+        Draw::Clear { color, clip } => fill(s, clip, color),
+        Draw::FillRect { rect, color } => fill(s, rect, color),
+        Draw::Text {
+            x,
+            y,
+            px,
+            color,
+            text: t,
+            clip,
+        } => text(s, clip, x, y, px, color, t),
+        Draw::Image {
+            image: img,
+            x,
+            y,
+            w,
+            h,
+            alpha,
+            clip,
+        } => image(s, clip, img, x, y, w, h, alpha),
+        Draw::Surface {
+            id,
+            x,
+            y,
+            w,
+            h,
+            alpha,
+            clip,
+        } => {
+            if let Some(p) = pictures(id) {
+                picture(s, clip, &p, x, y, w, h, alpha);
+            }
+        }
+        Draw::Tris {
+            tris,
+            fill: Fill::Surface(id, m, a),
+            dx,
+            dy,
+            ..
+        } => {
+            // the box's unit square to the picture's pixels
+            if let Some(p) = pictures(id) {
+                let m = Matrix::scale(p.width as f32, p.height as f32).concat(&m);
+                raster::tris(s, tris, &Fill::Picture(p, m, a), dx, dy);
+            }
+        }
+        Draw::Tris {
+            tris, fill, dx, dy, ..
+        } => raster::tris(s, tris, &fill, dx, dy),
+        Draw::Mask {
+            rect,
+            cov,
+            fill,
+            dx,
+            dy,
+            ..
+        } => raster::mask(s, rect, cov, &fill, dx, dy),
+    }
+}
 
 /// `img` scaled to `w` x `h` at (x, y), clipped: each target pixel takes
 /// the source pixel its position falls in (16.16 fixed point, stepped: no
@@ -2958,10 +3142,10 @@ mod tests {
         l.image(&img, 0, 0, 8, 4);
         let px = play_list(&l, 20, 20);
         let at = |x: usize, y: usize| px[y * 20 + x];
-        assert_eq!(
-            (at(6, 2), at(9, 5), at(6, 6), at(9, 9)),
-            (0xff0000, 0xff0000, 0xff, 0xff)
-        );
+        // (its ends as they are, the middle mixed: bilinear)
+        assert_eq!((at(6, 2), at(9, 9)), (0xff0000, 0xff));
+        assert!(at(9, 5) >> 16 > at(9, 5) & 255, "{:x}", at(9, 5));
+        assert!(at(6, 6) >> 16 < at(6, 6) & 255, "{:x}", at(6, 6));
         assert_eq!((at(5, 4), at(10, 4), at(7, 1), at(7, 10)), (0, 0, 0, 0));
         // half a pixel over: its edges at half coverage
         let mut l = List::new();
@@ -3111,10 +3295,23 @@ mod tests {
         assert_eq!(fills, 1);
         let px = play(&frame, 16, 8);
         let at = |x: usize, y: usize| px[y * 16 + x];
-        // the box is 4.5 x 4.5 from (3, 1): its quarters
+        // the box is 4.5 x 4.5 from (3, 1): its quarters, the most of each
+        // (bilinear: mixed towards the middle)
+        let most = |p: u32| {
+            let (r, g, b) = (p >> 16 & 255, p >> 8 & 255, p & 255);
+            if r > 0x80 && g > 0x80 {
+                'y'
+            } else if r > g && r > b {
+                'r'
+            } else if g > b {
+                'g'
+            } else {
+                'b'
+            }
+        };
         assert_eq!(
-            (at(4, 2), at(6, 2), at(4, 4), at(6, 4)),
-            (0xff0000, 0x00ff00, 0x0000ff, 0xffff00)
+            [at(4, 2), at(6, 2), at(4, 4), at(6, 4)].map(most),
+            ['r', 'g', 'b', 'y']
         );
         assert_eq!((at(2, 2), at(9, 2), at(4, 7)), (0, 0, 0));
         // a list that ends in the op's middle draws what came before
@@ -3371,5 +3568,63 @@ mod tests {
         l.set_gradient(Some((0.0, 0.0, 1.0, 0.0, &[(0xffff_ffff, 0.0)])));
         l.rect(0.0, 0.0, 4.0, 4.0);
         assert_eq!(play_list(&l, 4, 4)[5], 0x808080);
+    }
+
+    /// A layer: drawn as one picture of its box, the same pixels as the
+    /// node drawn as any other (half-transparent ones too); faded, its
+    /// overlaps fade as one; kept while its lists stay, made again when
+    /// one under it changes.
+    #[test]
+    fn layers_draw_one_picture() {
+        let mut child = List::new();
+        child.fill_rect(0, 0, 4, 4, 0xffff_0000);
+        let mut inner = List::new();
+        inner.fill_rect(0, 0, 6, 6, 0xff00_00ff);
+        inner.fill_rect(5, 5, 3, 3, 0x8000_ff00);
+        inner.node(2);
+        let mut frame = List::new();
+        frame.clear(0xffff_ffff);
+        frame.node(1);
+        let inner = Arc::new(inner);
+        let tree = |layer: bool, alpha: u8, child: &Arc<List>| {
+            let mut n = Node::new(inner.clone(), 2, 1, 8, 8, true);
+            n.layer = layer;
+            n.alpha = alpha;
+            let c = Node::new(child.clone(), 4, 0, 4, 4, true);
+            BTreeMap::from([(1, n), (2, c)])
+        };
+        let child = Arc::new(child);
+        let mut f = frame.clone();
+        f.set_nodes(tree(false, 255, &child));
+        let plain = play_list(&f, 12, 10);
+        f.set_nodes(tree(true, 255, &child));
+        assert_eq!(play_list(&f, 12, 10), plain);
+        // faded: the red over the blue isn't seen through
+        f.set_nodes(tree(true, 128, &child));
+        let px = play_list(&f, 12, 10);
+        let at = |x: usize, y: usize| px[y * 12 + x];
+        assert_eq!(at(7, 2), 0xff7f7f, "red, half");
+        assert_eq!(at(3, 2), 0x7f7fff, "blue, half");
+        f.set_nodes(tree(false, 128, &child));
+        let px = play_list(&f, 12, 10);
+        assert_ne!(px[2 * 12 + 7], 0xff7f7f, "without a layer, the blue shows under");
+        // kept from frame to frame; made again for a new list under it
+        let mut sc = Scratch::default();
+        let mut images = Vec::new();
+        for c in [child.clone(), child.clone(), Arc::new(List::new())] {
+            let mut f = frame.clone();
+            f.set_nodes(tree(true, 255, &c));
+            f.render(12, 10, &mut sc, |d| {
+                if let Draw::Image { image, .. } = d {
+                    images.push(image.clone());
+                }
+            });
+        }
+        assert!(Arc::ptr_eq(&images[0], &images[1]));
+        assert!(!Arc::ptr_eq(&images[1], &images[2]));
+        assert_eq!(sc.layers.len(), 1);
+        // a frame without it: dropped
+        frame.render(12, 10, &mut sc, |_| {});
+        assert!(sc.layers.is_empty());
     }
 }

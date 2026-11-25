@@ -75,9 +75,29 @@ public class View {
 
     public static float DisabledAlpha => 0.38;
 
+    // Drawn as one picture (Android's hardware layer): the view and all
+    // in it played into an image of its box, kept while none of it
+    // changes, and that image drawn under its translation, scale,
+    // rotation and alpha. A group that fades fades as one (what is over
+    // what doesn't show through); a view that moves or turns draws one
+    // image a frame however much is in it. It costs the image's memory
+    // (4 bytes a pixel) and playing it again whenever something in it
+    // changes: for what animates while its content stays.
+    public bool Layer {
+        get { return layer; }
+        set {
+            if (layer != value) {
+                layer = value;
+                SetLayer(this, value);
+                Stale();
+            }
+        }
+    }
+
     private int background;
     private bool hidden;
     private bool disabled;
+    private bool layer;
     // placed by a layout once: a move after is a change
     private bool placed;
     // translation, scale, rotation, alpha: none until one is set
@@ -559,6 +579,7 @@ public class View {
     private static extern void Place(View view, int x, int y, int width, int height, bool clip);
     private static extern void Transform(View view, float x, float y, float scaleX, float scaleY, float degrees,
         float pivotX, float pivotY, float alpha);
+    private static extern void SetLayer(View view, bool layer);
     private static extern void DrawNode(View view);
     private static extern void ShowNode(View view);
 }

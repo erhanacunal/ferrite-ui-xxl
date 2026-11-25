@@ -96,6 +96,7 @@ enum Op {
     ViewRecorded,
     ViewPlace,
     ViewTransform,
+    ViewLayer,
     ViewDraw,
     ViewShow,
 }
@@ -224,6 +225,7 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
         &[R, F, F, F, F, F, F, F, F],
         V,
     ),
+    (VIEW, "SetLayer", Op::ViewLayer, &[R, B], V),
     (VIEW, "DrawNode", Op::ViewDraw, &[R], V),
     (VIEW, "ShowNode", Op::ViewShow, &[R], V),
     (IMAGE, "Decode", Op::ImageDecode, &[R, S], B),
@@ -605,7 +607,12 @@ impl Vm {
                     _ => i.height(),
                 })
             }
-            Op::ViewRecord | Op::ViewPlace | Op::ViewTransform | Op::ViewDraw | Op::ViewShow
+            Op::ViewRecord
+            | Op::ViewPlace
+            | Op::ViewTransform
+            | Op::ViewLayer
+            | Op::ViewDraw
+            | Op::ViewShow
                 if a(0) == 0 =>
             {
                 return Err(Fault::NullReference);
@@ -635,6 +642,10 @@ impl Vm {
                 let alpha = libm::floorf(f(8, 1.0).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                 let n = self.node(a(0));
                 (n.matrix, n.alpha) = (matrix, alpha);
+                0
+            }
+            Op::ViewLayer => {
+                self.node(a(0)).layer = a(1) != 0;
                 0
             }
             Op::ViewRecord => {

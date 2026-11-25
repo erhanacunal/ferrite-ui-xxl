@@ -13,7 +13,7 @@
 //! text's draw (`Player::ran`); a shape's anti-aliasing is its vertices'
 //! coverage (gfx `tess`) times their colour; a gradient is a 256-texel
 //! texture of the frame, sampled bilinear; an image is a premultiplied copy
-//! of its pixels, made the first time it is drawn and kept while the image
+//! of its pixels (sampled bilinear), made the first time it is drawn and kept while the image
 //! lives (under a matrix that turns it: the triangles of its rectangle,
 //! each corner's place in it worked out through the matrix). The screen goes in full-width strips of at most [`FRAME_TILES`]
 //! tiles, one GPU frame each, the triangles whole (the GPU clips them).
@@ -1810,7 +1810,9 @@ impl Player {
                         img.width() as usize,
                         img.height() as usize,
                         t.stride,
-                        Filter::Nearest,
+                        // (as it is, each pixel its texel's; scaled or
+                        // turned, smooth: as the software player's)
+                        Filter::Bilinear,
                     )
                 }
                 Tex::Mask(k) => {

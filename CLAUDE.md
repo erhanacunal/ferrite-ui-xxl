@@ -40,7 +40,12 @@ Working branch: `main`.
   where it is: a shape is worked out with the whole pixels of the
   matrix's translation taken off (`Draw::Tris` / `Mask`'s `dx`, `dy` say
   where it is drawn; the fill is in the shape's coordinates), nor the
-  clip (kept uncut, and as one clip cut it).
+  clip (kept uncut, and as one clip cut it). A layer node (`Node::layer`, a view's
+  `Layer`) is played by the software player into an `Image` of its box
+  (over black and over white: the difference gives the alpha), kept in
+  the `Scratch` by node id while its lists (`Arc`s) and nodes stay, and
+  drawn as an image under the node's matrix and alpha; images under a
+  matrix are sampled bilinear in both players.
 - `crates/text` — text: FreeType (`vendor/freetype`, 2.13.3, FTL) built by
   its build.rs with `cc` (TrueType, sfnt, autofit, smooth only; our
   `c/ftsystem.c`: memory from Rust's allocator, no files; on the board
