@@ -1,12 +1,13 @@
 //! Golden tests of the screen and of each window: the board on the host
 //! (`ferrite_cc::sim`) boots the status bar and the launcher, starts two
 //! apps from the launcher, switches between them, shows the recent apps
-//! and closes one there; at each step a hash of the screen's pixels and of
-//! the windows' is compared with `tests/golden.txt`.
+//! and closes one there (`switching`); a list stretched past its ends and
+//! its thumb (`scroll`). At each step a hash of the screen's pixels and of
+//! the windows' is compared with `tests/golden/<test>.txt`.
 //!
 //! A difference fails the test and writes the pictures (BMP) into
-//! `target/golden/`, the screen's and the windows' that differ, to look
-//! at. `FERRITE_BLESS=1 cargo test -p ferrite-cc --test golden` writes the
+//! `target/golden/<test>/`, the screen's and the windows' that differ, to
+//! look at. `FERRITE_BLESS=1 cargo test -p ferrite-cc --test golden` writes the
 //! pictures of every step there and takes the new hashes as the golden
 //! ones (after looking at them).
 
@@ -18,16 +19,19 @@ use ferrite_cc::sim::{self, Dirs, HEIGHT, LAUNCHER, STATUS_BAR, Sim, WIDTH};
 const VIEWS: &str = "com.example.views";
 const ANIMATION: &str = "com.example.animation";
 
-fn golden_file() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden.txt")
+/// The golden hashes of test `name`.
+fn golden_file(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/golden/{name}.txt"))
 }
 
-fn out_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/golden")
+/// Where test `name`'s pictures go.
+fn out_dir(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/golden").join(name)
 }
 
 /// The steps' hashes, compared (or blessed) at the end.
 struct Golden {
+    name: String,
     want: BTreeMap<String, u64>,
     got: BTreeMap<String, u64>,
     bless: bool,
@@ -35,8 +39,8 @@ struct Golden {
 }
 
 impl Golden {
-    fn new() -> Golden {
-        let text = std::fs::read_to_string(golden_file()).unwrap_or_default();
+    fn new_in(name: &str) -> Golden {
+        let text = std::fs::read_to_string(golden_file(name)).unwrap_or_default();
         let want = (text.lines())
             .filter_map(|l| {
                 let (name, h) = l.split_once(' ')?;
@@ -44,8 +48,9 @@ impl Golden {
             })
             .collect();
         let bless = std::env::var_os("FERRITE_BLESS").is_some_and(|v| v != "0");
-        let _ = std::fs::create_dir_all(out_dir());
+        let _ = std::fs::create_dir_all(out_dir(name));
         Golden {
+            name: name.into(),
             want,
             got: BTreeMap::new(),
             bless,
@@ -64,7 +69,7 @@ impl Golden {
             ));
         }
         if !same || self.bless {
-            let path = out_dir().join(format!("{name}.bmp"));
+            let path = out_dir(&self.name).join(format!("{name}.bmp"));
             std::fs::write(&path, sim::bmp(pixels, w, h)).unwrap();
         }
         assert!(self.got.insert(name.into(), got).is_none(), "{name} twice");
@@ -86,8 +91,10 @@ impl Golden {
             let text: String = (self.got.iter())
                 .map(|(n, h)| format!("{n} {h:016x}\n"))
                 .collect();
-            std::fs::write(golden_file(), text).unwrap();
-            eprintln!("blessed {} pictures (in {})", self.got.len(), out_dir().display());
+            let file = golden_file(&self.name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+            eprintln!("blessed {} pictures (in {})", self.got.len(), out_dir(&self.name).display());
             return;
         }
         let missing: Vec<&String> = self.want.keys().filter(|k| !self.got.contains_key(*k)).collect();
@@ -95,7 +102,7 @@ impl Golden {
             self.wrong.is_empty() && missing.is_empty(),
             "pictures differ from the golden ones (written into {}):\n{}\nnot made: {missing:?}\n\
              (if they are right: FERRITE_BLESS=1 cargo test -p ferrite-cc --test golden)",
-            out_dir().display(),
+            out_dir(&self.name).display(),
             self.wrong.join("\n")
         );
     }
@@ -117,7 +124,7 @@ const SECOND: u64 = 1_000_000;
 fn launcher_two_apps_switching() {
     let packages = Dirs::examples(&["statusbar", "launcher", "views", "animation"]).unwrap();
     let mut s = Sim::new(Box::new(packages));
-    let mut g = Golden::new();
+    let mut g = Golden::new_in("switching");
     s.boot(&[]).unwrap();
     s.run_for(SECOND);
     g.step(&s, "1-home", &[STATUS_BAR, LAUNCHER]);
@@ -179,4 +186,47 @@ fn the_sim_is_deterministic() {
         (sim::hash(s.screen()), s.log.clone())
     };
     assert_eq!(run(), run());
+}
+
+#[test]
+fn scroll_stretches_and_shows_its_thumb() {
+    const SCROLL: &str = "com.example.scroll";
+    let packages = Dirs::examples(&["statusbar", "launcher", "scroll"]).unwrap();
+    let mut s = Sim::new(Box::new(packages));
+    s.wm.open = ferrite_wm::Anim::None;
+    s.boot(&[SCROLL]).unwrap();
+    s.settle(SECOND);
+    let mut g = Golden::new_in("scroll");
+    g.step(&s, "1-top", &[]);
+    // pulled down at the top: it stretches from there, the thumb shows
+    s.touch(-2, 900, 300);
+    for y in (320..=600).step_by(20) {
+        s.run_for(sim::FRAME_US);
+        s.touch(-3, 900, y);
+    }
+    s.run_for(sim::FRAME_US);
+    g.step(&s, "2-pulled", &[]);
+    // let go: it springs back
+    s.touch(-4, 900, 600);
+    s.run_for(100_000);
+    g.step(&s, "3-springing", &[]);
+    s.run_for(400_000);
+    g.step(&s, "4-back", &[]);
+    // a slow drag up: it scrolls, the thumb further down
+    s.drag((900, 700), (900, 400), 30);
+    g.step(&s, "5-scrolled", &[]);
+    // nothing for two seconds (the drag's little fling ends): the thumb
+    // has faded
+    s.run_for(2 * SECOND);
+    g.step(&s, "6-faded", &[]);
+    // flung back to the top hard: it reaches it fast, stretches, springs
+    s.drag((900, 300), (900, 700), 4);
+    s.run_for(50_000);
+    g.step(&s, "7-flung-stretched", &[]);
+    s.run_for(100_000);
+    g.step(&s, "8-flung-springing", &[]);
+    s.run_for(SECOND);
+    g.step(&s, "9-flung-rest", &[]);
+    let _ = s.pid(SCROLL).expect("it runs");
+    g.finish();
 }

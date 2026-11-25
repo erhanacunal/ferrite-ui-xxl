@@ -279,7 +279,16 @@ carry no state).
   the view that had the touch gets `Input.Cancel` (no click; `OnTouch`'s
   `action` may now be one, `Input.IsCancel`), and lifted while moving it
   flings the child on (`Fling(pixelsPerSecond)`, `Flinging`), slowing to
-  1/e every 330 ms; a touch stops a fling and scrolls at once. A view that
+  1/e every 330 ms; a touch stops a fling and scrolls at once. Past an
+  end it stretches, as Android 12 does: a finger pulling on beyond the
+  start or the end scales the child along the axis from that end (its
+  `ScaleY` / `ScaleX` about its edge there; less the further it goes, at
+  most `1 + MaxStretch`, 0.2), let go it springs back (critically damped,
+  `Spring` 14 radians a second); a fling that reaches an end stretches it
+  by its speed, and back (`Overscroll`: how far, the finger's pixels).
+  The thumb (`ScrollBar`, `ScrollBarColor`; a `ScrollThumb`) shows while
+  it scrolls and fades 300 ms after (in 250): its length the part shown,
+  its place the offset; it moves and fades as a node. A view that
   takes a touch for a gesture of its own calls `Claim()`: the groups above
   stop watching it (`ViewGroup.OnClaimed`), so a `ScrollView` inside
   another keeps what it started. The pieces, after Flutter's gestures (as

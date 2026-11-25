@@ -74,8 +74,9 @@ Working branch: `main`.
   software player, `Ferrite.System`) by a clock of its own: the same
   inputs give the same pixels. `tests/golden.rs` drives it (launcher, two
   apps, switching, the recent apps, a close) against hashes of the screen
-  and the windows in `tests/golden.txt`; a difference writes the pictures
-  into `target/golden/`, `FERRITE_BLESS=1` takes new ones (look first).
+  and the windows in `tests/golden/<test>.txt` (`switching`, `scroll`); a
+  difference writes the pictures into `target/golden/<test>/`,
+  `FERRITE_BLESS=1` takes new ones (look first).
   `fr sim` shows it in a window (`minifb`; mouse = finger, H home, R the
   recent apps; `--release` for the real pace).
 - `bsp/exynos4412` — the firmware (its own cargo workspace, custom target
@@ -134,7 +135,8 @@ Working branch: `main`.
   `Padding`, `Stack`, ...) on the one retained tree, `Widgets.fr` with
   `TextView`, `Button`, `Window`, `Controls.fr`: `CheckBox`, `RadioButton`,
   `Switch`, `Slider`, `ProgressBar`, `Divider`, `ImageView.fr`, `Canvas.fr`,
-  `Scroll.fr`: `ScrollView`, `Animation.fr`: `Animator`, Flutter's curves
+  `Scroll.fr`: `ScrollView` (fling, Android 12's stretch past an end, a
+  fading thumb), `Animation.fr`: `Animator`, Flutter's curves
   (a view's `TranslationX` / `Scale` / `Rotation` / `Alpha` and `FadeTo` /
   `SlideTo` / ... are in `View.fr`),
   `Gesture.fr`: Flutter's constants and velocity tracker, from

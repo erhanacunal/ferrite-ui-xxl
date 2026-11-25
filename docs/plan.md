@@ -972,19 +972,39 @@ opaque.
   ~10 s in debug, 1.3 s in release. `fr sim`: in a window (`minifb`), by
   the real clock, mouse as the finger. On the board: a card swiped up
   over HTTP touches, its process `killed`, the other card in the middle.
+- 2026-11-25: a scroll's stretch and thumb (`lib/Scroll.fr`). Past an
+  end a `ScrollView` stretches as Android 12's does: what a finger pulls
+  beyond the start or the end (taken back first when it turns, the rest
+  scrolling) scales the child along the axis about its edge there, `1 +
+  0.2 (1 - 1 / (1 + 2 f))` for `f` the pull over the view's length; let
+  go, a critically damped spring (14 rad/s, steps of 4 ms each frame)
+  takes it back; a fling that reaches an end goes on as the spring's
+  speed. A touch catches a spring as it does a fling. The thumb, a
+  `ScrollThumb` child over the content, moves with the offset and fades
+  (Alpha, as a node: nothing drawn; an alpha-0 node is skipped by the
+  players) 300 ms after the last move. Golden tests of it in the sim
+  (`tests/golden/scroll.txt`: a pull, the spring, a scroll and its
+  thumb, the thumb faded, a fling into the top: stretched ~5 %,
+  springing, at rest); the switching test's pictures unchanged (the
+  launcher's scroll view: its thumb hidden). The golden hashes are a file
+  a test now (`tests/golden/<test>.txt`, pictures in
+  `target/golden/<test>/`). Board: a pull at the top stretches, a fling
+  into the top stretches and springs back. Screenshots taken during a
+  fling are torn at times, the panel not (looked at): a frame drawn into
+  the buffer while CPU3 still reads it, the screenshot isn't held against
+  the display's swap (`GET /api/screen` to copy between two frames, if
+  it matters).
 
 ## Next steps
 
 1. Views next: a scroll frame's rest (the GPU's 2.4 ms of 4.35: every
-   tile changes; the rows' damage adds), a scroll bar and overscroll, the full
+   tile changes; the rows' damage adds), the full
    gesture set as recognizers (long press, double tap, scale) when
    something needs them; text input with a keyboard, a disabled state, gravity and alignment, focus and keys,
    animation's rest (a faded group as one layer, which needs drawing
    into a buffer; a clip that turns with its view; the frame clock from
    the panel's vsync instead of 16.7 ms; springs; a ripple on a press;
-   transitions when a view is added or removed), then windows: a surface per app, the
-   compositor, the status bar, switching ("Windows and the compositor"
-   above, its steps 1-5). The display side: the triangle count (~1.3 us each,
+   transitions when a view is added or removed). The display side: the triangle count (~1.3 us each,
    CPU + GP + PP: small round shapes as cached coverage, like glyphs);
    turned text as glyph quads on the GPU (no mask: 4 ms of the matrix
    example's 10); filtered image
@@ -992,8 +1012,7 @@ opaque.
    that isn't a rectangle (a `ClipRect` under a `Rotate`, `ClipPath`);
    drawing into a cached buffer (blending reads the
    uncached framebuffer back) is decided with the views (2026-11-24: the
-   user's call), as part of how views cache what they draw; then
-   phase 5's windows and views (`View.OnDraw(Canvas)`, invalidate). Later
+   user's call), as part of how views cache what they draw. Later
    for speed: inlining small methods (constructors and accessors that only
    move fields), a generational collector.
 2. Packed `byte[]`, string interpolation, `StringBuilder`.
