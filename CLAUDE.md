@@ -142,7 +142,9 @@ Working branch: `main`.
   `Gesture.fr`: Flutter's constants and velocity tracker, from
   ferrite-ui-xl's `gesture.rs`, and `GestureDetector`: tap, double tap,
   long press, scale; fingers past the first reach views through
-  `View.DispatchPointer`);
+  `View.DispatchPointer`; `TextField.fr`, `Keyboard.fr`: a line to edit
+  and the soft keyboard the `Window` shows under the tree while a view
+  that wants it has the focus; focus, keys and `Enabled` in `View.fr`);
   the VM keeps a render node per `View` object (`Vm::nodes`: its display
   list, its box, its matrix and alpha; `View.Record` / `Recorded` /
   `Place` / `Transform` / `DrawNode` / `ShowNode` in `intrinsics.rs`), gfx

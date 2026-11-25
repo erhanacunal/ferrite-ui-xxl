@@ -1031,11 +1031,23 @@ opaque.
   `View.DispatchPointer` along the first finger's path (Android's pointer
   down / up); before, it dropped them. `examples/gestures`: a card to
   pinch, double tap back, long press for a colour.
+- 2026-11-25: focus, keys and text input. Views take the keys with the
+  focus (`Focusable`, `RequestFocus`, `OnKey`; Tab moves it, Enter
+  clicks); `TextField` (caret, scrolling, blink, submit); the soft
+  keyboard (`Keyboard`, in the framework: views of buttons, as the app's
+  own input method) under the tree while an editor has the focus, the
+  tree laid out above it (`WindowRoot`: the window's root is now a group
+  of the content and the keyboard: one node more); `Enabled` (no taps,
+  faded by its node's alpha). Golden `input`: the keyboard, typing on it,
+  console keys, sending.
 
 ## Next steps
 
 1. Views next: a scroll frame's rest (the GPU's 2.4 ms of 4.35: every
-   tile changes; the rows' damage adds); text input with a keyboard, a disabled state, gravity and alignment, focus and keys,
+   tile changes; the rows' damage adds); text input's rest (several
+   lines, selection, copy and paste, a field kept in sight above the
+   keyboard in a ScrollView, key repeat, Shift+Tab, the board's own
+   keys), gravity and alignment,
    animation's rest (a faded group as one layer, which needs drawing
    into a buffer; a clip that turns with its view; the frame clock from
    the panel's vsync instead of 16.7 ms; springs; a ripple on a press;

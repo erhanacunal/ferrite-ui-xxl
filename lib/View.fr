@@ -48,8 +48,36 @@ public class View {
     // a finger is down on it
     public bool Pressed { get; private set; }
 
+    // Takes the keys (Android's focus): RequestFocus, or Tab from the view
+    // before it. A view that wants the soft keyboard while it has them
+    // says so (WantsKeyboard: a TextField).
+    public bool Focusable { get; set; }
+    public bool Focused { get; private set; }
+    public virtual bool WantsKeyboard => false;
+
+    // Off: it takes no taps and no keys (its touches go nowhere: not to
+    // the views under it) and shows faded (its alpha times DisabledAlpha:
+    // its node's, nothing drawn again).
+    public bool Enabled {
+        get { return !disabled; }
+        set {
+            if (disabled == value) {
+                disabled = !value;
+                if (disabled) {
+                    if (Pressed) { SetPressed(false); }
+                    if (Focused) { ClearFocus(); }
+                }
+                Moving();
+                Moved();
+            }
+        }
+    }
+
+    public static float DisabledAlpha => 0.38;
+
     private int background;
     private bool hidden;
+    private bool disabled;
     // translation, scale, rotation, alpha: none until one is set
     private Motion motion;
     // its list must be recorded again; a view below it must
@@ -183,7 +211,8 @@ public class View {
     // the node's properties from the motion's; a frame
     private void Moved() {
         Motion m = motion;
-        Transform(this, m.X, m.Y, m.ScaleX, m.ScaleY, m.Rotation, m.PivotLeft(Width), m.PivotTop(Height), m.Alpha);
+        float alpha = disabled ? m.Alpha * DisabledAlpha : m.Alpha;
+        Transform(this, m.X, m.Y, m.ScaleX, m.ScaleY, m.Rotation, m.PivotLeft(Width), m.PivotTop(Height), alpha);
         Stale();
     }
 
@@ -435,11 +464,53 @@ public class View {
         return false;
     }
 
+    // The window the view is in (null: none yet).
+    public Window Window {
+        get {
+            View v = this;
+            while (v.Parent != null) { v = v.Parent; }
+            return v.Root;
+        }
+    }
+
+    // The keys come to this view (false: it can't take them: not
+    // Focusable, disabled, hidden or in no window).
+    public bool RequestFocus() {
+        Window w = Window;
+        if (w == null || !Focusable || !Enabled || !Visible) { return false; }
+        w.Focus(this);
+        return true;
+    }
+
+    public void ClearFocus() {
+        Window w = Window;
+        if (Focused && w != null) { w.Focus(null); }
+    }
+
+    // The window's: the view has the keys, or no longer.
+    public void SetFocused(bool focused) {
+        if (Focused != focused) {
+            Focused = focused;
+            Invalidate();
+            OnFocusChanged(focused);
+        }
+    }
+
+    public virtual void OnFocusChanged(bool focused) { }
+
+    // A key while the view has the focus: a character, or one of Input's
+    // Key*. True: taken (else the window's: Tab moves the focus, Enter or
+    // a space clicks a clickable view, the rest to Window.Handler).
+    public virtual bool OnKey(int key) {
+        return false;
+    }
+
     // The default: a view with OnClick (or Clickable) is pressed while a
     // finger is on it and clicked when the finger lifts inside it (not
-    // when the touch is cancelled).
+    // when the touch is cancelled). Disabled: taken, nothing done.
     public virtual bool OnTouch(int action, int x, int y) {
         if (OnClick == null && !Clickable) { return false; }
+        if (disabled) { return true; }
         bool inside = x >= 0 && y >= 0 && x < Width && y < Height;
         if (Input.IsDown(action)) {
             SetPressed(true);

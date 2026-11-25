@@ -302,6 +302,23 @@ carry no state).
   ms). `Looper.Millis()` is the time of the looper's turn (milliseconds;
   for differences), `Math.Exp`, `Math.Sqrt`, `Math.Abs` (floats).
   `examples/scroll`.
+- **Focus, keys, text input** (`examples/input`): a `Focusable` view
+  takes the keys after `RequestFocus()` (`Focused`, `OnFocusChanged`,
+  `ClearFocus()`, `View.Window`); a key (what -1: a character, or
+  `Input.KeyBackspace` / `KeyTab` / `KeyEnter` / `KeyEscape` / `KeyLeft` /
+  `KeyRight` / `KeyHome` / `KeyEnd` / `KeyDelete`; a console's CR and DEL
+  as Enter and Backspace) goes to its `OnKey(key)` first; not taken, Tab
+  moves the focus to the next focusable view in the tree's order, Enter
+  or a space clicks the view with it, the rest go to `Window.Handler`.
+  `TextField(text, hint, size, onChanged, onSubmit)`: one line to edit
+  (a tap focuses it and puts the caret there; `Text`, `Caret`, `Hint`; a
+  blinking caret; scrolls to keep it in sight; Enter submits and lets the
+  focus go). While a view that `WantsKeyboard` has the focus the window
+  shows its `Keyboard` at the bottom (letters with Shift, a page of
+  digits and signs, Del, Enter; it slides in) and lays the tree out above
+  it (`Window.SoftKeyboard` false: none, `KeyboardShown`). `Enabled`
+  false: a view takes no taps or keys and shows at `View.DisabledAlpha`
+  (0.38) of its alpha (its node's).
 - **Gestures** (`examples/gestures`): `GestureDetector(child, onTap,
   onDoubleTap, onLongPress, onScale)` (Flutter's GestureDetector,
   Android's GestureDetector and ScaleGestureDetector) wraps a child that

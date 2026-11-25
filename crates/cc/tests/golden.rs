@@ -230,3 +230,41 @@ fn scroll_stretches_and_shows_its_thumb() {
     let _ = s.pid(SCROLL).expect("it runs");
     g.finish();
 }
+
+#[test]
+fn input_fields_and_the_soft_keyboard() {
+    const INPUT: &str = "com.example.input";
+    let packages = Dirs::examples(&["statusbar", "launcher", "input"]).unwrap();
+    let mut s = Sim::new(Box::new(packages));
+    s.wm.open = ferrite_wm::Anim::None;
+    s.boot(&[INPUT]).unwrap();
+    // (not settle: the caret blinks)
+    s.run_for(SECOND);
+    let mut g = Golden::new_in("input");
+    // the name field has the focus: the keyboard slid in under the form
+    g.step(&s, "1-keyboard", &[]);
+    // keys on the soft keyboard: Shift, a, then the second row's s, d
+    let rows = |r: i32| HEIGHT - 8 - (3 - r) * 66 - 29;
+    let key = |r: i32, k: i32, indent: i32| {
+        // a row of ten keys (two parts each) and spacing: the key's middle
+        let w = (WIDTH - 16 - 9 * 8) as f32 / 20.0;
+        (8 + ((indent as f32 + 2.0 * k as f32 + 1.0) * w) as i32 + 8 * k, rows(r))
+    };
+    let (x, y) = (8 + 30, rows(2));
+    s.tap(x, y);
+    for (k, indent) in [(0, 1), (1, 1), (2, 1)] {
+        let (x, y) = key(1, k, indent);
+        s.tap(x, y);
+    }
+    s.run_for(100_000);
+    g.step(&s, "2-typed", &[INPUT]);
+    // console keys: Enter to the city, "Ank", Enter sends
+    let pid = s.pid(INPUT);
+    for k in [10, 'A' as i32, 'n' as i32, 'k' as i32, 13] {
+        s.send(pid, -1, k, None);
+        s.run_for(sim::FRAME_US);
+    }
+    s.run_for(SECOND);
+    g.step(&s, "3-sent", &[INPUT]);
+    g.finish();
+}

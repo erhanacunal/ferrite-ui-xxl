@@ -1,0 +1,134 @@
+namespace Ferrite;
+
+// The soft keyboard (Android's input method, in the app's window): the
+// Window shows it at the bottom while a view that WantsKeyboard has the
+// focus, and gives its keys to Window.Key as a hardware key's. Letters
+// (Shift: the next one a capital), a page of digits and signs (?123 /
+// ABC), Del (Backspace), Enter, space.
+public class Keyboard : Container {
+    private Window window;
+    private Column letters;
+    private Column signs;
+    private Button[] letterKeys = new Button[26];
+    private int letterCount;
+    private bool shift;
+    private Button shiftKey;
+
+    public int KeySize => 26;
+
+    public Keyboard(Window window) : base(color: 0xff263238, padding: 8) {
+        this.window = window;
+        letters = new Column(spacing: 8, shrink: true, children: new View[] {
+            Row("qwertyuiop", null, null, 0),
+            Row("asdfghjkl", null, null, 1),
+            Row("zxcvbnm", ShiftKey(), Del(), 0),
+            Bottom("?123")
+        });
+        signs = new Column(spacing: 8, shrink: true, children: new View[] {
+            Row("1234567890", null, null, 0),
+            Row("@#$%&-+()/", null, null, 0),
+            Row("*\"':;!?_", null, Del(), 0),
+            Bottom("ABC")
+        });
+        Add(letters);
+    }
+
+    // back to the letters, small
+    public void Reset() {
+        shift = false;
+        Page(letters);
+        Shifted();
+    }
+
+    private void Page(Column page) {
+        if (Child != page) {
+            RemoveAll();
+            Add(page);
+        }
+    }
+
+    private Button Key(string label, ClickHandler onClick, int color = 0xff455a64) {
+        return new Button(label, onClick, size: KeySize, padding: 14, color: color, pressedColor: 0xff78909c);
+    }
+
+    private Button Letter(string c) {
+        return Key(c, v => {
+            Button b = v as Button;
+            window.Key(b.Text[0]);
+            if (shift) {
+                shift = false;
+                Shifted();
+            }
+        });
+    }
+
+    private Button ShiftKey() {
+        shiftKey = Key("Shift", v => {
+            shift = !shift;
+            Shifted();
+        }, 0xff37474f);
+        return shiftKey;
+    }
+
+    private Button Del() {
+        return Key("Del", v => { window.Key(Input.KeyBackspace); }, 0xff37474f);
+    }
+
+    // a row of `chars`, `before` and `after` them (1.5 keys wide),
+    // `indent` half keys in at each end
+    private Row Row(string chars, View before, View after, int indent) {
+        int n = chars.Length + (before != null ? 1 : 0) + (after != null ? 1 : 0) + indent;
+        View[] keys = new View[n];
+        int k = 0;
+        if (indent > 0) {
+            keys[k] = new Spacer(indent);
+            k++;
+        }
+        if (before != null) {
+            keys[k] = new Expanded(before, 3);
+            k++;
+        }
+        for (int i = 0; i < chars.Length; i++) {
+            Button b = Letter(Char.ToString(chars[i]));
+            if (Char.IsLetter(chars[i]) && letterCount < letterKeys.Length) {
+                letterKeys[letterCount] = b;
+                letterCount++;
+            }
+            keys[k] = new Expanded(b, 2);
+            k++;
+        }
+        if (after != null) {
+            keys[k] = new Expanded(after, 3);
+            k++;
+        }
+        if (indent > 0) {
+            View[] all = new View[n + 1];
+            for (int i = 0; i < n; i++) { all[i] = keys[i]; }
+            all[n] = new Spacer(indent);
+            keys = all;
+        }
+        return new Row(spacing: 8, children: keys);
+    }
+
+    private Row Bottom(string other) {
+        Column to = other == "ABC" ? letters : signs;
+        return new Row(spacing: 8, children: new View[] {
+            new Expanded(Key(other, v => {
+                if (Child == letters) { Page(signs); } else { Reset(); }
+            }, 0xff37474f), 3),
+            new Expanded(Letter(","), 2),
+            new Expanded(Key(" ", v => { window.Key(' '); }), 10),
+            new Expanded(Letter("."), 2),
+            new Expanded(Key("Enter", v => { window.Key(Input.KeyEnter); }, 0xff00897b), 3)
+        });
+    }
+
+    // the letters' labels for the shift
+    private void Shifted() {
+        for (int i = 0; i < letterCount; i++) {
+            Button b = letterKeys[i];
+            b.Text = shift ? b.Text.ToUpper() : b.Text.ToLower();
+        }
+        if (shiftKey != null) { shiftKey.Color = shift ? 0xff00897b : 0xff37474f; }
+    }
+}

@@ -366,6 +366,7 @@ public class Slider : View {
     }
 
     public override bool OnTouch(int action, int x, int y) {
+        if (!Enabled) { return true; }
         if (Input.IsDown(action)) {
             tracking = true;
             dragging = false;

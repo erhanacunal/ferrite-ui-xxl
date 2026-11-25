@@ -1,0 +1,53 @@
+namespace InputDemo;
+
+using Ferrite;
+
+// A form: two text fields (a tap gives one the soft keyboard; Enter goes
+// to the next, then sends), a switch that turns the Send button on and
+// off, what was sent under it. Keys from the console go to the field with
+// the focus too; Tab moves it. Key Escape (or a message 0) quits.
+class Program {
+    Window window;
+    TextField name;
+    TextField city;
+    Button send;
+    TextView sent;
+    int count;
+
+    void Send() {
+        count++;
+        sent.Text = count + ": " + name.Text + ", " + city.Text;
+    }
+
+    void On(int what, int arg, string text) {
+        if (what == 0 || (Input.IsKey(what) && arg == Input.KeyEscape)) {
+            Looper.Quit();
+        }
+    }
+
+    void Main() {
+        name = new TextField(hint: "Name", onSubmit: t => { city.RequestFocus(); });
+        city = new TextField(hint: "City", onSubmit: t => {
+            if (send.Enabled) { Send(); }
+        });
+        send = new Button("Send", v => { Send(); });
+        send.Focusable = true;
+        sent = new TextView("Nothing sent yet", color: 0xffb0bec5);
+        Switch on = new Switch("Sending on", value: true, onChanged: v => { send.Enabled = v; });
+        window = new Window(new Container(
+            color: 0xff11171a,
+            padding: 24,
+            child: new Column(
+                crossAxis: CrossAxis.Stretch,
+                spacing: 16,
+                children: new View[] {
+                    new TextView("Input", size: 48),
+                    name,
+                    city,
+                    new Row(spacing: 24, children: new View[] { send, on }),
+                    sent
+                })));
+        window.Handler = On;
+        name.RequestFocus();
+    }
+}

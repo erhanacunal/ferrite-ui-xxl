@@ -2990,7 +2990,8 @@ fn views_record_once_and_take_touches() {
     // each drawn once; b's padding after a, b inside it; one click; a
     // never drawn again, b for its press and its new color
     assert_eq!(h.out, [1, 1, 10, 3, 10, 1, 1, 1]);
-    assert_eq!(vm.nodes_live(), 5);
+    // (and the window's root)
+    assert_eq!(vm.nodes_live(), 6);
     let f = vm.take_frame().unwrap();
     let mut px = vec![0u32; 40 * 20];
     f.play(&mut ferrite_gfx::Surface::new(&mut px, 40, 20, 40).unwrap());
@@ -3629,6 +3630,115 @@ fn gesture_detector_taps_presses_and_scales() {
             1, 20, 150, // a scale: twice the span, between the fingers
             1,   // ended with the second finger
             113  // no tap
+        ]
+    );
+}
+
+/// Focus and keys: a tap gives a `TextField` the focus and the soft
+/// keyboard; keys edit it at the caret (a console's CR and DEL as Enter
+/// and Backspace); Enter submits and lets the focus go; Tab moves it
+/// over the focusable views (a disabled one skipped), Enter clicks a
+/// button with it; a disabled button takes no tap; keys no view takes go
+/// to the handler.
+#[test]
+fn focus_keys_and_text_fields() {
+    let fw = framework();
+    let app = build_app(
+        r#"
+        class Program {
+            Window window;
+            TextField field;
+            TextField other;
+            Button b;
+            Button off;
+            int clicks;
+            int step;
+
+            void Key(int k) {
+                Process.Send(Process.Id(), -1, k, null);
+            }
+
+            void Tap(View v, int x) {
+                int y = v.Top + v.Height / 2;
+                Process.Send(Process.Id(), -2, Input.Touch(x, y, 0), null);
+                Process.Send(Process.Id(), -4, Input.Touch(x, y, 0), null);
+            }
+
+            void Main() {
+                field = new TextField(hint: "name", onChanged: t => { Debug.Log("changed " + t); },
+                    onSubmit: t => { Debug.Log("submit " + t); });
+                b = new Button("b", v => { clicks++; });
+                b.Focusable = true;
+                off = new Button("off", v => { clicks += 100; });
+                off.Focusable = true;
+                off.Enabled = false;
+                other = new TextField("x");
+                window = new Window(new Column(crossAxis: CrossAxis.Stretch,
+                    children: new View[] { field, b, off, other }));
+                window.Handler = (what, arg, text) => { Debug.Log("handler " + what + " " + arg); };
+                Looper.PostDelayed(10, Next);
+            }
+
+            void Next() {
+                step++;
+                if (step == 1) {
+                    Tap(field, 10);
+                } else if (step == 2) {
+                    Debug.Log("focused " + field.Focused + " keyboard " + window.KeyboardShown);
+                    Key('h');
+                    Key('i');
+                    Key(Input.KeyLeft);
+                    Key('X');
+                    Key(127);
+                    Key(Input.KeyEnd);
+                    Key('!');
+                } else if (step == 3) {
+                    Debug.Log("text " + field.Text + " caret " + field.Caret);
+                    Key(13);
+                } else if (step == 4) {
+                    Debug.Log("focused " + field.Focused + " keyboard " + window.KeyboardShown);
+                    Key('q');
+                    Key(Input.KeyTab);
+                    Key(Input.KeyTab);
+                    Key(Input.KeyEnter);
+                } else if (step == 5) {
+                    Debug.Log("b " + b.Focused + " clicks " + clicks);
+                    Key(Input.KeyTab);
+                } else if (step == 6) {
+                    Debug.Log("other " + other.Focused);
+                    Tap(off, 10);
+                } else {
+                    Debug.Log("clicks " + clicks + " alpha " + off.Alpha);
+                    Looper.Quit();
+                    return;
+                }
+                Looper.PostDelayed(10, Next);
+            }
+        }
+        "#,
+        std::slice::from_ref(&fw),
+    )
+    .unwrap();
+    let mut vm = Vm::new(load(vec![fw, app]).unwrap(), Limits::default());
+    vm.screen = (400, 600);
+    let mut h = Rec::default();
+    vm.run_main(&mut h).unwrap();
+    assert_eq!(
+        h.log,
+        [
+            "focused true keyboard true",
+            "changed h",
+            "changed hi",
+            "changed hXi",
+            "changed hi",
+            "changed hi!",
+            "text hi! caret 3",
+            "submit hi!",
+            "focused false keyboard false",
+            "handler -1 113",
+            "b true clicks 1",
+            "other true",
+            "clicks 1 alpha 1"
         ]
     );
 }

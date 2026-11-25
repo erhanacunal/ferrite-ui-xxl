@@ -26,6 +26,20 @@ public class Input {
     // milliseconds (Android's MotionEvent.getEventTime): a touch's own
     // time, though it is handled later; outside a message, Looper.Millis().
     public static extern int Time();
+    // Keys that aren't characters (a key's arg, as a character's): past
+    // Unicode. A carriage return comes as KeyEnter, a DEL as
+    // KeyBackspace (a console's).
+    public static int KeyBackspace => 8;
+    public static int KeyTab => 9;
+    public static int KeyEnter => 10;
+    public static int KeyEscape => 27;
+    public static int KeyLeft => 0x110001;
+    public static int KeyRight => 0x110002;
+    public static int KeyHome => 0x110003;
+    public static int KeyEnd => 0x110004;
+    public static int KeyDelete => 0x110005;
+    // a key that makes a character
+    public static bool IsChar(int key) { return key >= 32 && key < 0x110000 && key != 127; }
     // a touch's arg (the system makes them; for tests)
     public static int Touch(int x, int y, int finger) { return (x & 4095) | ((y & 4095) << 12) | ((finger & 15) << 24); }
 }

@@ -1,0 +1,219 @@
+namespace Ferrite;
+
+// Called with a TextField's text: when it changed, or was submitted.
+public delegate void TextHandler(string text);
+
+// A line of text to edit (Android's EditText, Flutter's TextField): a tap
+// gives it the focus (and the soft keyboard) and puts the caret where it
+// was; characters go in at the caret, Backspace / Delete take one out,
+// Left / Right / Home / End move it; Enter submits (OnSubmit) and lets
+// the focus go (the keyboard hides). A text longer than the box scrolls
+// to keep the caret in sight; the caret blinks while it has the focus.
+public class TextField : View {
+    private string text = "";
+    private string hint = "";
+    private int size = 28;
+    private int color = 0xffffffff;
+    private int hintColor = 0xff78909c;
+    private int accent = 0xff26a69a;
+    private int caret;
+    // pixels of the text scrolled off at the left
+    private int scroll;
+    private bool caretOn;
+    // the blink's timer: which it is
+    private int blink;
+    private Paint paint = new Paint();
+
+    public int Pad => 12;
+
+    public TextHandler OnChanged { get; set; }
+    public TextHandler OnSubmit { get; set; }
+
+    public string Text {
+        get { return text; }
+        set {
+            string t = value == null ? "" : value;
+            if (t != text) {
+                text = t;
+                if (caret > text.Length) { caret = text.Length; }
+                Edited(false);
+            }
+        }
+    }
+
+    // shown while the text is empty
+    public string Hint {
+        get { return hint; }
+        set {
+            hint = value == null ? "" : value;
+            Invalidate();
+        }
+    }
+
+    // where characters go in: 0 .. Text.Length
+    public int Caret {
+        get { return caret; }
+        set {
+            caret = View.Clamp(value, 0, text.Length);
+            Edited(false);
+        }
+    }
+
+    public int TextSize => size;
+
+    public override bool WantsKeyboard => true;
+
+    public TextField(string text = "", string hint = "", int size = 28, TextHandler onChanged = null,
+        TextHandler onSubmit = null) {
+        this.text = text == null ? "" : text;
+        this.hint = hint == null ? "" : hint;
+        this.size = size;
+        caret = this.text.Length;
+        OnChanged = onChanged;
+        OnSubmit = onSubmit;
+        Focusable = true;
+        Clickable = true;
+    }
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        int w = maxWidth < View.Unbounded ? maxWidth : 10 * size;
+        SetSize(w, Screen.LineHeight(size) + 2 * Pad);
+        Reveal();
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        paint.Color = 0x14ffffff;
+        canvas.DrawRoundRect(0, 0, Width, Height, 8, 8, paint);
+        // the line under it: the accent's while it has the focus
+        paint.Color = Focused ? accent : 0xff546e7a;
+        int thick = Focused ? 3 : 1;
+        canvas.FillRect(0, Height - thick, Width, thick, paint.Color);
+        int line = Screen.LineHeight(size);
+        int top = (Height - line) / 2;
+        int baseline = top + Screen.TextAscent(size);
+        canvas.Save();
+        canvas.ClipRect(Pad, 0, Width - Pad, Height);
+        if (text.Length == 0) {
+            canvas.DrawText(Pad, baseline, hint, size, hintColor);
+        } else {
+            canvas.DrawText(Pad - scroll, baseline, text, size, color);
+        }
+        if (Focused && caretOn) {
+            int x = Pad - scroll + Screen.TextWidth(text.Substring(0, caret), size);
+            canvas.FillRect(x, top, 2, line, accent);
+        }
+        canvas.Restore();
+    }
+
+    public override bool OnTouch(int action, int x, int y) {
+        if (!Enabled) { return true; }
+        if (Input.IsDown(action)) {
+            RequestFocus();
+        } else if (Input.IsUp(action)) {
+            caret = IndexAt(x - Pad + scroll);
+            Edited(false);
+        }
+        return true;
+    }
+
+    // the place between characters nearest `x` pixels into the text
+    private int IndexAt(int x) {
+        int best = 0;
+        int far = int.Abs(x);
+        for (int i = 1; i <= text.Length; i++) {
+            int d = int.Abs(Screen.TextWidth(text.Substring(0, i), size) - x);
+            if (d < far) {
+                far = d;
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    public override void OnFocusChanged(bool focused) {
+        if (focused) {
+            Blink();
+        } else {
+            blink++;
+            caretOn = false;
+        }
+    }
+
+    public override bool OnKey(int key) {
+        if (key == Input.KeyEnter) {
+            if (OnSubmit != null) { OnSubmit(text); }
+            ClearFocus();
+            return true;
+        }
+        if (key == Input.KeyBackspace) {
+            if (caret > 0) {
+                text = text.Substring(0, caret - 1) + text.Substring(caret, text.Length - caret);
+                caret--;
+                Edited(true);
+            }
+            return true;
+        }
+        if (key == Input.KeyDelete) {
+            if (caret < text.Length) {
+                text = text.Substring(0, caret) + text.Substring(caret + 1, text.Length - caret - 1);
+                Edited(true);
+            }
+            return true;
+        }
+        if (key == Input.KeyLeft || key == Input.KeyRight || key == Input.KeyHome || key == Input.KeyEnd) {
+            if (key == Input.KeyLeft && caret > 0) { caret--; }
+            if (key == Input.KeyRight && caret < text.Length) { caret++; }
+            if (key == Input.KeyHome) { caret = 0; }
+            if (key == Input.KeyEnd) { caret = text.Length; }
+            Edited(false);
+            return true;
+        }
+        if (Input.IsChar(key)) {
+            text = text.Substring(0, caret) + Char.ToString((char)key) + text.Substring(caret, text.Length - caret);
+            caret++;
+            Edited(true);
+            return true;
+        }
+        return false;
+    }
+
+    // The text or the caret changed: drawn again, the caret in sight and
+    // on (it blinks from now).
+    private void Edited(bool changed) {
+        Reveal();
+        Invalidate();
+        if (Focused) { Blink(); }
+        if (changed && OnChanged != null) { OnChanged(text); }
+    }
+
+    // the scroll that keeps the caret in the box
+    private void Reveal() {
+        int room = Width - 2 * Pad - 2;
+        if (room <= 0) {
+            scroll = 0;
+            return;
+        }
+        int x = Screen.TextWidth(text.Substring(0, caret), size);
+        if (x - scroll > room) { scroll = x - room; }
+        if (x < scroll) { scroll = x; }
+        int most = int.Max(0, Screen.TextWidth(text, size) - room);
+        if (scroll > most) { scroll = most; }
+        if (scroll < 0) { scroll = 0; }
+    }
+
+    // the caret on, off in 500 ms, on again ... while it has the focus
+    private void Blink() {
+        blink++;
+        caretOn = true;
+        Invalidate();
+        int mine = blink;
+        Looper.PostDelayed(500, () => Toggle(mine));
+    }
+
+    private void Toggle(int mine) {
+        if (mine != blink || !Focused) { return; }
+        caretOn = !caretOn;
+        Invalidate();
+        Looper.PostDelayed(500, () => Toggle(mine));
+    }
+}

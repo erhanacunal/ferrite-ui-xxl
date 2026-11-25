@@ -84,6 +84,7 @@ public class TextView : View {
 // lifts inside it.
 public class Button : TextView {
     private Paint box = new Paint();
+    private Paint ring;
     private int face = 0xff3949ab;
     private int pressedFace = 0xff283593;
     private int padding;
@@ -111,6 +112,7 @@ public class Button : TextView {
         face = color;
         pressedFace = pressedColor;
         OnClick = onClick;
+        ring = new Paint();
     }
 
     public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
@@ -120,31 +122,54 @@ public class Button : TextView {
     public override void OnDraw(Canvas canvas) {
         box.Color = Pressed ? pressedFace : face;
         canvas.DrawRoundRect(0, 0, Width, Height, 10, 10, box);
+        if (Focused) {
+            // the keys' ring
+            ring.Color = 0xccffffff;
+            ring.Style = Paint.Stroke;
+            ring.StrokeWidth = 3;
+            canvas.DrawRoundRect(1.5, 1.5, Width - 1.5, Height - 1.5, 10, 10, ring);
+        }
         DrawLabel(canvas);
     }
 }
 
 // A tree of views on the screen (Android's Window and ViewRootImpl in
-// one): it gives the root the whole screen, and before each frame lays
-// out the tree if a view asked (RequestLayout), has the views
-// that changed record their drawing again (Invalidate) and shows the
-// frame. Touches go to the view under the finger; other messages (keys,
-// Process.Send) to Handler.
+// one): it gives the root the whole screen (less the system's insets),
+// and before each frame lays out the tree if a view asked
+// (RequestLayout), has the views that changed record their drawing again
+// (Invalidate) and shows the frame. Touches go to the view under the
+// finger; keys to the view with the focus, then (Tab, Enter) its own,
+// then Handler with the other messages (Process.Send). While a view that
+// WantsKeyboard has the focus the soft keyboard (Keyboard) is at the
+// bottom and the tree above it, shorter (Android's adjustResize).
 public class Window {
     private View content;
+    private WindowRoot root;
     private Canvas canvas = new Canvas();
     private bool scheduled;
     // the first finger is down
     private bool first;
+    private View focus;
+    private Keyboard keyboard;
 
     // who gets the messages that aren't touches (null: no one)
     public MessageHandler Handler { get; set; }
 
+    // a soft keyboard for a view that wants one (false: keys come from
+    // elsewhere)
+    public bool SoftKeyboard { get; set; }
+
     public View Content => content;
+    public View Focus => focus;
+    // the soft keyboard shows
+    public bool KeyboardShown => keyboard != null && keyboard.Visible;
 
     public Window(View content) {
         this.content = content;
+        SoftKeyboard = true;
+        root = new WindowRoot(content);
         content.Root = this;
+        root.Root = this;
         Looper.SetHandler(OnMessage);
         Schedule();
     }
@@ -159,19 +184,84 @@ public class Window {
 
     private void Traverse() {
         scheduled = false;
-        if (content.LayoutRequested) {
-            // the window less what the system covers of it, exactly
-            int left = Screen.InsetLeft();
-            int top = Screen.InsetTop();
-            int w = Screen.Width() - left - Screen.InsetRight();
-            int h = Screen.Height() - top - Screen.InsetBottom();
-            if (w < 0) { w = 0; }
-            if (h < 0) { h = 0; }
-            content.Layout(w, w, h, h);
-            content.MoveTo(left, top);
+        if (root.LayoutRequested) {
+            int w = Screen.Width();
+            int h = Screen.Height();
+            root.Layout(w, w, h, h);
         }
-        content.Update(canvas);
-        content.Show();
+        root.Update(canvas);
+        root.Show();
+    }
+
+    // The keys go to `view` from here (null: to no view): the window's
+    // side of View.RequestFocus / ClearFocus.
+    public void Focus(View view) {
+        if (view == focus) { return; }
+        View old = focus;
+        focus = view;
+        if (old != null) { old.SetFocused(false); }
+        if (view != null) { view.SetFocused(true); }
+        bool wants = view != null && view.WantsKeyboard && SoftKeyboard;
+        if (wants && keyboard == null) {
+            keyboard = new Keyboard(this);
+            keyboard.Visible = false;
+            root.Add(keyboard);
+        }
+        if (keyboard != null && keyboard.Visible != wants) {
+            keyboard.Visible = wants;
+            if (wants) {
+                keyboard.Reset();
+                // up from the bottom
+                keyboard.TranslationY = 300;
+                keyboard.SlideTo(0, 0, 200);
+            }
+        }
+    }
+
+    // A key (a character or one of Input's Key*): to the view with the
+    // focus; not taken, Tab moves the focus on (Shift's back is not
+    // there yet), Enter or a space clicks the view with it, the rest go
+    // to Handler (what -1).
+    public void Key(int key) {
+        if (key == 13) { key = Input.KeyEnter; }
+        if (key == 127) { key = Input.KeyBackspace; }
+        View f = focus;
+        if (f != null && f.Enabled && f.OnKey(key)) { return; }
+        if (key == Input.KeyTab) {
+            FocusNext();
+            return;
+        }
+        if (f != null && f.Enabled && (key == Input.KeyEnter || key == ' ') && (f.OnClick != null || f.Clickable)) {
+            f.PerformClick();
+            return;
+        }
+        if (Handler != null) { Handler(-1, key, null); }
+    }
+
+    // The focus to the next view that can take it, in the tree's order
+    // (after the last, the first).
+    public void FocusNext() {
+        View[] all = new View[64];
+        int n = Focusables(content, all, 0);
+        if (n == 0) { return; }
+        int at = -1;
+        for (int i = 0; i < n; i++) {
+            if (all[i] == focus) { at = i; }
+        }
+        all[(at + 1) % n].RequestFocus();
+    }
+
+    private int Focusables(View v, View[] all, int n) {
+        if (!v.Visible || !v.Enabled) { return n; }
+        if (v.Focusable && n < all.Length) {
+            all[n] = v;
+            n++;
+        }
+        if (v is ViewGroup) {
+            ViewGroup g = v as ViewGroup;
+            for (int i = 0; i < g.ChildCount; i++) { n = Focusables(g.ChildAt(i), all, n); }
+        }
+        return n;
     }
 
     private void OnMessage(int what, int arg, string text) {
@@ -183,15 +273,48 @@ public class Window {
             int finger = Input.Finger(arg);
             if (finger == 0) {
                 first = !Input.IsUp(what);
-                content.DispatchTouch(what, content.LocalX(x, y), content.LocalY(x, y));
+                root.DispatchTouch(what, x, y);
             } else if (first) {
-                content.DispatchPointer(what, finger, content.LocalX(x, y), content.LocalY(x, y));
+                root.DispatchPointer(what, finger, x, y);
             }
+        } else if (Input.IsKey(what)) {
+            Key(arg);
         } else if (Input.IsInsets(what)) {
-            content.RequestLayout();
+            root.RequestLayout();
             Schedule();
         } else if (Handler != null) {
             Handler(what, arg, text);
         }
+    }
+}
+
+// The window's root: the content inside the system's insets, the soft
+// keyboard (when it shows) under it at the bottom.
+public class WindowRoot : ViewGroup {
+    private View content;
+
+    public WindowRoot(View content) {
+        this.content = content;
+        Add(content);
+    }
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(maxWidth, maxHeight);
+        // the window less what the system covers of it, exactly
+        int left = Screen.InsetLeft();
+        int top = Screen.InsetTop();
+        int w = int.Max(0, Width - left - Screen.InsetRight());
+        int h = int.Max(0, Height - top - Screen.InsetBottom());
+        int kh = 0;
+        for (int i = 0; i < ChildCount; i++) {
+            View k = ChildAt(i);
+            if (k != content && k.Visible) {
+                k.Layout(w, w, 0, h);
+                kh = k.Height;
+                k.MoveTo(left, top + h - kh);
+            }
+        }
+        content.Layout(w, w, h - kh, h - kh);
+        content.MoveTo(left, top);
     }
 }
