@@ -302,6 +302,21 @@ carry no state).
   ms). `Looper.Millis()` is the time of the looper's turn (milliseconds;
   for differences), `Math.Exp`, `Math.Sqrt`, `Math.Abs` (floats).
   `examples/scroll`.
+- **Gestures** (`examples/gestures`): `GestureDetector(child, onTap,
+  onDoubleTap, onLongPress, onScale)` (Flutter's GestureDetector,
+  Android's GestureDetector and ScaleGestureDetector) wraps a child that
+  gets its touches as ever while it watches them: a tap (lifted within
+  the slop; with `OnDoubleTap` set it waits `Gesture.DoubleTapTimeout`,
+  300 ms, for a second), a double tap (a second tap 40-300 ms after the
+  first, within 100 px), a long press (held still
+  `Gesture.LongPressTimeout`, 500 ms: the child's touch is cancelled, the
+  touch claimed), a scale (`OnScaleStart`, `OnScale(scale, focalX,
+  focalY)`: the span between two fingers over the first, `OnScaleEnd`).
+  `X` / `Y` say where during a handler. A view inside that claims the
+  touch keeps it. Fingers past the first: the `Window` gives them, while
+  the first is down, to `View.DispatchPointer(action, finger, x, y)`
+  down the first finger's path (a group asks the child the first finger
+  is on, then its own `OnPointer`), as Android's pointer down / up.
 - **Controls and pictures** (`examples/widgets`): `CheckBox(text, value,
   onChanged, size, padding, color)`, `Switch(...)` the same and
   `RadioButton(text, group, value, size, padding, color)` are

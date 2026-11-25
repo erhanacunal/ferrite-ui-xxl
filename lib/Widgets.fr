@@ -134,6 +134,8 @@ public class Window {
     private View content;
     private Canvas canvas = new Canvas();
     private bool scheduled;
+    // the first finger is down
+    private bool first;
 
     // who gets the messages that aren't touches (null: no one)
     public MessageHandler Handler { get; set; }
@@ -174,11 +176,16 @@ public class Window {
 
     private void OnMessage(int what, int arg, string text) {
         if (Input.IsTouch(what)) {
-            // the first finger only
-            if (Input.Finger(arg) == 0) {
-                int x = Input.X(arg);
-                int y = Input.Y(arg);
+            // the first finger to the view under it; the others, while
+            // it is down, to the views it is on (DispatchPointer)
+            int x = Input.X(arg);
+            int y = Input.Y(arg);
+            int finger = Input.Finger(arg);
+            if (finger == 0) {
+                first = !Input.IsUp(what);
                 content.DispatchTouch(what, content.LocalX(x, y), content.LocalY(x, y));
+            } else if (first) {
+                content.DispatchPointer(what, finger, content.LocalX(x, y), content.LocalY(x, y));
             }
         } else if (Input.IsInsets(what)) {
             content.RequestLayout();

@@ -140,7 +140,9 @@ Working branch: `main`.
   (a view's `TranslationX` / `Scale` / `Rotation` / `Alpha` and `FadeTo` /
   `SlideTo` / ... are in `View.fr`),
   `Gesture.fr`: Flutter's constants and velocity tracker, from
-  ferrite-ui-xl's `gesture.rs`);
+  ferrite-ui-xl's `gesture.rs`, and `GestureDetector`: tap, double tap,
+  long press, scale; fingers past the first reach views through
+  `View.DispatchPointer`);
   the VM keeps a render node per `View` object (`Vm::nodes`: its display
   list, its box, its matrix and alpha; `View.Record` / `Recorded` /
   `Place` / `Transform` / `DrawNode` / `ShowNode` in `intrinsics.rs`), gfx

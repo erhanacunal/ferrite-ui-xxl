@@ -422,6 +422,19 @@ public class View {
         }
     }
 
+    // Another finger than the first (Input.Finger(arg) > 0: `finger`) at
+    // (x, y) in the view's coordinates, while the first is down on this
+    // view: down, moves, up. True: the view takes it (a group gives it to
+    // the child the first finger is on first). As Android's
+    // ACTION_POINTER_DOWN / UP, for a gesture of several fingers.
+    public virtual bool DispatchPointer(int action, int finger, int x, int y) {
+        return OnPointer(action, finger, x, y);
+    }
+
+    public virtual bool OnPointer(int action, int finger, int x, int y) {
+        return false;
+    }
+
     // The default: a view with OnClick (or Clickable) is pressed while a
     // finger is on it and clicked when the finger lifts inside it (not
     // when the touch is cancelled).

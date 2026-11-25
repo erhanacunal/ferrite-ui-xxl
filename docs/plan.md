@@ -1020,13 +1020,22 @@ opaque.
   scroll took as a new touch (stopped, the slop again); now a lift is
   held 30 ms in the touch task and a press of that finger meanwhile goes
   on as a move (the up, when it is one, keeps its time).
+  The user: better now. (A second trace: 9 of 105 strokes still split
+  by the controller, all within the 30 ms held.)
+- 2026-11-25: gestures. `GestureDetector` (`lib/Gesture.fr`): tap,
+  double tap, long press, scale, after Flutter's recognizers and their
+  constants, on the views' touch dispatch (it wraps a child that gets the
+  touches as ever, cancels the child's touch and claims it when a long
+  press or a scale is recognised). Several fingers reach the views now:
+  the `Window` gives fingers past the first, while the first is down, to
+  `View.DispatchPointer` along the first finger's path (Android's pointer
+  down / up); before, it dropped them. `examples/gestures`: a card to
+  pinch, double tap back, long press for a colour.
 
 ## Next steps
 
 1. Views next: a scroll frame's rest (the GPU's 2.4 ms of 4.35: every
-   tile changes; the rows' damage adds), the full
-   gesture set as recognizers (long press, double tap, scale) when
-   something needs them; text input with a keyboard, a disabled state, gravity and alignment, focus and keys,
+   tile changes; the rows' damage adds); text input with a keyboard, a disabled state, gravity and alignment, focus and keys,
    animation's rest (a faded group as one layer, which needs drawing
    into a buffer; a clip that turns with its view; the frame clock from
    the panel's vsync instead of 16.7 ms; springs; a ripple on a press;

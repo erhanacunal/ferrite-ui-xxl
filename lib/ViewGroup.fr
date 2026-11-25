@@ -70,6 +70,12 @@ public class ViewGroup : View {
         for (int i = 0; i < count; i++) { children[i].Update(canvas); }
     }
 
+    public override bool DispatchPointer(int action, int finger, int x, int y) {
+        View c = touched;
+        if (c != null && c.DispatchPointer(action, finger, c.LocalX(x, y), c.LocalY(x, y))) { return true; }
+        return OnPointer(action, finger, x, y);
+    }
+
     // A view below claimed the touch being followed (View.Claim).
     public virtual void OnClaimed(View by) { }
 

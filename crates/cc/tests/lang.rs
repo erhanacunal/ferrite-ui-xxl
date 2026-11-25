@@ -3517,6 +3517,122 @@ fn controls_toggle_choose_and_slide() {
     );
 }
 
+/// A `GestureDetector`: a tap (waiting to be sure it isn't a double tap's
+/// first), a double tap, a long press (the child's press cancelled: no
+/// click), a scale with a second finger (`DispatchPointer`), no tap from
+/// it; the child is clicked by the taps as ever.
+#[test]
+fn gesture_detector_taps_presses_and_scales() {
+    let fw = framework();
+    let app = build_app(
+        r#"
+        class Program {
+            Window window;
+            TextView box;
+            GestureDetector g;
+            int taps;
+            int doubles;
+            int longs;
+            int clicks;
+            int starts;
+            int ends;
+            float scale;
+            float fx;
+            int step;
+
+            void Send(int what, int x, int y, int finger) {
+                Process.Send(Process.Id(), what, Input.Touch(x, y, finger), null);
+            }
+
+            void Tap(int x, int y) {
+                Send(-2, x, y, 0);
+                Send(-4, x, y, 0);
+            }
+
+            void Main() {
+                box = new TextView("box");
+                box.OnClick = v => { clicks++; };
+                g = new GestureDetector(box,
+                    onTap: () => { taps++; },
+                    onDoubleTap: () => { doubles++; Debug.Print(g.X); },
+                    onLongPress: () => { longs++; },
+                    onScale: (s, x, y) => { scale = s; fx = x; });
+                g.OnScaleStart = () => { starts++; };
+                g.OnScaleEnd = () => { ends++; };
+                window = new Window(g);
+                Looper.PostDelayed(10, Next);
+            }
+
+            void Next() {
+                step++;
+                int wait = 10;
+                if (step == 1) {
+                    Tap(50, 30);
+                    wait = 400;
+                } else if (step == 2) {
+                    // the tap, once no second came
+                    Debug.Print(taps * 100 + doubles * 10 + clicks);
+                    Tap(50, 30);
+                    wait = 100;
+                } else if (step == 3) {
+                    // 100 ms after, 20 px off: the second
+                    Tap(70, 30);
+                } else if (step == 4) {
+                    Debug.Print(taps * 100 + doubles * 10 + clicks);
+                    Send(-2, 60, 30, 0);
+                    wait = 600;
+                } else if (step == 5) {
+                    Debug.Print(longs);
+                    Debug.Print(box.Pressed ? 1 : 0);
+                    Send(-4, 60, 30, 0);
+                    wait = 400;
+                } else if (step == 6) {
+                    Debug.Print(taps * 100 + doubles * 10 + clicks);
+                    // two fingers 100 px apart, then 200
+                    Send(-2, 50, 30, 0);
+                    Send(-2, 150, 30, 1);
+                } else if (step == 7) {
+                    Debug.Print(starts);
+                    Send(-3, 250, 30, 1);
+                } else if (step == 8) {
+                    Debug.Print((int)(scale * 10));
+                    Debug.Print((int)fx);
+                    Send(-4, 250, 30, 1);
+                } else if (step == 9) {
+                    Debug.Print(ends);
+                    Send(-4, 50, 30, 0);
+                    wait = 400;
+                } else {
+                    Debug.Print(taps * 100 + doubles * 10 + clicks);
+                    Looper.Quit();
+                    return;
+                }
+                Looper.PostDelayed(wait, Next);
+            }
+        }
+        "#,
+        std::slice::from_ref(&fw),
+    )
+    .unwrap();
+    let mut vm = Vm::new(load(vec![fw, app]).unwrap(), Limits::default());
+    vm.screen = (300, 60);
+    let mut h = Rec::default();
+    vm.run_main(&mut h).unwrap();
+    assert_eq!(
+        h.out,
+        [
+            101, // a tap
+            70,  // the double tap, where its second went down
+            113, // ... and the child clicked by each
+            1, 0, // a long press: the child's press cancelled
+            113, // no tap, no click
+            1, 20, 150, // a scale: twice the span, between the fingers
+            1,   // ended with the second finger
+            113  // no tap
+        ]
+    );
+}
+
 /// An `ImageView`: as large as its picture, or as its `width` / `height`
 /// say, its shape kept where there is less room; the picture in its box
 /// by its `Fit`.

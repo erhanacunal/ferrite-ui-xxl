@@ -1,0 +1,83 @@
+namespace GestureDemo;
+
+using Ferrite;
+
+// A card under a GestureDetector: pinch it with two fingers to scale it,
+// double tap to put it back, long press to change its colour; a tap says
+// where it was. Its button still takes taps of its own. Key q (or a
+// message 0) quits.
+class Program {
+    Window window;
+    Container card;
+    TextView status;
+    GestureDetector detector;
+    // the card's scale before the pinch, and now
+    float before = 1;
+    float scale = 1;
+    int colour;
+    int clicks;
+    int[] colours = new int[] { 0xff00897b, 0xff5e35b1, 0xffc62828, 0xff1565c0, 0xffef6c00 };
+
+    void Show(float s) {
+        scale = s;
+        card.ScaleX = s;
+        card.ScaleY = s;
+    }
+
+    void On(int what, int arg, string text) {
+        if (what == 0 || (Input.IsKey(what) && arg == 'q')) {
+            Looper.Quit();
+        }
+    }
+
+    void Main() {
+        status = new TextView("Tap, double tap, long press, pinch", color: 0xffb0bec5);
+        TextView count = new TextView("0", size: 28);
+        card = new Container(
+            color: colours[0],
+            radius: 24,
+            padding: 32,
+            child: new Column(
+                spacing: 16,
+                shrink: true,
+                children: new View[] {
+                    new TextView("Pinch me", size: 40),
+                    count,
+                    new Button("Button", v => {
+                        clicks++;
+                        count.Text = "" + clicks;
+                    }, size: 26)
+                }));
+        detector = new GestureDetector(new Center(card),
+            onTap: () => { status.Text = "Tap at " + detector.X + ", " + detector.Y; },
+            onDoubleTap: () => {
+                Show(1);
+                status.Text = "Double tap: back to 1";
+            },
+            onLongPress: () => {
+                colour = (colour + 1) % colours.Length;
+                card.Color = colours[colour];
+                status.Text = "Long press: colour " + colour;
+            },
+            onScale: (s, x, y) => {
+                float to = before * s;
+                if (to < 0.3) { to = 0.3; }
+                if (to > 3) { to = 3; }
+                Show(to);
+                status.Text = "Scale " + (int)(to * 100) + "% around " + (int)x + ", " + (int)y;
+            });
+        detector.OnScaleStart = () => { before = scale; };
+        window = new Window(new Container(
+            color: 0xff11171a,
+            padding: 24,
+            child: new Column(
+                crossAxis: CrossAxis.Stretch,
+                spacing: 16,
+                children: new View[] {
+                    new TextView("Gestures", size: 48),
+                    status,
+                    new Expanded(detector)
+                })));
+        window.Handler = On;
+    }
+}

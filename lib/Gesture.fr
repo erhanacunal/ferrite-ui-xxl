@@ -10,6 +10,252 @@ public class Gesture {
     // fling; faster than the most flings at the most
     public static float MinFlingVelocity => 50;
     public static float MaxFlingVelocity => 8000;
+    // a finger held this long without moving is a long press
+    public static int LongPressTimeout => 500;
+    // a second tap within this long of the first (and no sooner than the
+    // least), this near, is a double tap
+    public static int DoubleTapTimeout => 300;
+    public static int DoubleTapMinTime => 40;
+    public static int DoubleTapSlop => 100;
+}
+
+// A scale gesture went on: the scale since its start (the fingers' span
+// over the first), around (focalX, focalY): the point between them.
+public delegate void ScaleHandler(float scale, float focalX, float focalY);
+
+// What fingers did on a view (Flutter's GestureDetector; Android's
+// GestureDetector and ScaleGestureDetector): wraps a child, which gets the
+// touches as ever while the detector watches them. A tap (lifted within
+// the touch slop, before a long press); a double tap (a second tap soon
+// after and near the first: with OnDoubleTap set a tap waits
+// DoubleTapTimeout to be sure it is one); a long press (held still
+// LongPressTimeout: the child's touch is cancelled, it claims the touch);
+// a scale (a second finger down while the first is on it: it claims the
+// touch, the child's is cancelled; OnScale as the span between them
+// changes, OnScaleEnd when either lifts). X and Y say where (the
+// detector's coordinates) during a handler. A view inside that claims the
+// touch (a ScrollView scrolling, a Slider sliding) keeps it: no gesture.
+public class GestureDetector : Wrapper {
+    public Action OnTap { get; set; }
+    public Action OnDoubleTap { get; set; }
+    public Action OnLongPress { get; set; }
+    public Action OnScaleStart { get; set; }
+    public ScaleHandler OnScale { get; set; }
+    public Action OnScaleEnd { get; set; }
+
+    public int X { get; private set; }
+    public int Y { get; private set; }
+    // during a scale: the scale since its start
+    public float Scale { get; private set; }
+
+    // following a touch; a view inside claimed it (or one above took it);
+    // it moved past the slop; it became a long press
+    private bool tracking;
+    private bool lost;
+    private bool moved;
+    private bool longPressed;
+    private int downX;
+    private int downY;
+    private int lastX;
+    private int lastY;
+    // the long press's timer: which down it is for
+    private int press;
+    // a tap waits for a second one: when and where it lifted, which
+    private bool tapPending;
+    private int tapTime;
+    private int tapX;
+    private int tapY;
+    private int tap;
+    // this touch may be a double tap's second
+    private bool second;
+    // the other finger (-1: none), where it is; scaling: the span at the start
+    private int other = -1;
+    private int otherX;
+    private int otherY;
+    private bool scaling;
+    private float startSpan;
+
+    public GestureDetector(View child = null, Action onTap = null, Action onDoubleTap = null, Action onLongPress = null, ScaleHandler onScale = null) : base(child) {
+        OnTap = onTap;
+        OnDoubleTap = onDoubleTap;
+        OnLongPress = onLongPress;
+        OnScale = onScale;
+        Scale = 1;
+    }
+
+    private bool Watching => OnTap != null || OnDoubleTap != null || OnLongPress != null || OnScale != null || OnScaleStart != null;
+
+    private static bool Near(int x, int y, int x0, int y0, int slop) {
+        int dx = x - x0;
+        int dy = y - y0;
+        return dx * dx + dy * dy <= slop * slop;
+    }
+
+    public override void OnClaimed(View by) {
+        lost = true;
+        press++;
+    }
+
+    public override bool DispatchTouch(int action, int x, int y) {
+        int now = Input.Time();
+        if (Input.IsDown(action)) {
+            tracking = true;
+            lost = false;
+            moved = false;
+            longPressed = false;
+            scaling = false;
+            other = -1;
+            downX = x;
+            downY = y;
+            lastX = x;
+            lastY = y;
+            int since = now - tapTime;
+            second = tapPending && OnDoubleTap != null && since >= Gesture.DoubleTapMinTime && since <= Gesture.DoubleTapTimeout && Near(x, y, tapX, tapY, Gesture.DoubleTapSlop);
+            if (tapPending && !second) {
+                // the tap before was one alone
+                tapPending = false;
+                Tapped(tapX, tapY);
+            }
+            bool took = base.DispatchTouch(action, x, y);
+            press++;
+            if (OnLongPress != null) {
+                int mine = press;
+                Looper.PostDelayed(Gesture.LongPressTimeout, () => {
+                    if (press == mine && tracking && !lost && !moved && !scaling) { LongPress(); }
+                });
+            }
+            return took || Watching;
+        }
+        if (!tracking) { return base.DispatchTouch(action, x, y); }
+        lastX = x;
+        lastY = y;
+        if (Input.IsMove(action)) {
+            if (scaling) {
+                Scaled();
+                return true;
+            }
+            if (longPressed) { return true; }
+            if (!moved && !Near(x, y, downX, downY, Gesture.TouchSlop)) {
+                moved = true;
+                press++;
+            }
+            base.DispatchTouch(action, x, y);
+            return true;
+        }
+        // lifted, or taken by a view above
+        tracking = false;
+        press++;
+        if (scaling) {
+            EndScale();
+            return true;
+        }
+        if (longPressed) { return true; }
+        base.DispatchTouch(action, x, y);
+        if (!Input.IsUp(action) || lost || moved) {
+            second = false;
+            return true;
+        }
+        if (second) {
+            second = false;
+            tapPending = false;
+            X = downX;
+            Y = downY;
+            OnDoubleTap();
+        } else if (OnDoubleTap != null) {
+            // a tap alone, unless a second comes
+            tapPending = true;
+            tapTime = now;
+            tapX = x;
+            tapY = y;
+            tap++;
+            int mine = tap;
+            Looper.PostDelayed(Gesture.DoubleTapTimeout, () => {
+                if (tapPending && tap == mine && !tracking) {
+                    tapPending = false;
+                    Tapped(tapX, tapY);
+                }
+            });
+        } else {
+            Tapped(x, y);
+        }
+        return true;
+    }
+
+    private void Tapped(int x, int y) {
+        X = x;
+        Y = y;
+        if (OnTap != null) { OnTap(); }
+    }
+
+    private void LongPress() {
+        longPressed = true;
+        tapPending = false;
+        second = false;
+        // the child's press ends without a click; the touch is the detector's
+        base.DispatchTouch(Input.Cancel, lastX, lastY);
+        Claim();
+        X = lastX;
+        Y = lastY;
+        OnLongPress();
+    }
+
+    public override bool OnPointer(int action, int finger, int x, int y) {
+        if (!tracking || lost || longPressed) { return false; }
+        if (OnScale == null && OnScaleStart == null) { return false; }
+        if (Input.IsDown(action)) {
+            if (other >= 0) { return false; }
+            other = finger;
+        } else if (finger != other) {
+            return false;
+        }
+        otherX = x;
+        otherY = y;
+        if (Input.IsDown(action)) {
+            // two fingers: no tap, no long press; the scale's from here
+            press++;
+            tapPending = false;
+            second = false;
+            scaling = true;
+            startSpan = Span();
+            if (startSpan < 1) { startSpan = 1; }
+            Scale = 1;
+            base.DispatchTouch(Input.Cancel, lastX, lastY);
+            Claim();
+            Focal();
+            if (OnScaleStart != null) { OnScaleStart(); }
+        } else if (Input.IsMove(action)) {
+            if (scaling) { Scaled(); }
+        } else {
+            other = -1;
+            if (scaling) { EndScale(); }
+            // the first finger goes on: nothing more of this touch
+            lost = true;
+        }
+        return true;
+    }
+
+    private float Span() {
+        float dx = otherX - lastX;
+        float dy = otherY - lastY;
+        return Math.Sqrt(dx * dx + dy * dy);
+    }
+
+    private void Focal() {
+        X = (lastX + otherX) / 2;
+        Y = (lastY + otherY) / 2;
+    }
+
+    private void Scaled() {
+        Scale = Span() / startSpan;
+        Focal();
+        if (OnScale != null) { OnScale(Scale, X, Y); }
+    }
+
+    private void EndScale() {
+        scaling = false;
+        Focal();
+        if (OnScaleEnd != null) { OnScaleEnd(); }
+    }
 }
 
 // How fast a finger moves (velocity_tracker.dart): Add its positions as
