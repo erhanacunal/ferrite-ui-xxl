@@ -73,12 +73,14 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use libm::floorf;
 
+pub mod cache;
 mod mask;
 pub mod matrix;
 pub mod paint;
 mod raster;
 pub mod tess;
 
+pub use cache::{Cache, Hash};
 pub use matrix::Matrix;
 pub use paint::{Baked, Fill, Gradient, Paint, Style};
 pub use tess::{Cap, Join, Vtx};
@@ -491,9 +493,14 @@ impl List {
 
     /// Play it into `s` (the software player).
     pub fn play(&self, s: &mut impl Target) {
+        self.play_with(s, &mut Scratch::default());
+    }
+
+    /// As [`play`](Self::play), working in `sc`: kept from frame to frame,
+    /// it keeps what the shapes render to ([`cache`]).
+    pub fn play_with(&self, s: &mut impl Target, sc: &mut Scratch) {
         let (w, h) = s.size();
-        let mut sc = Scratch::default();
-        self.render(w, h, &mut sc, |d| match d {
+        self.render(w, h, sc, |d| match d {
             Draw::Clear { color, clip } => fill(s, clip, color),
             Draw::FillRect { rect, color } => fill(s, rect, color),
             Draw::Text {
@@ -513,7 +520,9 @@ impl List {
                 clip,
             } => image(s, clip, img, x, y, w, h),
             Draw::Tris { tris, fill } => raster::tris(s, tris, &fill),
-            Draw::Mask { rect, cov, fill } => raster::mask(s, rect, cov, &fill),
+            Draw::Mask {
+                rect, cov, fill, ..
+            } => raster::mask(s, rect, cov, &fill),
         });
     }
 
@@ -530,6 +539,7 @@ impl List {
         sc.stack.clear();
         // (one baked for a list that is gone could pass for this one's)
         sc.baked = None;
+        sc.cache.begin();
         let st = State {
             clip: screen,
             paint: Paint::default(),
@@ -538,6 +548,7 @@ impl List {
             inv: Some(Matrix::IDENTITY),
         };
         self.run(self, st, 0, sc, &mut f);
+        sc.cache.store();
     }
 
     /// This list's ops from state `st` (its own copy: the caller's stays),
@@ -553,6 +564,36 @@ impl List {
         // what was saved before this list isn't its to restore
         let base = sc.stack.len();
         for op in self.ops() {
+            // what the op before made is kept; this one's, if it was made
+            // before, is drawn as it was
+            sc.cache.store();
+            if st.inv.is_some()
+                && !st.clip.is_empty()
+                && let Some((key, ink)) = cache::key(&op, &st.m, st.clip, &st.paint)
+            {
+                let Scratch { cache, baked, .. } = &mut *sc;
+                let fill = match ink {
+                    cache::Ink::Solid(c) => Some(Fill::Solid(c)),
+                    cache::Ink::Paint => fill_of(&st, baked),
+                };
+                // (no fill: nothing shows)
+                let Some(fill) = fill else {
+                    continue;
+                };
+                let kept = cache.replay(key, |piece| match piece {
+                    cache::Piece::Tris(tris) => f(Draw::Tris { tris, fill }),
+                    cache::Piece::Mask(rect, cov, id) => f(Draw::Mask {
+                        rect: *rect,
+                        cov,
+                        fill,
+                        id: *id,
+                    }),
+                });
+                if kept {
+                    continue;
+                }
+                cache.miss(key);
+            }
             // a shape's outline: into sc.contour (its own coordinates),
             // closed or not, and its half thickness (a wider stroke
             // closes its hole)
@@ -667,6 +708,7 @@ impl List {
                     if depth >= NODE_DEPTH || st.inv.is_none() {
                         continue;
                     }
+                    // (the node's ops keep their own)
                     let m = st.m.concat(&Matrix::translate(n.x as f32, n.y as f32));
                     let mut clip = st.clip;
                     if n.clip {
@@ -690,6 +732,7 @@ impl List {
                     if !clip.is_empty() && inner.inv.is_some() {
                         let saved = sc.stack.len();
                         n.list.run(root, inner, depth + 1, sc, &mut *f);
+                        sc.cache.store();
                         // what it saved and didn't restore
                         sc.stack.truncate(saved);
                     }
@@ -882,9 +925,11 @@ fn clip_mesh(sc: &mut Scratch, clip: IRect) -> bool {
 
 /// `sc.mesh`'s triangles cut to the clip, drawn with the paint.
 fn emit_mesh(sc: &mut Scratch, st: &State, f: &mut impl FnMut(Draw<'_>)) {
-    if clip_mesh(sc, st.clip)
-        && let Some(fill) = fill_of(st, &mut sc.baked)
-    {
+    if !clip_mesh(sc, st.clip) {
+        return;
+    }
+    sc.cache.tris(&sc.clipped);
+    if let Some(fill) = fill_of(st, &mut sc.baked) {
         f(Draw::Tris {
             tris: &sc.clipped,
             fill,
@@ -948,14 +993,16 @@ fn stroke_bent(sc: &mut Scratch, st: &State, f: &mut impl FnMut(Draw<'_>)) {
     }
     sc.mesh.clear();
     let tris: Vec<&[tess::P]> = sc.dev.chunks_exact(3).collect();
-    if let Some(rect) = cover(&tris, st.clip, false, &mut sc.acc, &mut sc.mask)
-        && let Some(fill) = fill_of(st, &mut sc.baked)
-    {
-        f(Draw::Mask {
-            rect,
-            cov: &sc.mask,
-            fill,
-        });
+    if let Some(rect) = cover(&tris, st.clip, false, &mut sc.acc, &mut sc.mask) {
+        let id = sc.cache.mask(rect, &sc.mask);
+        if let Some(fill) = fill_of(st, &mut sc.baked) {
+            f(Draw::Mask {
+                rect,
+                cov: &sc.mask,
+                fill,
+                id,
+            });
+        }
     }
 }
 
@@ -1019,6 +1066,8 @@ fn text_under(
     let at = st.m.apply((x as f32, y as f32));
     let whole = |v: f32| floorf(v + 0.5).clamp(i32::MIN as f32, i32::MAX as f32) as i32;
     if st.m.upright() && m[0] > 0.0 && (m[0] - m[4]).abs() <= 1e-5 * m[0] {
+        // (glyphs: the player's)
+        sc.cache.spoil();
         f(Draw::Text {
             x: whole(at.0),
             y: whole(at.1),
@@ -1134,10 +1183,12 @@ fn text_under(
         Some(all)
     });
     if let Some(rect) = rect {
+        let id = sc.cache.mask(rect, &sc.mask);
         f(Draw::Mask {
             rect,
             cov: &sc.mask,
             fill: Fill::Solid(color),
+            id,
         });
     }
 }
@@ -1319,14 +1370,16 @@ fn draw_path(
             sc.mesh.clear();
             sc.mesh.fill_convex(fills[0]);
             emit_mesh(sc, st, f);
-        } else if let Some(rect) = cover(&fills, st.clip, even_odd, &mut sc.acc, &mut sc.mask)
-            && let Some(fill) = fill_of(st, &mut sc.baked)
-        {
-            f(Draw::Mask {
-                rect,
-                cov: &sc.mask,
-                fill,
-            });
+        } else if let Some(rect) = cover(&fills, st.clip, even_odd, &mut sc.acc, &mut sc.mask) {
+            let id = sc.cache.mask(rect, &sc.mask);
+            if let Some(fill) = fill_of(st, &mut sc.baked) {
+                f(Draw::Mask {
+                    rect,
+                    cov: &sc.mask,
+                    fill,
+                    id,
+                });
+            }
         }
     }
     if matches!(paint.style, Style::Stroke | Style::FillAndStroke) {
@@ -1437,10 +1490,15 @@ pub enum Draw<'a> {
     /// a path's fill (a stroke, text under a matrix that bends them):
     /// `rect`'s pixels covered by `cov` (its width a row, 0..=255; inside
     /// the clip)
+    ///
+    /// `id`: 0, or a number that stays with this coverage from frame to
+    /// frame while the shape is drawn the same way (a player may keep
+    /// what it made of it).
     Mask {
         rect: IRect,
         cov: &'a [u8],
         fill: Fill<'a>,
+        id: u64,
     },
 }
 
@@ -1460,6 +1518,14 @@ pub struct Scratch {
     ranges: Vec<(usize, usize, bool)>,
     acc: Vec<f32>,
     mask: Vec<u8>,
+    /// what shapes rendered to, from frame to frame
+    cache: Cache,
+}
+
+impl Scratch {
+    pub fn cache(&self) -> &Cache {
+        &self.cache
+    }
 }
 
 /// A decoded op of a [`List`] (the table in the module's header).
@@ -2466,6 +2532,79 @@ mod tests {
         assert_eq!(px[1], RED & 0xff_ffff);
         assert_eq!(px[NODE_DEPTH], RED & 0xff_ffff);
         assert_eq!(px[NODE_DEPTH + 2], 0);
+    }
+
+    #[test]
+    fn shapes_are_kept_between_frames() {
+        // a frame: a card that stays, and something that turns
+        let frame = |turn: f32, color: u32| {
+            let mut l = List::new();
+            l.clear(rgb(0, 0, 0));
+            l.save();
+            l.translate(30.0, 30.0);
+            l.rotate(20.0);
+            l.set_paint(&Paint {
+                color,
+                ..Paint::default()
+            });
+            l.round_rect(-20.0, -12.0, 20.0, 12.0, 4.0, 4.0);
+            // a bent stroke: coverage
+            l.scale(2.0, 0.5);
+            l.set_paint(&Paint {
+                color: rgb(0, 255, 0),
+                style: Style::Stroke,
+                width: 3.0,
+                ..Paint::default()
+            });
+            l.oval(-8.0, -8.0, 8.0, 8.0);
+            l.fill_rect(-2, -2, 4, 4, rgb(0, 0, 255));
+            l.text(-6, 30, 12, rgb(255, 255, 255), "ab");
+            l.restore();
+            l.save();
+            l.translate(70.0, 30.0);
+            l.rotate(turn);
+            l.set_paint(&Paint {
+                color: rgb(255, 255, 0),
+                ..Paint::default()
+            });
+            l.rect(-10.0, -10.0, 10.0, 10.0);
+            l.restore();
+            l
+        };
+        let fresh = |l: &List| play_list(l, 100, 60);
+        let mut sc = Scratch::default();
+        let mut kept = |l: &List| {
+            let mut px = vec![0u32; 100 * 60];
+            l.play_with(&mut Surface::new(&mut px, 100, 60, 100).unwrap(), &mut sc);
+            px
+        };
+        let red = rgb(255, 0, 0);
+        for (i, (turn, color)) in [
+            (0.0, red),
+            (5.0, red),
+            (10.0, red),
+            (15.0, rgb(0, 255, 255)),
+            (15.0, red),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let l = frame(turn, color);
+            assert!(kept(&l) == fresh(&l), "frame {i}");
+        }
+        // the card, the stroke, the rectangle and the text under the
+        // matrix, and the square that stayed for the last two frames
+        assert_eq!(sc.cache().len(), 5);
+        // gone after a frame that didn't draw them
+        let mut empty = List::new();
+        empty.clear(0);
+        for _ in 0..2 {
+            empty.play_with(
+                &mut Surface::new(&mut [0u32; 16], 4, 4, 4).unwrap(),
+                &mut sc,
+            );
+        }
+        assert!(sc.cache().is_empty());
     }
 
     #[test]

@@ -499,25 +499,41 @@ platform port, so the render tree is ported once, onto the new view model.
   `Flexible` / `Expanded` / `Spacer`, `Stack` / `Positioned`; trees are
   written as expressions with named arguments (`examples/views`).
 
+- 2026-11-25: what didn't change isn't made or drawn again. gfx
+  (`cache.rs`): a shape's triangles and a path's / bent stroke's / turned
+  text's coverage are kept by a number of what they depend on (the op's
+  operands, the matrix, the clip, the paint's stroke; not its color), from
+  the second frame in a row they are drawn until a frame doesn't draw
+  them: by content, so it serves a view's list played again and an app
+  that draws the same card every frame alike. A kept coverage has an `id`
+  and the GPU player keeps its texture. GPU player (`Damage`): each draw
+  is numbered (its vertices, colours, what it samples) and folded in
+  order into the 16 px tiles it reaches (a shape of small triangles each
+  on its own, so an arc that grows changes the tiles at its end); a tile
+  whose number the target framebuffer already holds is skipped: the HAL's
+  `Frame::only` writes the PPs' tile streams with the others, only the
+  triangles reaching them go to the GP, a strip without any isn't a GPU
+  frame. Board, GPU = software as before: `examples/views` a tap's frame
+  4.5-6 ms -> 2.5-3 (tessellation 0.58 -> 0.1 ms, GPU 3.2 -> 0.5-0.7 ms,
+  ~250 of 4000 tiles; numbering costs 0.6 ms); `examples/matrix` (most of
+  it turning) 13.3 -> 10.0 ms (tessellation 1.9 -> 0.5, strips ~4 -> 2.6,
+  740 tiles). A frame is now mostly CPU: turning shapes into vertices and
+  strips again (1.2 ms of the views' 2.7), and in matrix turned text's
+  coverage (3.4 + 0.8 ms).
+
 ## Next steps
 
-1. Views next: the player keeping what a node's list renders to
-   (triangles, masks) while the list and its matrix stay, and not
-   drawing tiles nothing changed in (below); scrolling (`ScrollView`: a
+1. Views next: the player keeping an unchanged shape's vertices (and a
+   strip's meshes) instead of making them again each frame (now the
+   largest part of a views frame); scrolling (`ScrollView`: a
    node's offset, a fling), more widgets (image, check box, slider, text
    input with the keyboard), gravity and alignment, focus and keys,
    animations (a view's translation / alpha / scale as node properties,
    without recording it again), then windows: a surface per app, the
-   compositor, the status bar, switching. The display side: what is left
-   of a frame is the GPU's floor
-   (3 ms: only not drawing tiles that didn't change would lower it: the
-   PPs' tile lists are ours to write), the triangle count (~1.3 us each,
-   CPU + GP + PP: small round shapes as cached coverage, like glyphs)
-   and the CPU remaking what didn't change
-   (masks 3.8 ms and tessellation 1.9 ms of the matrix example's 13.3:
-   cache masks / tessellations of unchanged
-   shapes, with the views); turned text as glyph quads on the GPU (no
-   mask); filtered image
+   compositor, the status bar, switching. The display side: the triangle count (~1.3 us each,
+   CPU + GP + PP: small round shapes as cached coverage, like glyphs);
+   turned text as glyph quads on the GPU (no mask: 4 ms of the matrix
+   example's 10); filtered image
    scaling (turned images are the nearest pixel: jagged inside); a clip
    that isn't a rectangle (a `ClipRect` under a `Rotate`, `ClipPath`);
    drawing into a cached buffer (blending reads the

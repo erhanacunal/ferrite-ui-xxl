@@ -21,7 +21,7 @@ use exynos_4412_rs::drivers::display::{
 use exynos_4412_rs::drivers::max77686::Max77686;
 use exynos_4412_rs::drivers::timer::Mct;
 use exynos_4412_rs::soc;
-use ferrite_gfx::{List, Target};
+use ferrite_gfx::{List, Scratch, Target};
 
 use crate::gpu;
 use crate::out::say;
@@ -54,6 +54,8 @@ pub struct Display {
     /// the one not scanned: drawn next
     back: usize,
     gpu: Option<gpu::Player>,
+    /// the software player's (what its shapes render to, kept)
+    scratch: Scratch,
 }
 
 /// The panel on, showing [`BACKGROUND`].
@@ -90,6 +92,7 @@ pub fn init(mct: Mct, pmic: Max77686) -> Result<Display, display::Error> {
         buffers,
         back: 1,
         gpu,
+        scratch: Scratch::default(),
     })
 }
 
@@ -204,8 +207,11 @@ pub async fn task(mut d: Display) {
             _ => false,
         };
         if !on_gpu {
+            if let Some(g) = d.gpu.as_mut() {
+                g.lost(fb);
+            }
             match &frame {
-                Some(list) => list.play(&mut Fb(fb)),
+                Some(list) => list.play_with(&mut Fb(fb), &mut d.scratch),
                 None => fb.fill_rect(0, 0, PANEL.width, PANEL.height, BACKGROUND),
             }
             fb.flush();
@@ -240,14 +246,15 @@ pub async fn task(mut d: Display) {
             if t.frames > 0 {
                 let each = |c: u64| c / COUNTS_PER_US / u64::from(frames);
                 say!(
-                    "display: us a frame: render {:?}, draw {:?} ({:?}), strips {} (GPU run {}, clean {}), {} vertices",
+                    "display: us a frame: render {:?}, draw {:?} ({:?}), strips {} (GPU run {}, clean {}), {} vertices, {} tiles",
                     t.render.map(each),
                     t.draw.map(each),
                     gpu::KINDS,
                     each(t.strips),
                     t.run_us / u64::from(frames),
                     t.clean_us / u64::from(frames),
-                    t.verts / u64::from(frames)
+                    t.verts / u64::from(frames),
+                    t.tiles / u64::from(frames)
                 );
             }
             (frames, busy, since) = (0, 0, Instant::now());

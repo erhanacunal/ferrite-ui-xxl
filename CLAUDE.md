@@ -30,7 +30,10 @@ Working branch: `main`.
   (`raster.rs`), the GPU draws them, so the two agree to rounding. A
   path's fill (unless one convex contour) is exact coverage (`mask.rs`,
   font-rs's accumulation, non-zero / even-odd): blended in software, a
-  texture of the frame on the GPU.
+  texture of the frame on the GPU. `cache.rs`: what a shape renders to
+  (triangles, coverage) is kept in the player's `Scratch` by a number of
+  what it depends on, while it is drawn every frame; anything new that
+  changes a shape's triangles or coverage must be in `cache::key`.
 - `crates/text` — text: FreeType (`vendor/freetype`, 2.13.3, FTL) built by
   its build.rs with `cc` (TrueType, sfnt, autofit, smooth only; our
   `c/ftsystem.c`: memory from Rust's allocator, no files; on the board
@@ -58,7 +61,8 @@ Working branch: `main`.
   `display.rs` (CPU0: the panel, two framebuffers, plays the foreground's
   frame; `GET /api/screen[?scale=N]` a BMP of it), `gpu.rs` (the Mali-400
   player: a list as `ui_flat` quads, a glyph atlas, image textures, in
-  strips of 1024 tiles; self-tested at start, else the software player;
+  strips of 1024 tiles; `Damage`: only the tiles whose draws changed are
+  rendered, so whatever changes a draw's pixels must change its number; self-tested at start, else the software player;
   `POST /api/gpu?on=0|1` switches it, the two agree to rounding),
   `shaders.rs` (generated from `shaders/*.vert|frag` by the HAL's
   `tools/shaderc` in WSL: `shaderc.py -o src/shaders.rs shaders/ui_flat.vert
