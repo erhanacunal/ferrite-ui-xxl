@@ -480,6 +480,14 @@ platform port, so the render tree is ported once, onto the new view model.
   with `/api/send` change the dial and the text; a frame only when
   something changed, 3-4 ms each; GPU against software equal.
 
+- 2026-11-25: optional and named arguments (`int F(int a, int b = 2)`,
+  `F(1, b: 3)`, `new Box(height: 2, width: 3)`), resolved by the compiler:
+  the arguments are put in the parameters' order and a default is an
+  ordinary constant argument, so the VM and the instruction set don't
+  change. Module format v8: a method records its parameters' names and
+  defaults, so a library's (the framework's) work from an app. For
+  building view trees readably.
+
 ## Next steps
 
 1. Views next: the player keeping what a node's list renders to

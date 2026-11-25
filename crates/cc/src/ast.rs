@@ -55,6 +55,8 @@ pub struct FieldDecl {
 pub struct Param {
     pub name: String,
     pub ty: Type,
+    /// `= constant`: what the parameter is in a call that leaves it out
+    pub default: Option<Expr>,
     pub pos: Pos,
 }
 
@@ -196,6 +198,8 @@ pub enum ExprKind {
     Call(Box<Expr>, Vec<Expr>),
     /// `new A.B(args)`: the class name as written
     New(String, Vec<Expr>),
+    /// `name: value`, an argument for the parameter of that name
+    Named(String, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
     Unary(UnOp, Box<Expr>),
     /// `target = value` / `target op= value` (op Some)

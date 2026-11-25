@@ -450,6 +450,7 @@ impl Parser {
                 params: vec![Param {
                     name: "value".into(),
                     ty,
+                    default: None,
                     pos,
                 }],
                 body,
@@ -514,7 +515,17 @@ impl Parser {
                 let pos = self.pos();
                 let ty = self.ty()?;
                 let name = self.ident()?;
-                ps.push(Param { name, ty, pos });
+                let default = if self.eat("=") {
+                    Some(self.default_value()?)
+                } else {
+                    None
+                };
+                ps.push(Param {
+                    name,
+                    ty,
+                    default,
+                    pos,
+                });
                 if self.eat(")") {
                     break;
                 }
@@ -522,6 +533,28 @@ impl Parser {
             }
         }
         Ok(ps)
+    }
+
+    /// A parameter's default: a constant.
+    fn default_value(&mut self) -> R<Expr> {
+        let pos = self.pos();
+        let negative = self.eat("-");
+        let e = self.primary()?;
+        let kind = match (e.kind, negative) {
+            (ExprKind::Int(v), n) => ExprKind::Int(if n { -v } else { v }),
+            (ExprKind::Float(v), n) => ExprKind::Float(if n { -v } else { v }),
+            (
+                k @ (ExprKind::Char(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Null),
+                false,
+            ) => k,
+            _ => {
+                return Err(Diag::new(
+                    pos,
+                    "a parameter's default must be a constant: a number, a char, a string, true, false or null",
+                ));
+            }
+        };
+        Ok(Expr { kind, pos })
     }
 
     fn block(&mut self) -> R<Block> {
@@ -888,7 +921,19 @@ impl Parser {
         let mut args = Vec::new();
         if !self.eat(")") {
             loop {
-                args.push(self.expr()?);
+                // `name: value`
+                if matches!(self.peek(), Tok::Ident(_)) && *self.peek_at(1) == Tok::Sym(":") {
+                    let pos = self.pos();
+                    let name = self.ident()?;
+                    self.expect(":")?;
+                    let value = Box::new(self.expr()?);
+                    args.push(Expr {
+                        kind: ExprKind::Named(name, value),
+                        pos,
+                    });
+                } else {
+                    args.push(self.expr()?);
+                }
                 if self.eat(")") {
                     break;
                 }

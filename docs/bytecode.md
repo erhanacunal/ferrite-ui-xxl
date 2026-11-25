@@ -5,7 +5,7 @@ it, the VM reads it. This page explains; the code is the reference.
 
 ## Module (`.frx`)
 
-Little-endian. Header `FRX\0`, version (7), flags, package id (string),
+Little-endian. Header `FRX\0`, version (8), flags, package id (string),
 package version, entry class (an own class, `Program`, or `NONE` =
 0xFFFFFFFF for a library), label (string or `NONE`), permission bits
 (`permissions::NAMES`; a library: 0), requires (count u16, each a package
@@ -21,6 +21,10 @@ id string + minimum version). Then the tables:
 - **methods:** class, name, flags (`STATIC`, `NATIVE`, `CTOR`, `PRIVATE`,
   `VIRTUAL` = has a vtable slot, `ABSTRACT` = no code),
   return type, parameter types (an instance method's first is the receiver),
+  the declared parameters' names and defaults (count, each: name, a tag: 0
+  no default, 1 a word (an int, char, bool or float's bits), 2 a string,
+  3 null, and the value; for a compiler calling the method with named or
+  left-out arguments: the loader drops them),
   register count, reference-register bitmap, code. A constructor is named
   `.ctor`.
 - **resources:** the package's files under `res/` (images and the like):

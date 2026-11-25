@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use ferrite_format::module::{NONE, class_flags, field_flags, flags};
+use ferrite_format::module::{NONE, ParamDefault, ParamInfo, class_flags, field_flags, flags};
 use ferrite_format::op;
 use ferrite_format::{ClassDef, FieldDef, Kind, MemberRef, MethodDef, Module, Require, TypeRef};
 
@@ -54,10 +54,51 @@ struct FieldInfo {
     private: bool,
 }
 
+/// A parameter's default: a constant of its type.
+#[derive(Clone, Debug, PartialEq)]
+enum Lit {
+    Int(i32),
+    Float(f32),
+    Char(u32),
+    Bool(bool),
+    Str(String),
+    Null,
+}
+
+impl Lit {
+    /// As an argument written at `pos`.
+    fn expr(&self, pos: Pos) -> Expr {
+        let kind = match self {
+            Lit::Int(v) => ExprKind::Int(*v as i64),
+            Lit::Float(v) => ExprKind::Float(*v),
+            Lit::Char(c) => ExprKind::Char(*c),
+            Lit::Bool(b) => ExprKind::Bool(*b),
+            Lit::Str(s) => ExprKind::Str(s.clone()),
+            Lit::Null => ExprKind::Null,
+        };
+        Expr { kind, pos }
+    }
+}
+
+/// The arguments [`Gen::arrange`] put in order, as expressions.
+fn given<'a>(slots: &'a [Result<&'a Expr, Expr>]) -> Vec<&'a Expr> {
+    slots
+        .iter()
+        .map(|s| match s {
+            Ok(e) => *e,
+            Err(d) => d,
+        })
+        .collect()
+}
+
 struct MethodInfo {
     class: usize,
     name: String,
     params: Vec<Ty>,
+    /// the parameters' names (none: a method that has none to call by)
+    /// and defaults
+    names: Vec<String>,
+    defaults: Vec<Option<Lit>>,
     ret: Ty,
     is_static: bool,
     is_extern: bool,
@@ -783,6 +824,21 @@ impl<'a> Gen<'a> {
                 .skip(skip)
                 .map(|&t| ty_of(self, t))
                 .collect::<R<Vec<_>>>()?;
+            let names = m.info.iter().map(|i| lib.str(i.name).to_string()).collect();
+            let defaults = m
+                .info
+                .iter()
+                .zip(&params)
+                .map(|(i, &t)| match (i.default, t) {
+                    (ParamDefault::Null, _) => Some(Lit::Null),
+                    (ParamDefault::Str(s), _) => Some(Lit::Str(lib.str(s).to_string())),
+                    (ParamDefault::Word(w), Ty::Int) => Some(Lit::Int(w as i32)),
+                    (ParamDefault::Word(w), Ty::Float) => Some(Lit::Float(f32::from_bits(w))),
+                    (ParamDefault::Word(w), Ty::Char) => Some(Lit::Char(w)),
+                    (ParamDefault::Word(w), Ty::Bool) => Some(Lit::Bool(w != 0)),
+                    _ => None,
+                })
+                .collect();
             let mi = self.methods.len();
             let name = lib.str(m.name).to_string();
             if m.is(flags::CTOR) {
@@ -794,6 +850,8 @@ impl<'a> Gen<'a> {
                 class,
                 name,
                 params,
+                names,
+                defaults,
                 ret: ty_of(self, m.ret)?,
                 is_static,
                 is_extern: m.is(flags::NATIVE),
@@ -995,10 +1053,16 @@ impl<'a> Gen<'a> {
                 Some(k) => (self.params(&k.params)?, k.pos, k.mods.is_private),
                 None => (vec![], decl.pos, false),
             };
+            let (names, defaults) = match decl.ctors.first() {
+                Some(k) => self.param_info(&k.params, &params)?,
+                None => (vec![], vec![]),
+            };
             let ctor = MethodInfo {
                 class: c,
                 name: ".ctor".into(),
                 params,
+                names,
+                defaults,
                 ret: Ty::Void,
                 is_static: false,
                 is_extern: false,
@@ -1056,10 +1120,14 @@ impl<'a> Gen<'a> {
                 "method `{n}` is already declared (no overloading yet)"
             ));
         }
+        let params = self.params(&m.params)?;
+        let (names, defaults) = self.param_info(&m.params, &params)?;
         let info = MethodInfo {
             class: c,
             name: n.clone(),
-            params: self.params(&m.params)?,
+            params,
+            names,
+            defaults,
             ret: self.resolve(&m.ret, m.pos)?,
             is_static: md.is_static,
             is_extern: md.is_extern,
@@ -1193,6 +1261,43 @@ impl<'a> Gen<'a> {
         self.sources.insert(mi, (decl, k));
         self.methods.push(m);
         mi
+    }
+
+    /// The parameters' names and defaults (`tys`: their types).
+    fn param_info(&self, ps: &[Param], tys: &[Ty]) -> R<(Vec<String>, Vec<Option<Lit>>)> {
+        let mut defaults: Vec<Option<Lit>> = vec![];
+        for (p, &t) in ps.iter().zip(tys) {
+            let d = match &p.default {
+                None if defaults.iter().any(Option::is_some) => {
+                    return Err(Diag::new(
+                        p.pos,
+                        format!(
+                            "parameter `{}` needs a default too: it follows one that has",
+                            p.name
+                        ),
+                    ));
+                }
+                None => None,
+                Some(e) => Some(match (&e.kind, t) {
+                    (ExprKind::Int(v), Ty::Int) => Lit::Int(*v as i32),
+                    (ExprKind::Int(v), Ty::Float) => Lit::Float(*v as f32),
+                    (ExprKind::Float(v), Ty::Float) => Lit::Float(*v),
+                    (ExprKind::Char(c), Ty::Char) => Lit::Char(*c),
+                    (ExprKind::Char(c), Ty::Int) => Lit::Int(*c as i32),
+                    (ExprKind::Bool(b), Ty::Bool) => Lit::Bool(*b),
+                    (ExprKind::Str(s), Ty::Str) => Lit::Str(s.clone()),
+                    (ExprKind::Null, Ty::Str | Ty::Class(_) | Ty::Array(_)) => Lit::Null,
+                    _ => {
+                        return Err(Diag::new(
+                            e.pos,
+                            format!("the default of `{}` isn't a constant of its type", p.name),
+                        ));
+                    }
+                }),
+            };
+            defaults.push(d);
+        }
+        Ok((ps.iter().map(|p| p.name.clone()).collect(), defaults))
     }
 
     fn params(&self, ps: &[Param]) -> R<Vec<Ty>> {
@@ -1342,6 +1447,23 @@ impl<'a> Gen<'a> {
         }
         let name = info.name.clone();
         let param_tys = info.params.clone();
+        let (names, defaults) = (info.names.clone(), info.defaults.clone());
+        let info: Vec<ParamInfo> = names
+            .iter()
+            .zip(&defaults)
+            .map(|(n, d)| ParamInfo {
+                name: self.intern(n),
+                default: match d {
+                    None => ParamDefault::None,
+                    Some(Lit::Int(v)) => ParamDefault::Word(*v as u32),
+                    Some(Lit::Float(v)) => ParamDefault::Word(v.to_bits()),
+                    Some(Lit::Char(c)) => ParamDefault::Word(*c),
+                    Some(Lit::Bool(b)) => ParamDefault::Word(*b as u32),
+                    Some(Lit::Str(s)) => ParamDefault::Str(self.intern(s)),
+                    Some(Lit::Null) => ParamDefault::Null,
+                },
+            })
+            .collect();
         let mut params: Vec<TypeRef> = vec![];
         if !is_static {
             params.push(self.type_ref(Ty::Class(class)));
@@ -1356,6 +1478,7 @@ impl<'a> Gen<'a> {
             flags: f,
             ret: self.type_ref(ret),
             params,
+            info,
             regs: 0,
             ref_regs: vec![],
             code: vec![],
@@ -1511,7 +1634,8 @@ impl<'a> Gen<'a> {
                 ),
             ));
         }
-        self.check_argc(bc, args, pos)?;
+        let slots = self.arrange(bc, 0, args, pos)?;
+        let args = &given(&slots);
         let params = self.methods[bc].params.clone();
         let this = Val {
             ty: Ty::Class(fx.class),
@@ -2144,7 +2268,8 @@ impl<'a> Gen<'a> {
                     return Err(Diag::new(pos, format!("`{cn}`'s constructor is private")));
                 }
                 // the arguments, then the instance (as C#'s `newobj`)
-                self.check_argc(ctor, args, pos)?;
+                let slots = self.arrange(ctor, 0, args, pos)?;
+                let args = &given(&slots);
                 let params = self.methods[ctor].params.clone();
                 let vals = self.arg_vals(fx, None, args, &params)?;
                 let (class_op, ctor_op) = (self.class_operand(c, pos)?, self.method_local(ctor)?);
@@ -2220,6 +2345,10 @@ impl<'a> Gen<'a> {
             ExprKind::Lambda(_) => Err(Diag::new(
                 pos,
                 "a lambda needs a delegate type here (`var` can't hold one)",
+            )),
+            ExprKind::Named(n, _) => Err(Diag::new(
+                pos,
+                format!("`{n}:` names an argument of a method or constructor call"),
             )),
             ExprKind::Is(a, t) | ExprKind::As(a, t) => {
                 let is = matches!(e.kind, ExprKind::Is(..));
@@ -2350,20 +2479,74 @@ impl<'a> Gen<'a> {
     /// Evaluate arguments into a fresh block of registers (the receiver slot
     /// first for instance methods; `receiver_slot` reserves it unfilled).
     /// `args` must be as many as `mi`'s parameters.
-    fn check_argc(&self, mi: usize, args: &[Expr], pos: Pos) -> R<()> {
+    /// A call's arguments in the order of `mi`'s parameters (but its
+    /// first `skip`, given otherwise: a primitive's receiver): those
+    /// written `name: value` at their parameter's place, a parameter left
+    /// out as its default (`Err`: an expression made for it).
+    fn arrange<'e>(
+        &self,
+        mi: usize,
+        skip: usize,
+        args: &'e [Expr],
+        pos: Pos,
+    ) -> R<Vec<Result<&'e Expr, Expr>>> {
         let m = &self.methods[mi];
-        if args.len() != m.params.len() {
-            return Err(Diag::new(
+        let n = m.params.len() - skip;
+        let count = || {
+            Diag::new(
                 pos,
-                format!(
-                    "`{}` takes {} argument(s), given {}",
-                    m.name,
-                    m.params.len(),
-                    args.len()
-                ),
-            ));
+                format!("`{}` takes {} argument(s), given {}", m.name, n, args.len()),
+            )
+        };
+        let plain = !args.iter().any(|a| matches!(a.kind, ExprKind::Named(..)));
+        if plain && args.len() != n && !m.defaults.iter().any(Option::is_some) {
+            return Err(count());
         }
-        Ok(())
+        let mut slots: Vec<Option<&'e Expr>> = vec![None; n];
+        let mut named = false;
+        for (i, a) in args.iter().enumerate() {
+            if let ExprKind::Named(name, value) = &a.kind {
+                named = true;
+                let k = m
+                    .names
+                    .iter()
+                    .skip(skip)
+                    .position(|p| p == name)
+                    .ok_or_else(|| {
+                        Diag::new(a.pos, format!("`{}` has no parameter `{name}`", m.name))
+                    })?;
+                if slots[k].is_some() {
+                    return Err(Diag::new(
+                        a.pos,
+                        format!("argument `{name}` is given twice"),
+                    ));
+                }
+                slots[k] = Some(value);
+            } else if named {
+                return Err(Diag::new(
+                    a.pos,
+                    "an argument without a name after a named one",
+                ));
+            } else if i >= n {
+                return Err(count());
+            } else {
+                slots[i] = Some(a);
+            }
+        }
+        slots
+            .into_iter()
+            .enumerate()
+            .map(|(k, s)| match s {
+                Some(e) => Ok(Ok(e)),
+                None => match m.defaults.get(skip + k).and_then(|d| d.as_ref()) {
+                    Some(d) => Ok(Err(d.expr(pos))),
+                    None => Err(match m.names.get(skip + k) {
+                        Some(p) => Diag::new(pos, format!("`{}` needs argument `{p}`", m.name)),
+                        None => count(),
+                    }),
+                },
+            })
+            .collect()
     }
 
     fn call(&mut self, fx: &mut Fx, callee: &Expr, args: &[Expr], pos: Pos) -> R<Val> {
@@ -2549,17 +2732,8 @@ impl<'a> Gen<'a> {
             .filter(|&m| self.methods[m].is_static && self.methods[m].params.first() == Some(&ty))
             .ok_or_else(|| Diag::new(pos, format!("`{}` has no method `{n}`", self.ty_name(ty))))?;
         let params = self.methods[mi].params.clone();
-        if args.len() + 1 != params.len() {
-            return Err(Diag::new(
-                pos,
-                format!(
-                    "`{n}` takes {} argument(s), given {}",
-                    params.len() - 1,
-                    args.len()
-                ),
-            ));
-        }
-        let vals = self.arg_vals(fx, Some(o), args, &params[1..])?;
+        let slots = self.arrange(mi, 1, args, pos)?;
+        let vals = self.arg_vals(fx, Some(o), &given(&slots), &params[1..])?;
         self.call_with(fx, op::CALL, mi, &vals, pos)
     }
 
@@ -2571,7 +2745,7 @@ impl<'a> Gen<'a> {
         &mut self,
         fx: &mut Fx,
         recv: Option<Val>,
-        args: &[Expr],
+        args: &[&Expr],
         params: &[Ty],
     ) -> R<Vec<Val>> {
         let mut vals: Vec<Val> = recv.into_iter().collect();
@@ -2642,9 +2816,9 @@ impl<'a> Gen<'a> {
         } else {
             self.dispatch_op(mi)
         };
-        self.check_argc(mi, args, pos)?;
+        let slots = self.arrange(mi, 0, args, pos)?;
         let params = self.methods[mi].params.clone();
-        let vals = self.arg_vals(fx, recv_val, args, &params)?;
+        let vals = self.arg_vals(fx, recv_val, &given(&slots), &params)?;
         self.call_with(fx, dispatch, mi, &vals, pos)
     }
 
@@ -3132,6 +3306,8 @@ impl<'a> Gen<'a> {
             class: lc,
             name: "Invoke".into(),
             params: pt.to_vec(),
+            names: vec![],
+            defaults: vec![],
             ret: rt,
             is_static: false,
             is_extern: false,
@@ -4088,6 +4264,7 @@ fn writes_locals(e: &Expr) -> bool {
         | ExprKind::Unary(_, a)
         | ExprKind::Is(a, _)
         | ExprKind::As(a, _)
+        | ExprKind::Named(_, a)
         | ExprKind::Cast(_, a) => writes_locals(a),
         ExprKind::Index(a, b) => writes_locals(a) || writes_locals(b),
         ExprKind::NewArray { len, init, .. } => {
@@ -4211,6 +4388,7 @@ impl Capture {
             | ExprKind::Is(a, _)
             | ExprKind::As(a, _)
             | ExprKind::Cast(_, a)
+            | ExprKind::Named(_, a)
             | ExprKind::IncDec(a, _, _) => self.expr(a),
             ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) | ExprKind::Assign(a, _, b) => {
                 self.expr(a);

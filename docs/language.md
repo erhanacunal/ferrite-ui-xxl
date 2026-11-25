@@ -246,6 +246,18 @@ carry no state).
   except overrides). Calls: `F()` (own or inherited; static or on `this`),
   `obj.F()`, `Class.F()` (static), `base.F()`. `extern` methods (no body) are
   natives implemented by the host, resolved by `Class.Method` at load.
+- **Optional and named arguments:** a parameter may have a default,
+  `int F(int a, int b = 2, string s = null)`: a constant of its type (a
+  number, also negative, a char, a string, `true`, `false`, `null`; an int
+  for a `float`), and every parameter after one that has a default has
+  one too. A call may leave such parameters out, and may give arguments by
+  name, `F(1, s: "x")`, `new Box(height: 2, width: 3)`, `: base(width: w)`,
+  `"abc".PadLeft(pad: '.', width: 5)`: the positional ones first, then the
+  named ones in any order. The arguments are evaluated in the parameters'
+  order (not, as in C#, in the order written). The names and defaults are
+  the declaration's that the call's static type finds (an override's own
+  aren't used through a base reference); a library's are in its module,
+  so they work across packages. Delegates are called by position.
 - **Statements:** `int x = e;`, `var x = e;`, `T x;` (zero / null),
   assignment and `+= -= *= /= %= &= |= ^= <<= >>= >>>=`, `++` / `--` (prefix,
   postfix; on locals, fields and elements; `+=` also on strings), calls,

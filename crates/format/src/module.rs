@@ -27,7 +27,10 @@
 //!                 interfaces: count u16 + class u32 each,
 //!                 fields: count u16, each: name u32, flags u8, type
 //! methods:        count u32, each: class u32, name u32, flags u16, ret type,
-//!                 params: count u8 + types, regs u16,
+//!                 params: count u8 + types,
+//!                 declared params: count u8, each: name u32, default: tag u8
+//!                 (0 none, 1 a word, 2 a string, 3 null) + value u32,
+//!                 regs u16,
 //!                 ref map ((regs + 7) / 8 bytes), code: len u32 + bytes
 //! resources:      count u32, each: name len u16 + UTF-8, data len u32 + bytes
 //! type = kind u8 + class u32 (a Ref's class, else NONE) + array dims u8
@@ -40,7 +43,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const MAGIC: [u8; 4] = *b"FRX\0";
-pub const VERSION: u16 = 7;
+pub const VERSION: u16 = 8;
 pub const NONE: u32 = u32::MAX;
 
 /// Method flags.
@@ -215,6 +218,27 @@ pub struct MemberRef {
     pub name: u32,
 }
 
+/// What a declared parameter (the receiver isn't one) is called, and what
+/// it is in a call that leaves it out: for a compiler calling into the
+/// module (named and optional arguments). The loader drops them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParamInfo {
+    pub name: u32,
+    pub default: ParamDefault,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamDefault {
+    /// the argument must be given
+    None,
+    /// an int, a char, a bool (0 / 1) or a float's bits, by the
+    /// parameter's type
+    Word(u32),
+    /// a string of the module
+    Str(u32),
+    Null,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MethodDef {
     /// own class (local index)
@@ -224,6 +248,9 @@ pub struct MethodDef {
     pub ret: TypeRef,
     /// an instance method's first parameter is its receiver
     pub params: Vec<TypeRef>,
+    /// the declared parameters' names and defaults: all of them, or none
+    /// (a module that doesn't say)
+    pub info: Vec<ParamInfo>,
     /// registers the frame needs (the parameters are the first ones)
     pub regs: u16,
     /// bit `r` set = register `r` holds a reference
@@ -369,6 +396,18 @@ impl Module {
             for &p in &m.params {
                 put_type(&mut w, p);
             }
+            w.push(m.info.len() as u8);
+            for i in &m.info {
+                put32(&mut w, i.name);
+                let (tag, value) = match i.default {
+                    ParamDefault::None => (0, 0),
+                    ParamDefault::Word(v) => (1, v),
+                    ParamDefault::Str(v) => (2, v),
+                    ParamDefault::Null => (3, 0),
+                };
+                w.push(tag);
+                put32(&mut w, value);
+            }
             put16(&mut w, m.regs);
             w.extend_from_slice(&m.ref_regs);
             put32(&mut w, m.code.len() as u32);
@@ -460,6 +499,19 @@ impl Module {
             for _ in 0..r.u8()? {
                 params.push(r.ty()?);
             }
+            let mut info = Vec::new();
+            for _ in 0..r.u8()? {
+                let name = r.u32()?;
+                let (tag, value) = (r.u8()?, r.u32()?);
+                let default = match tag {
+                    0 => ParamDefault::None,
+                    1 => ParamDefault::Word(value),
+                    2 => ParamDefault::Str(value),
+                    3 => ParamDefault::Null,
+                    _ => return Err(ReadError::Kind),
+                };
+                info.push(ParamInfo { name, default });
+            }
             let regs = r.u16()?;
             let ref_regs = r.bytes(regs.div_ceil(8) as usize)?.to_vec();
             let n = r.u32()? as usize;
@@ -470,6 +522,7 @@ impl Module {
                 flags,
                 ret,
                 params,
+                info,
                 regs,
                 ref_regs,
                 code,
@@ -581,6 +634,10 @@ mod tests {
                 flags: 0,
                 ret: TypeRef::VOID,
                 params: vec![TypeRef::class(0)],
+                info: vec![ParamInfo {
+                    name: 1,
+                    default: ParamDefault::Word(7),
+                }],
                 regs: 9,
                 ref_regs: vec![1, 0],
                 code: vec![crate::op::RET_VOID],

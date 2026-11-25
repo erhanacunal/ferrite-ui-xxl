@@ -453,6 +453,8 @@ impl Program {
                 class: class_map[d.class as usize],
                 ret: map_type(d.ret).ok_or(bad.clone())?,
                 params: params.ok_or(bad.clone())?,
+                // the compiler's (module-local strings): not kept
+                info: Vec::new(),
                 ..d.clone()
             };
             let mut literal = |s: usize| -> Option<u32> {

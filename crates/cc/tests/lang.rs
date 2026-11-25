@@ -2870,3 +2870,105 @@ fn views_record_once_and_take_touches() {
     assert_eq!(at(25, 14), 0);
     assert_eq!(at(15, 4), 0);
 }
+
+#[test]
+fn named_and_optional_arguments() {
+    // a library's parameters are named too (the module carries them)
+    let geo = build_lib(
+        r#"
+        namespace Geo;
+        public class Box {
+            public int W;
+            public int H;
+            public string Label;
+            public Box(int width, int height = 5, string label = null) {
+                W = width;
+                H = height;
+                Label = label;
+            }
+            public int Grow(int by = 1, int times = 2) { W += by * times; return W; }
+            public static float Mix(float a, float b = 0.5, bool flip = false, char mark = 'x') {
+                if (mark == 'y') { return -1; }
+                return flip ? b - a : a + b;
+            }
+        }
+        "#,
+        &[],
+        "com.example.geo",
+    );
+    let fw = framework();
+    let app = build_app(
+        r#"
+        using Geo;
+        class Wide : Box {
+            public Wide(int height) : base(height: height, width: 100) { }
+        }
+        class Program {
+            int Sub(int a, int b = 10) { return a - b; }
+            void Main() {
+                Box b = new Box(3);
+                Debug.Print(b.W * 10 + b.H);
+                Debug.Print(b.Label == null ? 1 : 0);
+                Box c = new Box(label: "c", width: 2);
+                Debug.Print(c.W * 10 + c.H);
+                Debug.Log(c.Label);
+                Debug.Print(c.Grow());
+                Debug.Print(c.Grow(times: 3));
+                Debug.Print(c.Grow(2, times: 1));
+                Debug.Print((int)(Box.Mix(1) * 10));
+                Debug.Print((int)(Box.Mix(1, flip: true) * 10));
+                Debug.Print((int)Box.Mix(b: 2, a: 5));
+                Debug.Print((int)Box.Mix(1, mark: 'y'));
+                Debug.Print(Sub(1));
+                Debug.Print(Sub(b: 1, a: 3));
+                Debug.Print(new Wide(7).W + new Wide(7).H);
+                Debug.Print("abc".PadLeft(pad: '.', width: 5).Length);
+            }
+        }
+        "#,
+        &[fw.clone(), geo.clone()],
+    )
+    .unwrap();
+    let (h, r, _) = run_both(vec![fw, geo, app], Limits::default());
+    r.unwrap();
+    assert_eq!(h.out, [35, 1, 25, 4, 7, 9, 15, -5, 7, -1, -9, 2, 107, 5]);
+    assert_eq!(h.log, ["c"]);
+    for (src, msg) in [
+        (
+            "int F(int a, int b) { return a; } void Main() { F(1, c: 2); }",
+            "`F` has no parameter `c`",
+        ),
+        (
+            "int F(int a, int b) { return a; } void Main() { F(b: 2); }",
+            "`F` needs argument `a`",
+        ),
+        (
+            "int F(int a, int b) { return a; } void Main() { F(1, a: 2); }",
+            "argument `a` is given twice",
+        ),
+        (
+            "int F(int a, int b) { return a; } void Main() { F(a: 1, 2); }",
+            "without a name after a named one",
+        ),
+        (
+            "int F(int a = 1, int b) { return a; } void Main() { }",
+            "needs a default too",
+        ),
+        (
+            "int F(int a = \"x\") { return a; } void Main() { }",
+            "isn't a constant of its type",
+        ),
+        (
+            "int F(int a = 1 + 1) { return a; } void Main() { }",
+            "expected",
+        ),
+        ("void Main() { int x = 1; int y = (x: 2); }", "expected"),
+        (
+            "int F(int a, int b = 2) { return a; } void Main() { F(1, 2, 3); }",
+            "takes 2 argument(s), given 3",
+        ),
+    ] {
+        let e = error(&format!("class Program {{ {src} }}"));
+        assert!(e.contains(msg), "{src}: {e}");
+    }
+}
