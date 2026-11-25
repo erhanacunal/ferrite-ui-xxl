@@ -6,8 +6,9 @@ using Ferrite;
 // confirm, one only a button closes (Cancelable false), one a tap outside
 // doesn't close (CanceledOnTouchOutside false: Escape still does), and a
 // form that asks before its changes are lost (ShouldCancel: a second
-// dialog over the first). What happened shows under the buttons. Key q
-// (or a message 0) quits.
+// dialog over the first), and the standard ones (an icon each: error,
+// warning, information, success, a question). What happened shows under
+// the buttons. Key q (or a message 0) quits.
 class Program {
     Window window;
     TextView result;
@@ -76,6 +77,16 @@ class Program {
         field.RequestFocus();
     }
 
+    View Standard() {
+        return new Row(spacing: 12, shrink: true, children: new View[] {
+            Case("Error", () => Dialog.Error(result, "Can't save the file", "The disk is full: free some room and try again.").Show()),
+            Case("Warning", () => Dialog.Warning(result, "Battery low", "15% left: plug the charger in soon.").Show()),
+            Case("Info", () => Dialog.Info(result, "Update installed", "Version 2 is in: its changes are in the release notes.").Show()),
+            Case("Success", () => Dialog.Success(result, "Backed up", "Your 214 photos are safe.").Show()),
+            Case("Ask", () => Dialog.Ask(result, "Leave the game?", "It isn't saved.", "Leave", d => Said("Left the game")).Show())
+        });
+    }
+
     void On(int what, int arg, string text) {
         if (what == 0 || (Input.IsKey(what) && arg == 'q')) {
             Looper.Quit();
@@ -97,6 +108,7 @@ class Program {
                     Case("Only buttons close it", Blocking),
                     Case("Not by a tap outside", NoOutside),
                     Case("Edit the name", Form),
+                    Standard(),
                     result
                 })));
         window.Handler = On;

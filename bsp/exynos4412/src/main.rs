@@ -447,7 +447,7 @@ fn report(p: &Proc, result: &str) {
     // stopped by a fault or an exception: the user is told (after its
     // window has gone: the app in front then gets it)
     if result != "ok" && result != "killed" {
-        procs::notice(vm.stopped_notice(&p.app));
+        procs::notice(vm.stopped_notice(&p.app, result));
     }
 }
 

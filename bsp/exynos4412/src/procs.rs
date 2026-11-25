@@ -105,8 +105,10 @@ impl Msg {
 
 /// `Ferrite.Input`'s finger moved.
 const TOUCH_MOVE: i32 = -3;
-/// `Ferrite.Input.Notice`: for the user, the text (a Window's Snackbar).
+/// `Ferrite.Input.Notice`: for the user, the text; arg its kind.
 pub const NOTICE: i32 = -7;
+/// `Ferrite.Input.NoticeError`: a title and the reason (an error dialog).
+pub const NOTICE_ERROR: i32 = 1;
 
 /// Messages dropped: a full queue (`/api/status`).
 pub static DROPPED: AtomicU32 = AtomicU32::new(0);
@@ -512,9 +514,10 @@ pub fn ended(pid: u32, steps: u64, result: String) {
     }
 }
 
-/// A notice for the user (an app stopped): the display gives it to the
-/// app in front once the window manager has the windows as they are now
-/// (`Input.Notice`, a Window shows it as a Snackbar).
+/// A notice for the user (an app stopped: a title, a line, the reason):
+/// the display gives it to the app in front once the window manager has
+/// the windows as they are now (`Input.Notice`, `NoticeError`: a Window
+/// shows it as an error dialog).
 pub fn notice(text: String) {
     SHARED.lock().notices.push(text);
     FRAME.signal(());

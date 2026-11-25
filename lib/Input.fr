@@ -18,10 +18,13 @@ public class Input {
     // the window's insets changed (Screen.Inset): from the system
     public static int Insets => -6;
     public static bool IsInsets(int what) { return what == -6; }
-    // a notice from the system for the user (the text: another app
-    // stopped); a Window shows it as a Snackbar
+    // a notice from the system for the user, arg its kind: NoticeText (a
+    // Window shows it as a Snackbar) or NoticeError (the text a title,
+    // then a line, then the reason: another app stopped; an error dialog)
     public static int Notice => -7;
     public static bool IsNotice(int what) { return what == -7; }
+    public static int NoticeText => 0;
+    public static int NoticeError => 1;
     public static int X(int arg) { return arg & 4095; }
     public static int Y(int arg) { return (arg >> 12) & 4095; }
     // which finger, from 0 (several may touch at once)

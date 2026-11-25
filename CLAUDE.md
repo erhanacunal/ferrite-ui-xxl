@@ -80,7 +80,7 @@ Working branch: `main`.
   inputs give the same pixels. `tests/golden.rs` drives it (launcher, two
   apps, switching, the recent apps, a close) against hashes of the screen
   and the windows in `tests/golden/<test>.txt` (`switching`, `scroll`,
-  `snackbars`, `dialogs`); a
+  `errors`, `dialogs`); a
   difference writes the pictures into `target/golden/<test>/`,
   `FERRITE_BLESS=1` takes new ones (look first).
   `fr sim` shows it in a window (`minifb`; mouse = finger, H home, R the
@@ -160,10 +160,12 @@ Working branch: `main`.
   long press, scale; fingers past the first reach views through
   `View.DispatchPointer`; `TextField.fr`, `Keyboard.fr`: a line to edit
   and the soft keyboard the `Window` shows under the tree while a view
-  that wants it has the focus; `Snackbar.fr`: Material's snackbar, also
-  the system's notices (`Input.Notice`: an app stopped, told to the app
-  in front); `Dialog.fr`: modal dialogs over a scrim (`Cancelable`,
-  `CanceledOnTouchOutside`, `ShouldCancel`); focus, keys and `Enabled` in `View.fr`);
+  that wants it has the focus; `Snackbar.fr`: Material's snackbar;
+  `Dialog.fr`: modal dialogs over a scrim (`Cancelable`,
+  `CanceledOnTouchOutside`, `ShouldCancel`), the standard ones with an
+  icon (`Dialog.Error` / `Info` / ..., `DialogIcon`); the system's
+  notices (`Input.Notice`: an app stopped, told to the app in front as
+  an error dialog); focus, keys and `Enabled` in `View.fr`);
   the VM keeps a render node per `View` object (`Vm::nodes`: its display
   list, its box, its matrix and alpha; `View.Record` / `Recorded` /
   `Place` / `Transform` / `DrawNode` / `ShowNode` in `intrinsics.rs`), gfx

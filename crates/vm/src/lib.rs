@@ -1067,15 +1067,18 @@ impl Vm {
     }
 
     /// What the user is told when this program stops by a fault or an
-    /// uncaught exception (the system's notice to the app in front:
-    /// `Errors has stopped.`); `app` is its package's id, the label is
-    /// its manifest's.
-    pub fn stopped_notice(&self, app: &str) -> String {
+    /// uncaught exception, `result` ([`fault_text`](Self::fault_text)):
+    /// the system's notice to the app in front, a title and the reason on
+    /// the next line (`Errors has stopped` / `Ferrite.FormatException:
+    /// ... in A.B at 12`); `app` is its package's id, the label its
+    /// manifest's.
+    pub fn stopped_notice(&self, app: &str, result: &str) -> String {
         let label = (self.prog.packages.iter())
             .find(|p| p.id == app)
             .and_then(|p| p.label.as_deref())
             .unwrap_or(app);
-        alloc::format!("{label} has stopped.")
+        let reason = result.strip_prefix("uncaught ").unwrap_or(result);
+        alloc::format!("{label} has stopped\n{reason}")
     }
 
     /// How a program ended by `f`: `fault: NullReference in A.B at 12`, or

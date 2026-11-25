@@ -15,6 +15,12 @@ public delegate bool CancelHandler(Dialog dialog);
 //         .SetNegativeButton("Cancel")
 //         .Show();
 //
+// The standard ones have an icon over a centered title (DialogIcon: a red
+// cross for an error, a blue i for information, ...) and their buttons:
+//
+//     Dialog.Error(view, "Can't save", "The disk is full.").Show();
+//     Dialog.Ask(view, "Leave?", "The game isn't saved.", "Leave", d => Quit()).Show();
+//
 // Canceling (a tap on the scrim, the Escape key) is the user's way out:
 // Cancelable false stops both, CanceledOnTouchOutside false only the tap;
 // ShouldCancel may say no each time (unsaved changes, say). A cancel
@@ -35,6 +41,7 @@ public class Dialog {
     private DialogView view;
     private Container card;
     private Column column;
+    private DialogIcon icon;
     private TextView title;
     private TextView message;
     private View content;
@@ -83,25 +90,63 @@ public class Dialog {
         set {
             if (content != null) { column.RemoveNow(content); }
             content = value;
-            if (value != null) { column.Insert(2, value); }
+            if (value != null) { column.Insert(3, value); }
         }
     }
 
-    public Dialog(View anchor, string title = "", string message = "", View content = null) {
+    // its icon (DialogIcon's kinds; None: no icon, the title at the start)
+    public int Icon {
+        get { return icon.Kind; }
+        set {
+            icon.Kind = value;
+            icon.Visible = value != DialogIcon.None;
+            title.Centered = icon.Visible;
+        }
+    }
+
+    public Dialog(View anchor, string title = "", string message = "", View content = null, int icon = 0) {
         this.anchor = anchor;
         Cancelable = true;
         CanceledOnTouchOutside = true;
+        this.icon = new DialogIcon(icon);
         this.title = new TextView(title, size: 30, color: 0xffeceff1);
         this.message = new TextView(message, size: 22, color: 0xffb0bec5);
         buttons = new Row(spacing: 8, mainAxis: MainAxis.End);
         column = new Column(crossAxis: CrossAxis.Stretch, spacing: 16, shrink: true,
-            children: new View[] { this.title, this.message, buttons });
+            children: new View[] { this.icon, this.title, this.message, buttons });
+        Icon = icon;
         card = new DialogCard(column);
         view = new DialogView(this, card);
         Title = title;
         Message = message;
         Content = content;
         buttons.Visible = false;
+    }
+
+    // The standard dialogs: an icon, the title, the message and an OK
+    // button (not shown yet: Show them).
+    public static Dialog Error(View view, string title, string message = "") {
+        return new Dialog(view, title, message, icon: DialogIcon.Error).SetPositiveButton("OK");
+    }
+
+    public static Dialog Warning(View view, string title, string message = "") {
+        return new Dialog(view, title, message, icon: DialogIcon.Warning).SetPositiveButton("OK");
+    }
+
+    public static Dialog Info(View view, string title, string message = "") {
+        return new Dialog(view, title, message, icon: DialogIcon.Info).SetPositiveButton("OK");
+    }
+
+    public static Dialog Success(View view, string title, string message = "") {
+        return new Dialog(view, title, message, icon: DialogIcon.Success).SetPositiveButton("OK");
+    }
+
+    // A question: `yes` (calls `onYes`) and `no`.
+    public static Dialog Ask(View view, string title, string message, string yes, DialogHandler onYes,
+        string no = "Cancel") {
+        return new Dialog(view, title, message, icon: DialogIcon.Question)
+            .SetPositiveButton(yes, onYes)
+            .SetNegativeButton(no);
     }
 
     // The button that agrees (at the end): `onClick` (null: none), then
@@ -267,5 +312,109 @@ public class DialogCard : Container {
 
     public override bool OnTouch(int action, int x, int y) {
         return true;
+    }
+}
+
+// A standard dialog's icon (Material's dialog icon, colored): drawn, in
+// the middle of its width, `size` high.
+public class DialogIcon : View {
+    public static int None => 0;
+    // a white cross on a red circle
+    public static int Error => 1;
+    // a dark ! on an amber triangle
+    public static int Warning => 2;
+    // a white i on a blue circle
+    public static int Info => 3;
+    // a white check on a green circle
+    public static int Success => 4;
+    // a white ? on an indigo circle
+    public static int Question => 5;
+
+    private int kind;
+    private int size;
+    private Paint fill = new Paint();
+    private Paint pen = new Paint();
+    private Path path = new Path();
+
+    public int Kind {
+        get { return kind; }
+        set {
+            if (kind != value) {
+                kind = value;
+                Invalidate();
+            }
+        }
+    }
+
+    public DialogIcon(int kind = 0, int size = 64) {
+        this.kind = kind;
+        this.size = size;
+        pen.Style = Paint.Stroke;
+        pen.StrokeCap = Paint.CapRound;
+        pen.StrokeJoin = Paint.JoinRound;
+    }
+
+    // the color of a kind's shape
+    public static int ColorOf(int kind) {
+        if (kind == Error) { return 0xffe53935; }
+        if (kind == Warning) { return 0xffffb300; }
+        if (kind == Info) { return 0xff1e88e5; }
+        if (kind == Success) { return 0xff43a047; }
+        return 0xff5c6bc0;
+    }
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(View.Clamp(size, minWidth, maxWidth), View.Clamp(size, minHeight, maxHeight));
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        if (kind == None) { return; }
+        float s = size;
+        float x = (Width - s) / 2;
+        float cx = x + s / 2;
+        float cy = s / 2;
+        fill.Color = ColorOf(kind);
+        pen.Color = 0xffffffff;
+        pen.StrokeWidth = s * 0.1;
+        if (kind == Warning) {
+            // a triangle with rounded corners: its outline stroked round
+            fill.Style = Paint.FillAndStroke;
+            fill.StrokeWidth = s * 0.12;
+            fill.StrokeJoin = Paint.JoinRound;
+            path.Reset();
+            path.MoveTo(cx, s * 0.1);
+            path.LineTo(x + s * 0.94, s * 0.88);
+            path.LineTo(x + s * 0.06, s * 0.88);
+            path.Close();
+            canvas.DrawPath(path, fill);
+            pen.Color = 0xff212121;
+            canvas.DrawLine(cx, s * 0.38, cx, s * 0.6, pen);
+            canvas.DrawLine(cx, s * 0.76, cx, s * 0.76, pen);
+            return;
+        }
+        fill.Style = Paint.Fill;
+        canvas.DrawCircle(cx, cy, s / 2, fill);
+        float d = s * 0.18;
+        if (kind == Error) {
+            canvas.DrawLine(cx - d, cy - d, cx + d, cy + d, pen);
+            canvas.DrawLine(cx + d, cy - d, cx - d, cy + d, pen);
+        } else if (kind == Info) {
+            canvas.DrawLine(cx, cy - d * 1.4, cx, cy - d * 1.4, pen);
+            canvas.DrawLine(cx, cy - d * 0.3, cx, cy + d * 1.4, pen);
+        } else if (kind == Success) {
+            path.Reset();
+            path.MoveTo(cx - d * 1.3, cy + d * 0.05);
+            path.LineTo(cx - d * 0.35, cy + d);
+            path.LineTo(cx + d * 1.35, cy - d * 0.8);
+            canvas.DrawPath(path, pen);
+        } else {
+            // ?: an arc, a stem, a dot
+            path.Reset();
+            path.MoveTo(cx - d, cy - d * 0.7);
+            path.CubicTo(cx - d, cy - d * 2.1, cx + d * 1.1, cy - d * 2.1, cx + d * 1.1, cy - d * 0.7);
+            path.CubicTo(cx + d * 1.1, cy + d * 0.1, cx, cy, cx, cy + d * 0.6);
+            canvas.DrawPath(path, pen);
+            canvas.DrawLine(cx, cy + d * 1.45, cx, cy + d * 1.45, pen);
+        }
     }
 }

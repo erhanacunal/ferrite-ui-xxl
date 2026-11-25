@@ -1060,7 +1060,12 @@ opaque.
   `CanceledOnTouchOutside`), plus a veto (`ShouldCancel`, Compose's
   `onDismissRequest` / Flutter's `PopScope` in spirit) and a pulse when a
   cancel is refused. In the window's root over everything (snackbars
-  stay under dialogs); modal for keys. Golden test `dialogs`.
+  stay under dialogs); modal for keys. Golden test `dialogs`. Then the
+  standard dialogs (an icon each, drawn: `DialogIcon`; `Dialog.Error` /
+  `Warning` / `Info` / `Success` / `Ask`), and an app that stops is told
+  by an error dialog, not a snackbar (the user's choice: `Input.Notice`
+  with `NoticeError`, its text the title and the reason; golden test
+  `errors`, was `snackbars`).
 - 2026-11-25: Snackbar (the user's choice, for an app that stops). In the
   framework (`lib/Snackbar.fr`): Android's API (`Make`, `SetAction`,
   `Show`, `Dismiss`; not a view, it shows a `SnackbarView` in the
@@ -1070,7 +1075,7 @@ opaque.
   app then in front `Input.Notice` with `Vm::stopped_notice` (`Errors has
   stopped.`), its `Window` shows it as a Snackbar (Android shows a
   dialog of the system's; ours has no window over the apps but the
-  status bar's strip). Golden test `snackbars`.
+  status bar's strip). Golden test `snackbars` (now `errors`).
 - 2026-11-25: exceptions (the user's choice). A method's handlers (format
   9: start, end, target, class, register; the first that takes it) and
   `throw`; the VM's faults that a program can survive are thrown as the

@@ -577,8 +577,15 @@ public class Window {
             root.RequestLayout();
             Schedule();
         } else if (Input.IsNotice(what)) {
-            // the system's (another app stopped)
-            Snackbar.Make(root, text, Snackbar.Long).Show();
+            // the system's (another app stopped: an error)
+            if (arg == Input.NoticeError) {
+                int nl = text.IndexOf("\n");
+                string title = nl < 0 ? text : text.Substring(0, nl);
+                string reason = nl < 0 ? "" : text.Substring(nl + 1, text.Length - nl - 1);
+                Dialog.Error(root, title, reason).Show();
+            } else {
+                Snackbar.Make(root, text, Snackbar.Long).Show();
+            }
         } else if (Handler != null) {
             Handler(what, arg, text);
         }

@@ -701,7 +701,7 @@ pub async fn task(mut d: Display) {
             && let Some(front) = focus()
         {
             for text in notices {
-                let _ = procs::send(Some(front), procs::Msg::new(procs::NOTICE, 0, Some(text)));
+                let _ = procs::send(Some(front), procs::Msg::new(procs::NOTICE, procs::NOTICE_ERROR, Some(text)));
             }
         }
         animating = scene.animating;

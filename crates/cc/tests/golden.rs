@@ -120,6 +120,11 @@ fn tile(i: i32) -> (i32, i32) {
 }
 
 const BAR: i32 = sim::BAR_HEIGHT;
+/// The OK of the system's dialog for an app that stopped (`errors`).
+const STOPPED_OK: (i32, i32) = (868, 528);
+/// The buttons of `examples/dialogs`' standard dialogs: Error, Warning,
+/// Info, Success, Ask.
+const STANDARD: [(i32, i32); 5] = [(74, 536), (188, 536), (296, 536), (406, 536), (514, 536)];
 const SECOND: u64 = 1_000_000;
 
 #[test]
@@ -271,14 +276,15 @@ fn input_fields_and_the_soft_keyboard() {
     g.finish();
 }
 
-/// Snackbars: an app's own (a caught exception, with an action), and the
-/// system's in the app in front (the launcher) when an app stops by an
-/// exception no one catches; each goes by itself.
+/// An app's snackbars (a caught exception, with an action; a new one in
+/// the place of the one showing), and the system's error dialog in the
+/// app in front (the launcher) when an app stops by an exception no one
+/// catches.
 #[test]
-fn snackbars() {
+fn errors() {
     let packages = Dirs::examples(&["statusbar", "launcher", "errors"]).unwrap();
     let mut s = Sim::new(Box::new(packages));
-    let mut g = Golden::new_in("snackbars");
+    let mut g = Golden::new_in("errors");
     s.boot(&[]).unwrap();
     s.run_for(SECOND);
     s.tap(tile(0).0, tile(0).1);
@@ -303,7 +309,10 @@ fn snackbars() {
         s.log
     );
     g.step(&s, "3-stopped", &[LAUNCHER]);
+    // it stays till its OK
     s.run_for(4 * SECOND);
+    s.tap(STOPPED_OK.0, STOPPED_OK.1);
+    s.run_for(500_000);
     g.step(&s, "4-gone", &[LAUNCHER]);
     g.finish();
 }
@@ -363,5 +372,13 @@ fn dialogs() {
     s.tap(846, 462);
     s.run_for(600_000);
     g.step(&s, "8-discarded", &[DIALOGS]);
+    // the standard ones (Escape closes each)
+    for (i, name) in ["error", "warning", "info", "success", "ask"].iter().enumerate() {
+        s.tap(STANDARD[i].0, STANDARD[i].1);
+        s.run_for(500_000);
+        g.step(&s, &format!("9-{name}"), &[DIALOGS]);
+        s.send(Some(pid), -1, 27, None);
+        s.run_for(500_000);
+    }
     g.finish();
 }

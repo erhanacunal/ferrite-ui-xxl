@@ -12,8 +12,8 @@ namespace Ferrite;
 //         .Show();
 //
 // As Android's, it isn't a view itself: it shows one (View, a
-// SnackbarView) in the window's root. The system shows one too, in the
-// app in front, when another app stops (Window's Input.Notice).
+// SnackbarView) in the window's root. A notice of the system's
+// (Input.Notice, NoticeText) shows as one.
 public class Snackbar {
     public static int Short => 1500;
     public static int Long => 2750;

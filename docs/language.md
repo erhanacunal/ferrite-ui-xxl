@@ -394,9 +394,11 @@ carry no state).
   `Dismiss()` or its action); one at a time in a window (a new one takes
   the place of the one showing; `Window.ShownSnackbar`), `OnDismissed`.
   As Android's it isn't a view: it shows one (`View`, a `SnackbarView`).
-  The system's notices come as `Input.Notice` (what -7, the text) and a
-  `Window` shows them so: when an app stops by a fault or an exception no
-  one catches, the app in front then shows `<label> has stopped.`.
+  The system's notices come as `Input.Notice` (what -7, the text, arg
+  its kind): a `Window` shows `NoticeText` as a snackbar and
+  `NoticeError` (a title, a line, the reason) as an error dialog: when an
+  app stops by a fault or an exception no one catches, the app in front
+  then shows `Dialog.Error(<label> has stopped, <the reason>)`.
 - **Dialog** (Android's AlertDialog; `examples/dialogs`): `new
   Dialog(view, title, message, content)` with
   `SetPositiveButton(text, onClick)` / `SetNegativeButton` /
@@ -412,7 +414,12 @@ carry no state).
   the keys are its (the focus leaves the content and comes back after;
   Tab among its views; the window's `Handler` gets none);
   `Window.TopDialog`. As Android's it isn't a view: it shows one (`View`,
-  a `DialogView`).
+  a `DialogView`). The standard ones have an icon over a centered title
+  (`DialogIcon`: `Error` a white cross on red, `Warning` a ! on an amber
+  triangle, `Info` an i on blue, `Success` a check on green, `Question` a
+  ? on indigo; `icon:` / `Icon` on any dialog): `Dialog.Error(view,
+  title, message)`, `Warning`, `Info`, `Success` (with an OK) and
+  `Dialog.Ask(view, title, message, yes, onYes, no)`; shown by `Show()`.
 - **Gestures** (`examples/gestures`): `GestureDetector(child, onTap,
   onDoubleTap, onLongPress, onScale)` (Flutter's GestureDetector,
   Android's GestureDetector and ScaleGestureDetector) wraps a child that

@@ -37,8 +37,10 @@ pub const LAUNCHER: &str = "ferrite.launcher";
 const SLICE: u64 = 1 << 20;
 /// `Ferrite.Input.Insets`.
 const INSETS: i32 = -6;
-/// `Ferrite.Input.Notice`: for the user, the text (a Window's Snackbar).
+/// `Ferrite.Input.Notice`: for the user, the text; arg its kind.
 const NOTICE: i32 = -7;
+/// `Ferrite.Input.NoticeError`: a title and the reason (an error dialog).
+const NOTICE_ERROR: i32 = 1;
 
 /// Where the apps come from.
 pub trait Packages {
@@ -383,7 +385,7 @@ impl Sim {
         // stopped by a fault or an exception: the app in front is told
         // (the next frame, the window manager without its window)
         if result != "ok" && result != "killed" {
-            self.notices.push(p.vm.stopped_notice(&p.app));
+            self.notices.push(p.vm.stopped_notice(&p.app, &result));
         }
         self.ended.push((p.pid, p.app, result));
     }
@@ -430,7 +432,7 @@ impl Sim {
         }
         if let Some(front) = self.wm.focus() {
             for text in core::mem::take(&mut self.notices) {
-                self.send(Some(front), NOTICE, 0, Some(&text));
+                self.send(Some(front), NOTICE, NOTICE_ERROR, Some(&text));
             }
         }
         let scene = self.wm.scene(self.now);
