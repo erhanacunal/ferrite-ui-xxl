@@ -1,0 +1,786 @@
+namespace FreeCell;
+
+using Ferrite;
+
+// FreeCell, from ferrite-ui-xl's (examples/exynos4412/apps/freecell).
+//
+// Rules: eight columns, four free cells, four foundations (ace up, by
+// suit). The top card of a column or a free cell can be moved: drag it
+// onto a column (one rank lower, other colour), a free cell or a
+// foundation, or tap it to send it to a foundation (else a free cell, else
+// a column it fits on). A run on top of a column (each card one rank lower
+// and of the other colour than the one under it) moves as a whole from any
+// of its cards, onto a column only, as long as it could be moved card by
+// card through the free cells and empty columns: at most
+// (1 + free cells) * 2^(empty columns) cards, the target not counted.
+// Cards that nothing else can need any more go to the foundations by
+// themselves. Deals are numbered (1..32000, the classic linear-congruential
+// deal), so a game can be restarted.
+//
+// Each card is a view (CardView: drawn once, here, not from images); a
+// move changes the game's piles, then Table.Sync slides every card from
+// where it shows to its place.
+
+// The table's measures.
+class G {
+    public static int CardW => 128;
+    public static int CardH => 176;
+    public static int Radius => 10;
+    public static int Gap => 24;
+    public static int Pitch => 152;
+    // the free cells and foundations; the columns under them
+    public static int TopY => 16;
+    public static int ColY => 216;
+    // offset between a column's cards while it fits
+    public static int Fan => 40;
+    // places in a column (it holds 19 at most)
+    public static int Slots => 20;
+    // drop tolerance around a pile, px
+    public static int Snap => 16;
+    // a press moving less than this is a tap
+    public static int TapSlop => 10;
+    public static int Felt => 0xff155c34;
+    public static int FeltDark => 0xff0e4626;
+    public static int FeltLine => 0xff3c8255;
+    public static int Bar => 0xff0c301c;
+    public static int Button => 0xff22603c;
+    public static int ButtonHi => 0xff3c8c5a;
+    public static int Dim => 0xffaac8b4;
+}
+
+// A card's face: rank and suit in the top-left corner (the part that
+// shows when another lies on it), a large suit in the middle; J, Q, K a
+// framed panel with the letter. (xl's cards have the index turned round
+// in the bottom-right too: text under a rotation is drawn glyph by glyph
+// as coverage, too much of it for the GPU in 52 cards.) A card is suit * 13 + rank - 1 (suits: 0 clubs, 1 diamonds,
+// 2 hearts, 3 spades).
+class CardView : View {
+    public int Card;
+    Paint fill = new Paint();
+    Paint pen = new Paint();
+    Path path = new Path();
+
+    public CardView(int card) {
+        Card = card;
+        pen.Style = Paint.Stroke;
+    }
+
+    public int Rank => Card % 13 + 1;
+    public int Suit => Card / 13;
+    public bool Red => Suit == 1 || Suit == 2;
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(G.CardW, G.CardH);
+    }
+
+    string RankText() {
+        int r = Rank;
+        if (r == 1) { return "A"; }
+        if (r == 11) { return "J"; }
+        if (r == 12) { return "Q"; }
+        if (r == 13) { return "K"; }
+        return r.ToString();
+    }
+
+    int Ink => Red ? 0xffc4202c : 0xff1c1e24;
+
+    public override void OnDraw(Canvas canvas) {
+        float w = G.CardW;
+        float h = G.CardH;
+        fill.Color = 0xfffcfcf8;
+        canvas.DrawRoundRect(0, 0, w, h, G.Radius, G.Radius, fill);
+        pen.Color = 0xff969aa0;
+        pen.StrokeWidth = 1.5;
+        canvas.DrawRoundRect(0.75, 0.75, w - 0.75, h - 0.75, G.Radius, G.Radius, pen);
+        Corner(canvas);
+
+        float cx = w / 2;
+        float cy = h / 2 + 2;
+        fill.Color = Ink;
+        if (Rank >= 11) {
+            float x0 = 22;
+            float y0 = 44;
+            float x1 = w - 22;
+            float y1 = h - 44;
+            int s = Suit;
+            fill.Color = s == 1 || s == 2 ? 0xfffae6e2 : 0xffe2e8f4;
+            canvas.DrawRoundRect(x0, y0, x1, y1, 6, 6, fill);
+            pen.Color = Ink;
+            pen.StrokeWidth = 2;
+            canvas.DrawRoundRect(x0 + 1, y0 + 1, x1 - 1, y1 - 1, 6, 6, pen);
+            string letter = RankText();
+            int lw = Screen.TextWidth(letter, 46);
+            canvas.DrawText((int)(cx - lw / 2), (int)y0 + 44, letter, 46, Ink);
+            fill.Color = Ink;
+            DrawSuit(canvas, Suit, cx, y1 - 15, 20);
+        } else {
+            DrawSuit(canvas, Suit, cx, cy, Rank == 1 ? 64 : 52);
+        }
+    }
+
+    // the rank and a small suit beside it
+    void Corner(Canvas canvas) {
+        string text = RankText();
+        canvas.DrawText(7, 30, text, 30, Ink);
+        int tw = Screen.TextWidth(text, 30);
+        fill.Color = Ink;
+        DrawSuit(canvas, Suit, 7 + tw + 13, 18, 21);
+    }
+
+    // Suit `s` centred at (cx, cy), `size` px tall.
+    void DrawSuit(Canvas canvas, int s, float cx, float cy, float size) {
+        float h = size;
+        float w = size * 0.92;
+        if (s == 1) {
+            // diamond
+            path.Reset();
+            path.MoveTo(cx, cy - h / 2);
+            path.LineTo(cx + w * 0.40, cy);
+            path.LineTo(cx, cy + h / 2);
+            path.LineTo(cx - w * 0.40, cy);
+            path.Close();
+            canvas.DrawPath(path, fill);
+            return;
+        }
+        if (s == 2) {
+            // heart: two lobes and a point
+            float r = w * 0.27;
+            float top = cy - h * 0.20;
+            canvas.DrawCircle(cx - r, top, r, fill);
+            canvas.DrawCircle(cx + r, top, r, fill);
+            Triangle(canvas, cx - 2 * r + r * 0.06, top + r * 0.35, cx + 2 * r - r * 0.06, top + r * 0.35, cx, cy + h / 2);
+            return;
+        }
+        if (s == 3) {
+            // spade: a heart upside down, a stem
+            float r = w * 0.27;
+            float bot = cy + h * 0.08;
+            canvas.DrawCircle(cx - r, bot, r, fill);
+            canvas.DrawCircle(cx + r, bot, r, fill);
+            Triangle(canvas, cx - 2 * r + r * 0.06, bot - r * 0.35, cx + 2 * r - r * 0.06, bot - r * 0.35, cx, cy - h / 2);
+            Triangle(canvas, cx, bot, cx + w * 0.16, cy + h / 2, cx - w * 0.16, cy + h / 2);
+            return;
+        }
+        // club: three balls, a stem
+        float q = w * 0.22;
+        canvas.DrawCircle(cx, cy - h / 2 + q, q, fill);
+        canvas.DrawCircle(cx - 1.05 * q, cy - h * 0.08, q, fill);
+        canvas.DrawCircle(cx + 1.05 * q, cy - h * 0.08, q, fill);
+        Triangle(canvas, cx, cy - h * 0.2, cx + w * 0.16, cy + h / 2, cx - w * 0.16, cy + h / 2);
+    }
+
+    void Triangle(Canvas canvas, float ax, float ay, float bx, float by, float qx, float qy) {
+        path.Reset();
+        path.MoveTo(ax, ay);
+        path.LineTo(bx, by);
+        path.LineTo(qx, qy);
+        path.Close();
+        canvas.DrawPath(path, fill);
+    }
+}
+
+// The game and the table it is played on: piles 0..7 the columns, 8..11
+// the free cells, 12..15 the foundations; the empty places drawn, the
+// cards its children (later ones over earlier ones).
+class Table : ViewGroup {
+    int[] tab = new int[160];     // column c, position k (0 = bottom): tab[c * Slots + k]
+    int[] tabN = new int[8];
+    int[] cell = new int[4];      // -1: empty
+    int[] fnd = new int[4];       // top card, -1: empty
+    // undo: count * 1024 + from * 64 + to * 2 + auto (auto: moved by itself)
+    int[] hist = new int[1000];
+    int histN;
+    int rng;
+    CardView[] cards = new CardView[52];
+    Paint paint = new Paint();
+    Paint line = new Paint();
+    int left = 44;
+    int colMaxH = 480;
+    int laidW;
+    int laidH;
+
+    public int GameNo;
+    public int Moves;
+    public bool Won;
+    public int Played;
+    public int WonGames;
+    // the game's numbers changed (Moves, ...); it was won
+    public Action Changed;
+    public Action OnWon;
+
+    // touch: the run taken (from pile `from`, its first card at `k`)
+    bool dragging;
+    bool moved;
+    bool busy;
+    int dragFrom;
+    int dragK;
+    int dragN;
+    int pressX;
+    int pressY;
+
+    public Table() {
+        line.Style = Paint.Stroke;
+        line.StrokeWidth = 2;
+        line.Color = G.FeltLine;
+        for (int i = 0; i < 52; i++) {
+            cards[i] = new CardView(i);
+            Add(cards[i]);
+        }
+    }
+
+    // --- cards and piles ---
+
+    int Rank(int cd) { return cd % 13 + 1; }
+    int Suit(int cd) { return cd / 13; }
+    bool Red(int cd) { int s = cd / 13; return s == 1 || s == 2; }
+
+    int PileX(int p) { return left + (p < 8 ? p : p - 8) * G.Pitch; }
+
+    // offset between the cards of a column of n
+    int FanOf(int n) {
+        if (n < 2) { return G.Fan; }
+        return int.Min(G.Fan, (colMaxH - G.CardH) / (n - 1));
+    }
+
+    int Top(int p) {
+        if (p < 8) {
+            int n = tabN[p];
+            return n > 0 ? tab[p * G.Slots + n - 1] : -1;
+        }
+        if (p < 12) { return cell[p - 8]; }
+        return fnd[p - 12];
+    }
+
+    bool CanPut(int cd, int p) {
+        if (p < 8) {
+            int n = tabN[p];
+            if (n == 0) { return true; }
+            if (n >= G.Slots) { return false; }
+            int t = tab[p * G.Slots + n - 1];
+            return Rank(t) == Rank(cd) + 1 && Red(t) != Red(cd);
+        }
+        if (p < 12) { return cell[p - 8] < 0; }
+        int f = fnd[p - 12];
+        if (f < 0) { return Rank(cd) == 1; }
+        return Suit(f) == Suit(cd) && Rank(cd) == Rank(f) + 1;
+    }
+
+    int Take(int p) {
+        int cd = Top(p);
+        if (p < 8) {
+            tabN[p]--;
+        } else if (p < 12) {
+            cell[p - 8] = -1;
+        } else {
+            fnd[p - 12] = Rank(cd) == 1 ? -1 : cd - 1;
+        }
+        return cd;
+    }
+
+    void Put(int cd, int p) {
+        if (p < 8) {
+            tab[p * G.Slots + tabN[p]] = cd;
+            tabN[p]++;
+        } else if (p < 12) {
+            cell[p - 8] = cd;
+        } else {
+            fnd[p - 12] = cd;
+        }
+    }
+
+    // the top `n` cards of `from` onto `to`, in their order (no checks;
+    // more than one only between columns)
+    void MoveRun(int from, int to, int n) {
+        if (n == 1) {
+            Put(Take(from), to);
+            return;
+        }
+        int src = from * G.Slots + tabN[from] - n;
+        int dst = to * G.Slots + tabN[to];
+        for (int i = 0; i < n; i++) { tab[dst + i] = tab[src + i]; }
+        tabN[from] -= n;
+        tabN[to] += n;
+    }
+
+    void MoveCards(int from, int to, int n, bool auto) {
+        MoveRun(from, to, n);
+        if (histN < hist.Length) {
+            hist[histN] = n * 1024 + from * 64 + to * 2 + (auto ? 1 : 0);
+            histN++;
+        }
+        if (!auto) { Moves++; }
+    }
+
+    // the foundation `cd` can go on, or -1
+    int FoundationFor(int cd) {
+        for (int f = 12; f < 16; f++) {
+            if (CanPut(cd, f)) { return f; }
+        }
+        return -1;
+    }
+
+    // the first card of the run on top of column c
+    int RunStart(int c) {
+        int k = tabN[c] - 1;
+        while (k > 0) {
+            int lo = tab[c * G.Slots + k];
+            int hi = tab[c * G.Slots + k - 1];
+            if (Rank(hi) != Rank(lo) + 1 || Red(hi) == Red(lo)) { return k; }
+            k--;
+        }
+        return 0;
+    }
+
+    // most cards that can move together onto column `to` (-1: any
+    // non-empty column): (1 + free cells) * 2^(empty columns but `to`)
+    int MaxRun(int to) {
+        int cells = 0;
+        for (int q = 0; q < 4; q++) {
+            if (cell[q] < 0) { cells++; }
+        }
+        int empty = 0;
+        for (int c = 0; c < 8; c++) {
+            if (tabN[c] == 0 && c != to) { empty++; }
+        }
+        return (1 + cells) << empty;
+    }
+
+    bool RunFits(int cd, int n, int p) {
+        return p >= 0 && p < 8 && CanPut(cd, p) && tabN[p] + n <= G.Slots && n <= MaxRun(p);
+    }
+
+    // the rank on the foundation of suit s (0: none yet)
+    int SuitHeight(int s) {
+        for (int f = 0; f < 4; f++) {
+            if (fnd[f] >= 0 && Suit(fnd[f]) == s) { return Rank(fnd[f]); }
+        }
+        return 0;
+    }
+
+    // a card no other can need any more: an ace or a two, or both
+    // foundations of the other colour at least one rank below it
+    bool SafeHome(int cd) {
+        int r = Rank(cd);
+        if (r <= 2) { return true; }
+        int a = Red(cd) ? SuitHeight(0) : SuitHeight(1);
+        int b = Red(cd) ? SuitHeight(3) : SuitHeight(2);
+        return a >= r - 1 && b >= r - 1;
+    }
+
+    int FreeCell() {
+        for (int p = 8; p < 12; p++) {
+            if (cell[p - 8] < 0) { return p; }
+        }
+        return -1;
+    }
+
+    // --- the deal (the classic numbered one: LCG 214013 / 2531011) ---
+
+    int DealRand() {
+        rng = (rng * 214013 + 2531011) & 0x7fffffff;
+        return rng >> 16;
+    }
+
+    public void Deal(int num) {
+        GameNo = num;
+        rng = num;
+        int[] deck = new int[52];
+        for (int i = 0; i < 52; i++) { deck[i] = i; }
+        for (int c = 0; c < 8; c++) { tabN[c] = 0; }
+        for (int k = 0; k < 4; k++) {
+            cell[k] = -1;
+            fnd[k] = -1;
+        }
+        int rest = 52;
+        for (int pos = 0; pos < 52; pos++) {
+            int r = DealRand() % rest;
+            int m = deck[r];          // rank * 4 + suit
+            deck[r] = deck[rest - 1];
+            rest--;
+            Put((m % 4) * 13 + m / 4, pos % 8);
+        }
+        histN = 0;
+        Moves = 0;
+        Won = false;
+        dragging = false;
+        if (laidW > 0) {
+            busy = true;
+            Sync(350, AfterMove);
+        }
+        Changed();
+    }
+
+    public void NewGame() {
+        int num = (Looper.Millis() + Played * 7919) % 32000 + 1;
+        if (num == GameNo) { num = num % 32000 + 1; }
+        Played++;
+        Deal(num);
+    }
+
+    public bool Busy => busy || dragging;
+
+    // --- showing ---
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(maxWidth, maxHeight);
+        left = (Width - 8 * G.CardW - 7 * G.Gap) / 2;
+        colMaxH = Height - G.ColY - 12;
+        for (int i = 0; i < 52; i++) { cards[i].Layout(G.CardW, G.CardW, G.CardH, G.CardH); }
+        // (bringing a card in front lays the table out again: the cards
+        // stay where they are then)
+        if (Width != laidW || Height != laidH) {
+            bool first = laidW == 0;
+            laidW = Width;
+            laidH = Height;
+            Sync(0, null);
+            if (first) { AutoStep(); }
+        }
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        canvas.FillRect(0, 0, Width, Height, G.Felt);
+        for (int p = 0; p < 16; p++) {
+            int x = PileX(p);
+            int y = p < 8 ? G.ColY : G.TopY;
+            paint.Color = G.FeltDark;
+            canvas.DrawRoundRect(x, y, x + G.CardW, y + G.CardH, G.Radius, G.Radius, paint);
+            canvas.DrawRoundRect(x + 1, y + 1, x + G.CardW - 1, y + G.CardH - 1, G.Radius, G.Radius, line);
+            if (p >= 12) {
+                int w = Screen.TextWidth("A", 40);
+                canvas.DrawText(x + (G.CardW - w) / 2, y + G.CardH / 2 + 14, "A", 40, G.FeltLine);
+            }
+        }
+    }
+
+    // Every card to its place: those that aren't there slide from where
+    // they show (over `ms`; 0: at once) and come in front, in the piles'
+    // order; `then` once they are there.
+    void Sync(int ms, Action then) {
+        bool any = false;
+        for (int p = 0; p < 16; p++) {
+            if (p < 8) {
+                int n = tabN[p];
+                int f = FanOf(n);
+                for (int k = 0; k < n; k++) {
+                    if (PlaceCard(tab[p * G.Slots + k], PileX(p), G.ColY + k * f, ms, any ? null : then)) { any = true; }
+                }
+            } else if (p < 12) {
+                if (cell[p - 8] >= 0 && PlaceCard(cell[p - 8], PileX(p), G.TopY, ms, any ? null : then)) { any = true; }
+            } else if (fnd[p - 12] >= 0) {
+                int top = fnd[p - 12];
+                for (int cd = top - Rank(top) + 1; cd <= top; cd++) {
+                    if (PlaceCard(cd, PileX(p), G.TopY, ms, any ? null : then)) { any = true; }
+                }
+            }
+        }
+        if (!any && then != null) { then(); }
+    }
+
+    // card `cd` to (x, y): whether it moves
+    bool PlaceCard(int cd, int x, int y, int ms, Action then) {
+        CardView v = cards[cd];
+        if (v.Left == x && v.Top == y && v.TranslationX == 0 && v.TranslationY == 0) { return false; }
+        float sx = v.Left + v.TranslationX;
+        float sy = v.Top + v.TranslationY;
+        v.MoveTo(x, y);
+        Add(v);
+        if (ms > 0) {
+            v.TranslationX = sx - x;
+            v.TranslationY = sy - y;
+            v.SlideTo(0, 0, ms, Curves.EaseOut, then);
+        } else {
+            v.TranslationX = 0;
+            v.TranslationY = 0;
+        }
+        return true;
+    }
+
+    // --- moving ---
+
+    void AfterMove() {
+        busy = false;
+        Changed();
+        AutoStep();
+    }
+
+    // a card that is safe to put home flies there; else a win is looked for
+    void AutoStep() {
+        for (int p = 0; p < 12; p++) {
+            int cd = Top(p);
+            if (cd >= 0 && SafeHome(cd)) {
+                int f = FoundationFor(cd);
+                if (f >= 0) {
+                    MoveCards(p, f, 1, true);
+                    busy = true;
+                    Sync(170, AfterMove);
+                    return;
+                }
+            }
+        }
+        CheckWin();
+    }
+
+    void CheckWin() {
+        for (int f = 0; f < 4; f++) {
+            if (fnd[f] < 0 || Rank(fnd[f]) != 13) { return; }
+        }
+        if (Won) { return; }
+        Won = true;
+        WonGames++;
+        Changed();
+        OnWon();
+    }
+
+    // a move of the player's to undo (the cards that went home by
+    // themselves right after the deal are not one)
+    public bool CanUndo {
+        get {
+            int k = histN;
+            while (k > 0 && (hist[k - 1] & 1) != 0) { k--; }
+            return k > 0;
+        }
+    }
+
+    // the cards that went home by themselves, then the move before them
+    public void Undo() {
+        if (Busy || !CanUndo) { return; }
+        bool user = false;
+        while (histN > 0 && !user) {
+            histN--;
+            int e = hist[histN];
+            int n = e / 1024;
+            int from = e % 1024 / 64;
+            int to = e / 2 % 32;
+            user = (e & 1) == 0;
+            MoveRun(to, from, n);
+            if (user) { Moves--; }
+        }
+        Won = false;
+        busy = true;
+        Sync(160, () => {
+            busy = false;
+            Changed();
+        });
+    }
+
+    // where a card dropped with its centre at (x, y) lands, or -1
+    int DropPile(int x, int y) {
+        if (y >= G.ColY - G.Snap) {
+            for (int c = 0; c < 8; c++) {
+                if (x >= PileX(c) - G.Snap && x < PileX(c) + G.CardW + G.Snap) { return c; }
+            }
+            return -1;
+        }
+        if (y >= G.TopY - G.Snap * 2 && y < G.TopY + G.CardH + G.Snap) {
+            for (int p = 8; p < 16; p++) {
+                if (x >= PileX(p) - G.Snap && x < PileX(p) + G.CardW + G.Snap) { return p; }
+            }
+        }
+        return -1;
+    }
+
+    // the pile a card dropped on pile p goes to: a free cell or a
+    // foundation counts as the whole row of them
+    int ResolveDrop(int cd, int p) {
+        if (p < 0 || p == dragFrom) { return -1; }
+        if (p >= 12) { return FoundationFor(cd); }
+        if (p >= 8) { return CanPut(cd, p) ? p : FreeCell(); }
+        return CanPut(cd, p) ? p : -1;
+    }
+
+    // a tapped card: home, else a free cell (from a column), else a column
+    // it fits on, else an empty column (from a cell)
+    int TapTarget(int cd, int from) {
+        int f = FoundationFor(cd);
+        if (f >= 0) { return f; }
+        if (from < 8) {
+            f = FreeCell();
+            if (f >= 0) { return f; }
+        }
+        for (int c = 0; c < 8; c++) {
+            if (c != from && tabN[c] > 0 && CanPut(cd, c)) { return c; }
+        }
+        if (from >= 8) {
+            for (int c = 0; c < 8; c++) {
+                if (tabN[c] == 0) { return c; }
+            }
+        }
+        return -1;
+    }
+
+    // a tapped run: a column it fits on, else an empty one
+    int TapRunTarget(int cd, int n, int from) {
+        for (int c = 0; c < 8; c++) {
+            if (c != from && tabN[c] > 0 && RunFits(cd, n, c)) { return c; }
+        }
+        for (int c = 0; c < 8; c++) {
+            if (c != from && tabN[c] == 0 && RunFits(cd, n, c)) { return c; }
+        }
+        return -1;
+    }
+
+    // the card at position i of the run taken
+    CardView Dragged(int i) {
+        if (dragFrom < 8) { return cards[tab[dragFrom * G.Slots + dragK + i]]; }
+        return cards[Top(dragFrom)];
+    }
+
+    // --- touch ---
+
+    public override bool OnTouch(int action, int x, int y) {
+        if (Input.IsDown(action)) {
+            Down(x, y);
+        } else if (Input.IsMove(action)) {
+            if (!dragging) { return true; }
+            int dx = x - pressX;
+            int dy = y - pressY;
+            if (int.Abs(dx) > G.TapSlop || int.Abs(dy) > G.TapSlop) { moved = true; }
+            if (moved) {
+                for (int i = 0; i < dragN; i++) {
+                    CardView v = Dragged(i);
+                    v.TranslationX = dx;
+                    v.TranslationY = dy;
+                }
+            }
+        } else if (Input.IsUp(action)) {
+            Up(x, y, true);
+        } else if (Input.IsCancel(action)) {
+            Up(x, y, false);
+        }
+        return true;
+    }
+
+    void Down(int x, int y) {
+        if (Busy || Won) { return; }
+        int p = -1;
+        int k = 0;
+        // a column's card: the part of it that shows (all of the top one)
+        for (int c = 0; c < 8; c++) {
+            int n = tabN[c];
+            int f = FanOf(n);
+            if (n > 0 && x >= PileX(c) && x < PileX(c) + G.CardW && y >= G.ColY
+                && y < G.ColY + (n - 1) * f + G.CardH) {
+                p = c;
+                k = int.Min((y - G.ColY) / f, n - 1);
+            }
+        }
+        for (int q = 8; q < 12; q++) {
+            if (cell[q - 8] >= 0 && x >= PileX(q) && x < PileX(q) + G.CardW && y >= G.TopY && y < G.TopY + G.CardH) {
+                p = q;
+                k = 0;
+            }
+        }
+        if (p < 0) { return; }
+        int count = 1;
+        if (p < 8) {
+            // only a run on top moves, and only one small enough for a column
+            if (k < RunStart(p)) { return; }
+            count = tabN[p] - k;
+            if (count > 1 && count > MaxRun(-1)) { return; }
+        }
+        dragging = true;
+        moved = false;
+        dragFrom = p;
+        dragK = k;
+        dragN = count;
+        pressX = x;
+        pressY = y;
+        // over everything while it is held
+        for (int i = 0; i < dragN; i++) { Add(Dragged(i)); }
+    }
+
+    void Up(int x, int y, bool lifted) {
+        if (!dragging) { return; }
+        dragging = false;
+        int cd = Dragged(0).Card;
+        int to = -1;
+        if (lifted) {
+            // where the first card's middle is
+            int cx = PileX(dragFrom) + x - pressX + G.CardW / 2;
+            int cy = (dragFrom < 8 ? G.ColY + dragK * FanOf(tabN[dragFrom]) : G.TopY) + y - pressY + G.CardH / 2;
+            if (dragN > 1) {
+                if (moved) {
+                    int p = DropPile(cx, cy);
+                    to = p != dragFrom && RunFits(cd, dragN, p) ? p : -1;
+                } else {
+                    to = TapRunTarget(cd, dragN, dragFrom);
+                }
+            } else if (moved) {
+                to = ResolveDrop(cd, DropPile(cx, cy));
+            } else {
+                to = TapTarget(cd, dragFrom);
+            }
+        }
+        busy = true;
+        if (to >= 0) {
+            MoveCards(dragFrom, to, dragN, false);
+            Sync(moved ? 90 : 160, AfterMove);
+        } else {
+            // back where they came from
+            Sync(160, () => { busy = false; });
+        }
+    }
+}
+
+class Program {
+    Window window;
+    Table table;
+    TextView status;
+    Button undo;
+
+    Button BarButton(string text, Action action) {
+        return new Button(text, v => action(), size: 22, padding: 12, color: G.Button, pressedColor: G.ButtonHi);
+    }
+
+    void Status() {
+        status.Text = $"Game {table.GameNo}   Moves {table.Moves}   Won {table.WonGames}/{table.Played}";
+        undo.Enabled = table.CanUndo;
+    }
+
+    // a game under way, not won: asked first
+    void Confirm(string title, string yes, Action action) {
+        if (table.Busy) { return; }
+        if (table.Moves == 0 || table.Won) {
+            action();
+            return;
+        }
+        Dialog.Ask(table, title, "This game isn't finished.", yes, d => action()).Show();
+    }
+
+    void Won() {
+        new Dialog(table, "You won!",
+            $"Game {table.GameNo} in {table.Moves} moves. Won {table.WonGames} of {table.Played}.",
+            icon: DialogIcon.Success)
+            .SetPositiveButton("New game", d => table.NewGame())
+            .SetNegativeButton("Close")
+            .Show();
+    }
+
+    void On(int what, int arg, string text) {
+        if (what == 0 || (Input.IsKey(what) && arg == 'q')) {
+            Looper.Quit();
+        }
+    }
+
+    void Main() {
+        table = new Table();
+        status = new TextView("", size: 22, color: G.Dim);
+        undo = BarButton("Undo", () => table.Undo());
+        table.Changed = Status;
+        table.OnWon = Won;
+        window = new Window(new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
+            new Container(color: G.Bar, padding: 10, child: new Row(spacing: 12, children: new View[] {
+                new Padding(new TextView("FreeCell", size: 34), left: 34, right: 24),
+                status,
+                new Spacer(),
+                undo,
+                BarButton("Restart", () => Confirm("Restart this game?", "Restart", () => table.Deal(table.GameNo))),
+                BarButton("New", () => Confirm("Start a new game?", "New game", () => table.NewGame())),
+                new SizedBox(width: 22)
+            })),
+            new Expanded(table)
+        }));
+        window.Handler = On;
+        table.NewGame();
+    }
+}

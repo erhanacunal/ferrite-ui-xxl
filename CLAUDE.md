@@ -80,7 +80,7 @@ Working branch: `main`.
   inputs give the same pixels. `tests/golden.rs` drives it (launcher, two
   apps, switching, the recent apps, a close) against hashes of the screen
   and the windows in `tests/golden/<test>.txt` (`switching`, `scroll`,
-  `errors`, `dialogs`); a
+  `errors`, `dialogs`, `freecell`); a
   difference writes the pictures into `target/golden/<test>/`,
   `FERRITE_BLESS=1` takes new ones (look first).
   `fr sim` shows it in a window (`minifb`; mouse = finger, H home, R the

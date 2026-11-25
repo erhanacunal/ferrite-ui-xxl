@@ -1,0 +1,10 @@
+1-deal.freecell 801d2d856577816c
+1-deal.screen 1e77772a1ff0e8d0
+2-tap.freecell c1d8a6316bc0ea05
+2-tap.screen eb8f2b6701686e3b
+3-drag.freecell 189da54ea8302bad
+3-drag.screen d3728c58eb28f26d
+4-undo.freecell c1d8a6316bc0ea05
+4-undo.screen d81ecefc9c54668b
+5-new-asked.freecell 6aa04e4b8508badd
+5-new-asked.screen 40c3dbcd1bf9d8cc

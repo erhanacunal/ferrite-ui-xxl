@@ -20,6 +20,7 @@ const VIEWS: &str = "com.example.views";
 const ANIMATION: &str = "com.example.animation";
 const ERRORS: &str = "com.example.errors";
 const DIALOGS: &str = "com.example.dialogs";
+const FREECELL: &str = "com.example.freecell";
 
 /// The golden hashes of test `name`.
 fn golden_file(name: &str) -> PathBuf {
@@ -380,5 +381,37 @@ fn dialogs() {
         s.send(Some(pid), -1, 27, None);
         s.run_for(500_000);
     }
+    g.finish();
+}
+
+/// FreeCell: a deal (cards that can go home at once fly there), a tap
+/// (the card to its best place), a drag onto a free cell, an undo.
+#[test]
+fn freecell() {
+    let packages = Dirs::examples(&["statusbar", "launcher", "freecell"]).unwrap();
+    let mut s = Sim::new(Box::new(packages));
+    let mut g = Golden::new_in("freecell");
+    s.boot(&[]).unwrap();
+    s.run_for(SECOND);
+    s.tap(tile(0).0, tile(0).1);
+    s.settle(2 * SECOND);
+    assert!(s.pid(FREECELL).is_some(), "{:?}", s.log);
+    g.step(&s, "1-deal", &[FREECELL]);
+    // a tap on the 8 of clubs (column 5's top): to a free cell
+    s.tap(715, 600);
+    s.run_for(SECOND);
+    g.step(&s, "2-tap", &[FREECELL]);
+    // the 7 of clubs dragged onto the second free cell
+    s.drag((1020, 600), (260, 200), 12);
+    s.run_for(SECOND);
+    g.step(&s, "3-drag", &[FREECELL]);
+    // undo: it goes back
+    s.tap(1033, 67);
+    s.run_for(SECOND);
+    g.step(&s, "4-undo", &[FREECELL]);
+    // "New" in a game under way: asked first
+    s.tap(1222, 67);
+    s.run_for(500_000);
+    g.step(&s, "5-new-asked", &[FREECELL]);
     g.finish();
 }

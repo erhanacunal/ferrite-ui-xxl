@@ -1055,6 +1055,19 @@ opaque.
   by their translation) and `Insert`. The frame clock was the panel's
   vsync already (`Vm::vsync`). Left: a faded group as one layer, a clip
   that turns (both in gfx and the GPU player).
+- 2026-11-25: FreeCell from ferrite-ui-xl (the user's choice,
+  `examples/freecell`): the same rules, numbered deals, taps, drags, runs,
+  cards that go home by themselves and undo; here each card is a view
+  drawn in the language (xl's `make_assets.py` faces, no images), the
+  game's piles the model, `Table.Sync` sliding every card from where it
+  shows to its place (in front, in the piles' order); the win, a new
+  game and a restart through dialogs. Statistics only for the session
+  (xl kept them in the EEPROM; apps here have no storage of their own
+  yet). Found: text under a rotation (xl's cards' turned-round index) is
+  drawn glyph by glyph as coverage: 52 cards of it ran the GPU's frame
+  memory out (`Gpu(OutOfMemory)`, the frame in software, 56 ms) - left
+  out of the cards; turned text on the GPU is to be made cheap (a
+  glyph atlas quad turned, as upright text is). Golden test `freecell`.
 - 2026-11-25: Dialog (the user's choice). `lib/Dialog.fr`: AlertDialog's
   API and Android's two switches (`Cancelable`,
   `CanceledOnTouchOutside`), plus a veto (`ShouldCancel`, Compose's
