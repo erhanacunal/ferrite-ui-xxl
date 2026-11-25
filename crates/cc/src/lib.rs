@@ -10,6 +10,7 @@ pub mod lexer;
 pub mod manifest;
 pub mod package;
 pub mod parser;
+pub mod sim;
 
 use std::fmt;
 

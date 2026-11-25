@@ -18,3 +18,6 @@ ferrite-format = { path = "../format" }
 ferrite-vm = { path = "../vm", features = ["prof"] }
 # `fr run --screen`: the last frame played into an image
 ferrite-gfx = { path = "../gfx" }
+# the sim (`sim.rs`, `fr sim`): the window manager and its compositor
+ferrite-wm = { path = "../wm" }
+minifb = "0.29.0"

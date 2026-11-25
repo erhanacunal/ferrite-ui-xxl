@@ -101,7 +101,7 @@ pub async fn task(t: Touch) {
 /// without a pid.
 pub fn send(what: i32, arg: i32) -> Result<u32, &'static str> {
     let (x, y, finger) = (arg & 0xfff, arg >> 12 & 0xfff, (arg >> 24) as usize & 0xf);
-    let (pid, x, y) = display::touch(what, x, y, finger).ok_or("no window there")?;
+    let (pid, x, y) = display::touch(what, x, y, finger).ok_or("no window there, or the recent apps took it")?;
     // (a finger off its window's side: at its edge)
     let (x, y) = (x.clamp(0, 0xfff), y.clamp(0, 0xfff));
     let msg = procs::Msg {

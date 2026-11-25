@@ -326,8 +326,22 @@ struct Move {
 struct Drag {
     finger: usize,
     x0: i32,
+    y0: i32,
     scroll0: f32,
-    moved: bool,
+    /// the card it went down on
+    card: Option<u32>,
+    /// which way it goes, once past [`SLOP`]
+    way: Way,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    /// not yet past the slop: a tap
+    Still,
+    /// across: it scrolls the cards
+    Across,
+    /// up: it lifts its card (high enough, the app is closed)
+    Up,
 }
 
 /// The windows and what the screen shows of them.
@@ -358,6 +372,13 @@ pub struct Manager {
     /// per finger down: its window, the window's place and scale then
     fingers: [Option<(u32, i32, i32, f32)>; FINGERS],
     drag: Option<Drag>,
+    /// the card a finger lifts, and how far (px up)
+    lift: Option<(u32, f32)>,
+    /// apps closed (their cards swiped away) whose processes are to end
+    /// ([`take_closed`](Self::take_closed))
+    closed: Vec<u32>,
+    /// closed apps whose windows are still live: not taken again
+    dropped: Vec<u32>,
 }
 
 impl Manager {
@@ -379,6 +400,9 @@ impl Manager {
             shown: Vec::new(),
             fingers: [None; FINGERS],
             drag: None,
+            lift: None,
+            closed: Vec::new(),
+            dropped: Vec::new(),
         }
     }
 
@@ -402,8 +426,9 @@ impl Manager {
         for pid in gone {
             self.remove(pid);
         }
+        self.dropped.retain(|p| live.iter().any(|w| w.0 == *p));
         for &(pid, kind) in live {
-            if self.apps.contains(&pid) || self.bars.contains(&pid) {
+            if self.apps.contains(&pid) || self.bars.contains(&pid) || self.dropped.contains(&pid) {
                 continue;
             }
             match kind {
@@ -565,6 +590,117 @@ impl Manager {
         self.home
     }
 
+    /// The apps closed since the last call (their cards swiped away in the
+    /// recent apps, or [`close`](Self::close)): their processes are to end.
+    /// Their windows are gone from the screen already.
+    pub fn take_closed(&mut self) -> Vec<u32> {
+        core::mem::take(&mut self.closed)
+    }
+
+    /// Closes app `pid` (not the launcher): in the recent apps its card
+    /// flies up and the others close the gap; else as if it ended. False:
+    /// no such app.
+    pub fn close(&mut self, pid: u32) -> bool {
+        if !self.cards().contains(&pid) {
+            return false;
+        }
+        match self.recents {
+            Some(_) => {
+                let up = self.lift.filter(|l| l.0 == pid).map_or(0.0, |l| l.1);
+                self.close_card(pid, up);
+            }
+            None => self.remove(pid),
+        }
+        self.lift = None;
+        self.closed.push(pid);
+        self.dropped.push(pid);
+        true
+    }
+
+    /// The recent apps without `pid`'s card, lifted `up`: it goes on up and
+    /// fades, the others move into the gap; none left, the recent apps end
+    /// (the launcher fades in, if there is one).
+    fn close_card(&mut self, pid: u32, up: f32) {
+        let scroll = self.recents.unwrap_or(0.0);
+        let old = self.cards();
+        let was: Vec<Pose> = (0..old.len()).map(|i| self.card(i, scroll)).collect();
+        let at = old.iter().position(|&p| p == pid).unwrap_or(0);
+        let gone = self.lifted(was[at], up);
+        self.apps.retain(|&p| p != pid);
+        let cards = self.cards();
+        let w = self.width as f32;
+        let most = (cards.len().max(1) - 1) as f32 * (w * CARD + CARD_GAP);
+        let scroll = scroll.clamp(0.0, most);
+        let mut layers = Vec::new();
+        if cards.is_empty() {
+            self.recents = None;
+            if let Some(home) = self.home {
+                layers.push(Moving {
+                    pid: home,
+                    from: Pose::FULL.faded(0.0),
+                    to: Pose::FULL,
+                    input: true,
+                });
+            }
+        } else {
+            self.recents = Some(scroll);
+        }
+        for (j, &p) in cards.iter().enumerate() {
+            let i = old.iter().position(|&o| o == p).unwrap_or(j);
+            layers.push(Moving {
+                pid: p,
+                from: self.now_or(p, was[i]),
+                to: self.card(j, scroll),
+                input: false,
+            });
+        }
+        let h = self.height as f32;
+        layers.push(Moving {
+            pid,
+            from: gone,
+            to: Pose {
+                y: gone.y - h * CARD,
+                ..gone.faded(0.0)
+            },
+            input: false,
+        });
+        self.go(self.recents_anim(), layers);
+    }
+
+    /// A card lifted `up` px by a finger: it fades as it nears the top.
+    fn lifted(&self, card: Pose, up: f32) -> Pose {
+        let room = card.y + self.height as f32 * CARD;
+        Pose {
+            y: card.y - up,
+            alpha: (1.0 - up / room).clamp(0.0, 1.0),
+            ..card
+        }
+    }
+
+    /// A lifted card let go: high enough (a third of its height), its app
+    /// closes; else it goes back down.
+    fn let_go(&mut self, pid: u32, up: f32) {
+        if up > self.height as f32 * CARD / 3.0 {
+            self.close(pid);
+            return;
+        }
+        let Some(scroll) = self.recents else {
+            return;
+        };
+        let layers = (self.cards().iter().enumerate())
+            .map(|(i, &p)| {
+                let card = self.card(i, scroll);
+                Moving {
+                    pid: p,
+                    from: if p == pid { self.lifted(card, up) } else { card },
+                    to: card,
+                    input: false,
+                }
+            })
+            .collect();
+        self.go(self.recents_anim(), layers);
+    }
+
     /// The apps among the recent ones (not the launcher), in order.
     fn cards(&self) -> Vec<u32> {
         self.apps.iter().copied().filter(|&p| Some(p) != self.home).collect()
@@ -715,7 +851,12 @@ impl Manager {
             }
         } else if let Some(scroll) = self.recents {
             for (i, &pid) in self.cards().iter().enumerate() {
-                let card = self.card(i, scroll);
+                let mut card = self.card(i, scroll);
+                if let Some((p, up)) = self.lift
+                    && p == pid
+                {
+                    card = self.lifted(card, up);
+                }
                 layers.push(Layer::at(pid, window::APP, size, card, false));
             }
         } else if let Some(&top) = self.apps.last() {
@@ -754,30 +895,49 @@ impl Manager {
                 && self.drag.is_none()
                 && let Some(scroll) = self.recents
             {
+                let cards = self.cards();
+                let card = self.shown.iter().rev().find(|l| cards.contains(&l.pid) && l.contains(x, y));
                 self.drag = Some(Drag {
                     finger: f,
                     x0: x,
+                    y0: y,
                     scroll0: scroll,
-                    moved: false,
+                    card: card.map(|l| l.pid),
+                    way: Way::Still,
                 });
             }
         }
         if let Some(d) = &mut self.drag
             && d.finger == f
         {
-            let dx = x - d.x0;
-            d.moved |= dx.abs() > SLOP;
-            let (moved, scroll) = (d.moved, d.scroll0 + dx as f32);
+            let (dx, dy) = (x - d.x0, y - d.y0);
+            if d.way == Way::Still && (dx.abs() > SLOP || dy.abs() > SLOP) {
+                d.way = match d.card {
+                    Some(_) if dy < 0 && dy.abs() > dx.abs() => Way::Up,
+                    _ => Way::Across,
+                };
+            }
+            let d = *d;
             if what == -4 {
                 self.drag = None;
             }
             if self.recents.is_some() {
-                if moved {
-                    let w = self.width as f32;
-                    let most = (self.cards().len().max(1) - 1) as f32 * (w * CARD + CARD_GAP);
-                    self.recents = Some(scroll.clamp(0.0, most));
-                } else if what == -4 {
-                    self.tap(x, y);
+                match (d.way, d.card) {
+                    (Way::Across, _) => {
+                        let w = self.width as f32;
+                        let most = (self.cards().len().max(1) - 1) as f32 * (w * CARD + CARD_GAP);
+                        self.recents = Some((d.scroll0 + dx as f32).clamp(0.0, most));
+                    }
+                    (Way::Up, Some(pid)) => {
+                        let up = (-dy).max(0) as f32;
+                        self.lift = Some((pid, up));
+                        if what == -4 {
+                            self.let_go(pid, up);
+                            self.lift = None;
+                        }
+                    }
+                    _ if what == -4 => self.tap(x, y),
+                    _ => {}
                 }
             }
             return None;

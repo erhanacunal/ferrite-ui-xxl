@@ -414,6 +414,68 @@ fn recents_scroll_and_pick() {
 }
 
 #[test]
+fn recents_swipe_a_card_up_to_close_it() {
+    let mut m = with_home();
+    m.show_recents();
+    let s = settle(&mut m, 0);
+    let card = |s: &Scene, pid| *s.layers.iter().find(|l| l.pid == pid).unwrap();
+    let c3 = card(&s, 3);
+    let (w, h) = c3.shown_size();
+    let (x, y) = (c3.x + w / 2, c3.y + h / 2);
+    // a little way up: the card follows, fading; let go, it goes back
+    m.touch(-2, x, y, 0);
+    m.touch(-3, x + 5, y - 60, 0);
+    let l = card(&m.scene(1), 3);
+    assert_eq!(l.y, c3.y - 60);
+    assert!(l.alpha < 255);
+    m.touch(-4, x + 5, y - 60, 0);
+    assert!(m.take_closed().is_empty());
+    assert_eq!(card(&settle(&mut m, 2), 3), c3);
+    // far up: app 3 is closed, its card flies off, 2's takes its place
+    m.touch(-2, x, y, 0);
+    m.touch(-3, x, y - 200, 0);
+    m.touch(-4, x, y - 200, 0);
+    assert_eq!(m.take_closed(), [3]);
+    assert!(m.take_closed().is_empty());
+    assert!(m.recents());
+    assert_eq!(m.apps(), [1, 2]);
+    let s = m.scene(10);
+    assert_eq!(s.layers.iter().rev().nth(1).map(|l| l.pid), Some(3), "on top, going");
+    let s = settle(&mut m, 10);
+    assert!(!s.pids().any(|p| p == 3));
+    assert_eq!(card(&s, 2), Layer { pid: 2, ..c3 });
+    // its window still live a while: not taken again
+    m.sync(&[(9, STATUS), (1, HOME), (2, APP), (3, APP)]);
+    assert_eq!(m.apps(), [1, 2]);
+    m.sync(&[(9, STATUS), (1, HOME), (2, APP)]);
+    // the last one: the recent apps end, the launcher fades in
+    let c2 = card(&s, 2);
+    m.touch(-2, x, y, 0);
+    m.touch(-3, x, c2.y - 10, 0);
+    m.touch(-4, x, c2.y - 10, 0);
+    assert_eq!(m.take_closed(), [2]);
+    assert!(!m.recents());
+    let s = m.scene(20);
+    assert_eq!((s.layers[0].pid, s.layers[0].alpha), (1, 0));
+    assert_eq!(places(&settle(&mut m, 20)), [(1, 0, 255), (9, 0, 255)]);
+    // across, not up: it scrolls, closes nothing
+    let mut m = three();
+    m.show_recents();
+    settle(&mut m, 0);
+    m.touch(-2, 640, 400, 0);
+    m.touch(-3, 700, 380, 0);
+    m.touch(-4, 700, 380, 0);
+    assert!(m.take_closed().is_empty());
+    assert_eq!(m.apps(), [1, 2, 3]);
+    // outside the recent apps: close is as if it ended
+    let mut m = three();
+    assert!(m.close(3));
+    assert!(!m.close(3));
+    assert_eq!(m.focus(), Some(2));
+    assert_eq!(m.take_closed(), [3]);
+}
+
+#[test]
 fn recents_tap_beside_the_cards_goes_back() {
     let mut m = three();
     m.show_recents();

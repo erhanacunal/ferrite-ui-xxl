@@ -12,6 +12,7 @@
 //! fr front <pid> [--anim slide|fade|scale|none] --host H   that app's window in front
 //! fr recents --host H                               the recent apps (again: back)
 //! fr firmware [ferrite.bin] --host H                save a firmware for uart_boot to boot
+//! fr sim [<package>...] [--screen shot.bmp]         the board on the host, in a window
 //! ```
 //!
 //! `--host` (or `FERRITE_HOST`) is a board running the firmware with WiFi
@@ -28,6 +29,12 @@
 //! (what 0, arg 0, the line); an app waiting only for messages ends at the
 //! end of stdin. `run --screen shot.bmp` writes the last frame it showed
 //! (`Ferrite.Screen`, 1280x800) as an image.
+//!
+//! `fr sim` runs the board's system on the host (`ferrite_cc::sim`): the
+//! status bar, the launcher and the example apps (views, animation) plus
+//! the packages given, in a window: the mouse is a finger, H the home
+//! screen, R the recent apps, Esc ends it (`--screen`: the last screen
+//! into an image).
 
 mod board;
 
@@ -35,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ferrite_cc::package::{FRAMEWORK, Libraries, build_package, compile_files, requires_ids};
-use ferrite_cc::{Options, dis};
+use ferrite_cc::{Options, dis, sim};
 use ferrite_format::{Module, module::NONE};
 use ferrite_vm::{Fault, Heap, Host, Limits, Native, Natives, Program, Slice, Vm};
 
@@ -218,6 +225,7 @@ fn run(args: &[String]) -> Result<(), String> {
             board::install(&h, &mods)?;
             board::run(&h, &id)
         }
+        "sim" => sim(&a),
         "run" => {
             let app = module(&a, &libs)?.0;
             if app.entry == NONE {
@@ -321,23 +329,59 @@ fn write_bmp(path: &Path, f: &ferrite_gfx::List, size: (u32, u32)) -> Result<(),
     let mut px = vec![0u32; w * h];
     let mut s = ferrite_gfx::Surface::new(&mut px, w, h, w).ok_or("bad screen size")?;
     f.play(&mut s);
-    let data = (w * h * 4) as u32;
-    let mut out = Vec::with_capacity(54 + data as usize);
-    out.extend_from_slice(b"BM");
-    for v in [54 + data, 0, 54, 40, w as u32] {
-        out.extend_from_slice(&v.to_le_bytes());
+    std::fs::write(path, sim::bmp(&px, w, h)).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// `fr sim`: the board's system on the host in a window, by the real
+/// clock.
+fn sim(a: &Args) -> Result<(), String> {
+    use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
+    use sim::{HEIGHT, WIDTH};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let mut dirs: Vec<PathBuf> = ["statusbar", "launcher", "views", "animation"]
+        .iter()
+        .map(|d| root.join(d))
+        .collect();
+    dirs.extend(a.inputs.iter().cloned());
+    let mut s = sim::Sim::new(Box::new(sim::Dirs::new(&a.lib, &dirs)?));
+    s.echo = true;
+    s.boot(&[])?;
+    let (w, h) = (WIDTH as usize, HEIGHT as usize);
+    let mut win = Window::new("ferrite sim", w, h, WindowOptions::default()).map_err(|e| e.to_string())?;
+    win.set_target_fps(60);
+    let t0 = std::time::Instant::now();
+    let mut down = false;
+    let mut last = (0, 0);
+    while win.is_open() && !win.is_key_down(Key::Escape) {
+        // the mouse as a finger
+        let at = win.get_mouse_pos(MouseMode::Clamp).map(|(x, y)| (x as i32, y as i32));
+        let pressed = win.get_mouse_down(MouseButton::Left);
+        if let Some((x, y)) = at {
+            match (down, pressed) {
+                (false, true) => s.touch(-2, x, y),
+                (true, true) if (x, y) != last => s.touch(-3, x, y),
+                (true, false) => s.touch(-4, x, y),
+                _ => {}
+            }
+            last = (x, y);
+        }
+        down = pressed;
+        for k in win.get_keys_pressed(KeyRepeat::No) {
+            match k {
+                Key::H => s.home(),
+                Key::R => s.recents(),
+                _ => {}
+            }
+        }
+        // the sim's clock follows the real one (at most 100 ms a turn)
+        let now = t0.elapsed().as_micros() as u64;
+        s.run_for(now.saturating_sub(s.now).min(100_000));
+        win.update_with_buffer(s.screen(), w, h).map_err(|e| e.to_string())?;
     }
-    // negative height: rows top-down
-    out.extend_from_slice(&(-(h as i32)).to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&32u16.to_le_bytes());
-    for v in [0, data, 2835, 2835, 0, 0] {
-        out.extend_from_slice(&v.to_le_bytes());
+    if let Some(path) = &a.screen {
+        std::fs::write(path, sim::bmp(s.screen(), w, h)).map_err(|e| format!("{}: {e}", path.display()))?;
     }
-    for p in px {
-        out.extend_from_slice(&p.to_le_bytes());
-    }
-    std::fs::write(path, out).map_err(|e| format!("{}: {e}", path.display()))
+    Ok(())
 }
 
 /// A nanosecond clock for the profile (wraps).

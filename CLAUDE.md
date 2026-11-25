@@ -69,7 +69,15 @@ Working branch: `main`.
   `display::WM`.
 - `crates/cc` — compiler (lexer, parser, `codegen.rs`, disassembler,
   `manifest.rs`, `package.rs`) and the `fr` command (`lib`, `build`, `run`,
-  `dis`). Host only.
+  `dis`, `sim`). Host only. `sim.rs`: the board on the host (the apps as
+  processes, `ferrite_wm`, windows played and the screen composed by the
+  software player, `Ferrite.System`) by a clock of its own: the same
+  inputs give the same pixels. `tests/golden.rs` drives it (launcher, two
+  apps, switching, the recent apps, a close) against hashes of the screen
+  and the windows in `tests/golden.txt`; a difference writes the pictures
+  into `target/golden/`, `FERRITE_BLESS=1` takes new ones (look first).
+  `fr sim` shows it in a window (`minifb`; mouse = finger, H home, R the
+  recent apps; `--release` for the real pace).
 - `bsp/exynos4412` — the firmware (its own cargo workspace, custom target
   `armv7a-ferrite-eabihf.json`: no frame pointers, build-std, `divide.rs`): `build.rs` compiles `lib/`, the image's app
   and the system's packages (`SYSTEM`: status bar, launcher, two apps)
@@ -149,7 +157,8 @@ Working branch: `main`.
 - VM for the board's target: `cargo build -p ferrite-vm --release --target armv7a-none-eabihf`
 - Run a program: `cargo run -p ferrite-cc --bin fr -- run examples/hello`
   (a package directory; loose `.fr` files work too; `-L DIR` for libraries;
-  `--screen shot.bmp` writes the last frame it showed)
+  `--screen shot.bmp` writes the last frame it showed); `fr sim
+  [<package>...]` the system on the host in a window
   (`dis` disassembles, `dis --framework` the framework; `build -o x.frx` and
   `lib -o framework.frx` write modules)
 - Firmware: `.\exynos4412.ps1` (build), `.\exynos4412.ps1 http -BoardHost

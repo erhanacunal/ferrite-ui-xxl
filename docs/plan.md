@@ -229,8 +229,9 @@ opaque.
    too (gfx's software player), tested there; a host window for it is
    step 5's.
 5. Phase 5's milestone: a launcher and two apps, switching; golden tests
-   per window and of the screen. The launcher and switching done
-   (2026-11-25, below); the golden tests and the sim next.
+   per window and of the screen. Done (2026-11-25, below): the launcher,
+   switching, closing an app in the recent apps, the sim (`fr sim`) and
+   its golden tests.
 
 ### Open
 
@@ -950,6 +951,27 @@ opaque.
   shrinks it away (18 frames in 292 ms), a second app from the launcher,
   the recent apps with the two apps' cards and not the launcher, Home
   from them back to the launcher; screenshots as expected.
+- 2026-11-25: closing apps, the sim and golden tests: step 5 done. In the
+  recent apps a card dragged up follows the finger, fading; let go past a
+  third of its height its app is closed (the card flies on up, the
+  others close the gap; the last one gone, the launcher fades in), else
+  it goes back; a drag across still scrolls. `Manager::close`,
+  `take_closed`: the board kills those processes, the manager doesn't
+  take their windows again while they end. The sim (`crates/cc/src/
+  sim.rs`): the board's system on the host, single-threaded and by its
+  own clock (a process runs when its looper is due or it has mail, a
+  frame each 16.7 ms: windows to the manager, each window's newest frame
+  played into its pixels, the screen composed by `ferrite_wm::compose`
+  and gfx's software player); `Ferrite.System` and `Process.Send`
+  through a thread-local the sim answers after each slice. Golden tests
+  (`crates/cc/tests/golden.rs`): boot, a launcher's tap opening views
+  (and in the middle of its scale), a tap on its button, Home (in the
+  middle of the shrink), the animation app from the launcher, the recent
+  apps, the animation's card swiped away, views again: 15 pictures
+  (screen and windows) by hash, the same in debug and release builds;
+  ~10 s in debug, 1.3 s in release. `fr sim`: in a window (`minifb`), by
+  the real clock, mouse as the finger. On the board: a card swiped up
+  over HTTP touches, its process `killed`, the other card in the middle.
 
 ## Next steps
 
@@ -970,7 +992,7 @@ opaque.
    that isn't a rectangle (a `ClipRect` under a `Rotate`, `ClipPath`);
    drawing into a cached buffer (blending reads the
    uncached framebuffer back) is decided with the views (2026-11-24: the
-   user's call), as part of how views cache what they draw; the sim (a host window) for golden tests; then
+   user's call), as part of how views cache what they draw; then
    phase 5's windows and views (`View.OnDraw(Canvas)`, invalidate). Later
    for speed: inlining small methods (constructors and accessors that only
    move fields), a generational collector.

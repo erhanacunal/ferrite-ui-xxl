@@ -1,0 +1,646 @@
+//! The board on the host: apps as processes (a VM each, run in turn on one
+//! thread), the window manager (`ferrite_wm`), each window's frames played
+//! into its pixels by gfx's software player and the screen composed from
+//! them (`ferrite_wm::compose`), all by a clock of its own: the same
+//! inputs give the same pixels, for golden tests (`tests/golden.rs`) and
+//! `fr sim` (a window on the host's screen).
+//!
+//! What the board does, as `bsp/exynos4412`'s `main.rs` (a process's
+//! slices, its mail, its window's state), `display.rs` (a frame each
+//! vsync) and `BoardSystem` (`Ferrite.System`) do it, without the board's
+//! parts (the FIMD's windows, the GPU): every frame is composed whole.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+
+use ferrite_format::{Module, module::NONE, window};
+use ferrite_gfx::{List, Picture, Scratch, Surface};
+use ferrite_vm::{Fault, FaultAt, Heap, Host, Limits, Native, Natives, Program, Slice, Vm};
+use ferrite_wm::{Anim, Manager, Scene};
+
+use crate::package::{Libraries, build_package, requires_ids};
+
+/// The board's panel and status bar.
+pub const WIDTH: i32 = 1280;
+pub const HEIGHT: i32 = 800;
+pub const BAR_HEIGHT: i32 = 32;
+/// Between two vsyncs (the board's panel: 58 Hz; here 60).
+pub const FRAME_US: u64 = 16_667;
+/// Where no window is (the board's `display::BACKGROUND`).
+pub const BACKGROUND: u32 = 0x10_1018;
+/// The status bar and the launcher: run by [`Sim::boot`].
+pub const STATUS_BAR: &str = "ferrite.statusbar";
+pub const LAUNCHER: &str = "ferrite.launcher";
+
+/// Most instructions a process runs at one time before the others' turn.
+const SLICE: u64 = 1 << 20;
+/// `Ferrite.Input.Insets`.
+const INSETS: i32 = -6;
+
+/// Where the apps come from.
+pub trait Packages {
+    /// Package `id` and what it requires, dependencies first.
+    fn modules(&self, id: &str) -> Result<Vec<Module>, String>;
+    /// The apps there are to start: (id, label), in order.
+    fn apps(&self) -> Vec<(String, String)>;
+}
+
+/// Packages compiled from their directories (the framework from `lib`).
+pub struct Dirs {
+    framework: Module,
+    /// (id, module, label), in order
+    built: Vec<(String, Module, Option<String>)>,
+}
+
+impl Dirs {
+    /// The framework built from `lib`, the packages from `dirs`.
+    pub fn new(lib: &Path, dirs: &[PathBuf]) -> Result<Dirs, String> {
+        let framework = build_package(lib, None)?.0;
+        let libs = Libraries {
+            framework: framework.clone(),
+            dirs: &[],
+        };
+        let mut built = Vec::new();
+        for d in dirs {
+            let (m, man) = build_package(d, Some(&libs))?;
+            built.push((man.id, m, man.label));
+        }
+        Ok(Dirs { framework, built })
+    }
+
+    /// The framework and the example packages of this repository.
+    pub fn examples(ids: &[&str]) -> Result<Dirs, String> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dirs: Vec<PathBuf> = ids.iter().map(|d| root.join("examples").join(d)).collect();
+        Dirs::new(&root.join("lib"), &dirs)
+    }
+}
+
+impl Packages for Dirs {
+    fn modules(&self, id: &str) -> Result<Vec<Module>, String> {
+        let (_, m, _) = (self.built.iter().find(|b| b.0 == id))
+            .ok_or_else(|| format!("package {id} is not installed"))?;
+        let mut out = vec![self.framework.clone()];
+        for r in requires_ids(m) {
+            if r != self.framework.str(self.framework.name) {
+                let dep = self.built.iter().find(|b| b.0 == r);
+                out.push(dep.ok_or_else(|| format!("{id} requires {r}"))?.1.clone());
+            }
+        }
+        out.push(m.clone());
+        Ok(out)
+    }
+
+    fn apps(&self) -> Vec<(String, String)> {
+        (self.built.iter())
+            .filter(|(_, m, _)| m.entry != NONE && m.window == window::APP)
+            .map(|(id, _, l)| (id.clone(), l.clone().unwrap_or_else(|| id.clone())))
+            .collect()
+    }
+}
+
+/// A process: its app's VM and its window.
+struct Proc {
+    pid: u32,
+    app: String,
+    kind: u16,
+    vm: Vm,
+    mail: VecDeque<(i32, i32, Option<String>)>,
+    /// when it is to run again (MAX: when mail comes)
+    wake: u64,
+    /// its newest frame, not played yet
+    frame: Option<List>,
+    /// it has shown one: it has a window
+    window: bool,
+    /// its window's pixels (its kind's size) and the player's cache
+    pixels: Vec<u32>,
+    scratch: Scratch,
+    shown: bool,
+    inset: i32,
+}
+
+/// A process that has ended: (pid, app, result).
+pub type Ended = (u32, String, String);
+
+/// The board on the host.
+pub struct Sim {
+    /// its clock, µs
+    pub now: u64,
+    pub wm: Manager,
+    procs: Vec<Proc>,
+    pub ended: Vec<Ended>,
+    packages: Box<dyn Packages>,
+    last_pid: u32,
+    next_vsync: u64,
+    scene: Scene,
+    screen: Vec<u32>,
+    scratch: Scratch,
+    /// what the apps printed, `[pid] ...`
+    pub log: Vec<String>,
+    /// print the log as it comes (`fr sim`)
+    pub echo: bool,
+}
+
+impl Sim {
+    pub fn new(packages: Box<dyn Packages>) -> Sim {
+        Sim {
+            now: 0,
+            wm: Manager::new(WIDTH, HEIGHT, BAR_HEIGHT),
+            procs: Vec::new(),
+            ended: Vec::new(),
+            packages,
+            last_pid: 0,
+            next_vsync: 0,
+            scene: Scene::default(),
+            screen: vec![BACKGROUND | 0xff00_0000; (WIDTH * HEIGHT) as usize],
+            scratch: Scratch::default(),
+            log: Vec::new(),
+            echo: false,
+        }
+    }
+
+    /// As the board boots: the status bar, the launcher, then `apps`.
+    pub fn boot(&mut self, apps: &[&str]) -> Result<(), String> {
+        for id in [STATUS_BAR, LAUNCHER].iter().chain(apps) {
+            self.start(id)?;
+        }
+        Ok(())
+    }
+
+    /// Starts package `id`: its pid.
+    pub fn start(&mut self, id: &str) -> Result<u32, String> {
+        let pid = self.last_pid + 1;
+        self.spawn(pid, id)?;
+        Ok(pid)
+    }
+
+    fn spawn(&mut self, pid: u32, id: &str) -> Result<(), String> {
+        self.last_pid = self.last_pid.max(pid);
+        let mut prog = Program::new();
+        for m in self.packages.modules(id)? {
+            let mid = m.str(m.name).to_string();
+            prog.load(m, &mut Console::default())
+                .map_err(|e| format!("load {mid}: {e:?}"))?;
+        }
+        let mut vm = Vm::new(prog, Limits::default());
+        vm.pid = pid;
+        vm.send = Some(send_message);
+        vm.system = Some(&SIM_SYSTEM);
+        vm.now = self.now;
+        let kind = vm.prog.window;
+        let (w, h) = self.wm.size(kind);
+        vm.screen = (w as u32, h as u32);
+        vm.start().map_err(|f| fault_text(&vm, f))?;
+        self.procs.push(Proc {
+            pid,
+            app: id.into(),
+            kind,
+            vm,
+            mail: VecDeque::new(),
+            wake: self.now,
+            frame: None,
+            window: false,
+            pixels: vec![0; (w * h) as usize],
+            scratch: Scratch::default(),
+            shown: true,
+            inset: 0,
+        });
+        Ok(())
+    }
+
+    /// The running processes: (pid, app).
+    pub fn processes(&self) -> Vec<(u32, String)> {
+        self.procs.iter().map(|p| (p.pid, p.app.clone())).collect()
+    }
+
+    /// The pid of the newest process of package `app`.
+    pub fn pid(&self, app: &str) -> Option<u32> {
+        self.procs.iter().rev().find(|p| p.app == app).map(|p| p.pid)
+    }
+
+    /// A message for process `pid`'s looper (None: the app in front).
+    pub fn send(&mut self, pid: Option<u32>, what: i32, arg: i32, text: Option<&str>) -> bool {
+        let Some(pid) = pid.or(self.wm.focus()) else {
+            return false;
+        };
+        match self.procs.iter_mut().find(|p| p.pid == pid) {
+            Some(p) => {
+                p.mail.push_back((what, arg, text.map(String::from)));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A touch on the screen (`what` -2 down, -3 move, -4 up): to the
+    /// window under it, as the board's panel does.
+    pub fn touch(&mut self, what: i32, x: i32, y: i32) {
+        if let Some((pid, x, y)) = self.wm.touch(what, x, y, 0) {
+            let arg = x.clamp(0, 4095) | y.clamp(0, 4095) << 12;
+            self.send(Some(pid), what, arg, None);
+        }
+    }
+
+    /// A tap at (`x`, `y`): down, a frame, up, a frame.
+    pub fn tap(&mut self, x: i32, y: i32) {
+        self.touch(-2, x, y);
+        self.run_for(FRAME_US);
+        self.touch(-4, x, y);
+        self.run_for(FRAME_US);
+    }
+
+    /// A finger from (`x0`, `y0`) to (`x1`, `y1`) in `steps` frames.
+    pub fn drag(&mut self, (x0, y0): (i32, i32), (x1, y1): (i32, i32), steps: i32) {
+        self.touch(-2, x0, y0);
+        for i in 1..=steps.max(1) {
+            self.run_for(FRAME_US);
+            let at = |a: i32, b: i32| a + (b - a) * i / steps.max(1);
+            self.touch(-3, at(x0, x1), at(y0, y1));
+        }
+        self.run_for(FRAME_US);
+        self.touch(-4, x1, y1);
+        self.run_for(FRAME_US);
+    }
+
+    /// The home screen (the status bar's Home).
+    pub fn home(&mut self) {
+        self.wm.home();
+    }
+
+    /// The recent apps, or back from them (the status bar's Recents).
+    pub fn recents(&mut self) {
+        if self.wm.recents() {
+            if let Some(top) = self.wm.focus() {
+                self.wm.raise(top, Anim::Scale);
+            }
+        } else {
+            self.wm.show_recents();
+        }
+    }
+
+    /// Runs `us` of the clock: the processes when due, a frame each vsync.
+    pub fn run_for(&mut self, us: u64) {
+        let end = self.now + us;
+        loop {
+            self.run_due();
+            if self.now >= self.next_vsync {
+                self.frame();
+                self.next_vsync = self.now + FRAME_US;
+            }
+            let wake = self.procs.iter().map(|p| p.wake).min().unwrap_or(u64::MAX);
+            let next = wake.max(self.now + 1).min(self.next_vsync);
+            if next > end {
+                self.now = end;
+                for p in &mut self.procs {
+                    p.vm.now = end;
+                }
+                return;
+            }
+            self.now = next;
+        }
+    }
+
+    /// Runs until no transition moves (at most `us`).
+    pub fn settle(&mut self, us: u64) {
+        let end = self.now + us;
+        self.run_for(FRAME_US);
+        while self.now < end && (self.scene.animating || self.wm.animating()) {
+            self.run_for(FRAME_US);
+        }
+        // the frame after it
+        self.run_for(FRAME_US);
+    }
+
+    /// The processes due now (or with mail), until none is.
+    fn run_due(&mut self) {
+        for _ in 0..64 {
+            let due: Vec<usize> = (0..self.procs.len())
+                .filter(|&i| self.procs[i].wake <= self.now || !self.procs[i].mail.is_empty())
+                .collect();
+            if due.is_empty() {
+                return;
+            }
+            for i in due.into_iter().rev() {
+                self.run_one(i);
+            }
+            self.ask();
+        }
+    }
+
+    /// Process `i`'s turn: its mail, then a slice.
+    fn run_one(&mut self, i: usize) {
+        system_view(|s| {
+            s.apps = self.packages.apps();
+            s.running = self.procs.iter().map(|p| (p.pid, p.app.clone())).collect();
+            s.next_pid = self.last_pid + 1;
+        });
+        let now = self.now;
+        let p = &mut self.procs[i];
+        p.vm.now = now;
+        p.vm.vsync = self.next_vsync.saturating_sub(FRAME_US);
+        p.vm.frame_us = FRAME_US;
+        for (what, arg, text) in p.mail.drain(..) {
+            p.vm.deliver(what, arg, text.as_deref());
+        }
+        let mut console = Console {
+            now,
+            log: Vec::new(),
+        };
+        let r = p.vm.resume(&mut console, SLICE);
+        if let Some(f) = p.vm.take_frame() {
+            p.frame = Some(f);
+            p.window = true;
+        }
+        let pid = p.pid;
+        for line in console.log {
+            self.say(format!("[{pid}] {line}"));
+        }
+        let p = &mut self.procs[i];
+        let result = match r {
+            Ok(Slice::Yield) => {
+                p.wake = now;
+                return;
+            }
+            Ok(Slice::Wait(t)) => {
+                p.wake = t;
+                return;
+            }
+            Ok(Slice::Done) => "ok".to_string(),
+            Err(f) => fault_text(&p.vm, f),
+        };
+        self.end(i, result);
+    }
+
+    fn end(&mut self, i: usize, result: String) {
+        let p = self.procs.remove(i);
+        self.say(format!("[{}] {} ended: {result}", p.pid, p.app));
+        self.ended.push((p.pid, p.app, result));
+    }
+
+    fn say(&mut self, line: String) {
+        if self.echo {
+            println!("{line}");
+        }
+        self.log.push(line);
+    }
+
+    /// What the processes asked of the system (`Ferrite.System`).
+    fn ask(&mut self) {
+        for a in system_view(|s| std::mem::take(&mut s.asks)) {
+            match a {
+                Ask::Start(pid, id) => match self.spawn(pid, &id) {
+                    Ok(()) => self.wm.expect(pid, Anim::Scale),
+                    Err(e) => self.say(format!("[{pid}] {e}")),
+                },
+                Ask::Front(pid) => {
+                    self.wm.raise(pid, Anim::Scale);
+                }
+                Ask::Home => self.home(),
+                Ask::Recents => self.recents(),
+                Ask::Send(pid, what, arg, text) => {
+                    self.send(Some(pid), what, arg, text.as_deref());
+                }
+            }
+        }
+    }
+
+    /// A vsync: the windows to the window manager, its scene, each
+    /// window's newest frame played, the screen composed.
+    fn frame(&mut self) {
+        let live: Vec<(u32, u16)> = (self.procs.iter())
+            .filter(|p| p.window)
+            .map(|p| (p.pid, p.kind))
+            .collect();
+        self.wm.sync(&live);
+        for pid in self.wm.take_closed() {
+            if let Some(i) = self.procs.iter().position(|p| p.pid == pid) {
+                self.end(i, "killed".into());
+            }
+        }
+        let scene = self.wm.scene(self.now);
+        let inset = self.wm.inset_top();
+        let seen: Vec<u32> = scene.pids().collect();
+        for p in &mut self.procs {
+            // its window on the screen or not, and what covers its top
+            let shown = !p.window || seen.contains(&p.pid);
+            if shown != p.shown {
+                p.shown = shown;
+                p.vm.hold_frames(!shown);
+            }
+            let top = if p.kind == window::STATUS_BAR { 0 } else { inset };
+            if top != p.inset {
+                p.inset = top;
+                p.vm.insets[1] = top as u32;
+                p.mail.push_back((INSETS, top, None));
+            }
+            if let Some(f) = p.frame.take() {
+                let (w, h) = self.wm.size(p.kind);
+                let (w, h) = (w as usize, h as usize);
+                if let Some(mut s) = Surface::new(&mut p.pixels, w, h, w) {
+                    f.play_with(&mut s, &mut p.scratch);
+                }
+            }
+        }
+        let list = ferrite_wm::compose(&scene.layers, BACKGROUND, WIDTH, HEIGHT);
+        let procs = &self.procs;
+        let wm = &self.wm;
+        let pictures = |id: u32| {
+            let p = procs.iter().find(|p| p.pid == id && p.window)?;
+            let (w, h) = wm.size(p.kind);
+            Picture::new(&p.pixels, w as usize, h as usize, w as usize, true)
+        };
+        let (w, h) = (WIDTH as usize, HEIGHT as usize);
+        if let Some(mut s) = Surface::new(&mut self.screen, w, h, w) {
+            list.play_over(&mut s, &mut self.scratch, &pictures);
+        }
+        self.scene = scene;
+    }
+
+    /// The screen as last composed: `WIDTH` x `HEIGHT`, XRGB.
+    pub fn screen(&self) -> &[u32] {
+        &self.screen
+    }
+
+    /// The scene last shown.
+    pub fn scene(&self) -> &Scene {
+        &self.scene
+    }
+
+    /// Process `pid`'s window: its pixels (as last played), width, height.
+    pub fn window(&self, pid: u32) -> Option<(&[u32], usize, usize)> {
+        let p = self.procs.iter().find(|p| p.pid == pid && p.window)?;
+        let (w, h) = self.wm.size(p.kind);
+        Some((&p.pixels, w as usize, h as usize))
+    }
+}
+
+/// What `Ferrite.System` asked, done after the slice.
+enum Ask {
+    Start(u32, String),
+    Front(u32),
+    Home,
+    Recents,
+    Send(u32, i32, i32, Option<String>),
+}
+
+/// What `Ferrite.System` sees of the sim running on this thread.
+#[derive(Default)]
+struct SystemView {
+    apps: Vec<(String, String)>,
+    running: Vec<(u32, String)>,
+    next_pid: u32,
+    asks: Vec<Ask>,
+}
+
+thread_local! {
+    static SYSTEM: RefCell<SystemView> = RefCell::default();
+}
+
+fn system_view<R>(f: impl FnOnce(&mut SystemView) -> R) -> R {
+    SYSTEM.with(|s| f(&mut s.borrow_mut()))
+}
+
+/// `Ferrite.System` in the sim: asks it of the sim on this thread.
+struct SimSystem;
+
+static SIM_SYSTEM: SimSystem = SimSystem;
+
+impl ferrite_vm::System for SimSystem {
+    fn apps(&self) -> Vec<(String, String)> {
+        system_view(|s| s.apps.clone())
+    }
+
+    fn start(&self, id: &str) -> Option<u32> {
+        system_view(|s| {
+            if let Some(&(pid, _)) = s.running.iter().rev().find(|r| r.1 == id) {
+                s.asks.push(Ask::Front(pid));
+                return Some(pid);
+            }
+            if !s.apps.iter().any(|a| a.0 == id) {
+                return None;
+            }
+            let pid = s.next_pid;
+            s.next_pid += 1;
+            s.running.push((pid, id.into()));
+            s.asks.push(Ask::Start(pid, id.into()));
+            Some(pid)
+        })
+    }
+
+    fn front(&self, pid: u32) -> bool {
+        system_view(|s| {
+            let known = s.running.iter().any(|r| r.0 == pid);
+            if known {
+                s.asks.push(Ask::Front(pid));
+            }
+            known
+        })
+    }
+
+    fn home(&self) {
+        system_view(|s| s.asks.push(Ask::Home));
+    }
+
+    fn recents(&self) {
+        system_view(|s| s.asks.push(Ask::Recents));
+    }
+}
+
+/// `Process.Send` between the sim's processes: to its mail after the
+/// slice; false for a pid that doesn't run.
+fn send_message(pid: u32, what: i32, arg: i32, text: Option<&str>) -> bool {
+    system_view(|s| {
+        let known = s.running.iter().any(|r| r.0 == pid);
+        if known {
+            s.asks.push(Ask::Send(pid, what, arg, text.map(String::from)));
+        }
+        known
+    })
+}
+
+/// The natives of the sim's processes: `Ferrite.Debug`'s, into the log.
+#[derive(Default)]
+struct Console {
+    now: u64,
+    log: Vec<String>,
+}
+
+const PRINT: u32 = 1;
+const LOG: u32 = 2;
+const MICROS: u32 = 3;
+
+impl Natives for Console {
+    fn resolve(&mut self, class: &str, method: &str) -> Option<Native> {
+        match (class, method) {
+            ("Ferrite.Debug", "Print") => Some(Native::open(PRINT)),
+            ("Ferrite.Debug", "Log") => Some(Native::open(LOG)),
+            ("Ferrite.Debug", "Micros") => Some(Native::open(MICROS)),
+            _ => None,
+        }
+    }
+}
+
+impl Host for Console {
+    fn call(&mut self, id: u32, args: &[u32], heap: &mut Heap) -> Result<u32, Fault> {
+        match id {
+            PRINT => {
+                self.log.push((args[0] as i32).to_string());
+                Ok(0)
+            }
+            LOG => {
+                let text = match args[0] {
+                    0 => Some(String::new()),
+                    h => ferrite_vm::read_str(heap, h),
+                };
+                self.log.push(text.ok_or(Fault::BadAccess)?);
+                Ok(0)
+            }
+            MICROS => Ok(self.now as u32),
+            _ => Err(Fault::Native(id)),
+        }
+    }
+}
+
+fn fault_text(vm: &Vm, f: FaultAt) -> String {
+    let p = &vm.prog;
+    match p.methods.get(f.method as usize) {
+        Some(d) => format!(
+            "fault: {:?} in {}.{} at {}",
+            f.fault, p.classes[d.class as usize].name, p.method_names[f.method as usize], f.pc
+        ),
+        None => format!("fault: {:?}", f.fault),
+    }
+}
+
+/// `pixels` (`width` x `height`, XRGB) as a 32-bit BMP.
+pub fn bmp(pixels: &[u32], width: usize, height: usize) -> Vec<u8> {
+    let data = (width * height * 4) as u32;
+    let mut out = Vec::with_capacity(54 + data as usize);
+    out.extend_from_slice(b"BM");
+    for v in [54 + data, 0, 54, 40, width as u32] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    // negative height: rows top-down
+    out.extend_from_slice(&(-(height as i32)).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    for v in [0, data, 2835, 2835, 0, 0] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for p in &pixels[..width * height] {
+        out.extend_from_slice(&(p | 0xff00_0000).to_le_bytes());
+    }
+    out
+}
+
+/// A hash of `pixels`' colours (not their alpha bytes): FNV-1a, 64 bits.
+pub fn hash(pixels: &[u32]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for p in pixels {
+        for b in (p & 0xff_ffff).to_le_bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    h
+}
