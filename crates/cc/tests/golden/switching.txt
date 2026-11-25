@@ -4,9 +4,9 @@
 2-views-opening.screen 122cc9bdedd02878
 3-views.screen aa8572b0f2a2f55c
 3-views.views 12020419d8fe4078
-4-views-50.screen 9c5bb09e5a58d07d
-4-views-50.views 2797aca4fe006fa9
-5-home-going.screen 7d64abf5e074cbff
+4-views-50.screen 54675d3610d517ff
+4-views-50.views a60b7ade076a8ac3
+5-home-going.screen ec9713a7a60b7e45
 6-animation.screen 7bcc0ff00eb409a6
 7-recents.screen b37e6fa913e543b1
 8-closed.screen 205a0a1f41e17569

@@ -203,6 +203,27 @@ public class TextView : View {
 public class Button : TextView {
     private Paint box = new Paint();
     private Paint ring;
+    // the ripple: where the finger went down, how far it has spread and
+    // how much is left of it (0 .. 1)
+    private int rippleX;
+    private int rippleY;
+    private float spread;
+    private float rest;
+    private Animator spreading;
+    private Animator fading;
+    // the ripple's shape: the polygons being cut, the box's outline
+    private float[] xs;
+    private float[] ys;
+    private float[] tx;
+    private float[] ty;
+    private float[] outline;
+    private int outlineW;
+    private int outlineH;
+    private Path shape;
+
+    // a press spreads a ripple from the finger (Material's ink)
+    public bool Ripple { get; set; }
+    public int RippleColor { get; set; }
     private int face = 0xff3949ab;
     private int pressedFace = 0xff283593;
     private int padding;
@@ -231,6 +252,111 @@ public class Button : TextView {
         pressedFace = pressedColor;
         OnClick = onClick;
         ring = new Paint();
+        Ripple = true;
+        RippleColor = 0x40ffffff;
+    }
+
+    public override bool OnTouch(int action, int x, int y) {
+        bool took = base.OnTouch(action, x, y);
+        if (!Ripple || !Enabled) { return took; }
+        if (Input.IsDown(action)) {
+            rippleX = x;
+            rippleY = y;
+            rest = 1;
+            if (fading != null) { fading.Cancel(); }
+            spreading = new Animator(0, 1, 300, v => {
+                spread = v;
+                Invalidate();
+            }, Curves.Decelerate).Start();
+        } else if (Input.IsUp(action) || Input.IsCancel(action)) {
+            fading = new Animator(1, 0, 300, v => {
+                rest = v;
+                Invalidate();
+            }).Start();
+        }
+        return took;
+    }
+
+    // the ripple over the face, inside the rounded box: its circle (a
+    // polygon of 48 sides) cut by the box's outline (a polygon too, both
+    // convex: Sutherland-Hodgman), one convex shape to fill
+    private void DrawRipple(Canvas canvas) {
+        if (rest <= 0) { return; }
+        int fx = int.Max(rippleX, Width - rippleX);
+        int fy = int.Max(rippleY, Height - rippleY);
+        float radius = Math.Sqrt(fx * fx + fy * fy) * (0.1 + 0.9 * spread);
+        int a = (int)(((RippleColor >> 24) & 255) * rest);
+        box.Color = (RippleColor & 0xffffff) | (a << 24);
+        if (outline == null) {
+            xs = new float[160];
+            ys = new float[160];
+            tx = new float[160];
+            ty = new float[160];
+            outline = new float[2 * 24];
+            shape = new Path();
+        }
+        if (outlineW != Width || outlineH != Height) { Outline(); }
+        int n = 48;
+        for (int i = 0; i < n; i++) {
+            float t = 2 * Math.Pi * i / n;
+            xs[i] = rippleX + radius * Math.Cos(t);
+            ys[i] = rippleY + radius * Math.Sin(t);
+        }
+        // each edge of the outline (clockwise on the screen: inside on its right)
+        int m = outline.Length / 2;
+        for (int e = 0; e < m && n > 0; e++) {
+            float ax = outline[2 * e];
+            float ay = outline[2 * e + 1];
+            float bx = outline[(2 * e + 2) % outline.Length];
+            float by = outline[(2 * e + 3) % outline.Length];
+            int k = 0;
+            for (int i = 0; i < n; i++) {
+                int j = (i + 1) % n;
+                float si = (bx - ax) * (ys[i] - ay) - (by - ay) * (xs[i] - ax);
+                float sj = (bx - ax) * (ys[j] - ay) - (by - ay) * (xs[j] - ax);
+                if (si >= 0) {
+                    tx[k] = xs[i];
+                    ty[k] = ys[i];
+                    k++;
+                }
+                if ((si >= 0) != (sj >= 0)) {
+                    float f = si / (si - sj);
+                    tx[k] = xs[i] + (xs[j] - xs[i]) * f;
+                    ty[k] = ys[i] + (ys[j] - ys[i]) * f;
+                    k++;
+                }
+            }
+            for (int i = 0; i < k; i++) {
+                xs[i] = tx[i];
+                ys[i] = ty[i];
+            }
+            n = k;
+        }
+        if (n < 3) { return; }
+        shape.Reset();
+        shape.MoveTo(xs[0], ys[0]);
+        for (int i = 1; i < n; i++) { shape.LineTo(xs[i], ys[i]); }
+        shape.Close();
+        canvas.DrawPath(shape, box);
+    }
+
+    // the box's outline: its rounded corners, 6 points each, clockwise
+    private void Outline() {
+        outlineW = Width;
+        outlineH = Height;
+        float r = 10;
+        int k = 0;
+        for (int c = 0; c < 4; c++) {
+            // the corners' middles: top left, top right, bottom right, bottom left
+            float cx = c == 0 || c == 3 ? r : Width - r;
+            float cy = c < 2 ? r : Height - r;
+            for (int i = 0; i < 6; i++) {
+                float t = Math.Pi * (1 + c * 0.5 + i / 10.0);
+                outline[k] = cx + r * Math.Cos(t);
+                outline[k + 1] = cy + r * Math.Sin(t);
+                k += 2;
+            }
+        }
     }
 
     public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
@@ -238,8 +364,9 @@ public class Button : TextView {
     }
 
     public override void OnDraw(Canvas canvas) {
-        box.Color = Pressed ? pressedFace : face;
+        box.Color = Pressed && !Ripple ? pressedFace : face;
         canvas.DrawRoundRect(0, 0, Width, Height, 10, 10, box);
+        DrawRipple(canvas);
         if (Focused) {
             // the keys' ring
             ring.Color = 0xccffffff;

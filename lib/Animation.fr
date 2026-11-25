@@ -243,3 +243,145 @@ public class Animator {
         return c;
     }
 }
+
+// A value pulled to Target by a spring (Android's SpringAnimation and
+// SpringForce): no duration, it moves as a damped spring of Stiffness
+// and DampingRatio would from where it is at the speed it has (solved in
+// closed form each frame: the same path whatever the frames), and ends
+// when it is within Threshold of Target and slower than 62.5 times that
+// a second. AnimateTo while it runs changes the target and keeps the
+// speed (a finger let go: Velocity from the fling).
+//
+//     Spring s = new Spring(0, 300, v => { box.TranslationX = v; }).Start();
+public class Spring {
+    // Android's constants
+    public static float StiffnessHigh => 10000;
+    public static float StiffnessMedium => 1500;
+    public static float StiffnessLow => 200;
+    public static float StiffnessVeryLow => 50;
+    public static float BouncyHigh => 0.2;
+    public static float BouncyMedium => 0.5;
+    public static float BouncyLow => 0.75;
+    public static float NoBouncy => 1;
+
+    public float Stiffness { get; set; }
+    // 1: as fast as it goes without passing Target; less: it overshoots
+    public float DampingRatio { get; set; }
+    public float Target { get; set; }
+    // near enough to end (as much as shows: half a pixel)
+    public float Threshold { get; set; }
+    public ValueHandler OnUpdate { get; set; }
+    public Action OnEnd { get; set; }
+
+    public float Value { get; private set; }
+    // a second
+    public float Velocity { get; private set; }
+    public bool Running { get; private set; }
+
+    private int stamp;
+    private bool posted;
+
+    public Spring(float from = 0, float to = 1, ValueHandler onUpdate = null, float stiffness = 1500,
+        float damping = 0.5, float velocity = 0, Action onEnd = null) {
+        Value = from;
+        Target = to;
+        OnUpdate = onUpdate;
+        Stiffness = stiffness;
+        DampingRatio = damping;
+        Velocity = velocity;
+        OnEnd = onEnd;
+        Threshold = 0.5;
+    }
+
+    // Sets out from Value at Velocity. Returns itself.
+    public Spring Start() {
+        if (!Running) {
+            Running = true;
+            stamp = Looper.Millis();
+            Post();
+        }
+        return this;
+    }
+
+    // To `target` from where it is, as fast as it goes.
+    public Spring AnimateTo(float target) {
+        Target = target;
+        return Start();
+    }
+
+    // Stops where it is: no more updates, and no OnEnd.
+    public void Cancel() {
+        Running = false;
+    }
+
+    // Puts it at `value`, still (not while it runs).
+    public void SetValue(float value, float velocity = 0) {
+        Value = value;
+        Velocity = velocity;
+    }
+
+    private void Post() {
+        if (!posted) {
+            posted = true;
+            Looper.PostFrame(Step);
+        }
+    }
+
+    private void Step() {
+        posted = false;
+        if (!Running) { return; }
+        int now = Looper.Millis();
+        float dt = int.Min(now - stamp, 100) / 1000.0;
+        stamp = now;
+        Advance(dt);
+        if (Math.Abs(Value - Target) < Threshold && Math.Abs(Velocity) < Threshold * 62.5) {
+            Value = Target;
+            Velocity = 0;
+            Running = false;
+            if (OnUpdate != null) { OnUpdate(Value); }
+            if (OnEnd != null) { OnEnd(); }
+            return;
+        }
+        if (OnUpdate != null) { OnUpdate(Value); }
+        Post();
+    }
+
+    // `t` seconds on (SpringForce.updateValues)
+    private void Advance(float t) {
+        if (t <= 0) { return; }
+        float w = Math.Sqrt(Stiffness);
+        float z = DampingRatio;
+        float x = Value - Target;
+        float v = Velocity;
+        float d;
+        float s;
+        if (z > 1) {
+            float r = w * Math.Sqrt(z * z - 1);
+            float plus = -z * w + r;
+            float minus = -z * w - r;
+            float b = (minus * x - v) / (minus - plus);
+            float a = x - b;
+            float ea = Math.Exp(minus * t);
+            float eb = Math.Exp(plus * t);
+            d = a * ea + b * eb;
+            s = a * minus * ea + b * plus * eb;
+        } else if (z == 1) {
+            float a = x;
+            float b = v + w * x;
+            float e = Math.Exp(-w * t);
+            d = (a + b * t) * e;
+            s = (a + b * t) * e * -w + b * e;
+        } else {
+            float wd = w * Math.Sqrt(1 - z * z);
+            float c = x;
+            float k = (z * w * x + v) / wd;
+            float e = Math.Exp(-z * w * t);
+            float cos = Math.Cos(wd * t);
+            float sin = Math.Sin(wd * t);
+            d = e * (c * cos + k * sin);
+            s = d * -z * w + e * (-wd * c * sin + wd * k * cos);
+        }
+        Value = Target + d;
+        Velocity = s;
+    }
+}

@@ -78,6 +78,8 @@ public class View {
     private int background;
     private bool hidden;
     private bool disabled;
+    // placed by a layout once: a move after is a change
+    private bool placed;
     // translation, scale, rotation, alpha: none until one is set
     private Motion motion;
     // its list must be recorded again; a view below it must
@@ -391,11 +393,18 @@ public class View {
     // coordinates). Moving a view doesn't draw it again.
     public void MoveTo(int left, int top) {
         if (left != Left || top != Top) {
+            if (placed && Parent != null && Parent.AnimateChanges && Visible) {
+                // drawn where it was, sliding to where it is
+                TranslationX = TranslationX + Left - left;
+                TranslationY = TranslationY + Top - top;
+                SlideTo(0, 0, 250);
+            }
             Left = left;
             Top = top;
             Place(this, left, top, Width, Height, true);
             Stale();
         }
+        placed = true;
     }
 
     // Draws the view, (0, 0) its top left corner, Width x Height.

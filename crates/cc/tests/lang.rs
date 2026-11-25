@@ -3795,6 +3795,81 @@ fn text_views_break_lines() {
     );
 }
 
+/// Springs: a bouncy one passes its target and ends on it, one without
+/// bounce doesn't pass it, retargeting keeps the speed. `AnimateChanges`:
+/// a child added fades in, the siblings a layout moves slide there, one
+/// removed is a child till it has faded out.
+#[test]
+fn springs_and_layout_changes() {
+    let fw = framework();
+    let app = build_app(
+        r#"
+        class Program {
+            Window window;
+            Column column;
+            TextView a;
+            TextView b;
+            float most;
+            float most2;
+            int ends;
+            int step;
+
+            void Main() {
+                new Spring(0, 100, v => { if (v > most) { most = v; } }, onEnd: () => { ends++; }).Start();
+                new Spring(0, 100, v => { if (v > most2) { most2 = v; } }, damping: Spring.NoBouncy,
+                    onEnd: () => { ends++; }).Start();
+                a = new TextView("a");
+                b = new TextView("b");
+                column = new Column(children: new View[] { b });
+                column.AnimateChanges = true;
+                window = new Window(column);
+                Looper.PostDelayed(50, Next);
+            }
+
+            void Next() {
+                step++;
+                if (step == 1) {
+                    // a on top: b moves down
+                    column.Insert(0, a);
+                    Debug.Log("added " + a.Alpha);
+                    Looper.Post(Next);
+                    return;
+                } else if (step == 2) {
+                    Debug.Log("b slides " + (b.TranslationY < 0) + " " + (b.Top > 0));
+                } else if (step == 3) {
+                    Debug.Log("then " + a.Alpha + " " + b.TranslationY);
+                    column.Remove(a);
+                    Debug.Log("removing " + column.ChildCount);
+                } else if (step == 4) {
+                    Debug.Log("removed " + column.ChildCount + " " + (a.Parent == null) + " " + a.Alpha);
+                    Debug.Log("springs " + ends + " " + (most > 101) + " " + (most2 <= 100));
+                    Looper.Quit();
+                    return;
+                }
+                Looper.PostDelayed(400, Next);
+            }
+        }
+        "#,
+        std::slice::from_ref(&fw),
+    )
+    .unwrap();
+    let mut vm = Vm::new(load(vec![fw, app]).unwrap(), Limits::default());
+    vm.screen = (100, 100);
+    let mut h = Rec::default();
+    vm.run_main(&mut h).unwrap();
+    assert_eq!(
+        h.log,
+        [
+            "added 0",
+            "b slides true true",
+            "then 1 0",
+            "removing 2",
+            "removed 1 true 1",
+            "springs 2 true true"
+        ]
+    );
+}
+
 /// An `ImageView`: as large as its picture, or as its `width` / `height`
 /// say, its shape kept where there is less room; the picture in its box
 /// by its `Fit`.

@@ -302,6 +302,18 @@ carry no state).
   ms). `Looper.Millis()` is the time of the looper's turn (milliseconds;
   for differences), `Math.Exp`, `Math.Sqrt`, `Math.Abs` (floats).
   `examples/scroll`.
+- **Springs, ripples, layout changes** (`examples/motion`): `Spring(from,
+  to, onUpdate, stiffness, damping, velocity, onEnd)` (Android's
+  SpringAnimation: `StiffnessHigh` .. `VeryLow`, `BouncyHigh` ..
+  `NoBouncy`; solved in closed form each frame; ends within `Threshold`
+  of `Target`; `AnimateTo(target)` keeps its speed, `SetValue(v,
+  velocity)` before a throw). A `Button` spreads a ripple from the finger
+  while pressed and fades it after (`Ripple`, `RippleColor`; the circle
+  cut to the rounded box). `ViewGroup.AnimateChanges` (Android's
+  animateLayoutChanges): a child added fades in, one removed fades out
+  first (`RemoveNow`: at once), the children a layout moves slide from
+  where they were (by their translation). `ViewGroup.Insert(index,
+  child)`.
 - **Text's lines and alignment** (`examples/align`): `TextView(text,
   size, color, centered, maxLines, alignX, alignY)` breaks its text at
   '\n' and, where the parent's width is less than the text's, between

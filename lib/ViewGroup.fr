@@ -17,22 +17,53 @@ public class ViewGroup : View {
         return children[index];
     }
 
+    // Android's animateLayoutChanges (LayoutTransition): a child added
+    // fades in, one removed fades out first (it is still a child till
+    // then), and the children a layout moves slide from where they were.
+    public bool AnimateChanges { get; set; }
+
     public void Add(View child) {
-        if (child.Parent != null) { child.Parent.Remove(child); }
+        Insert(count, child);
+    }
+
+    // The child at `index` (0 .. ChildCount: those from there after it).
+    public void Insert(int index, View child) {
+        if (child.Parent != null) { child.Parent.RemoveNow(child); }
+        index = View.Clamp(index, 0, count);
         if (count == children.Length) {
             View[] more = new View[count * 2];
             for (int i = 0; i < count; i++) { more[i] = children[i]; }
             children = more;
         }
-        children[count] = child;
+        for (int i = count; i > index; i--) { children[i] = children[i - 1]; }
+        children[index] = child;
         count++;
         child.Parent = this;
         Invalidate();
         child.Invalidate();
         RequestLayout();
+        if (AnimateChanges && Window != null) {
+            child.Alpha = 0;
+            child.FadeTo(1, 250);
+        }
     }
 
+    // The child goes (with AnimateChanges, once it has faded out).
     public void Remove(View child) {
+        if (AnimateChanges && child.Parent == this && child.Visible && Window != null) {
+            child.FadeTo(0, 200, onEnd: () => {
+                if (child.Parent == this) {
+                    RemoveNow(child);
+                    child.Alpha = 1;
+                }
+            });
+            return;
+        }
+        RemoveNow(child);
+    }
+
+    // The child goes at once, AnimateChanges or not.
+    public void RemoveNow(View child) {
         for (int i = 0; i < count; i++) {
             if (children[i] == child) {
                 for (int k = i; k < count - 1; k++) { children[k] = children[k + 1]; }
@@ -48,7 +79,13 @@ public class ViewGroup : View {
     }
 
     public void RemoveAll() {
-        while (count > 0) { Remove(children[count - 1]); }
+        if (AnimateChanges && Window != null) {
+            View[] all = new View[count];
+            for (int i = 0; i < count; i++) { all[i] = children[i]; }
+            for (int i = 0; i < all.Length; i++) { Remove(all[i]); }
+            return;
+        }
+        while (count > 0) { RemoveNow(children[count - 1]); }
     }
 
     // Adds the views of an array (a null among them is skipped).

@@ -1047,6 +1047,14 @@ opaque.
   `MaxLines` with "…") and puts them by `AlignX` / `AlignY` (Android's
   gravity; `Centered` is `AlignX` 0). Short text, the usual case, is
   measured once (it fits: one line). `examples/align`.
+- 2026-11-25: animation, the framework's part. `Spring` (Android's
+  SpringAnimation, its closed-form solution and constants); a `Button`'s
+  ripple from the finger (a 48-gon cut to the rounded box by
+  Sutherland-Hodgman: one convex path; a rectangle clip would show the
+  corners); `ViewGroup.AnimateChanges` (fade in / out, the moved slide
+  by their translation) and `Insert`. The frame clock was the panel's
+  vsync already (`Vm::vsync`). Left: a faded group as one layer, a clip
+  that turns (both in gfx and the GPU player).
 
 ## Next steps
 
@@ -1056,9 +1064,7 @@ opaque.
    keyboard in a ScrollView, key repeat, Shift+Tab, the board's own
    keys),
    animation's rest (a faded group as one layer, which needs drawing
-   into a buffer; a clip that turns with its view; the frame clock from
-   the panel's vsync instead of 16.7 ms; springs; a ripple on a press;
-   transitions when a view is added or removed). The display side: the triangle count (~1.3 us each,
+   into a buffer; a clip that turns with its view). The display side: the triangle count (~1.3 us each,
    CPU + GP + PP: small round shapes as cached coverage, like glyphs);
    turned text as glyph quads on the GPU (no mask: 4 ms of the matrix
    example's 10); filtered image

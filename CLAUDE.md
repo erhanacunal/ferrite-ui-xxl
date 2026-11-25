@@ -137,7 +137,9 @@ Working branch: `main`.
   `AlignY`), `Button`, `Window`, `Controls.fr`: `CheckBox`, `RadioButton`,
   `Switch`, `Slider`, `ProgressBar`, `Divider`, `ImageView.fr`, `Canvas.fr`,
   `Scroll.fr`: `ScrollView` (fling, Android 12's stretch past an end, a
-  fading thumb), `Animation.fr`: `Animator`, Flutter's curves
+  fading thumb), `Animation.fr`: `Animator`, Flutter's curves, `Spring`
+  (Android's SpringAnimation; a `Button`'s ripple and
+  `ViewGroup.AnimateChanges` are in `Widgets.fr` / `ViewGroup.fr`)
   (a view's `TranslationX` / `Scale` / `Rotation` / `Alpha` and `FadeTo` /
   `SlideTo` / ... are in `View.fr`),
   `Gesture.fr`: Flutter's constants and velocity tracker, from

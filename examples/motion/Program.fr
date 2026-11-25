@@ -1,0 +1,120 @@
+namespace MotionDemo;
+
+using Ferrite;
+
+// Springs, ripples and layout changes. Drag the ball and let it go: a
+// spring pulls it back, with the speed it was thrown at (the switch: no
+// bounce). Add and Remove change a list whose changes animate (a row
+// fades in, the others slide; a removed one fades out first). Every
+// button ripples. Key q (or a message 0) quits.
+class Program {
+    Window window;
+    Container ball;
+    Spring sx;
+    Spring sy;
+    VelocityTracker tracker = new VelocityTracker();
+    int downX;
+    int downY;
+    Column list;
+    int added;
+    bool bouncy = true;
+
+    void On(int what, int arg, string text) {
+        if (what == 0 || (Input.IsKey(what) && arg == 'q')) {
+            Looper.Quit();
+        }
+    }
+
+    View Ball() {
+        ball = new Container(width: 96, height: 96, radius: 48, color: 0xff26a69a);
+        sx = new Spring(0, 0, v => { ball.TranslationX = v; });
+        sy = new Spring(0, 0, v => { ball.TranslationY = v; });
+        Pad pad = new Pad(new Center(ball));
+        pad.OnTouchAt = (action, x, y) => {
+            int now = Input.Time();
+            if (Input.IsDown(action)) {
+                sx.Cancel();
+                sy.Cancel();
+                downX = x - (int)ball.TranslationX;
+                downY = y - (int)ball.TranslationY;
+                tracker.Reset();
+            }
+            tracker.Add(now, x, y);
+            ball.TranslationX = x - downX;
+            ball.TranslationY = y - downY;
+            if (Input.IsUp(action)) {
+                tracker.Estimate(now);
+                float damping = bouncy ? Spring.BouncyMedium : Spring.NoBouncy;
+                sx.DampingRatio = damping;
+                sy.DampingRatio = damping;
+                sx.SetValue(ball.TranslationX, tracker.X);
+                sy.SetValue(ball.TranslationY, tracker.Y);
+                sx.AnimateTo(0);
+                sy.AnimateTo(0);
+            }
+        };
+        return new Container(color: 0xff1c262b, radius: 16, child: pad);
+    }
+
+    View Row(int n) {
+        return new Container(color: n % 2 == 0 ? 0xff263238 : 0xff2e3c43, radius: 10, padding: 14,
+            child: new TextView("Row " + n, size: 26));
+    }
+
+    View List() {
+        list = new Column(spacing: 8, crossAxis: CrossAxis.Stretch, shrink: true);
+        list.AnimateChanges = true;
+        for (int i = 0; i < 3; i++) {
+            added++;
+            list.Add(Row(added));
+        }
+        return new Column(spacing: 16, crossAxis: CrossAxis.Stretch, children: new View[] {
+            new Row(spacing: 16, children: new View[] {
+                new Button("Add", v => {
+                    added++;
+                    list.Add(Row(added));
+                }),
+                new Button("Add on top", v => {
+                    added++;
+                    list.Insert(0, Row(added));
+                }),
+                new Button("Remove", v => {
+                    if (list.ChildCount > 0) { list.Remove(list.ChildAt(0)); }
+                }, color: 0xffc62828, pressedColor: 0xffb71c1c)
+            }),
+            list
+        });
+    }
+
+    void Main() {
+        Switch bounce = new Switch("Bouncy", value: true, onChanged: v => { bouncy = v; });
+        window = new Window(new Container(
+            color: 0xff11171a,
+            padding: 24,
+            child: new Column(
+                crossAxis: CrossAxis.Stretch,
+                spacing: 16,
+                children: new View[] {
+                    new Row(spacing: 32, children: new View[] { new TextView("Motion", size: 48), bounce }),
+                    new Expanded(new Row(spacing: 24, crossAxis: CrossAxis.Stretch, children: new View[] {
+                        new Expanded(Ball()),
+                        new SizedBox(width: 460, child: List())
+                    }))
+                })));
+        window.Handler = On;
+    }
+}
+
+public delegate void TouchHandler(int action, int x, int y);
+
+// A box that gives its touches to OnTouchAt (in its coordinates).
+class Pad : Wrapper {
+    public TouchHandler OnTouchAt { get; set; }
+
+    public Pad(View child) : base(child) { }
+
+    public override bool DispatchTouch(int action, int x, int y) {
+        if (OnTouchAt != null) { OnTouchAt(action, x, y); }
+        return true;
+    }
+}
