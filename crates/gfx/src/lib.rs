@@ -976,29 +976,63 @@ fn text_under(
             let (gw, gh) = (gl.width as i32, gl.rows as i32);
             // texel (i, j)'s centre at (i, j) here
             let (ox, oy) = ((pen + gl.left as i32) as f32 + 0.5, 0.5 - gl.top as f32);
-            let texel = |i: i32, j: i32| -> f32 {
+            let texel = |i: i32, j: i32| -> u32 {
                 if i < 0 || j < 0 || i >= gw || j >= gh {
-                    0.0
+                    0
                 } else {
-                    gl.coverage[(j * gw + i) as usize] as f32
+                    gl.coverage[(j * gw + i) as usize] as u32
                 }
             };
+            // a pixel to the right: this much further in the bitmap
+            let (du, dv) = (back.0[0], back.0[3]);
+            let fixed = |v: f32| floorf(v * 65536.0 + 0.5) as i32;
+            let (duf, dvf) = (fixed(du), fixed(dv));
             for py in r.y0..r.y1 {
-                let row = (py - all.y0) as usize * w;
-                for px in r.x0..r.x1 {
-                    let (u, v) = back.apply((px as f32 + 0.5, py as f32 + 0.5));
-                    let (u, v) = (u - ox, v - oy);
-                    let (i, j) = (floorf(u), floorf(v));
-                    let (fu, fv) = (u - i, v - j);
-                    let (i, j) = (i as i32, j as i32);
-                    if i < -1 || j < -1 || i >= gw || j >= gh {
-                        continue;
+                let (u0, v0) = back.apply((r.x0 as f32 + 0.5, py as f32 + 0.5));
+                let (u0, v0) = (u0 - ox, v0 - oy);
+                // the row's pixels whose samples reach the bitmap:
+                // -1 < u < its width, -1 < v < its height
+                let (mut a, mut b) = (0.0f32, (r.x1 - r.x0 - 1) as f32);
+                for (s0, ds, hi) in [(u0, du, gw as f32), (v0, dv, gh as f32)] {
+                    if ds.abs() < 1e-9 {
+                        if s0 <= -1.0 || s0 >= hi {
+                            b = -1.0;
+                        }
+                    } else {
+                        let (t0, t1) = ((-1.0 - s0) / ds, (hi - s0) / ds);
+                        a = a.max(t0.min(t1));
+                        b = b.min(t0.max(t1));
                     }
-                    let top = texel(i, j) * (1.0 - fu) + texel(i + 1, j) * fu;
-                    let bottom = texel(i, j + 1) * (1.0 - fu) + texel(i + 1, j + 1) * fu;
-                    let c = (top * (1.0 - fv) + bottom * fv + 0.5) as u8;
-                    let at = &mut cov[row + (px - all.x0) as usize];
+                }
+                let (i0, i1) = (libm::ceilf(a) as i32, floorf(b) as i32);
+                if i0 > i1 {
+                    continue;
+                }
+                // 16.16 from the first of them on (inside the bitmap:
+                // within an i32)
+                let (mut uf, mut vf) = (fixed(u0 + du * i0 as f32), fixed(v0 + dv * i0 as f32));
+                let row = (py - all.y0) as usize * w + (r.x0 - all.x0) as usize;
+                for at in &mut cov[row + i0 as usize..=row + i1 as usize] {
+                    let (i, j) = (uf >> 16, vf >> 16);
+                    let (fu, fv) = ((uf >> 8 & 255) as u32, (vf >> 8 & 255) as u32);
+                    let [t00, t10, t01, t11] = if i >= 0 && j >= 0 && i + 1 < gw && j + 1 < gh {
+                        let k = (j * gw + i) as usize;
+                        let c = &gl.coverage;
+                        [c[k], c[k + 1], c[k + gw as usize], c[k + gw as usize + 1]].map(u32::from)
+                    } else {
+                        [
+                            texel(i, j),
+                            texel(i + 1, j),
+                            texel(i, j + 1),
+                            texel(i + 1, j + 1),
+                        ]
+                    };
+                    let top = t00 * (256 - fu) + t10 * fu;
+                    let bottom = t01 * (256 - fu) + t11 * fu;
+                    let c = ((top * (256 - fv) + bottom * fv + 32768) >> 16) as u8;
                     *at = (*at).max(c);
+                    uf = uf.wrapping_add(duf);
+                    vf = vf.wrapping_add(dvf);
                 }
             }
         });

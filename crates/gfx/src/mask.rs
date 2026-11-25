@@ -31,13 +31,15 @@ pub fn coverage(
         }
     }
     out.clear();
-    out.reserve(w * h);
+    out.resize(w * h, 0);
     // one running sum over all rows: an edge on the right border puts
     // its last area in the next row's first cell, and each row's areas sum
     // to 0, so that carries over right
     let mut sum = 0.0f32;
-    for row in 0..h {
-        for &a in &acc[row * w..row * w + w] {
+    let mut last = 0u8;
+    for (o, &a) in out.iter_mut().zip(acc.iter()) {
+        // no edge here (most pixels): as the one before
+        if a != 0.0 {
             sum += a;
             let mut c = sum.abs();
             if even_odd {
@@ -46,8 +48,9 @@ pub fn coverage(
                     c = 2.0 - c;
                 }
             }
-            out.push((c.min(1.0) * 255.0 + 0.5) as u8);
+            last = (c.min(1.0) * 255.0 + 0.5) as u8;
         }
+        *o = last;
     }
 }
 

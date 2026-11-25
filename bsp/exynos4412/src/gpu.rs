@@ -47,6 +47,14 @@ const WHITE: usize = 2;
 /// Linux's top GPU operating point that the 800 MHz MPLL divides to (xl).
 const FAST_HZ: u32 = 400_000_000;
 const FAST_MICROVOLTS: u32 = 1_025_000;
+/// One byte a texel, read as that value in all four channels (lima's
+/// `LIMA_TEXEL_FORMAT_I8`): premultiplied white x coverage in a quarter of
+/// the bytes to write and clean out of the caches (~140 ns a 32-byte line).
+const COVERAGE: TexelFormat = TexelFormat {
+    code: 0x0b,
+    bytes: 1,
+    swap_rb: false,
+};
 
 /// Why a list was not drawn.
 #[derive(Debug)]
@@ -81,6 +89,11 @@ impl Buffer {
 
     fn addr(&self) -> usize {
         self.ptr as usize
+    }
+
+    fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: the block's own bytes.
+        unsafe { core::slice::from_raw_parts_mut(self.ptr, self.layout.size()) }
     }
 
     fn words(&mut self) -> &mut [u32] {
@@ -196,13 +209,15 @@ enum Tex {
     Mask(usize),
 }
 
-/// A path's coverage as a texture: premultiplied white (or gradient) x
-/// coverage, `w` x `h`, lines `stride` bytes apart.
+/// A path's coverage as a texture, `w` x `h`, lines `stride` bytes apart:
+/// the coverage itself ([`COVERAGE`], `bytes` 1), or a gradient x coverage
+/// (premultiplied ARGB, 4).
 struct MaskTex {
     texels: Buffer,
     w: usize,
     h: usize,
     stride: usize,
+    bytes: usize,
 }
 
 /// A vertex as `ui_flat` takes it: pixels from the screen's top left, the
@@ -214,14 +229,22 @@ struct Vert {
     color: [f32; 4],
 }
 
-/// Triangles in a row of one texture: `verts[from..to]`, over lines
-/// `top..bottom` (one draw a strip).
+/// Triangles in a row of one texture: a strip's vertices `from..to` (one
+/// draw).
 struct Run {
     tex: Tex,
     from: usize,
     to: usize,
-    top: f32,
-    bottom: f32,
+}
+
+/// What one GPU frame draws: the triangles that reach its lines, in the
+/// list's order, as the attributes the mesh takes (y from its first line).
+#[derive(Default)]
+struct Strip {
+    pos: Vec<[f32; 2]>,
+    uv: Vec<[f32; 2]>,
+    color: Vec<[f32; 4]>,
+    runs: Vec<Run>,
 }
 
 /// GPU time of the frames played, µs summed (for the display's log line).
@@ -230,7 +253,21 @@ pub struct Times {
     pub frames: u32,
     pub gp_us: u64,
     pub pp_us: u64,
+    /// MCT counts in `List::render` leading to each kind of draw
+    /// ([`KINDS`]), in this player's own part of it, and in the strips
+    /// (the GPU's time included)
+    pub render: [u64; 5],
+    pub draw: [u64; 5],
+    pub strips: u64,
+    pub verts: u64,
+    /// of the strips: the GPU's whole run (resets to the last PP's end)
+    /// and writing the frame's memory out of the caches, us
+    pub run_us: u64,
+    pub clean_us: u64,
 }
+
+/// What [`Times::render`] and [`Times::draw`] are split by.
+pub const KINDS: [&str; 5] = ["rect", "text", "image", "mask", "tris"];
 
 pub struct Player {
     gpu: Gpu,
@@ -245,12 +282,17 @@ pub struct Player {
     /// this frame's path coverages (the blocks kept for the next ones)
     masks: Vec<MaskTex>,
     used_masks: usize,
+    /// the triangles of the draw being built (then sorted into `strips`)
     verts: Vec<Vert>,
-    runs: Vec<Run>,
+    /// the screen's strips, each `lines` high
+    strips: Vec<Strip>,
+    lines: usize,
+    /// what the frame starts as (opaque): black, or the list's last
+    /// whole-screen CLEAR. The GPU clears each strip to it; a strip
+    /// nothing is drawn in gets a rectangle of it (a GPU frame without
+    /// a draw leaves the buffer as it was).
+    clear: u32,
     scratch: Scratch,
-    pos: Vec<[f32; 2]>,
-    uv: Vec<[f32; 2]>,
-    color: Vec<[f32; 4]>,
     pub times: Times,
 }
 
@@ -283,6 +325,9 @@ pub fn start(mct: Mct, first: &Framebuffer, pmic: Max77686) -> Option<Player> {
         say!("gpu: cannot map the heap: {e:?}");
         return None;
     }
+    // the frames' memory written past the caches (xl's default): no
+    // clean of it before each GPU frame
+    gpu.set_frame_uncached(true);
     let hz = raise_clock(mct, pmic);
     let flat = match gpu.shaders(&UI_FLAT) {
         Ok(s) => s,
@@ -303,11 +348,10 @@ pub fn start(mct: Mct, first: &Framebuffer, pmic: Max77686) -> Option<Player> {
         masks: Vec::new(),
         used_masks: 0,
         verts: Vec::new(),
-        runs: Vec::new(),
+        strips: Vec::new(),
+        lines: TILE,
+        clear: 0xff00_0000,
         scratch: Scratch::default(),
-        pos: Vec::new(),
-        uv: Vec::new(),
-        color: Vec::new(),
         times: Times::default(),
     };
     match p.self_test() {
@@ -359,6 +403,8 @@ impl Player {
     /// this returns).
     pub fn play(&mut self, list: &List, fb: &Framebuffer) -> Result<(), Fail> {
         let (w, h) = (fb.width(), fb.height());
+        let lines = ((FRAME_TILES / w.div_ceil(TILE)).max(1) * TILE).min(h);
+        self.lines = lines;
         let built = self.build(list, w, h);
         if let Err(Fail::AtlasFull) = built {
             self.atlas.empty();
@@ -372,18 +418,16 @@ impl Player {
         };
         // SAFETY: a framebuffer in the mapped heap, ours during the call.
         unsafe { self.gpu.set_target(target) }.map_err(Fail::Gpu)?;
-        let lines = ((FRAME_TILES / w.div_ceil(TILE)).max(1) * TILE).min(h);
-        let mut y = 0;
-        let result = loop {
-            if y >= h {
-                break Ok(());
+        let began = Mct::new().count();
+        let mut result = Ok(());
+        for k in 0..self.strips.len() {
+            let y = k * lines;
+            result = self.strip(k, w, y, (y + lines).min(h));
+            if result.is_err() {
+                break;
             }
-            let bottom = (y + lines).min(h);
-            if let Err(e) = self.strip(w, y, bottom) {
-                break Err(e);
-            }
-            y = bottom;
-        };
+        }
+        self.times.strips += Mct::new().count() - began;
         // textures of images gone
         self.textures.retain(|_, t| t.image.strong_count() > 0);
         if !fb.is_uncached() {
@@ -397,7 +441,9 @@ impl Player {
     /// textures it needs made.
     fn build(&mut self, list: &List, w: usize, h: usize) -> Result<(), Fail> {
         self.verts.clear();
-        self.runs.clear();
+        self.strips
+            .resize_with(h.div_ceil(self.lines), Strip::default);
+        self.forget();
         self.used_gradients = 0;
         self.used_masks = 0;
         let screen = IRect {
@@ -406,18 +452,30 @@ impl Player {
             x1: w as i32,
             y1: h as i32,
         };
-        // the frames' black: a frame with nothing in it would leave the
-        // buffer as it was
-        self.solid(screen, 0xff00_0000);
+        self.clear = 0xff00_0000;
         let mut sc = core::mem::take(&mut self.scratch);
         let mut result = Ok(());
+        let mct = Mct::new();
+        let mut last = mct.count();
         list.render(w, h, &mut sc, |d| {
             if result.is_err() {
                 return;
             }
+            let kind = match d {
+                Draw::Clear { .. } | Draw::FillRect { .. } => 0,
+                Draw::Text { .. } => 1,
+                Draw::Image { .. } => 2,
+                Draw::Mask { .. } => 3,
+                Draw::Tris { .. } => 4,
+            };
+            let begin = mct.count();
+            self.times.render[kind] += begin - last;
             result = self.draw(d, screen);
+            last = mct.count();
+            self.times.draw[kind] += last - begin;
         });
         self.scratch = sc;
+        self.times.verts += self.strips.iter().map(|s| s.pos.len() as u64).sum::<u64>();
         result
     }
 
@@ -426,11 +484,13 @@ impl Player {
         match d {
             Draw::Clear { color, clip } => {
                 if clip == screen {
-                    // all that came before is covered
-                    self.verts.clear();
-                    self.runs.clear();
+                    // all that came before is covered: what the frame
+                    // starts as
+                    self.forget();
+                    self.clear = color | 0xff00_0000;
+                } else {
+                    self.solid(clip, color);
                 }
-                self.solid(clip, color);
             }
             Draw::FillRect { rect, color } => self.solid(rect, color),
             Draw::Text {
@@ -559,7 +619,8 @@ impl Player {
         if w > 4096 || h > 4096 {
             return Err(Fail::TooLarge);
         }
-        let stride = (w * 4).div_ceil(64) * 64;
+        let bytes = if matches!(fill, Fill::Solid(_)) { 1 } else { 4 };
+        let stride = (w * bytes).div_ceil(64) * 64;
         let k = self.used_masks;
         if k == self.masks.len() || self.masks[k].texels.layout.size() < stride * h {
             let texels = Buffer::new(stride * h).ok_or(Fail::NoMemory)?;
@@ -568,6 +629,7 @@ impl Player {
                 w,
                 h,
                 stride,
+                bytes,
             };
             if k == self.masks.len() {
                 self.masks.push(m);
@@ -576,19 +638,25 @@ impl Player {
             }
         }
         let m = &mut self.masks[k];
-        (m.w, m.h, m.stride) = (w, h, stride);
+        (m.w, m.h, m.stride, m.bytes) = (w, h, stride, bytes);
+        if bytes == 1 {
+            let texels = m.texels.bytes();
+            for (row, line) in cov.chunks_exact(w).enumerate() {
+                texels[row * stride..row * stride + w].copy_from_slice(line);
+            }
+        }
         let words = m.texels.words();
         for (row, line) in cov.chunks_exact(w).enumerate() {
             let out = &mut words[row * stride / 4..row * stride / 4 + w];
             match fill {
-                Fill::Solid(_) => {
-                    for (t, &c) in out.iter_mut().zip(line) {
-                        *t = c as u32 * 0x0101_0101;
-                    }
-                }
+                Fill::Solid(_) => break,
                 _ => {
                     let yc = (r.y0 as usize + row) as f32 + 0.5;
                     for (i, (t, &c)) in out.iter_mut().zip(line).enumerate() {
+                        if c == 0 {
+                            *t = 0;
+                            continue;
+                        }
                         let xc = (r.x0 as usize + i) as f32 + 0.5;
                         let s = fill.sample(xc, yc);
                         let ch = |sh: u32| (((s >> sh & 255) * c as u32 + 127) / 255) << sh;
@@ -648,30 +716,56 @@ impl Player {
         self.ran(tex, at);
     }
 
-    /// The vertices from `at` on joined to the last run (of their texture)
-    /// or a new one.
+    /// Nothing drawn so far.
+    fn forget(&mut self) {
+        for s in &mut self.strips {
+            s.pos.clear();
+            s.uv.clear();
+            s.color.clear();
+            s.runs.clear();
+        }
+    }
+
+    /// The triangles in `verts` from `at` on (of one texture) into the
+    /// strips they reach: joined to a strip's last run if it is of that
+    /// texture, else a new one.
     fn ran(&mut self, tex: Tex, at: usize) {
-        let to = self.verts.len();
-        if at == to {
+        let lines = self.lines as f32;
+        let Some(last) = self.strips.len().checked_sub(1) else {
             return;
-        }
-        let (mut top, mut bottom) = (f32::MAX, f32::MIN);
-        for v in &self.verts[at..] {
-            (top, bottom) = (top.min(v.pos[1]), bottom.max(v.pos[1]));
-        }
-        match self.runs.last_mut() {
-            Some(r) if r.tex == tex && r.to == at => {
-                r.to = to;
-                (r.top, r.bottom) = (r.top.min(top), r.bottom.max(bottom));
+        };
+        for t in self.verts[at..].chunks_exact(3) {
+            let (a, b) = (
+                t[0].pos[1].min(t[1].pos[1]).min(t[2].pos[1]),
+                t[0].pos[1].max(t[1].pos[1]).max(t[2].pos[1]),
+            );
+            // (a float as usize: below 0 is 0)
+            let (first, end) = (
+                ((a / lines) as usize).min(last),
+                ((b / lines) as usize).min(last),
+            );
+            for (k, s) in self.strips[first..=end].iter_mut().enumerate() {
+                let top = (first + k) as f32 * lines;
+                if b <= top || a >= top + lines {
+                    continue;
+                }
+                let from = s.pos.len();
+                for v in t {
+                    s.pos.push([v.pos[0], v.pos[1] - top]);
+                    s.uv.push(v.uv);
+                    s.color.push(v.color);
+                }
+                match s.runs.last_mut() {
+                    Some(r) if r.tex == tex => r.to = from + 3,
+                    _ => s.runs.push(Run {
+                        tex,
+                        from,
+                        to: from + 3,
+                    }),
+                }
             }
-            _ => self.runs.push(Run {
-                tex,
-                from: at,
-                to,
-                top,
-                bottom,
-            }),
         }
+        self.verts.truncate(at);
     }
 
     /// A texture of `g`'s texels for this frame: its index.
@@ -729,38 +823,32 @@ impl Player {
         Ok(())
     }
 
-    /// One GPU frame: the triangles over lines `y0..y1`, full width
-    /// (whole: the GPU clips them to the frame).
-    fn strip(&mut self, w: usize, y0: usize, y1: usize) -> Result<(), Fail> {
-        let (top, bottom) = (y0 as f32, y1 as f32);
+    /// One GPU frame: strip `k`'s triangles, over lines `y0..y1`, full
+    /// width (whole: the GPU clips them to the frame).
+    fn strip(&mut self, k: usize, w: usize, y0: usize, y1: usize) -> Result<(), Fail> {
         let scale = [2.0 / w as f32, 2.0 / (y1 - y0) as f32];
-        let mut frame = self.gpu.frame(Area::new(0, y0, w, y1 - y0), 0xff00_0000);
+        let mut frame = self.gpu.frame(Area::new(0, y0, w, y1 - y0), self.clear);
         let mut result = Ok(());
-        for run in &self.runs {
-            if run.bottom <= top || run.top >= bottom {
-                continue;
-            }
-            self.pos.clear();
-            self.uv.clear();
-            self.color.clear();
-            for t in self.verts[run.from..run.to].chunks_exact(3) {
-                let (a, b) = (
-                    t[0].pos[1].min(t[1].pos[1]).min(t[2].pos[1]),
-                    t[0].pos[1].max(t[1].pos[1]).max(t[2].pos[1]),
-                );
-                if b <= top || a >= bottom {
-                    continue;
+        let s = &self.strips[k];
+        // nothing here: a rectangle of the clear (a GPU frame without a
+        // draw leaves the buffer as it was)
+        let white = WHITE as f32 / 2.0 / ATLAS as f32;
+        let (r, b) = (w as f32, (y1 - y0) as f32);
+        let blank = (
+            corners([0.0, 0.0], [r, 0.0], [0.0, b], [r, b]),
+            [[white, white]; 6],
+            [premultiplied(self.clear); 6],
+        );
+        for i in 0..s.runs.len().max(1) {
+            let (tex, pos, uv, color) = match s.runs.get(i) {
+                Some(run) => {
+                    let at = run.from..run.to;
+                    (run.tex, &s.pos[at.clone()], &s.uv[at.clone()], &s.color[at])
                 }
-                for v in t {
-                    self.pos.push([v.pos[0], v.pos[1] - top]);
-                    self.uv.push(v.uv);
-                    self.color.push(v.color);
-                }
-            }
-            if self.pos.is_empty() {
-                continue;
-            }
-            let (addr, tw, th, stride, filter) = match run.tex {
+                None => (Tex::Atlas, &blank.0[..], &blank.1[..], &blank.2[..]),
+            };
+            let mut format = self.argb;
+            let (addr, tw, th, stride, filter) = match tex {
                 Tex::Atlas => (
                     self.atlas.texels.addr(),
                     ATLAS,
@@ -783,6 +871,9 @@ impl Player {
                 }
                 Tex::Mask(k) => {
                     let m = &self.masks[k];
+                    if m.bytes == 1 {
+                        format = COVERAGE;
+                    }
                     (m.texels.addr(), m.w, m.h, m.stride, Filter::Nearest)
                 }
                 Tex::Gradient(k) => (
@@ -797,13 +888,13 @@ impl Player {
             // and unchanged until the frame is shown (the atlas and the
             // gradients change only in `build`, textures go only after the
             // frames).
-            let drawn = unsafe { frame.texture_at(addr, tw, th, stride, self.argb, filter) }
-                .and_then(|texture| {
+            let drawn = unsafe { frame.texture_at(addr, tw, th, stride, format, filter) }.and_then(
+                |texture| {
                     frame
                         .mesh(&self.flat)
-                        .attribute("pos", &self.pos)
-                        .attribute("uv", &self.uv)
-                        .attribute("color", &self.color)
+                        .attribute("pos", pos)
+                        .attribute("uv", uv)
+                        .attribute("color", color)
                         .build()
                         .map(|mesh| {
                             frame
@@ -812,7 +903,8 @@ impl Player {
                                 .texture("t", &texture)
                                 .blend(Blend::Premultiplied);
                         })
-                });
+                },
+            );
             if let Err(e) = drawn {
                 result = Err(Fail::Gpu(e));
                 break;
@@ -821,6 +913,8 @@ impl Player {
         result?;
         let t = frame.show().map_err(Fail::Gpu)?;
         self.times.frames += 1;
+        self.times.run_us += t.total_us;
+        self.times.clean_us += t.clean_us;
         self.times.gp_us += t.gp_us;
         self.times.pp_us += t.pps_us;
         Ok(())

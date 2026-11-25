@@ -237,6 +237,19 @@ pub async fn task(mut d: Display) {
                 t.gp_us,
                 t.pp_us
             );
+            if t.frames > 0 {
+                let each = |c: u64| c / COUNTS_PER_US / u64::from(frames);
+                say!(
+                    "display: us a frame: render {:?}, draw {:?} ({:?}), strips {} (GPU run {}, clean {}), {} vertices",
+                    t.render.map(each),
+                    t.draw.map(each),
+                    gpu::KINDS,
+                    each(t.strips),
+                    t.run_us / u64::from(frames),
+                    t.clean_us / u64::from(frames),
+                    t.verts / u64::from(frames)
+                );
+            }
             (frames, busy, since) = (0, 0, Instant::now());
         }
     }

@@ -396,11 +396,38 @@ platform port, so the render tree is ported once, onto the new view model.
   a frame (GP 1.1 + PP 4.4 ms, the rest on the CPU: the turned texts'
   and bent strokes' masks), 29 frames a second.
 
+- 2026-11-25: where a GPU frame's time goes, and less of it. The display's
+  log line now splits a frame (us): `List::render` by what it leads to
+  and the player's own part of each (rect, text, image, mask, tris), the
+  strips, and of those the GPU's run and the cache clean. Before, on
+  `examples/matrix` (17.4 ms after the first two below; 23.5 at first):
+  the GPU 5.7, making masks 3.8, their textures 1.9, tessellation 1.9,
+  cleaning the frames' memory out of the caches 1.4, copying vertices
+  into the strips 1.8. Changed: turned text is resampled only over each
+  row's span inside the glyph, in 16.16 fixed point; a join at a turn too
+  slight to show (a flattened curve's corners) stays a single row; a
+  solid mask's texture is one byte a texel (lima's I8, a quarter to write
+  and clean: ~140 ns a 32-byte line), a gradient mask skips empty texels;
+  the frames' memory is written past the caches (the HAL's
+  `set_frame_uncached`, xl's default); the frame starts as the GPU's own
+  clear (black, or the list's whole-screen CLEAR) instead of a rectangle
+  over everything (a strip with nothing in it still gets one); triangles
+  are sorted into their strips as they are built (a strip's attributes
+  are slices, no scan and second copy a strip). Board, GPU against
+  software unchanged (within 3 per channel, a few pixels of turned
+  images apart): `examples/matrix` 13.7 ms a frame (render 5.7, the
+  player 2.0, strips 6.0 of which the GPU 5.2), `examples/canvas` 16.1 ms
+  (render 3.7, the player 3.0, strips 9.4 of which the GPU 8.5; 23.8
+  before): both at the panel's 58 frames a second now.
+
 ## Next steps
 
-1. The display side next: less CPU building a GPU frame (~14 ms of the
-   canvas example's 24, ~18 of the matrix example's 23.5: profile; cache masks / tessellations of unchanged
-   shapes, keep vertex data per strip); filtered image
+1. The display side next: what is left of a frame is the GPU itself
+   (fill: 5 strips, PP 4-7.7 ms) and the CPU remaking what didn't change
+   (masks 3.8 ms and tessellation 1.9 ms of the matrix example's 13.7:
+   cache masks / tessellations of unchanged
+   shapes, with the views); turned text as glyph quads on the GPU (no
+   mask); filtered image
    scaling (turned images are the nearest pixel: jagged inside); a clip
    that isn't a rectangle (a `ClipRect` under a `Rotate`, `ClipPath`);
    drawing into a cached buffer (blending reads the

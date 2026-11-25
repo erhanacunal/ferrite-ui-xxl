@@ -205,6 +205,16 @@ fn past_limit(a: P, b: P) -> bool {
     2.0 > MITER_LIMIT * MITER_LIMIT * (1.0 + a.0 * b.0 + a.1 * b.1)
 }
 
+/// Whether the corner of normals `a`, `b` at distance `r` is too slight
+/// a turn for its join to show: the miter's point is within half `tol`
+/// of where a bevel would cut it (a round join lies between). So a
+/// flattened curve's corners stay single rows.
+fn slight(a: P, b: P, r: f32, tol: f32) -> bool {
+    // the cosine of half the turn
+    let c = sqrtf(((1.0 + a.0 * b.0 + a.1 * b.1) / 2.0).max(0.0));
+    c > 0.0 && r * (1.0 / c - c) < tol / 2.0
+}
+
 /// Point `k` of `steps` chords from normal `a` to normal `b` around `p`
 /// at distance `r` (`side` -1: on the other side): the ends on the
 /// normals, the ones between out for the chords' area.
@@ -243,6 +253,7 @@ pub struct Mesh {
     pub tol: f32,
     pts: Vec<P>,
     ms: Vec<P>,
+    joints: Vec<Option<(P, P, f32)>>,
 }
 
 impl Default for Mesh {
@@ -253,6 +264,7 @@ impl Default for Mesh {
             tol: TOLERANCE,
             pts: Vec::new(),
             ms: Vec::new(),
+            joints: Vec::new(),
         }
     }
 }
@@ -338,7 +350,7 @@ impl Mesh {
             let out_turn = (a.0 * b.1 - a.1 * b.0) * side > 0.0;
             let one = !out_turn
                 || (join == Join::Miter && !past_limit(a, b))
-                || d * len((b.0 - a.0, b.1 - a.1)) < self.tol;
+                || slight(a, b, d, self.tol);
             if one {
                 out.push(add(p, ms[i], d));
                 continue;
@@ -430,13 +442,16 @@ impl Mesh {
             if join == Join::Miter && !past_limit(a, b) {
                 return None;
             }
-            // too slight a turn to show
-            if hw * len((b.0 - a.0, b.1 - a.1)) < tol {
+            if slight(a, b, hw, tol) {
                 return None;
             }
             let cross = a.0 * b.1 - a.1 * b.0;
             Some((a, b, if cross > 0.0 { 1.0 } else { -1.0 }))
         };
+        let mut joints = core::mem::take(&mut self.joints);
+        joints.clear();
+        joints.extend((0..n).map(joint));
+        let joint = |i: usize| joints[i];
         // the row across the line at a point, from one side's outer edge
         // to the other's: where the edge before it ends, or the one after
         // it starts (the same but at a joint's outside)
@@ -506,6 +521,7 @@ impl Mesh {
         }
         self.ms = ms;
         self.pts = pts;
+        self.joints = joints;
     }
 
     /// A disk of radius `r` at `c`.
