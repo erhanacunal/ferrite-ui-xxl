@@ -10,6 +10,7 @@ pub enum Type {
     Float,
     Str,
     Char,
+    Byte,
     /// a class name as written (`View`, `Ferrite.UI.View`)
     Class(String),
     /// `T[]`

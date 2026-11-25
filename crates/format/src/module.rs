@@ -163,6 +163,8 @@ pub enum Kind {
     Str = 5,
     /// a Unicode code point (`char`)
     Char = 6,
+    /// 0..=255 (`byte`); a `byte[]` packs four to a word
+    Byte = 7,
 }
 
 impl Kind {
@@ -175,6 +177,7 @@ impl Kind {
             4 => Kind::Ref,
             5 => Kind::Str,
             6 => Kind::Char,
+            7 => Kind::Byte,
             _ => return None,
         })
     }

@@ -136,7 +136,8 @@ Working branch: `main`.
 - `lib/*.fr` — the framework (namespace `Ferrite`), its own library module
   (`ferrite.framework`); apps import from it and the loader links them.
   `String.fr`, `Numbers.fr` (`ToString(format)`: the VM's `Format`
-  intrinsics), `StringBuilder.fr`; `$"..."` is the compiler's (lexer:
+  intrinsics; `Byte`), `StringBuilder.fr`, `Resource.fr` (`res/` files as
+  `byte[]`: packed, `ARRAY_BYTE`, `bget` / `bput`); `$"..."` is the compiler's (lexer:
   `Tok::Interp`, parser: `interp`, codegen: `interp` into one `concat`).
   Views are here, in the language (`View.fr`, `ViewGroup.fr`, `Layout.fr`:
   Flutter's layout protocol and layouts (`Row`, `Column`, `Expanded`,

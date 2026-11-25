@@ -44,6 +44,7 @@ const KEYWORDS: &[&str] = &[
     "int",
     "bool",
     "char",
+    "byte",
     "float",
     "string",
     "var",

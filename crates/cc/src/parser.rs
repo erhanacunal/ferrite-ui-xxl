@@ -503,6 +503,10 @@ impl Parser {
                 self.bump();
                 Type::Char
             }
+            Tok::Sym("byte") => {
+                self.bump();
+                Type::Byte
+            }
             Tok::Ident(_) => Type::Class(self.qname()?),
             _ => return Err(self.unexpected("a type")),
         })
@@ -571,7 +575,7 @@ impl Parser {
     fn at_local(&self) -> bool {
         match self.peek() {
             // `int.Parse(...)` is an expression
-            Tok::Sym("int" | "bool" | "float" | "string" | "char") => {
+            Tok::Sym("int" | "bool" | "float" | "string" | "char" | "byte") => {
                 *self.peek_at(1) != Tok::Sym(".")
             }
             Tok::Sym("var") => true,
@@ -881,7 +885,7 @@ impl Parser {
     fn at_cast(&self) -> bool {
         // the index after the type
         let i = match self.peek_at(0) {
-            Tok::Sym("int" | "bool" | "float" | "string" | "char") => {
+            Tok::Sym("int" | "bool" | "float" | "string" | "char" | "byte") => {
                 let mut i = 1;
                 while *self.peek_at(i) == Tok::Sym("[") && *self.peek_at(i + 1) == Tok::Sym("]") {
                     i += 2;
@@ -904,7 +908,7 @@ impl Parser {
                 | Tok::Char(_)
                 | Tok::Str(_)
                 | Tok::Interp(_)
-                | Tok::Sym("int" | "bool" | "float" | "string" | "char")
+                | Tok::Sym("int" | "bool" | "float" | "string" | "char" | "byte")
                 | Tok::Sym("(" | "this" | "base" | "new" | "null" | "true" | "false" | "!" | "~")
         ) || keyword && matches!(self.peek_at(i + 1), Tok::Sym("-" | "+"))
     }
@@ -955,7 +959,7 @@ impl Parser {
             Tok::Str(s) => ExprKind::Str(s),
             Tok::Interp(pieces) => interp(pieces)?,
             // `int.Parse(s)`, `string.Join(...)`: the type's framework class
-            Tok::Sym(k @ ("int" | "bool" | "float" | "string" | "char")) if self.is(".") => {
+            Tok::Sym(k @ ("int" | "bool" | "float" | "string" | "char" | "byte")) if self.is(".") => {
                 ExprKind::Name(k.to_string())
             }
             Tok::Ident(n) if self.is("=>") => {

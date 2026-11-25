@@ -407,10 +407,11 @@ unary!(f2i, |x: u32| f32::from_bits(x) as i32 as u32);
 fn newarr(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
     // as `new`: only when it fits; a negative length faults in `step`
     let len = op_reg!(r, pc, 2) as i32;
-    let class = if byte!(pc, 3) != 0 {
-        crate::builtin::ARRAY_REF
-    } else {
-        crate::builtin::ARRAY_PRIM
+    let class = match byte!(pc, 3) {
+        0 => crate::builtin::ARRAY_PRIM,
+        1 => crate::builtin::ARRAY_REF,
+        // a byte array: `step`'s
+        _ => slow!(vm, pc, r, n),
     };
     match (len >= 0)
         .then(|| vm.heap.alloc(class, len as usize))
@@ -479,6 +480,33 @@ fn aput(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
         slow!(vm, pc, r, n)
     };
     vm.heap.set(h, i, op_reg!(r, pc, 1));
+    next!(vm, unsafe { pc.add(4) }, r, n)
+}
+
+fn bget(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    let h = op_reg!(r, pc, 2);
+    match vm
+        .byte_at(h, op_reg!(r, pc, 3))
+        .ok()
+        .and_then(|(w, s)| Some(vm.heap.get(h, w)? >> s & 0xff))
+    {
+        Some(v) => op_reg!(r, pc, 1) = v,
+        None => slow!(vm, pc, r, n),
+    }
+    next!(vm, unsafe { pc.add(4) }, r, n)
+}
+
+fn bput(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
+    let h = op_reg!(r, pc, 2);
+    let Some((w, s, old)) = vm
+        .byte_at(h, op_reg!(r, pc, 3))
+        .ok()
+        .and_then(|(w, s)| Some((w, s, vm.heap.get(h, w)?)))
+    else {
+        slow!(vm, pc, r, n)
+    };
+    let v = (old & !(0xff << s)) | (op_reg!(r, pc, 1) & 0xff) << s;
+    vm.heap.set(h, w, v);
     next!(vm, unsafe { pc.add(4) }, r, n)
 }
 
@@ -709,6 +737,8 @@ const fn table() -> [Handler; 256] {
     t[op::ALEN as usize] = alen;
     t[op::AGET as usize] = aget;
     t[op::APUT as usize] = aput;
+    t[op::BGET as usize] = bget;
+    t[op::BPUT as usize] = bput;
     t[op::SLEN as usize] = slen;
     t[op::SCAT as usize] = scat;
     t[op::SEQ as usize] = seq;

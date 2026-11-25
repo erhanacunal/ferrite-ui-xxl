@@ -15,12 +15,23 @@ public class Image {
         return image;
     }
 
+    // a PNG or JPEG in `data` (from the network, a file) decoded; null
+    // if it can't be read
+    public static Image FromBytes(byte[] data) {
+        Image image = new Image();
+        if (!DecodeBytes(image, data)) {
+            return null;
+        }
+        return image;
+    }
+
     public int Width { get { return WidthOf(this); } }
     public int Height { get { return HeightOf(this); } }
 
     private Image() { }
 
     private static extern bool Decode(Image image, string name);
+    private static extern bool DecodeBytes(Image image, byte[] data);
     private static extern int WidthOf(Image image);
     private static extern int HeightOf(Image image);
 }

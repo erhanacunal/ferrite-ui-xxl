@@ -34,6 +34,8 @@ enum Op {
     Join,
     FromChars,
     ToChars,
+    FromUtf8,
+    ToUtf8,
     ParseInt,
     ParseFloat,
     FormatInt,
@@ -75,6 +77,8 @@ enum Op {
     TextAscent,
     LineHeight,
     ImageDecode,
+    ImageDecodeBytes,
+    ResourceRead,
     ImageWidth,
     ImageHeight,
     DrawImage,
@@ -112,6 +116,7 @@ const F: T = (Kind::Float, 0);
 const C: T = (Kind::Char, 0);
 const SS: T = (Kind::Str, 1);
 const CS: T = (Kind::Char, 1);
+const BS: T = (Kind::Byte, 1);
 const V: T = (Kind::Void, 0);
 const IS: T = (Kind::Int, 1);
 const FS: T = (Kind::Float, 1);
@@ -144,6 +149,8 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (STR, "Join", Op::Join, &[S, SS], S),
     (STR, "FromChars", Op::FromChars, &[CS], S),
     (STR, "ToChars", Op::ToChars, &[S], CS),
+    (STR, "FromUtf8", Op::FromUtf8, &[BS], S),
+    (STR, "ToUtf8", Op::ToUtf8, &[S], BS),
     ("Ferrite.Int", "Parse", Op::ParseInt, &[S], I),
     ("Ferrite.Float", "Parse", Op::ParseFloat, &[S], F),
     ("Ferrite.Int", "Format", Op::FormatInt, &[I, S], S),
@@ -233,6 +240,8 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (VIEW, "DrawNode", Op::ViewDraw, &[R], V),
     (VIEW, "ShowNode", Op::ViewShow, &[R], V),
     (IMAGE, "Decode", Op::ImageDecode, &[R, S], B),
+    (IMAGE, "DecodeBytes", Op::ImageDecodeBytes, &[R, BS], B),
+    ("Ferrite.Resource", "Read", Op::ResourceRead, &[S], BS),
     (IMAGE, "WidthOf", Op::ImageWidth, &[R], I),
     (IMAGE, "HeightOf", Op::ImageHeight, &[R], I),
 ];
@@ -369,6 +378,22 @@ impl Vm {
                     self.heap.set(arr, i, c);
                 }
                 arr
+            }
+            Op::ResourceRead => {
+                let name = self.text(a(0))?;
+                match self.prog.resource(&name).cloned() {
+                    Some(data) => self.new_bytes(&data)?,
+                    None => 0,
+                }
+            }
+            Op::FromUtf8 => {
+                // invalid sequences as U+FFFD
+                let b = self.bytes_of(a(0))?;
+                self.new_string(&b)?
+            }
+            Op::ToUtf8 => {
+                let s = self.text(a(0))?;
+                self.new_bytes(s.as_bytes())?
             }
             Op::ParseInt => {
                 let s = self.text(a(0))?;
@@ -588,13 +613,18 @@ impl Vm {
             }
             Op::TextAscent => ferrite_text::with(|e| e.metrics(a(0) as i32).ascent) as u32,
             Op::LineHeight => ferrite_text::with(|e| e.metrics(a(0) as i32).line_height) as u32,
-            Op::ImageDecode => {
+            Op::ImageDecode | Op::ImageDecodeBytes => {
                 if a(0) == 0 {
                     return Err(Fault::NullReference);
                 }
-                let name = self.text(a(1))?;
-                let Some(data) = self.prog.resource(&name).cloned() else {
-                    return Ok(0);
+                let data = if matches!(op, Op::ImageDecode) {
+                    let name = self.text(a(1))?;
+                    let Some(data) = self.prog.resource(&name).cloned() else {
+                        return Ok(0);
+                    };
+                    data
+                } else {
+                    alloc::sync::Arc::from(self.bytes_of(a(1))?)
                 };
                 let t = self.clock.map(|c| c());
                 let r = ferrite_image::decode(&data);

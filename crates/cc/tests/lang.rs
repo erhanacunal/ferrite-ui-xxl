@@ -1825,6 +1825,85 @@ fn string_methods() {
     );
 }
 
+/// `byte` and packed `byte[]`: wrapping, casts, constants, widening,
+/// `foreach`, compound assignment on elements, UTF-8, the memory it
+/// takes, and its faults.
+#[test]
+fn bytes_and_byte_arrays() {
+    let out = logs(
+        r#"
+        class Program {
+            byte field = 200;
+            int Sum(byte[] bs) { int s = 0; foreach (byte b in bs) { s += b; } return s; }
+            byte Half(byte b = 10) { return (byte)(b / 2); }
+            void Main() {
+                byte[] a = new byte[10];
+                Debug.Log($"{a.Length} {a[9]}");
+                for (int i = 0; i < a.Length; i++) { a[i] = (byte)(i * 30); }
+                Debug.Log($"{a[0]} {a[5]} {a[9]} sum={Sum(a)}");
+                byte b = 255; b++; Debug.Log($"{b}"); b--; Debug.Log($"{b}"); b += 10; Debug.Log($"{b}");
+                a[3] += 250; a[4]++; Debug.Log($"{a[3]} {a[4]} {a[2]} {a[5]}");
+                int x = a[9] + 1000; float f = a[9];
+                Debug.Log($"{x} {f} {(byte)300} {(byte)-1} {(byte)3.9} {(char)(byte)65}");
+                byte[] lit = new byte[] { 1, 2, 0xff, 128, 7 };
+                Debug.Log($"{lit[2]:X2} {lit[3].ToString("x2")} {field} {Half()} {Half(51)} {byte.Parse("77")}");
+                byte[] u = "şü€".ToUtf8();
+                Debug.Log($"{u.Length} {u[0]:X2} {string.FromUtf8(u)} [{string.FromUtf8(new byte[] { 0xff, 65 })}]");
+                byte[][] jag = new byte[2][]; jag[1] = lit;
+                Debug.Log($"{jag[1][4]} {(a[1] == 30)} {(a[1] < a[2])} {-a[1]}");
+            }
+        }"#,
+    );
+    assert_eq!(
+        out,
+        [
+            "10 0",
+            "0 150 14 sum=1094",
+            "0",
+            "255",
+            "9",
+            "84 121 60 150",
+            "1014 14 44 255 3 A",
+            "FF 80 200 5 25 77",
+            "7 C5 şü€ [\u{fffd}A]",
+            "7 true true -30",
+        ]
+    );
+    // four to a word: 4000 bytes in about 1000 words
+    let (_, r, vm) = exec(
+        "class Program { byte[] keep; void Main() { keep = new byte[4000]; } }",
+        Limits::default(),
+    );
+    r.unwrap();
+    let (_, r, vm_ints) = exec(
+        "class Program { int[] keep; void Main() { keep = new int[4000]; } }",
+        Limits::default(),
+    );
+    r.unwrap();
+    let (b, i) = (vm.heap.stats().used_words, vm_ints.heap.stats().used_words);
+    assert!(i - b > 2990 && i - b < 3010, "bytes {b}, ints {i}");
+    let limits = Limits::default();
+    let f = |body: &str| {
+        fault(
+            &format!("class Program {{ void Main() {{ {body} }} }}"),
+            limits,
+        )
+    };
+    assert_eq!(f("byte[] a = new byte[3]; a[3] = 1;"), Fault::IndexOutOfRange);
+    assert_eq!(f("byte[] a = new byte[3]; Debug.Print(a[-1]);"), Fault::IndexOutOfRange);
+    assert_eq!(f("byte[] a = null; Debug.Print(a[0]);"), Fault::NullReference);
+    assert_eq!(f("byte[] a = new byte[-1];"), Fault::NegativeSize);
+    assert_eq!(f("byte b = byte.Parse(\"300\");"), Fault::Format);
+    for (src, want) in [
+        ("byte b = 256;", "expected `byte`, found `int`"),
+        ("int i = 1; byte b = i;", "expected `byte`, found `int`"),
+        ("byte[] a = new int[1];", "expected `byte[]`"),
+    ] {
+        let e = error(&format!("class Program {{ void Main() {{ {src} }} }}"));
+        assert!(e.contains(want), "{src}: {e}");
+    }
+}
+
 /// `$"..."`: holes of every kind, widths, formats, `{{ }}`, an object's
 /// `ToString()` (null: ""), left-to-right order; number formats;
 /// `StringBuilder`.

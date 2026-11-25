@@ -34,6 +34,9 @@ pub mod builtin {
     pub const STRING: u32 = 0xFFFF_FF02;
     /// words before a string's bytes
     pub const STRING_HEADER: usize = 2;
+    /// a byte array: slot 0 = its length, then the bytes packed
+    /// little-endian, four per word
+    pub const ARRAY_BYTE: u32 = 0xFFFF_FF03;
 }
 
 /// The bytes of string `h` (None if it isn't a string).
@@ -1257,6 +1260,7 @@ impl Vm {
     }
 
     /// Length of array `h`.
+    /// The length of array `h` (of words, or a byte array's).
     fn array_len(&self, h: u32) -> Result<usize, Fault> {
         if h == 0 {
             return Err(Fault::NullReference);
@@ -1265,18 +1269,88 @@ impl Vm {
             Some(builtin::ARRAY_PRIM | builtin::ARRAY_REF) => {
                 self.heap.slots_of(h).ok_or(Fault::BadAccess)
             }
+            Some(builtin::ARRAY_BYTE) => self.byte_len(h),
             _ => Err(Fault::BadAccess),
         }
     }
 
-    /// Array `h`'s slot `i` (checked).
+    /// Word array `h`'s slot `i` (checked; not a byte array).
     fn element(&self, h: u32, i: u32) -> Result<usize, Fault> {
-        let n = self.array_len(h)?;
+        if h == 0 {
+            return Err(Fault::NullReference);
+        }
+        let n = match self.heap.class_of(h) {
+            Some(builtin::ARRAY_PRIM | builtin::ARRAY_REF) => {
+                self.heap.slots_of(h).ok_or(Fault::BadAccess)?
+            }
+            _ => return Err(Fault::BadAccess),
+        };
         if (i as usize) < n {
             Ok(i as usize)
         } else {
             Err(Fault::IndexOutOfRange)
         }
+    }
+
+    /// Byte array `h`'s length (checked against its words).
+    fn byte_len(&self, h: u32) -> Result<usize, Fault> {
+        let n = self.heap.get(h, 0).ok_or(Fault::BadAccess)? as usize;
+        let words = self.heap.slots_of(h).ok_or(Fault::BadAccess)?;
+        if n.div_ceil(4) + 1 > words {
+            return Err(Fault::BadAccess);
+        }
+        Ok(n)
+    }
+
+    /// Byte `i` of byte array `h`: its word's slot and the bit shift.
+    fn byte_at(&self, h: u32, i: u32) -> Result<(usize, u32), Fault> {
+        if h == 0 {
+            return Err(Fault::NullReference);
+        }
+        if self.heap.class_of(h) != Some(builtin::ARRAY_BYTE) {
+            return Err(Fault::BadAccess);
+        }
+        if i as usize >= self.byte_len(h)? {
+            return Err(Fault::IndexOutOfRange);
+        }
+        Ok((1 + i as usize / 4, (i % 4) * 8))
+    }
+
+    /// A new byte array of `n` zeros.
+    fn new_bytes_zeroed(&mut self, n: usize) -> Result<u32, Fault> {
+        let h = self.alloc(builtin::ARRAY_BYTE, 1 + n.div_ceil(4))?;
+        self.heap.set(h, 0, n as u32);
+        Ok(h)
+    }
+
+    /// A new byte array holding `bytes`.
+    pub fn new_bytes(&mut self, bytes: &[u8]) -> Result<u32, Fault> {
+        let h = self.new_bytes_zeroed(bytes.len())?;
+        let w = self.heap.words_mut(h).ok_or(Fault::OutOfMemory)?;
+        for (i, chunk) in bytes.chunks(4).enumerate() {
+            let mut b = [0u8; 4];
+            b[..chunk.len()].copy_from_slice(chunk);
+            w[1 + i] = u32::from_le_bytes(b);
+        }
+        Ok(h)
+    }
+
+    /// The bytes of byte array `h`.
+    pub fn bytes_of(&self, h: u32) -> Result<Vec<u8>, Fault> {
+        if h == 0 {
+            return Err(Fault::NullReference);
+        }
+        if self.heap.class_of(h) != Some(builtin::ARRAY_BYTE) {
+            return Err(Fault::BadAccess);
+        }
+        let n = self.byte_len(h)?;
+        let w = self.heap.words(h).ok_or(Fault::BadAccess)?;
+        let mut out = Vec::with_capacity(n.div_ceil(4) * 4);
+        for word in &w[1..1 + n.div_ceil(4)] {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out.truncate(n);
+        Ok(out)
     }
 
     /// Allocate `slots` zeroed words of class `class`.
@@ -1561,13 +1635,12 @@ impl Vm {
                 if n < 0 {
                     return Err(Fault::NegativeSize);
                 }
-                let class = if code[pc + 3] != 0 {
-                    builtin::ARRAY_REF
-                } else {
-                    builtin::ARRAY_PRIM
-                };
                 let d = a();
-                self.regs[d] = self.alloc(class, n as usize)?;
+                self.regs[d] = match code[pc + 3] {
+                    0 => self.alloc(builtin::ARRAY_PRIM, n as usize)?,
+                    2 => self.new_bytes_zeroed(n as usize)?,
+                    _ => self.alloc(builtin::ARRAY_REF, n as usize)?,
+                };
             }
             op::ALEN => {
                 let h = self.regs[b()];
@@ -1582,6 +1655,18 @@ impl Vm {
                 let h = self.regs[b()];
                 let i = self.element(h, self.regs[c()])?;
                 self.heap.set(h, i, self.regs[a()]);
+            }
+            op::BGET => {
+                let h = self.regs[b()];
+                let (w, s) = self.byte_at(h, self.regs[c()])?;
+                self.regs[a()] = self.heap.get(h, w).ok_or(Fault::BadAccess)? >> s & 0xff;
+            }
+            op::BPUT => {
+                let h = self.regs[b()];
+                let (w, s) = self.byte_at(h, self.regs[c()])?;
+                let old = self.heap.get(h, w).ok_or(Fault::BadAccess)?;
+                let v = (old & !(0xff << s)) | (self.regs[a()] & 0xff) << s;
+                self.heap.set(h, w, v);
             }
             op::SCONST => {
                 let (d, lit) = (a(), u16_at(2));

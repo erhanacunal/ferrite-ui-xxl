@@ -1055,6 +1055,16 @@ opaque.
   by their translation) and `Insert`. The frame clock was the panel's
   vsync already (`Vm::vsync`). Left: a faded group as one layer, a clip
   that turns (both in gfx and the GPU player).
+- 2026-11-25: `byte` and packed `byte[]` (the user's choice). A kind of
+  its own (`Kind::Byte` 7), a built-in class `ARRAY_BYTE` (slot 0 the
+  length, the bytes four to a word), `newarr` imm 2 and two instructions
+  (`bget` / `bput`: the compiler knows the element type, so word arrays
+  keep their `aget` / `aput` unchanged and each checks its array's
+  class); the compiler masks with `andi 255` where C# wraps (`(byte)`,
+  `++`, `op=`). `ToUtf8` / `FromUtf8`, `Image.FromBytes`,
+  `Resource.Read`. `examples/bytes`: on the board (1000 MHz) a CRC-32 in
+  the language over a 5633-byte PNG takes 1.6 ms (3.5 MB/s, a table
+  lookup, two shifts and an xor a byte).
 - 2026-11-25: string formatting (the user's choice: interpolation and
   `StringBuilder`). `$"..."` is lexed into text and holes (each hole's
   expression lexed on its own, at its column), the parser makes
@@ -1097,5 +1107,5 @@ opaque.
    changes). Later
    for speed: inlining small methods (constructors and accessors that only
    move fields), a generational collector.
-2. Packed `byte[]` (interpolation and `StringBuilder`: done).
+2. (Done: interpolation, `StringBuilder`, packed `byte[]`.)
 3. Multicast delegates / events.

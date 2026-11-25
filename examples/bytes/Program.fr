@@ -1,0 +1,91 @@
+namespace BytesDemo;
+
+using Ferrite;
+
+// byte[]: a PNG of the package read as bytes (Resource.Read), the start
+// of it as hex and text, its CRC-32 worked out over the bytes (and how
+// long that takes), and the same bytes decoded (Image.FromBytes). A tap
+// on the picture works the CRC out again. Key q (or a message 0) quits.
+class Program {
+    Window window;
+    byte[] data;
+    int[] table = new int[256];
+    TextView crcText;
+
+    void MakeTable() {
+        for (int n = 0; n < 256; n++) {
+            int c = n;
+            for (int k = 0; k < 8; k++) {
+                c = (c & 1) != 0 ? (int)0xEDB88320 ^ (c >>> 1) : c >>> 1;
+            }
+            table[n] = c;
+        }
+    }
+
+    int Crc(byte[] bytes) {
+        int c = -1;
+        foreach (byte b in bytes) {
+            c = table[(c ^ b) & 0xff] ^ (c >>> 8);
+        }
+        return ~c;
+    }
+
+    // `n` bytes from `at` as hex, then as text (a dot where it isn't one)
+    string Row(int at, int n) {
+        StringBuilder hex = new StringBuilder($"{at:X4}  ");
+        StringBuilder text = new StringBuilder();
+        for (int i = at; i < at + n && i < data.Length; i++) {
+            byte b = data[i];
+            hex.Append($"{b:X2} ");
+            text.AppendChar(b >= 32 && b < 127 ? (char)b : '.');
+        }
+        return $"{hex.ToString()} {text.ToString()}";
+    }
+
+    void Measure() {
+        int t = Debug.Micros();
+        int crc = 0;
+        for (int i = 0; i < 10; i++) {
+            crc = Crc(data);
+        }
+        int us = (Debug.Micros() - t) / 10;
+        // (a clock that doesn't move: the simulator's)
+        string rate = us > 0 ? $" ({data.Length / (float)us:F1} MB/s)" : "";
+        crcText.Text = $"CRC-32 {crc:X8} in {us:N0} us{rate}";
+    }
+
+    void On(int what, int arg, string text) {
+        if (what == 0 || (Input.IsKey(what) && arg == 'q')) {
+            Looper.Quit();
+        }
+    }
+
+    void Main() {
+        MakeTable();
+        data = Resource.Read("star.png");
+        byte[] magic = new byte[3];
+        for (int i = 0; i < 3; i++) { magic[i] = data[i + 1]; }
+        View[] rows = new View[6];
+        for (int r = 0; r < rows.Length; r++) {
+            rows[r] = new TextView(Row(r * 16, 16), size: 22, color: 0xffcfd8dc);
+        }
+        crcText = new TextView("", size: 28);
+        Measure();
+        Image image = Image.FromBytes(data);
+        window = new Window(new Container(
+            color: 0xff11171a,
+            padding: 32,
+            child: new Column(
+                crossAxis: CrossAxis.Start,
+                spacing: 12,
+                children: new View[] {
+                    new TextView($"star.png: {data.Length:N0} bytes, a {string.FromUtf8(magic)} of {image.Width} x {image.Height}", size: 34),
+                    new Column(crossAxis: CrossAxis.Start, spacing: 4, shrink: true, children: rows),
+                    crcText,
+                    new GestureDetector(
+                        child: new ImageView(image, width: 240, height: 240),
+                        onTap: () => Measure())
+                })));
+        window.Handler = On;
+    }
+}

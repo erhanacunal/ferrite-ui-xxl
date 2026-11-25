@@ -34,7 +34,7 @@ id string + minimum version). Then the tables:
   u32 + bytes), as they are.
 
 A type is a kind, for `Ref` a class, and array dimensions (`int[][]` = Int,
-2). Kinds: `Void` 0, `Int` 1, `Bool` 2, `Float` 3, `Ref` 4, `Str` 5, `Char` 6 (a code point). Types
+2). Kinds: `Void` 0, `Int` 1, `Bool` 2, `Float` 3, `Ref` 4, `Str` 5, `Char` 6 (a code point), `Byte` 7 (0..=255; an array of them is packed). Types
 carry the class so a compiler can read a library module as its declarations
 (no header files).
 
@@ -56,8 +56,9 @@ is its f32 bits in a word.
 
 Besides class instances the heap holds built-in objects with reserved class
 ids: arrays of primitives / of references (one word per element; the slot
-count is the length; the collector traces every slot of a reference array)
-and strings (slot 0 = byte length, slot 1 = length in chars (code points),
+count is the length; the collector traces every slot of a reference array),
+byte arrays (slot 0 = the length, then the bytes packed four per word,
+little-endian; nothing to trace) and strings (slot 0 = byte length, slot 1 = length in chars (code points),
 then the UTF-8 bytes packed four per word, little-endian; `sat` on an
 ASCII string reads the byte directly, otherwise it decodes). A string literal is allocated on first use and kept
 (one shared, immutable instance).
@@ -91,9 +92,10 @@ code offsets), immediates four.
 | `fneg` 45 | a b | a = -b |
 | `feq`…`fge` 46–4B | a b c | a = (b op c) as 0 / 1 (false with a NaN, but `fne`) |
 | `i2f` 4C / `f2i` 4D | a b | a = (float)b / (int)b (toward zero, saturating, NaN = 0) |
-| `newarr` 50 | a b imm8 | a = a new array of b elements (b < 0 faults); imm 1 = references |
+| `newarr` 50 | a b imm8 | a = a new array of b elements (b < 0 faults); imm 0 = words (zero), 1 = references (null), 2 = bytes (zero, packed); another imm doesn't load |
 | `alen` 51 | a b | a = b.Length |
-| `aget` 52 / `aput` 53 | a b c | a = b[c] / b[c] = a (null b, c outside faults) |
+| `aget` 52 / `aput` 53 | a b c | a = b[c] / b[c] = a of a word or reference array (null b, c outside faults; a byte array is `BadAccess`) |
+| `bget` 5E / `bput` 5F | a b c | a = b[c] (0..=255) / b[c] = a's low 8 bits, of a byte array (null b, c outside faults; another array is `BadAccess`) |
 | `sconst` 54 | a string | a = the literal (the loader rewrites the module string index to a program literal) |
 | `scat` 55 | a b c | a = b + c (null = "") |
 | `seq` 56 | a b c | a = (b == c) by content (null equals only null) |

@@ -30,6 +30,8 @@ enum Ty {
     Str,
     /// a Unicode code point; widens to `int` / `float`
     Char,
+    /// 0..=255; widens to `int` / `float`, `byte[]` packed
+    Byte,
     /// the type of `null`
     Null,
     Class(usize),
@@ -510,6 +512,7 @@ impl<'a> Gen<'a> {
             Ty::Float => (Kind::Float, NONE),
             Ty::Str => (Kind::Str, NONE),
             Ty::Char => (Kind::Char, NONE),
+            Ty::Byte => (Kind::Byte, NONE),
             Ty::Class(c) => (Kind::Ref, self.class_local(c)),
             Ty::Null | Ty::Array(_) => unreachable!("no declared type"),
         };
@@ -596,6 +599,7 @@ impl<'a> Gen<'a> {
             Type::Int => Ty::Int,
             Type::Bool => Ty::Bool,
             Type::Char => Ty::Char,
+            Type::Byte => Ty::Byte,
             Type::Float => Ty::Float,
             Type::Str => Ty::Str,
             Type::Class(n) => Ty::Class(self.resolve_class(n, pos)?),
@@ -648,6 +652,7 @@ impl<'a> Gen<'a> {
             Ty::Array(i) => format!("{}[]", self.ty_name(self.arrays.borrow()[i])),
             Ty::Bool => "bool".into(),
             Ty::Char => "char".into(),
+            Ty::Byte => "byte".into(),
             Ty::Null => "null".into(),
             Ty::Class(c) => self.classes[c].name.clone(),
         }
@@ -680,10 +685,10 @@ impl<'a> Gen<'a> {
     /// `v` as a `want`: an int widens to a float, anything else must be
     /// assignable.
     fn coerce(&self, fx: &mut Fx, v: Val, want: Ty, pos: Pos) -> R<Val> {
-        if v.ty == Ty::Char && want == Ty::Int {
+        if matches!(v.ty, Ty::Char | Ty::Byte) && want == Ty::Int {
             return Ok(Val { ty: Ty::Int, ..v });
         }
-        if matches!(v.ty, Ty::Int | Ty::Char) && want == Ty::Float {
+        if matches!(v.ty, Ty::Int | Ty::Char | Ty::Byte) && want == Ty::Float {
             fx.release(v);
             let r = fx.temp(false, pos)?;
             fx.emit(&[op::I2F, r, v.reg]);
@@ -698,10 +703,10 @@ impl<'a> Gen<'a> {
 
     /// The value of type `got` just stored in `reg` as a `want` (in place).
     fn coerce_in(&self, fx: &mut Fx, reg: u8, got: Ty, want: Ty, pos: Pos) -> R<()> {
-        if got == Ty::Char && want == Ty::Int {
+        if matches!(got, Ty::Char | Ty::Byte) && want == Ty::Int {
             return Ok(());
         }
-        if matches!(got, Ty::Int | Ty::Char) && want == Ty::Float {
+        if matches!(got, Ty::Int | Ty::Char | Ty::Byte) && want == Ty::Float {
             fx.emit(&[op::I2F, reg, reg]);
             return Ok(());
         }
@@ -775,6 +780,7 @@ impl<'a> Gen<'a> {
                 Kind::Float => Ty::Float,
                 Kind::Str => Ty::Str,
                 Kind::Char => Ty::Char,
+                Kind::Byte => Ty::Byte,
                 Kind::Ref => Ty::Class(class_of(g, t.class)?),
             };
             for _ in 0..t.dims {
@@ -839,6 +845,7 @@ impl<'a> Gen<'a> {
                     (ParamDefault::Word(w), Ty::Int) => Some(Lit::Int(w as i32)),
                     (ParamDefault::Word(w), Ty::Float) => Some(Lit::Float(f32::from_bits(w))),
                     (ParamDefault::Word(w), Ty::Char) => Some(Lit::Char(w)),
+                    (ParamDefault::Word(w), Ty::Byte) => Some(Lit::Int(w as i32)),
                     (ParamDefault::Word(w), Ty::Bool) => Some(Lit::Bool(w != 0)),
                     _ => None,
                 })
@@ -1288,6 +1295,7 @@ impl<'a> Gen<'a> {
                     (ExprKind::Float(v), Ty::Float) => Lit::Float(*v),
                     (ExprKind::Char(c), Ty::Char) => Lit::Char(*c),
                     (ExprKind::Char(c), Ty::Int) => Lit::Int(*c as i32),
+                    (ExprKind::Int(v), Ty::Byte) if (0..=255).contains(v) => Lit::Int(*v as i32),
                     (ExprKind::Bool(b), Ty::Bool) => Lit::Bool(*b),
                     (ExprKind::Str(s), Ty::Str) => Lit::Str(s.clone()),
                     (ExprKind::Null, Ty::Str | Ty::Class(_) | Ty::Array(_)) => Lit::Null,
@@ -1942,7 +1950,10 @@ impl<'a> Gen<'a> {
         }
         let v = self.expr(fx, iter)?;
         let (elem, len_op, get_op) = match v.ty {
-            Ty::Array(_) => (self.elem_of(v.ty).unwrap(), op::ALEN, op::AGET),
+            Ty::Array(_) => {
+                let elem = self.elem_of(v.ty).unwrap();
+                (elem, op::ALEN, get_op(elem))
+            }
             Ty::Str => (Ty::Char, op::SLEN, op::SAT),
             t => {
                 return Err(Diag::new(
@@ -2067,7 +2078,7 @@ impl<'a> Gen<'a> {
         let va = self.expr(fx, a)?;
         let va = fx.stabilize(va, b, e.pos)?;
         let vb = self.expr(fx, b)?;
-        let int = |t: Ty| matches!(t, Ty::Int | Ty::Char);
+        let int = |t: Ty| matches!(t, Ty::Int | Ty::Char | Ty::Byte);
         let null_test = k <= 1 && va.ty.is_ref() && vb.ty == Ty::Null;
         if !(int(va.ty) && int(vb.ty) || null_test) {
             let v = self.operate(fx, *o, va, vb, (a.pos, b.pos), e.pos)?;
@@ -2166,7 +2177,10 @@ impl<'a> Gen<'a> {
                 let v = fx.stabilize(v, i, pos)?;
                 let (code, ty) = match v.ty {
                     Ty::Str => (op::SAT, Ty::Char),
-                    Ty::Array(_) => (op::AGET, self.elem_of(v.ty).unwrap()),
+                    Ty::Array(_) => {
+                        let elem = self.elem_of(v.ty).unwrap();
+                        (get_op(elem), elem)
+                    }
                     t => {
                         return Err(Diag::new(
                             pos,
@@ -2206,13 +2220,17 @@ impl<'a> Gen<'a> {
                 };
                 fx.release(n);
                 let arr = fx.temp(true, pos)?;
-                fx.emit(&[op::NEWARR, arr, n.reg, elem.is_ref() as u8]);
+                let kind = match elem {
+                    Ty::Byte => 2,
+                    e => e.is_ref() as u8,
+                };
+                fx.emit(&[op::NEWARR, arr, n.reg, kind]);
                 if let Some(items) = init {
                     let idx = fx.temp(false, pos)?;
                     for (k, item) in items.iter().enumerate() {
                         let v = self.expr_as(fx, item, elem)?;
                         fx.emit_ri(op::CONST, idx, k as i32);
-                        fx.emit(&[op::APUT, v.reg, arr, idx]);
+                        fx.emit(&[put_op(elem), v.reg, arr, idx]);
                         fx.release(v);
                     }
                     fx.free(idx);
@@ -2294,7 +2312,7 @@ impl<'a> Gen<'a> {
             ExprKind::Binary(op_, a, b) => self.binary(fx, *op_, a, b, pos),
             ExprKind::Unary(u, a) => {
                 let v = self.expr(fx, a)?;
-                let v = if v.ty == Ty::Char {
+                let v = if matches!(v.ty, Ty::Char | Ty::Byte) {
                     Val { ty: Ty::Int, ..v }
                 } else {
                     v
@@ -2381,11 +2399,24 @@ impl<'a> Gen<'a> {
             ExprKind::Cast(t, a) => {
                 let target = self.resolve(t, pos)?;
                 let v = self.expr(fx, a)?;
+                if target == Ty::Byte && matches!(v.ty, Ty::Int | Ty::Char | Ty::Float) {
+                    // its low 8 bits (a float's int's)
+                    fx.release(v);
+                    let r = fx.temp(false, pos)?;
+                    let src = if v.ty == Ty::Float {
+                        fx.emit(&[op::F2I, r, v.reg]);
+                        r
+                    } else {
+                        v.reg
+                    };
+                    fx.emit_rrk(op::ANDI, r, src, 255);
+                    return Ok(Val::temp(Ty::Byte, r));
+                }
                 let numeric = match (v.ty, target) {
                     (Ty::Float, Ty::Int | Ty::Char) => Some(op::F2I),
-                    (Ty::Int | Ty::Char, Ty::Float) => Some(op::I2F),
+                    (Ty::Int | Ty::Char | Ty::Byte, Ty::Float) => Some(op::I2F),
                     // the same word: only the static type changes
-                    (Ty::Int, Ty::Char) | (Ty::Char, Ty::Int) => {
+                    (Ty::Int, Ty::Char) | (Ty::Char | Ty::Byte, Ty::Int) | (Ty::Byte, Ty::Char) => {
                         return Ok(Val { ty: target, ..v });
                     }
                     _ => None,
@@ -2713,6 +2744,7 @@ impl<'a> Gen<'a> {
             Ty::Float => "float",
             Ty::Bool => "bool",
             Ty::Char => "char",
+            Ty::Byte => "byte",
             Ty::Str => "string",
             _ => return None,
         })
@@ -2971,7 +3003,7 @@ impl<'a> Gen<'a> {
         for &(v, p) in parts {
             let k = match v.ty {
                 Ty::Str | Ty::Null => op::cat::STR,
-                Ty::Int => op::cat::INT,
+                Ty::Int | Ty::Byte => op::cat::INT,
                 Ty::Char => op::cat::CHAR,
                 Ty::Bool => op::cat::BOOL,
                 Ty::Float => op::cat::FLOAT,
@@ -3033,7 +3065,7 @@ impl<'a> Gen<'a> {
         }
         // chars compute and compare as ints
         let as_int = |v: Val| {
-            if v.ty == Ty::Char {
+            if matches!(v.ty, Ty::Char | Ty::Byte) {
                 Val { ty: Ty::Int, ..v }
             } else {
                 v
@@ -3307,6 +3339,15 @@ impl<'a> Gen<'a> {
                 }
                 _ => {}
             }
+        }
+        // as C#, an int constant that fits is a byte
+        if want == Ty::Byte
+            && let ExprKind::Int(k) = e.kind
+            && (0..=255).contains(&k)
+        {
+            let r = fx.temp(false, e.pos)?;
+            fx.emit_ri(op::CONST, r, k as i32);
+            return Ok(Val::temp(Ty::Byte, r));
         }
         let v = self.expr(fx, e)?;
         self.coerce(fx, v, want, e.pos)
@@ -3656,7 +3697,7 @@ impl<'a> Gen<'a> {
             }
             Place::Index { arr, idx, ty } => {
                 let r = fx.temp(ty.is_ref(), pos)?;
-                fx.emit(&[op::AGET, r, arr.reg, idx.reg]);
+                fx.emit(&[get_op(ty), r, arr.reg, idx.reg]);
                 Val::temp(ty, r)
             }
             Place::Prop {
@@ -3699,8 +3740,8 @@ impl<'a> Gen<'a> {
                 fx.emit_rrf(op::PUTF, reg, obj.reg, slot);
                 fx.release(obj);
             }
-            Place::Index { arr, idx, .. } => {
-                fx.emit(&[op::APUT, reg, arr.reg, idx.reg]);
+            Place::Index { arr, idx, ty } => {
+                fx.emit(&[put_op(ty), reg, arr.reg, idx.reg]);
                 fx.release(idx);
                 fx.release(arr);
             }
@@ -3729,9 +3770,14 @@ impl<'a> Gen<'a> {
                 let cur = fx.stabilize(cur, value, pos)?;
                 let v = self.expr(fx, value)?;
                 let r = self.operate(fx, o, cur, v, (target.pos, value.pos), pos)?;
-                // as C#, `c += 1` on a char narrows back
+                // as C#, `c += 1` on a char narrows back; on a byte, to its
+                // low 8 bits
                 let r = if ty == Ty::Char && r.ty == Ty::Int {
                     Val { ty, ..r }
+                } else if ty == Ty::Byte && r.ty == Ty::Int {
+                    let d = if r.temp { r.reg } else { fx.temp(false, pos)? };
+                    fx.emit_rrk(op::ANDI, d, r.reg, 255);
+                    Val::temp(ty, d)
                 } else {
                     r
                 };
@@ -3768,15 +3814,22 @@ impl<'a> Gen<'a> {
                 fx.emit_ri(op::CONST, one, (d as f32).to_bits() as i32);
                 Some(one)
             }
-            Ty::Char => None,
+            Ty::Char | Ty::Byte => None,
             _ => {
                 self.expect_ty(ty, Ty::Int, target.pos)?;
                 None
             }
         };
+        let byte = ty == Ty::Byte;
         let step = |fx: &mut Fx, dst: u8, src: u8| match one {
             Some(one) => fx.emit(&[op::FADD, dst, src, one]),
-            None => fx.emit_rrk(op::ADDI, dst, src, d as i16),
+            None => {
+                fx.emit_rrk(op::ADDI, dst, src, d as i16);
+                // a byte wraps (255 + 1 is 0)
+                if byte {
+                    fx.emit_rrk(op::ANDI, dst, dst, 255);
+                }
+            }
         };
         let result = match p {
             Place::Local(l) => {
@@ -4166,6 +4219,7 @@ impl Fx {
                 | op::NEWARR
                 | op::ALEN
                 | op::AGET
+                | op::BGET
         ) || (op::ADD..=op::USHR).contains(&o)
             || (op::ADDI..=op::USHRI).contains(&o)
             || (op::EQ..=op::GE).contains(&o)
@@ -4516,7 +4570,18 @@ fn prim_class_name(name: &str) -> Option<&'static str> {
         "float" => "Ferrite.Float",
         "bool" => "Ferrite.Bool",
         "char" => "Ferrite.Char",
+        "byte" => "Ferrite.Byte",
         "string" => "Ferrite.String",
         _ => return None,
     })
+}
+
+/// The instruction reading an element of an array of `elem`s.
+fn get_op(elem: Ty) -> u8 {
+    if elem == Ty::Byte { op::BGET } else { op::AGET }
+}
+
+/// The instruction writing an element of an array of `elem`s.
+fn put_op(elem: Ty) -> u8 {
+    if elem == Ty::Byte { op::BPUT } else { op::APUT }
 }

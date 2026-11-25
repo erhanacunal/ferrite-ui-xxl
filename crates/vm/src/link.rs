@@ -744,7 +744,9 @@ fn check_code(p: &Program, mi: u32) -> Result<(), LoadError> {
         let ok = match fmt {
             Fmt::None | Fmt::L => true,
             Fmt::R | Fmt::RI | Fmt::RL => reg_ok(b[0]),
-            Fmt::RR | Fmt::RRF | Fmt::RRB => reg_ok(b[0]) && reg_ok(b[1]),
+            Fmt::RR | Fmt::RRF => reg_ok(b[0]) && reg_ok(b[1]),
+            // `newarr`'s kinds: words, references, bytes
+            Fmt::RRB => reg_ok(b[0]) && reg_ok(b[1]) && b[2] <= 2,
             Fmt::RS => reg_ok(b[0]) && u16_at(1) < p.literals.len(),
             Fmt::RRR => reg_ok(b[0]) && reg_ok(b[1]) && reg_ok(b[2]),
             Fmt::RRK => {

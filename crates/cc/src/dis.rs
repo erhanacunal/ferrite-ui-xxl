@@ -108,6 +108,7 @@ fn ty(m: &Module, t: TypeRef) -> String {
         Kind::Int => "int".into(),
         Kind::Bool => "bool".into(),
         Kind::Char => "char".into(),
+        Kind::Byte => "byte".into(),
         Kind::Float => "float".into(),
         Kind::Str => "string".into(),
         Kind::Ref if t.class == NONE => "ref".into(),
@@ -159,7 +160,7 @@ pub fn code(m: &Module, code: &[u8]) -> String {
                 "r{}, r{}, {}",
                 b[0],
                 b[1],
-                if b[2] != 0 { "ref" } else { "prim" }
+                ["prim", "ref", "bytes"].get(b[2] as usize).unwrap_or(&"?")
             ),
             Fmt::RS => format!("r{}, {:?}", b[0], m.str(u16_at(1) as u32)),
             Fmt::RRC => format!("r{}, r{}, {}", b[0], b[1], m.class_name(u16_at(2) as u32)),

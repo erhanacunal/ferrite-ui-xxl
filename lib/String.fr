@@ -21,6 +21,9 @@ public class String {
     public static extern string Join(string separator, string[] parts);
     public static extern string FromChars(char[] chars);
     public static extern char[] ToChars(string s);
+    // the text's UTF-8 bytes / a text from UTF-8 (a bad sequence as U+FFFD)
+    public static extern byte[] ToUtf8(string s);
+    public static extern string FromUtf8(byte[] bytes);
 
     public static bool IsNullOrEmpty(string s) {
         return s == null || s.Length == 0;

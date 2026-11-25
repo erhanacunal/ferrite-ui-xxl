@@ -75,11 +75,11 @@ carry no state).
   its layout without recompiling apps. An app may subclass a library class;
   `private` library members are hidden from it.
 - **Types:** `int` (32-bit, wrapping), `float` (32-bit IEEE), `bool`,
-  `char` (a Unicode code point), `string`, `void` (returns only), class and interface types, arrays
+  `char` (a Unicode code point), `byte` (0..=255), `string`, `void` (returns only), class and interface types, arrays
   (`int[]`, `Shape[]`, `int[][]`). `null` for any reference type (classes,
   strings, arrays). The one implicit conversion is `int` → `float`
   (assignments, arguments, returns, array elements, mixed arithmetic), and
-  `char` → `int` / `float`; `(int)f` truncates toward zero (saturating,
+  `char` / `byte` → `int` / `float`; `(int)f` truncates toward zero (saturating,
   NaN = 0), `(float)i`, `(char)i`, `(int)c`. Chars compute and compare as
   ints (`c - 'a'` is an `int`); `c++` and `c += 1` stay chars.
   Conditions are `bool`.
@@ -97,6 +97,19 @@ carry no state).
   char)`, `ToChars()`; static `string.Join(sep, parts)`,
   `string.FromChars(chars)`, `string.IsNullOrEmpty(s)`. `Debug.Log(string)`
   prints one.
+- **`byte`** (`examples/bytes`): 0..=255, C#'s. It widens to `int` and
+  `float` (arithmetic on bytes gives an int); an int goes in by `(byte)x`
+  (its low 8 bits; a float's int's), an int constant 0..=255 by itself
+  (`byte b = 7;`, `new byte[] { 1, 0xff }`, an argument, a default).
+  `b++`, `b--`, `b += n` wrap (255 + 1 is 0). `(byte)` / `(char)` /
+  `(int)` between them. `byte[]` is packed four to a word (a 4000-byte
+  array takes about 1000 words; elements as any array's: `a[i]`,
+  `a.Length`, `foreach`, `new byte[n]`). `b.ToString(format)`,
+  `byte.Parse(s)` (0..=255, else `Format`). `s.ToUtf8()` gives a
+  string's UTF-8 bytes, `string.FromUtf8(bytes)` a string (a bad
+  sequence as U+FFFD); `Image.FromBytes(data)` decodes a PNG or JPEG;
+  `Resource.Read(name)` gives a file of the package's `res/` (null if
+  there is none).
 - **Interpolated strings** (`examples/format`): `$"x={x} y={p.Y:F2}"`,
   C#'s: a hole `{e}` takes any value an `+` takes, and an object's
   `ToString()` (a `string ToString()` with no parameters; a null object
@@ -492,6 +505,5 @@ carry no state).
 
 - The framework loaded once and shared by all processes (the boot image);
   permissions granted by the user at install, not just declared.
-- `byte[]` packed four per word.
 - Exceptions (`try` / `catch` / `throw`), then generics.
 - Several compile errors per run, warnings.

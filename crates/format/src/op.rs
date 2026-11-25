@@ -184,7 +184,7 @@ ops! {
     F2I      = 0x4D, RR,   "f2i";
 
     /// `a = new array of b elements` (b < 0 faults); imm 1 = references
-    /// (null), 0 = primitives (zero)
+    /// (null), 0 = primitives (zero), 2 = bytes (zero, four to a word)
     NEWARR   = 0x50, RRB,  "newarr";
     /// `a = b.Length`
     ALEN     = 0x51, RR,   "alen";
@@ -213,6 +213,11 @@ ops! {
     /// `cat` kind and a register (a string, null as "", or an int / char /
     /// bool / float's text)
     CONCAT   = 0x5D, Cat,  "concat";
+    /// `a = b[c]` of a byte array (0..=255; null `b`, another array or an
+    /// index outside faults)
+    BGET     = 0x5E, RRR,  "bget";
+    /// `b[c] = a` of a byte array: `a`'s low 8 bits
+    BPUT     = 0x5F, RRR,  "bput";
 
     // int arithmetic with an immediate: `a = b op imm` (as `add`...`ushr`;
     // `divi` / `remi` by 0 don't load)

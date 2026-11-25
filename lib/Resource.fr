@@ -1,0 +1,7 @@
+namespace Ferrite;
+
+// The files of the app's package (its `res/` directory; a library's too).
+public class Resource {
+    // `res/NAME`'s bytes (`data/table.bin`), or null if there is none
+    public static extern byte[] Read(string name);
+}
