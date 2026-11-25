@@ -34,8 +34,9 @@ global variables, no low-end targets.
 | Zygote + boot image | framework classes loaded once, shared read-only |
 | Binder | typed messages + service handles between processes |
 | system_server | native Rust services first (activity, window, package managers) |
-| HWUI UI thread + RenderThread | the process records display lists; CPU2 plays them (ferrite-ui-xl's `dl` + player) |
-| SurfaceFlinger | a surface per window, GPU compose |
+| HWUI UI thread + RenderThread | the process records display lists; CPU0 plays them (one GPU, one player; ferrite-ui-xl's `dl` + player) |
+| SurfaceFlinger + HWC | a surface per window: the FIMD's windows scan them, the GPU composes only what they can't show ("Windows and the compositor" below) |
+| WindowManager | native Rust on CPU0: windows, order, focus, insets, touch routing, transitions |
 | Looper / Activity | `Program.Main()` then the process looper (input, timers, IPC) |
 | Launcher, SystemUI, Settings | apps written in the language |
 
@@ -77,6 +78,164 @@ platform port, so the render tree is ported once, onto the new view model.
    Settings, setup.
 7. **Performance** (ongoing): inline caches, quickening, threaded code,
    generational / concurrent GC, AOT to ARM.
+
+## Windows and the compositor (design, 2026-11-25)
+
+Not built: phase 5's second half. Android's split: the window manager
+decides (which windows, where, in what order, who has the focus, how a
+change is animated), the compositor shows (SurfaceFlinger with its
+hardware composer). Both are native Rust on CPU0, beside the touch task.
+
+### A surface
+
+- A window hands over display lists, not pixels: `View.ShowNode` ends a
+  frame (an `Arc<List>`, a snapshot with its nodes), as now
+  (`procs::show`). Android's buffer queue is one slot here: the newest
+  frame wins.
+- A surface is that slot, two buffers of pixels and what the player keeps
+  for the window. The buffers are premultiplied ARGB, uncached, on whole
+  pages, sides multiples of 16: the same block is a GPU target, a FIMD
+  window's picture and a texture (the HAL's `Target`, `Overlay`,
+  `mali::texture` agree on this). CPU0 plays the window's newest list
+  into the buffer not shown, by the GPU, with today's damage (a tile is
+  rendered only if its number changed; `Damage::held` is by buffer
+  address already), then switches.
+- So the system draws a window without its app: a hidden window's
+  buffers are freed and made again from its list (one whole frame, 2-15
+  ms measured for the examples); a busy, stopped or crashed app's window
+  still slides, fades and scales with the pixels it has.
+- App windows are always the screen's size (1280x800: 4.1 MB a buffer,
+  8.2 MB while shown). Bars and the keyboard lie over the app, which is
+  told the insets (Android's edge-to-edge): no surface is resized when
+  the keyboard comes. A status bar of 1280x32 is 164 KB a buffer.
+- A window is opaque (cleared to its CLEAR, as now) or not (cleared to
+  transparent; the GPU's blend is premultiplied already, so the alpha it
+  leaves is the window's coverage: to check on the board with our two
+  programs).
+
+### Composition: the FIMD first, the GPU when it must
+
+The window manager gives the compositor a scene: layers from the bottom
+up, each a surface with its place, crop, alpha, matrix and whether it is
+opaque.
+
+- Direct (Android's HWC "device" composition): a layer moved by whole
+  pixels, with a plane alpha, cut by the screen's edges is a FIMD window
+  scanning the surface's front buffer. Window 0 is the bottom one (a
+  screen-sized buffer, `Fimd::show`), windows 1-4 lie above it
+  (`Fimd::set_overlay`: premultiplied, a plane alpha, the part off the
+  screen cut off; ferrite-ui-xl's `lcd_layers.rs` ran four of them on
+  this board). Nothing is drawn: a move or a fade is register writes,
+  and a frame's changes go out under one `hold_updates` /
+  `release_updates`, so they appear at the same vsync.
+- By the GPU ("client" composition): a scene the windows can't show (a
+  scale or a turn, more than five layers, a dim or a rounded corner over
+  a window). The layers that don't fit, at first all of them, are drawn
+  into the screen's two buffers (today's framebuffers, window 0), each
+  a quad of its front buffer (`ui_flat`; bilinear when scaled); the
+  frame starts at the topmost opaque layer that covers the screen. That
+  frame is a gfx list with one new op, `SURFACE id` (under the matrix,
+  alpha and clip, as a NODE): a dim, a shadow, a rounded clip are
+  ordinary ops between the layers, damage works by tile as for any list
+  (a surface's content number is in its draw's number), and the software
+  player does the same on the host.
+- What it costs, from the measurements above: direct, nothing over
+  today (a window's frame is its own tiles, once). By the GPU about 3.1
+  ms for each changed screen (a whole-screen texture), 1.3 ms more a
+  screen of overdraw past two: a flung list would go from 4.35 to about
+  7.5 ms a frame if it were composed every frame. So the steady screen
+  (an app, the status bar, the keyboard) is never composed by the GPU;
+  only a transition is, for as long as it lasts, while the apps mostly
+  stand still.
+- Without the GPU (its self-test failed): the software player plays into
+  the surfaces; a scene the FIMD can't show is changed to one it can (a
+  scale becomes a fade).
+
+### Frames in time
+
+- The FIMD's frame interrupt (the HAL sleeps on it in `wait_vsync`)
+  wakes the compositor's task at each vsync, instead of the scan address
+  polled every 500 us. It is also the frame clock: the compositor sends
+  the frame's time to each visible process waiting in `Looper.PostFrame`
+  (Android's Choreographer; `Vm::frame_us`'s 16.7 ms stays for the host
+  and the tests). A hidden window gets none: its animations stand still
+  and cost nothing.
+- A list is played when it comes, not at the vsync; its window's
+  registers are written when it is done and apply at the next vsync. A
+  buffer is drawn again only once the FIMD scans the other one, as now.
+- A change of several windows (the keyboard comes and the app's insets
+  change) is held until each window's frame for it has been played, with
+  a time limit.
+
+### The window manager
+
+- A table of windows (pid, type, surface, state), one window a process
+  at first; a dialog or a menu inside an app is views in its window.
+  Types in order from the bottom: app, keyboard, status bar, system (a
+  crash dialog). The type is in the package's manifest; any but `app`
+  needs a permission.
+- Focus: the top app (keys go to it, later to the keyboard's target).
+  A touch goes to the topmost layer under the finger that takes input,
+  through the layer's place and matrix, in the window's coordinates, and
+  stays with that window until the finger lifts. This replaces
+  `procs::foreground`.
+- Transitions are the manager's, of layers, not the apps': a slide or a
+  fade stays direct; a scale (opening from an icon, the recent apps) is
+  composed by the GPU. The curves are `Animation.fr`'s, in Rust.
+- To an app: the window's size (`Screen.Width` / `Height`), its insets,
+  shown / hidden as messages. Starting, home, back, recent apps are the
+  activity manager's (phase 4), which calls the window manager.
+
+### Where the code goes
+
+- `crates/wm` (`no_std`, tested on the host): the windows, their order,
+  focus, the hit test, transitions; a scene out of it and which layer
+  goes to which FIMD window or to the GPU. With gfx's software player it
+  is the host's compositor (the sim; golden tests of a window and of the
+  whole screen).
+- `crates/gfx`: `op::SURFACE`, `Draw::Surface`.
+- `bsp/exynos4412`: `gpu.rs`'s `Player` is split in what all windows
+  share (the GPU, the programs, the glyph atlas, images' textures) and
+  what a surface keeps (gfx's `Scratch`, the kept shapes, coverages and
+  texts, the frame count). Today a kept thing is dropped by the first
+  frame that doesn't draw it: two windows through one player would throw
+  out each other's. `display.rs`'s task becomes the compositor
+  (`compose.rs`), surfaces and their buffers `surface.rs`, `touch.rs`
+  asks the manager. `GET /api/screen` blends the scene in software
+  (`?pid=` one window).
+- The HAL: the frame interrupt as an embassy wake on CPU0; maybe window
+  0 placed like an overlay (two apps sliding side by side otherwise take
+  windows 1 and 2).
+
+### Steps
+
+1. Surfaces: the player split, a surface per process, its frames played
+   into its own buffers, window 0 showing the top app's. What the screen
+   shows doesn't change; hidden windows give their buffers back.
+2. A second window: the status bar (an app, `examples/statusbar`) on a
+   FIMD window, insets, touches by the hit test, the software screenshot;
+   the frame interrupt and the frame clock.
+3. The manager: order, focus, switching between apps with slides and
+   fades (registers only).
+4. `SURFACE` and the GPU's composition: opening and closing by scale,
+   the recent apps; the host's compositor with the sim.
+5. Phase 5's milestone: a launcher and two apps, switching; golden tests
+   per window and of the screen.
+
+### Open
+
+- Views that cache what they draw (a faded group as one layer; the
+  user's call, 2026-11-24) need the same thing: a list played into a
+  buffer and drawn as one quad. `SURFACE` could serve both, a view's
+  layer being a surface the app's own list names; not decided here.
+- The CPU's part of a frame (`List::render`: 1-8 ms) is all on CPU0.
+  When that is short, a window's list could be turned into triangles on
+  its process's core, the GPU's frames still one after another.
+- A dim behind a dialog as a FIMD window of one colour from a register
+  (`WINxMAP` with a plane alpha: no buffer); the HAL has it for window 0
+  only, untried for the others.
+- How many hidden windows keep a buffer for a quick return (4.1 MB
+  each), against playing their list again.
 
 ## Progress
 
@@ -639,7 +798,8 @@ platform port, so the render tree is ported once, onto the new view model.
    into a buffer; a clip that turns with its view; the frame clock from
    the panel's vsync instead of 16.7 ms; springs; a ripple on a press;
    transitions when a view is added or removed), then windows: a surface per app, the
-   compositor, the status bar, switching. The display side: the triangle count (~1.3 us each,
+   compositor, the status bar, switching ("Windows and the compositor"
+   above, its steps 1-5). The display side: the triangle count (~1.3 us each,
    CPU + GP + PP: small round shapes as cached coverage, like glyphs);
    turned text as glyph quads on the GPU (no mask: 4 ms of the matrix
    example's 10); filtered image
