@@ -219,7 +219,7 @@ async fn process_task(mut p: Proc, mct: Mct, at: usize) {
             }
         }
         for m in mail.msgs {
-            p.vm.deliver(m.what, m.arg, m.text.as_deref());
+            p.vm.deliver_at(m.what, m.arg, m.text.as_deref(), m.at);
         }
         // the frame clock: the display's
         p.vm.vsync = procs::VSYNC_US.load(Ordering::Acquire);
@@ -304,7 +304,7 @@ async fn wake(pid: u32, t: u64) {
 /// `Process.Send` to another process (`Vm::send`).
 fn send_message(pid: u32, what: i32, arg: i32, text: Option<&str>) -> bool {
     let text = text.map(String::from);
-    procs::send(Some(pid), procs::Msg { what, arg, text }).is_ok()
+    procs::send(Some(pid), procs::Msg::new(what, arg, text)).is_ok()
 }
 
 /// `Ferrite.System` on the board: the packages, the processes, the window
@@ -464,11 +464,7 @@ fn keys() {
             b'r' if idle => restart(BootMode::Normal),
             b'f' if idle => restart(BootMode::Fastboot),
             _ => {
-                let key = procs::Msg {
-                    what: -1,
-                    arg: b as i32,
-                    text: None,
-                };
+                let key = procs::Msg::new(-1, b as i32, None);
                 let _ = procs::send(None, key);
             }
         }

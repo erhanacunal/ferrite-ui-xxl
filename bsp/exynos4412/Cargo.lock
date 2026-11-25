@@ -383,6 +383,7 @@ name = "ferrite-exynos4412"
 version = "0.1.0"
 dependencies = [
  "embassy-executor",
+ "embassy-futures",
  "embassy-net",
  "embassy-sync",
  "embassy-time",

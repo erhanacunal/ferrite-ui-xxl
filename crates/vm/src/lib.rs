@@ -164,11 +164,13 @@ struct Message {
 enum Work {
     /// `Looper.Post`: an `Action`
     Action(u32),
-    /// from outside (`Vm::deliver`): for the `MessageHandler`
+    /// from outside (`Vm::deliver`): for the `MessageHandler`; `at`: when
+    /// it came (`Input.Time`)
     External {
         what: i32,
         arg: i32,
         text: Option<String>,
+        at: u64,
     },
 }
 
@@ -180,6 +182,7 @@ enum Entry {
         what: i32,
         arg: i32,
         text: Option<String>,
+        at: u64,
     },
 }
 
@@ -284,6 +287,9 @@ pub struct Vm {
     /// the time between two frames in µs (`Looper.PostFrame`; the host may
     /// set its display's)
     pub frame_us: u64,
+    /// when the external message being handled came (`Input.Time`; None:
+    /// posted work runs)
+    event: Option<u64>,
     /// the frame `Looper.PostFrame` last posted to: its time
     frame_at: u64,
     /// a time the display's frames begin at (µs, as `now`; 0: none known):
@@ -414,6 +420,7 @@ impl Vm {
             messages: Vec::new(),
             posted: 0,
             frame_us: 16_667,
+            event: None,
             frame_at: 0,
             vsync: 0,
             frames_held: false,
@@ -504,6 +511,13 @@ impl Vm {
     /// input), for its `MessageHandler`: queued to run at `now`, after
     /// what is already due. False once the app has quit.
     pub fn deliver(&mut self, what: i32, arg: i32, text: Option<&str>) -> bool {
+        self.deliver_at(what, arg, text, self.now)
+    }
+
+    /// As [`deliver`](Self::deliver), for a message that came at `at` (µs,
+    /// `now`'s clock; a touch's time as the controller gave it): what
+    /// `Input.Time()` says while it is handled.
+    pub fn deliver_at(&mut self, what: i32, arg: i32, text: Option<&str>, at: u64) -> bool {
         if self.quit {
             return false;
         }
@@ -516,6 +530,7 @@ impl Vm {
                 what,
                 arg,
                 text: text.map(String::from),
+                at,
             },
         });
         true
@@ -721,7 +736,7 @@ impl Vm {
                 // checked at `post`: an Action, so its class has the slot
                 Entry::Call(self.method_in_slot(action, self.invoke_slot), action)
             }
-            Work::External { what, arg, text } => Entry::External { what, arg, text },
+            Work::External { what, arg, text, at } => Entry::External { what, arg, text, at },
         })
     }
 
@@ -736,11 +751,15 @@ impl Vm {
     /// message without a handler, dropped.
     fn enter_entry(&mut self, entry: Entry) -> Result<bool, Fault> {
         let (mi, args) = match entry {
-            Entry::Call(mi, obj) => (mi, [obj, 0, 0, 0]),
-            Entry::External { what, arg, text } => {
+            Entry::Call(mi, obj) => {
+                self.event = None;
+                (mi, [obj, 0, 0, 0])
+            }
+            Entry::External { what, arg, text, at } => {
                 if self.handler == 0 {
                     return Ok(false);
                 }
+                self.event = Some(at);
                 let text = match text {
                     Some(t) => self.new_string(t.as_bytes())?,
                     None => 0,

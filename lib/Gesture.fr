@@ -39,7 +39,7 @@ public class VelocityTracker {
         count = 0;
     }
 
-    // The finger is at (x, y) at `ms` (Looper.Millis()).
+    // The finger is at (x, y) at `ms` (the touch's Input.Time()).
     public void Add(int ms, float x, float y) {
         head = count == 0 ? 0 : (head + 1) % 20;
         times[head] = ms;

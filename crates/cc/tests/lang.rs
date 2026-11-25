@@ -2463,6 +2463,52 @@ fn messages_from_outside() {
     }
 }
 
+/// `Input.Time()`: while a message is handled, when it came
+/// (`Vm::deliver_at`; `deliver`: now); in posted work, `Looper.Millis()`.
+#[test]
+fn input_time_is_the_message_s() {
+    let src = r#"class Program {
+        void On(int what, int arg, string text) {
+            Debug.Log(what + ": " + Input.Time() + " at " + Looper.Millis());
+            Looper.Post(() => Debug.Log("posted: " + Input.Time()));
+            if (what == 0) { Looper.Post(() => Looper.Quit()); }
+        }
+        void Main() {
+            Debug.Log("main: " + Input.Time());
+            Looper.SetHandler(On);
+        }
+    }"#;
+    let fw = framework();
+    let app = build_app(src, std::slice::from_ref(&fw)).unwrap();
+    for threaded in [true, false] {
+        let mut vm = Vm::new(load(vec![fw.clone(), app.clone()]).unwrap(), Limits::default());
+        vm.threaded = threaded;
+        let mut h = Rec::default();
+        vm.now = 7_000;
+        vm.start().unwrap();
+        assert_eq!(vm.resume(&mut h, u64::MAX).unwrap(), Slice::Wait(u64::MAX));
+        // two touches that came at 10 and 26 ms, handled at 40
+        vm.now = 40_000;
+        assert!(vm.deliver_at(-2, 0, None, 10_000));
+        assert!(vm.deliver_at(-3, 0, None, 26_500));
+        assert!(vm.deliver(0, 0, None));
+        assert_eq!(vm.resume(&mut h, u64::MAX).unwrap(), Slice::Done);
+        assert_eq!(
+            h.log,
+            [
+                "main: 7",
+                "-2: 10 at 40",
+                "-3: 26 at 40",
+                "0: 40 at 40",
+                "posted: 40",
+                "posted: 40",
+                "posted: 40"
+            ],
+            "threaded {threaded}"
+        );
+    }
+}
+
 /// Without a handler a delivered message is dropped; a null handler ends
 /// the wait; a fault in the handler ends the app.
 #[test]

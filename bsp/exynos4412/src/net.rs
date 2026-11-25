@@ -646,15 +646,15 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
                 }
                 body.extend_from_slice(&chunk[..n]);
             }
-            let msg = procs::Msg {
-                what: num("what").unwrap_or(0),
-                arg: num("arg").unwrap_or(0),
-                text: (!body.is_empty()).then(|| String::from_utf8_lossy(&body).into_owned()),
-            };
+            let msg = procs::Msg::new(
+                num("what").unwrap_or(0),
+                num("arg").unwrap_or(0),
+                (!body.is_empty()).then(|| String::from_utf8_lossy(&body).into_owned()),
+            );
             let pid = num("pid").map(|p| p as u32);
             let sent = match pid {
                 // a touch: to the window under it
-                None if (-4..=-2).contains(&msg.what) => crate::touch::send(msg.what, msg.arg),
+                None if (-4..=-2).contains(&msg.what) => crate::touch::send(msg.what, msg.arg, msg.at),
                 _ => procs::send(pid, msg),
             };
             match sent {
@@ -905,10 +905,12 @@ fn status_json() -> String {
         .map(|p| p.to_string())
         .collect();
     format!(
-        "{{\"version\": \"{}\", \"processes\": [{}], \"apps\": [{}], \"log\": {}}}",
+        "{{\"version\": \"{}\", \"processes\": [{}], \"apps\": [{}], \"touch\": {}, \"dropped\": {}, \"log\": {}}}",
         crate::version::get(),
         list.join(", "),
         apps.join(", "),
+        crate::touch::stats_json(),
+        procs::DROPPED.load(core::sync::atomic::Ordering::Relaxed),
         out::position()
     )
 }

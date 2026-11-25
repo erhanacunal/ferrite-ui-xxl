@@ -269,7 +269,9 @@ public class ScrollView : Wrapper {
 
     public override bool DispatchTouch(int action, int x, int y) {
         int at = horizontal ? x : y;
-        int now = Looper.Millis();
+        // the touch's own time: a fling's speed from when the finger was
+        // where (not when its message was handled)
+        int now = Input.Time();
         if (Input.IsDown(action)) {
             tracking = true;
             lost = false;

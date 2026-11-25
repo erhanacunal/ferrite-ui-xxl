@@ -86,12 +86,28 @@ pub static FRAME_US: AtomicU32 = AtomicU32::new(16_667);
 /// What the status bar covers of an app's top, in pixels ([`set_insets`]).
 static INSET_TOP: AtomicU32 = AtomicU32::new(0);
 
-/// A message for a process's looper (`Vm::deliver`).
+/// A message for a process's looper (`Vm::deliver_at`).
 pub struct Msg {
     pub what: i32,
     pub arg: i32,
     pub text: Option<String>,
+    /// when it came (µs, embassy's `Instant`: the MCT's): `Input.Time`
+    pub at: u64,
 }
+
+impl Msg {
+    /// A message coming now.
+    pub fn new(what: i32, arg: i32, text: Option<String>) -> Msg {
+        let at = embassy_time::Instant::now().as_micros();
+        Msg { what, arg, text, at }
+    }
+}
+
+/// `Ferrite.Input`'s finger moved.
+const TOUCH_MOVE: i32 = -3;
+
+/// Messages dropped: a full queue (`/api/status`).
+pub static DROPPED: AtomicU32 = AtomicU32::new(0);
 
 struct Mailbox {
     pid: u32,
@@ -331,7 +347,19 @@ pub fn send(pid: Option<u32>, msg: Msg) -> Result<u32, &'static str> {
         };
         let b = s.mailbox(pid).ok_or("no such process")?;
         if b.msgs.len() >= INBOX {
-            return Err("its queue is full");
+            // full (the app is busy): a finger's move gives way, and makes
+            // way for anything else (a down or an up is never lost to them)
+            let moved = b.msgs.iter().position(|m| m.what == TOUCH_MOVE);
+            match moved {
+                Some(i) if msg.what != TOUCH_MOVE => {
+                    b.msgs.remove(i);
+                }
+                _ => {
+                    DROPPED.fetch_add(1, Ordering::Relaxed);
+                    return Err("its queue is full");
+                }
+            }
+            DROPPED.fetch_add(1, Ordering::Relaxed);
         }
         b.msgs.push_back(msg);
         SENT.fetch_add(1, Ordering::Release);

@@ -994,6 +994,20 @@ opaque.
   the buffer while CPU3 still reads it, the screenshot isn't held against
   the display's swap (`GET /api/screen` to copy between two frames, if
   it matters).
+- 2026-11-25: touches that got lost (the user, on the panel, in the
+  scroll example). The touch task already slept on CHG's interrupt with
+  async I2C (not polling), but with no backstop: a missed interrupt left
+  the controller's messages waiting till the next one, a lift with them.
+  Now as ferrite-ui-xl's: it looks every 20 ms anyway, and counts (in
+  `/api/status`'s `touch`: messages, I2C errors, wakes by the interrupt
+  and by the backstop, backstop looks that found messages, touches no
+  window took). A full mailbox (64: the app busy) drops a finger's move
+  rather than anything else, and a down or an up takes a queued move's
+  place (`dropped` in `/api/status`). A message carries the time it came
+  (`procs::Msg::at`, `Vm::deliver_at`; a touch the time it was read), and
+  `Input.Time()` gives it to the app: `ScrollView` tracks a finger's
+  speed by its touches' times, not by when it handled them (a batch of
+  moves handled in one turn made a fling's speed wrong).
 
 ## Next steps
 

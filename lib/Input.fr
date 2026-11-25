@@ -22,6 +22,10 @@ public class Input {
     public static int Y(int arg) { return (arg >> 12) & 4095; }
     // which finger, from 0 (several may touch at once)
     public static int Finger(int arg) { return (arg >> 24) & 15; }
+    // When the message being handled came, in Looper.Millis()'s
+    // milliseconds (Android's MotionEvent.getEventTime): a touch's own
+    // time, though it is handled later; outside a message, Looper.Millis().
+    public static extern int Time();
     // a touch's arg (the system makes them; for tests)
     public static int Touch(int x, int y, int finger) { return (x & 4095) | ((y & 4095) << 12) | ((finger & 15) << 24); }
 }

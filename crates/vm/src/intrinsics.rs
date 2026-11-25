@@ -55,6 +55,7 @@ enum Op {
     Cos,
     ProcessId,
     Send,
+    InputTime,
     SystemApps,
     SystemLabel,
     SystemStart,
@@ -161,6 +162,7 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     ("Ferrite.Math", "Cos", Op::Cos, &[F], F),
     (PROCESS, "Id", Op::ProcessId, &[], I),
     (PROCESS, "Send", Op::Send, &[I, I, I, S], B),
+    ("Ferrite.Input", "Time", Op::InputTime, &[], I),
     (SYSTEM, "Apps", Op::SystemApps, &[], SS),
     (SYSTEM, "Label", Op::SystemLabel, &[S], S),
     (SYSTEM, "Start", Op::SystemStart, &[S], I),
@@ -415,6 +417,7 @@ impl Vm {
             }
             // (wraps after 49 days: differences stay right)
             Op::Millis => (self.now / 1000) as u32,
+            Op::InputTime => (self.event.unwrap_or(self.now) / 1000) as u32,
             Op::Exp => libm::expf(f32::from_bits(a(0))).to_bits(),
             Op::Sqrt => libm::sqrtf(f32::from_bits(a(0))).to_bits(),
             Op::Sin => libm::sinf(f32::from_bits(a(0))).to_bits(),

@@ -279,7 +279,10 @@ carry no state).
   the view that had the touch gets `Input.Cancel` (no click; `OnTouch`'s
   `action` may now be one, `Input.IsCancel`), and lifted while moving it
   flings the child on (`Fling(pixelsPerSecond)`, `Flinging`), slowing to
-  1/e every 330 ms; a touch stops a fling and scrolls at once. Past an
+  1/e every 330 ms; a touch stops a fling and scrolls at once (its speed
+  from the touches' own times, `Input.Time()`: when the message being
+  handled came, as Android's `MotionEvent.getEventTime`; outside one,
+  `Looper.Millis()`). Past an
   end it stretches, as Android 12 does: a finger pulling on beyond the
   start or the end scales the child along the axis from that end (its
   `ScaleY` / `ScaleX` about its edge there; less the further it goes, at
