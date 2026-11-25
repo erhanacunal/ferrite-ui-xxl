@@ -137,7 +137,10 @@ Working branch: `main`.
   (`ferrite.framework`); apps import from it and the loader links them.
   `String.fr`, `Numbers.fr` (`ToString(format)`: the VM's `Format`
   intrinsics; `Byte`), `StringBuilder.fr`, `Resource.fr` (`res/` files as
-  `byte[]`: packed, `ARRAY_BYTE`, `bget` / `bput`); `$"..."` is the compiler's (lexer:
+  `byte[]`: packed, `ARRAY_BYTE`, `bget` / `bput`), `Exception.fr`
+  (exceptions: a method's `handlers` and `throw`; `Vm::catch` unwinds, the
+  VM's faults thrown as these classes; the compiler's `try_stmt`, `leave`
+  copies a `finally` onto `return` / `break` / `continue`); `$"..."` is the compiler's (lexer:
   `Tok::Interp`, parser: `interp`, codegen: `interp` into one `concat`).
   Views are here, in the language (`View.fr`, `ViewGroup.fr`, `Layout.fr`:
   Flutter's layout protocol and layouts (`Row`, `Column`, `Expanded`,

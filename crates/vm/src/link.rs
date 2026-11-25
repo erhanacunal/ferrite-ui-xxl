@@ -485,6 +485,11 @@ impl Program {
                 &mut literal,
             )
             .map_err(|pc| LoadError::BadCode { method: gi, pc })?;
+            for h in &mut def.handlers {
+                if h.class != NONE {
+                    h.class = map_class(h.class).ok_or(bad.clone())?;
+                }
+            }
             self.method_names.push(m.str(d.name).to_string());
             self.natives.push(Native::default());
             self.vslots.push(NONE);
@@ -803,12 +808,28 @@ fn check_code(p: &Program, mi: u32) -> Result<(), LoadError> {
         last = o;
         pc = end;
     }
-    if !matches!(last, op::RET | op::RET_VOID | op::JMP) {
+    if !matches!(last, op::RET | op::RET_VOID | op::JMP | op::THROW) {
         return Err(bad(code.len()));
     }
     for (at, t) in targets {
         if starts.get(t) != Some(&true) {
             return Err(bad(at));
+        }
+    }
+    // handlers: whole instructions, a reference register, a class
+    starts[code.len()] = true;
+    for h in &m.handlers {
+        let (s, e, t) = (h.start as usize, h.end as usize, h.target as usize);
+        let ok = s < e
+            && starts.get(s) == Some(&true)
+            && starts.get(e) == Some(&true)
+            && t < code.len()
+            && starts[t]
+            && (h.reg as usize) < regs
+            && m.is_ref_reg(h.reg as usize)
+            && (h.class == NONE || (h.class as usize) < p.classes.len());
+        if !ok {
+            return Err(bad(t.min(code.len())));
         }
     }
     Ok(())

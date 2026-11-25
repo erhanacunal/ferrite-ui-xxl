@@ -31,7 +31,9 @@
 //!                 declared params: count u8, each: name u32, default: tag u8
 //!                 (0 none, 1 a word, 2 a string, 3 null) + value u32,
 //!                 regs u16,
-//!                 ref map ((regs + 7) / 8 bytes), code: len u32 + bytes
+//!                 ref map ((regs + 7) / 8 bytes), code: len u32 + bytes,
+//!                 handlers: count u16, each: start u16, end u16, target
+//!                 u16, class u32 (NONE: any), reg u8
 //! resources:      count u32, each: name len u16 + UTF-8, data len u32 + bytes
 //! type = kind u8 + class u32 (a Ref's class, else NONE) + array dims u8
 //! ```
@@ -43,7 +45,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const MAGIC: [u8; 4] = *b"FRX\0";
-pub const VERSION: u16 = 8;
+pub const VERSION: u16 = 9;
 pub const NONE: u32 = u32::MAX;
 
 /// Method flags.
@@ -297,6 +299,20 @@ pub struct MethodDef {
     /// bit `r` set = register `r` holds a reference
     pub ref_regs: Vec<u8>,
     pub code: Vec<u8>,
+    /// where an exception thrown in the code goes, searched in order
+    pub handlers: Vec<Handler>,
+}
+
+/// A `catch`: an exception thrown by an instruction in `start..end` (code
+/// offsets) that is a `class` (local index; `NONE`: any) goes into
+/// register `reg`, and the code goes on at `target`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Handler {
+    pub start: u16,
+    pub end: u16,
+    pub target: u16,
+    pub class: u32,
+    pub reg: u8,
 }
 
 impl MethodDef {
@@ -455,6 +471,14 @@ impl Module {
             w.extend_from_slice(&m.ref_regs);
             put32(&mut w, m.code.len() as u32);
             w.extend_from_slice(&m.code);
+            put16(&mut w, m.handlers.len() as u16);
+            for h in &m.handlers {
+                put16(&mut w, h.start);
+                put16(&mut w, h.end);
+                put16(&mut w, h.target);
+                put32(&mut w, h.class);
+                w.push(h.reg);
+            }
         }
         put32(&mut w, self.resources.len() as u32);
         for r in &self.resources {
@@ -563,6 +587,16 @@ impl Module {
             let ref_regs = r.bytes(regs.div_ceil(8) as usize)?.to_vec();
             let n = r.u32()? as usize;
             let code = r.bytes(n)?.to_vec();
+            let mut handlers = Vec::new();
+            for _ in 0..r.u16()? {
+                handlers.push(Handler {
+                    start: r.u16()?,
+                    end: r.u16()?,
+                    target: r.u16()?,
+                    class: r.u32()?,
+                    reg: r.u8()?,
+                });
+            }
             m.methods.push(MethodDef {
                 class,
                 name,
@@ -573,6 +607,7 @@ impl Module {
                 regs,
                 ref_regs,
                 code,
+                handlers,
             });
         }
         for _ in 0..r.u32()? {
@@ -687,6 +722,13 @@ mod tests {
                 }],
                 regs: 9,
                 ref_regs: vec![1, 0],
+                handlers: vec![Handler {
+                    start: 0,
+                    end: 1,
+                    target: 1,
+                    class: NONE,
+                    reg: 0,
+                }],
                 code: vec![crate::op::RET_VOID],
             }],
             entry: 0,

@@ -603,14 +603,7 @@ impl Host for Console {
 }
 
 fn fault_text(vm: &Vm, f: FaultAt) -> String {
-    let p = &vm.prog;
-    match p.methods.get(f.method as usize) {
-        Some(d) => format!(
-            "fault: {:?} in {}.{} at {}",
-            f.fault, p.classes[d.class as usize].name, p.method_names[f.method as usize], f.pc
-        ),
-        None => format!("fault: {:?}", f.fault),
-    }
+    vm.fault_text(f)
 }
 
 /// `pixels` (`width` x `height`, XRGB) as a 32-bit BMP.

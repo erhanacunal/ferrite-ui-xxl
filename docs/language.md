@@ -497,13 +497,32 @@ carry no state).
   `new T[n]`.
 - **Memory:** garbage collected (precise mark-compact, per process). No
   `free`.
-- **Faults:** null reference, divide by zero, invalid cast, index out of
-  range, negative array size, stack overflow, out of memory end the
-  program (`FaultAt`: method + pc).
+- **Exceptions** (C#'s, `examples/errors`): `throw e;` (an `Exception`:
+  `Ferrite.Exception` or a subclass; null throws a
+  `NullReferenceException`), `try { } catch (T e) { } catch (T) { }
+  catch { } finally { }` (a `catch` or a `finally` at least; the first
+  `catch` whose class takes it; `throw;` in a `catch` throws its exception
+  again). A `finally` runs however its `try` is left: at its end, after a
+  `catch`, on `return` (the value as it was before), `break`, `continue`,
+  or an exception going on; it may not be left by `return`, `break` or
+  `continue` itself. An exception no `catch` takes ends the process
+  (`uncaught Class: message in Method at pc`). The framework has
+  `Exception` (`Message`, given or its class's), `ArgumentException`
+  (`ArgumentNullException`, `ArgumentOutOfRangeException`),
+  `InvalidOperationException`, `NotSupportedException`,
+  `NotImplementedException`, `ArithmeticException`, and those the VM throws
+  for its faults: `NullReferenceException`, `DivideByZeroException`,
+  `IndexOutOfRangeException`, `InvalidCastException`, `OverflowException`
+  (a negative array size, `byte.Parse` out of range), `FormatException`
+  (`int.Parse`, a number format). No stack trace yet, no `when`, no
+  `using`.
+- **Faults:** a stack overflow, running out of memory (and a bad access,
+  a missing permission) end the program (`FaultAt`: method + pc); they
+  aren't exceptions.
 
 ## Next
 
 - The framework loaded once and shared by all processes (the boot image);
   permissions granted by the user at install, not just declared.
-- Exceptions (`try` / `catch` / `throw`), then generics.
+- Generics; a stack trace in an exception.
 - Several compile errors per run, warnings.

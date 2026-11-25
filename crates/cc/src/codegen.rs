@@ -7,7 +7,9 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use ferrite_format::module::{NONE, ParamDefault, ParamInfo, class_flags, field_flags, flags};
+use ferrite_format::module::{
+    Handler, NONE, ParamDefault, ParamInfo, class_flags, field_flags, flags,
+};
 use ferrite_format::op;
 use ferrite_format::{ClassDef, FieldDef, Kind, MemberRef, MethodDef, Module, Require, TypeRef};
 
@@ -404,6 +406,9 @@ fn relocate_imports(m: &mut Module) -> R<()> {
     for d in &mut m.methods {
         ty(&mut d.ret);
         d.params.iter_mut().for_each(ty);
+        for h in &mut d.handlers {
+            h.class = class(h.class);
+        }
         let code = &mut d.code;
         let mut pc = 0;
         while pc < code.len() {
@@ -1494,6 +1499,7 @@ impl<'a> Gen<'a> {
             regs: 0,
             ref_regs: vec![],
             code: vec![],
+            handlers: vec![],
         }
     }
 
@@ -1607,6 +1613,7 @@ impl<'a> Gen<'a> {
             regs: regs as u16,
             ref_regs,
             code: fx.code,
+            handlers: fx.handlers,
             ..def_base
         })
     }
@@ -1678,6 +1685,143 @@ impl<'a> Gen<'a> {
     }
 
     // --- statements ---
+
+    /// The framework's `Exception` class.
+    fn exception_class(&self, pos: Pos) -> R<usize> {
+        self.by_name
+            .get("Ferrite.Exception")
+            .copied()
+            .ok_or_else(|| Diag::new(pos, "exceptions need the framework (`Ferrite.Exception`)"))
+    }
+
+    /// `try { body } catch (T e) { } ... finally { }`. The body's code is
+    /// covered by a handler per `catch` (in order) and, with a `finally`,
+    /// it and the catches' code by one that runs the `finally` and throws
+    /// the exception again; the `finally` is copied after the body and
+    /// each `catch` (and before a `return` / `break` / `continue` out).
+    fn try_stmt(
+        &mut self,
+        fx: &mut Fx,
+        body: &Block,
+        catches: &[Catch],
+        finally: Option<&Block>,
+        pos: Pos,
+    ) -> R<()> {
+        let exc = self.exception_class(pos)?;
+        let after = fx.label();
+        let fin = finally.cloned();
+        fx.trys.push(Try::new(fx.code.len(), fin.clone()));
+        self.block(fx, body)?;
+        let mut t = fx.trys.pop().unwrap();
+        t.close(fx.code.len());
+        let body_ranges = t.ranges;
+        if !always_returns(body) {
+            if let Some(f) = &fin {
+                self.finally_block(fx, f)?;
+            }
+            fx.jump(op::JMP, None, after);
+        }
+        let mut covered = body_ranges.clone();
+        let mut entries = vec![];
+        for c in catches {
+            let class = match &c.ty {
+                None => None,
+                Some(t) => match self.resolve(t, c.pos)? {
+                    Ty::Class(k) if self.is_subclass(k, exc) => Some(k),
+                    t => {
+                        return Err(Diag::new(
+                            c.pos,
+                            format!("a `catch` takes an `Exception`, not `{}`", self.ty_name(t)),
+                        ));
+                    }
+                },
+            };
+            let target = fx.code.len();
+            fx.push_scope();
+            let r = fx.alloc(true, c.pos)?;
+            let class_op = match class {
+                Some(k) => self.class_local(k),
+                None => NONE,
+            };
+            for &(s, e) in &body_ranges {
+                entries.push(Handler {
+                    start: s as u16,
+                    end: e as u16,
+                    target: target as u16,
+                    class: class_op,
+                    reg: r,
+                });
+            }
+            if let (Some(n), Some(k)) = (&c.name, class) {
+                self.bind_local(fx, n, Ty::Class(k), r, c.pos)?;
+            }
+            if fin.is_some() {
+                fx.trys.push(Try::new(fx.code.len(), fin.clone()));
+            }
+            fx.catch_regs.push(r);
+            self.block(fx, &c.body)?;
+            fx.catch_regs.pop();
+            if fin.is_some() {
+                let mut t = fx.trys.pop().unwrap();
+                t.close(fx.code.len());
+                covered.extend(t.ranges);
+            }
+            if !always_returns(&c.body) {
+                if let Some(f) = &fin {
+                    self.finally_block(fx, f)?;
+                }
+                fx.jump(op::JMP, None, after);
+            }
+            fx.pop_scope();
+        }
+        fx.handlers.extend(entries);
+        if let Some(f) = &fin {
+            // anything else thrown: the `finally`, then on
+            let target = fx.code.len();
+            let r = fx.alloc(true, pos)?;
+            for (s, e) in covered {
+                fx.handlers.push(Handler {
+                    start: s as u16,
+                    end: e as u16,
+                    target: target as u16,
+                    class: NONE,
+                    reg: r,
+                });
+            }
+            self.finally_block(fx, f)?;
+            fx.emit(&[op::THROW, r]);
+        }
+        fx.bind(after);
+        Ok(())
+    }
+
+    /// A copy of a `finally`'s code (no `return`, `break` or `continue`
+    /// out of it, no `throw;`).
+    fn finally_block(&mut self, fx: &mut Fx, f: &Block) -> R<()> {
+        fx.finally_loops.push(fx.loops.len());
+        let catches = core::mem::take(&mut fx.catch_regs);
+        let r = self.block(fx, f);
+        fx.catch_regs = catches;
+        fx.finally_loops.pop();
+        r
+    }
+
+    /// Leave the innermost `n` `try`s (a `return`, `break` or `continue`
+    /// out of them): each one's code stops here and its `finally` runs,
+    /// inside the `try`s around it. They come back after the jump
+    /// (`Fx::reenter`).
+    fn leave(&mut self, fx: &mut Fx, n: usize) -> R<Vec<Try>> {
+        let mut left = Vec::with_capacity(n);
+        for _ in 0..n {
+            let mut t = fx.trys.pop().unwrap();
+            t.close(fx.code.len());
+            if let Some(f) = t.finally.clone() {
+                self.finally_block(fx, &f)?;
+            }
+            left.push(t);
+        }
+        Ok(left)
+    }
 
     fn block(&mut self, fx: &mut Fx, b: &Block) -> R<()> {
         fx.push_scope();
@@ -1854,6 +1998,7 @@ impl<'a> Gen<'a> {
                 fx.loops.push(Loop {
                     brk: end,
                     cont: test,
+                    trys: fx.trys.len(),
                 });
                 self.block(fx, body)?;
                 fx.loops.pop();
@@ -1884,7 +2029,11 @@ impl<'a> Gen<'a> {
                     fx.jump(op::JMP, None, test);
                 }
                 fx.bind(top);
-                fx.loops.push(Loop { brk: end, cont });
+                fx.loops.push(Loop {
+            brk: end,
+            cont,
+            trys: fx.trys.len(),
+        });
                 self.block(fx, body)?;
                 fx.loops.pop();
                 fx.bind(cont);
@@ -1900,29 +2049,77 @@ impl<'a> Gen<'a> {
                 fx.bind(end);
                 fx.pop_scope();
             }
-            Stmt::Return { value, pos } => match (value, fx.ret) {
-                (None, Ty::Void) => fx.emit(&[op::RET_VOID]),
-                (None, _) => return Err(Diag::new(*pos, "this method must return a value")),
-                (Some(e), Ty::Void) => {
-                    return Err(Diag::new(e.pos, "a `void` method returns no value"));
+            Stmt::Return { value, pos } => {
+                if !fx.finally_loops.is_empty() {
+                    return Err(Diag::new(*pos, "a `finally` can't `return`"));
                 }
-                (Some(e), want) => {
-                    let v = self.expr_as(fx, e, want)?;
-                    fx.emit(&[op::RET, v.reg]);
-                    fx.release(v);
+                let n = fx.trys.len();
+                match (value, fx.ret) {
+                    (None, Ty::Void) => {
+                        let left = self.leave(fx, n)?;
+                        fx.emit(&[op::RET_VOID]);
+                        fx.reenter(left);
+                    }
+                    (None, _) => return Err(Diag::new(*pos, "this method must return a value")),
+                    (Some(e), Ty::Void) => {
+                        return Err(Diag::new(e.pos, "a `void` method returns no value"));
+                    }
+                    (Some(e), want) => {
+                        let mut v = self.expr_as(fx, e, want)?;
+                        if fx.trys.iter().any(|t| t.finally.is_some()) {
+                            // what it returns is what it was before the `finally`s
+                            v = fx.copy_to_temp(v, *pos)?;
+                        }
+                        let left = self.leave(fx, n)?;
+                        fx.emit(&[op::RET, v.reg]);
+                        fx.reenter(left);
+                        fx.release(v);
+                    }
                 }
-            },
+            }
             Stmt::Break(pos) | Stmt::Continue(pos) => {
                 let Some(l) = fx.loops.last() else {
                     return Err(Diag::new(*pos, "`break` / `continue` outside a loop"));
                 };
+                if fx.finally_loops.last().is_some_and(|&n| fx.loops.len() <= n) {
+                    return Err(Diag::new(*pos, "a `finally` can't be left by `break` / `continue`"));
+                }
                 let target = if matches!(s, Stmt::Break(_)) {
                     l.brk
                 } else {
                     l.cont
                 };
+                let n = fx.trys.len() - l.trys;
+                let left = self.leave(fx, n)?;
                 fx.jump(op::JMP, None, target);
+                fx.reenter(left);
             }
+            Stmt::Throw { value, pos } => match value {
+                Some(e) => {
+                    let exc = self.exception_class(*pos)?;
+                    let v = self.expr(fx, e)?;
+                    if !matches!(v.ty, Ty::Class(c) if self.is_subclass(c, exc)) && v.ty != Ty::Null {
+                        return Err(Diag::new(
+                            e.pos,
+                            format!("`throw` takes an `Exception`, not `{}`", self.ty_name(v.ty)),
+                        ));
+                    }
+                    fx.emit(&[op::THROW, v.reg]);
+                    fx.release(v);
+                }
+                None => {
+                    let Some(&r) = fx.catch_regs.last() else {
+                        return Err(Diag::new(*pos, "`throw;` (again) is only for a `catch`"));
+                    };
+                    fx.emit(&[op::THROW, r]);
+                }
+            },
+            Stmt::Try {
+                body,
+                catches,
+                finally,
+                pos,
+            } => self.try_stmt(fx, body, catches, finally.as_ref(), *pos)?,
             Stmt::Block(b) => self.block(fx, b)?,
             Stmt::Foreach {
                 ty,
@@ -1996,7 +2193,11 @@ impl<'a> Gen<'a> {
         self.coerce_in(fx, x, elem, var_ty, pos)?;
         fx.push_scope();
         self.bind_local(fx, name, var_ty, x, pos)?;
-        fx.loops.push(Loop { brk: end, cont });
+        fx.loops.push(Loop {
+            brk: end,
+            cont,
+            trys: fx.trys.len(),
+        });
         self.block(fx, body)?;
         fx.loops.pop();
         fx.pop_scope();
@@ -3975,8 +4176,11 @@ fn arith(o: BinOp) -> (u8, Ty) {
 /// Does every path through `b` end in `return`?
 fn always_returns(b: &Block) -> bool {
     b.iter().any(|s| match s {
-        Stmt::Return { .. } => true,
+        Stmt::Return { .. } | Stmt::Throw { .. } => true,
         Stmt::Block(b) => always_returns(b),
+        Stmt::Try { body, catches, .. } => {
+            always_returns(body) && catches.iter().all(|c| always_returns(&c.body))
+        }
         Stmt::If {
             then,
             els: Some(els),
@@ -4000,6 +4204,9 @@ fn breaks(b: &Block) -> bool {
         Stmt::Break(_) => true,
         Stmt::Block(b) => breaks(b),
         Stmt::If { then, els, .. } => breaks(then) || els.as_ref().is_some_and(breaks),
+        Stmt::Try { body, catches, .. } => {
+            breaks(body) || catches.iter().any(|c| breaks(&c.body))
+        }
         _ => false, // nested loops own their breaks
     })
 }
@@ -4048,6 +4255,36 @@ impl Val {
 struct Loop {
     brk: usize,
     cont: usize,
+    /// the `try`s around it (`Fx::trys`' length)
+    trys: usize,
+}
+
+/// A `try` the code is in: the code it covers so far (its `catch`es and
+/// its `finally` take what is thrown there; a `finally` copied in for a
+/// `return` or a `break` is left out) and its `finally`.
+struct Try {
+    ranges: Vec<(usize, usize)>,
+    open: Option<usize>,
+    finally: Option<Block>,
+}
+
+impl Try {
+    fn new(at: usize, finally: Option<Block>) -> Try {
+        Try {
+            ranges: vec![],
+            open: Some(at),
+            finally,
+        }
+    }
+
+    /// Its code stops at `pc` (for now).
+    fn close(&mut self, pc: usize) {
+        if let Some(s) = self.open.take()
+            && pc > s
+        {
+            self.ranges.push((s, pc));
+        }
+    }
 }
 
 /// Per-method code generation state.
@@ -4062,6 +4299,15 @@ struct Fx {
     free_ref: Vec<u8>,
     scopes: Vec<ScopeFrame>,
     loops: Vec<Loop>,
+    /// the `try`s around the code, innermost last
+    trys: Vec<Try>,
+    /// the method's handlers, inner `try`s' first
+    handlers: Vec<Handler>,
+    /// the registers of the exceptions of the `catch`es around (`throw;`)
+    catch_regs: Vec<u8>,
+    /// per `finally` being compiled: the loops around it (none of the
+    /// code leaves it)
+    finally_loops: Vec<usize>,
     labels: Vec<Option<usize>>,
     patches: Vec<(usize, usize)>,
     /// start of the last instruction
@@ -4085,11 +4331,23 @@ impl Fx {
             free_ref: vec![],
             scopes: vec![],
             loops: vec![],
+            trys: vec![],
+            handlers: vec![],
+            catch_regs: vec![],
+            finally_loops: vec![],
             labels: vec![],
             patches: vec![],
             last: usize::MAX,
             ctor: None,
             this_reg: 0,
+        }
+    }
+
+    /// The `try`s `leave` left, back (their code goes on from here).
+    fn reenter(&mut self, mut left: Vec<Try>) {
+        while let Some(mut t) = left.pop() {
+            t.open = Some(self.code.len());
+            self.trys.push(t);
         }
     }
 
@@ -4363,7 +4621,7 @@ impl Fx {
             last = self.code[pc];
             pc += op::len(&self.code, pc).unwrap_or(1);
         }
-        matches!(last, op::RET | op::RET_VOID | op::JMP)
+        matches!(last, op::RET | op::RET_VOID | op::JMP | op::THROW)
     }
 
     fn patch(&mut self) -> R<()> {
@@ -4488,6 +4746,30 @@ impl Capture {
                 }
             }
             Stmt::Break(_) | Stmt::Continue(_) => {}
+            Stmt::Throw { value, .. } => {
+                if let Some(e) = value {
+                    self.expr(e);
+                }
+            }
+            Stmt::Try {
+                body,
+                catches,
+                finally,
+                ..
+            } => {
+                self.block(body);
+                for c in catches {
+                    self.scopes.push(vec![]);
+                    if let Some(n) = &c.name {
+                        self.declare(n, c.pos);
+                    }
+                    self.block(&c.body);
+                    self.scopes.pop();
+                }
+                if let Some(f) = finally {
+                    self.block(f);
+                }
+            }
             Stmt::Block(b) => self.block(b),
             Stmt::Foreach {
                 name,

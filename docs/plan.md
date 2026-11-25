@@ -1055,6 +1055,18 @@ opaque.
   by their translation) and `Insert`. The frame clock was the panel's
   vsync already (`Vm::vsync`). Left: a faded group as one layer, a clip
   that turns (both in gfx and the GPU player).
+- 2026-11-25: exceptions (the user's choice). A method's handlers (format
+  9: start, end, target, class, register; the first that takes it) and
+  `throw`; the VM's faults that a program can survive are thrown as the
+  framework's classes (found by name at the throw; without the framework
+  they stay faults). Unwinding is `step`'s: an exception leaves frames
+  down to the run's depth (a native's call into the VM gets it back as
+  `Fault::Thrown`, which goes on in the frames outside); a frame's
+  instruction is `at` for the top one, its call (pc - 1) for the others.
+  The compiler copies a `finally` onto every way out (javac's way) and
+  keeps the copies out of the `try`s they leave, so a `finally`'s own
+  exception doesn't run it again. `Vm::fault_text` reports an uncaught
+  one. `examples/errors`.
 - 2026-11-25: `byte` and packed `byte[]` (the user's choice). A kind of
   its own (`Kind::Byte` 7), a built-in class `ARRAY_BYTE` (slot 0 the
   length, the bytes four to a word), `newarr` imm 2 and two instructions

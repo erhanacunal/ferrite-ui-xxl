@@ -181,7 +181,34 @@ fn run_both(modules: Vec<Module>, limits: Limits) -> (Rec, Result<(), FaultAt>, 
         assert_eq!(v0.heap.stats(), v.heap.stats(), "heap");
         assert_eq!(v0.now, v.now, "time");
     }
+    let r1 = r1.map_err(|f| FaultAt {
+        fault: plain(&v1, f.fault),
+        ..f
+    });
     (h1, r1, v1)
+}
+
+/// A fault of the VM's that it threw as the framework's exception and no
+/// one caught, back as that fault (`Ferrite.NullReferenceException`:
+/// `NullReference`); anything else as it is.
+fn plain(vm: &Vm, f: Fault) -> Fault {
+    let Fault::Thrown(h) = f else {
+        return f;
+    };
+    let name = vm
+        .heap
+        .class_of(h)
+        .and_then(|c| vm.prog.classes.get(c as usize))
+        .map(|c| c.name.as_str());
+    match name {
+        Some("Ferrite.NullReferenceException") => Fault::NullReference,
+        Some("Ferrite.DivideByZeroException") => Fault::DivideByZero,
+        Some("Ferrite.InvalidCastException") => Fault::InvalidCast,
+        Some("Ferrite.IndexOutOfRangeException") => Fault::IndexOutOfRange,
+        Some("Ferrite.OverflowException") => Fault::NegativeSize,
+        Some("Ferrite.FormatException") => Fault::Format,
+        _ => f,
+    }
 }
 
 fn exec_with(libs: Vec<Module>, src: &str, limits: Limits) -> (Vec<i32>, Result<(), Fault>, Vm) {
@@ -1825,6 +1852,155 @@ fn string_methods() {
     );
 }
 
+/// Exceptions: `throw` / `try` / `catch` / `finally` across calls, the
+/// VM's faults as the framework's exceptions, the first `catch` that takes
+/// one, `finally` on every way out (and once: not again for what its own
+/// copy throws), `throw;`, through a delegate, a captured exception, an
+/// uncaught one; the compiler's and the loader's checks.
+#[test]
+fn exceptions() {
+    let src = r#"
+        class MyError : Exception {
+            public int Code;
+            public MyError(string m, int code) : base(m) { Code = code; }
+        }
+        class Program {
+            void Deep(int n) { if (n == 0) { throw new MyError("deep", 42); } Deep(n - 1); }
+            int Div(int a, int b) { return a / b; }
+            int Fails() { throw new InvalidOperationException("no"); }
+            int WithFinally() {
+                int x = 1;
+                try { x = 2; return x; } finally { x = 3; Debug.Log("finally after return"); }
+            }
+            int Nested() {
+                int n = 0;
+                try {
+                    try { return 10; }
+                    finally { n++; Debug.Log("inner"); throw new MyError("from finally", n); }
+                } catch (MyError e) { Debug.Log($"caught {e.Message} {e.Code}"); return e.Code; }
+                finally { Debug.Log("outer"); }
+            }
+            void Main() {
+                try { Deep(5); } catch (MyError e) { Debug.Log($"caught {e.Message} {e.Code}"); }
+                try { Div(1, 0); } catch (NullReferenceException) { Debug.Log("wrong"); } catch (ArithmeticException e) { Debug.Log($"arith: {e.Message}"); } catch { Debug.Log("wrong too"); }
+                try { string s = null; Debug.Print(s.Length); } catch (Exception e) { Debug.Log($"null: {e.Message}"); }
+                try { int[] a = new int[2]; a[5] = 1; } catch (IndexOutOfRangeException) { Debug.Log("index"); }
+                try { int.Parse("x"); } catch (FormatException e) { Debug.Log($"format: {e.Message}"); }
+                try { byte.Parse("300"); } catch (OverflowException e) { Debug.Log($"overflow: {e.Message}"); }
+                try { new int[-1].Length.ToString(); } catch (OverflowException) { Debug.Log("negative"); }
+                try { Fails(); } catch (Exception e) { Debug.Log(e.ToString()); }
+                Debug.Print(WithFinally());
+                Debug.Print(Nested());
+                for (int i = 0; i < 4; i++) {
+                    try {
+                        if (i == 1) { continue; }
+                        if (i == 3) { break; }
+                        Debug.Log($"body {i}");
+                    } finally { Debug.Log($"finally {i}"); }
+                }
+                try {
+                    try { throw new InvalidOperationException(); }
+                    catch (ArgumentException) { Debug.Log("wrong"); }
+                    finally { Debug.Log("inner finally"); }
+                } catch (Exception e) { Debug.Log($"outer: {e.Message}"); }
+                try {
+                    try { throw new MyError("again", 7); }
+                    catch (MyError e) { Debug.Log("rethrow"); throw; }
+                } catch (MyError e) { Debug.Log($"got {e.Code}"); }
+                Action later = null;
+                try { throw new MyError("kept", 9); } catch (MyError e) { later = () => Debug.Log($"later {e.Code}"); }
+                later();
+                Action bad = () => { throw new ArgumentNullException(); };
+                try { bad(); } catch (ArgumentException e) { Debug.Log($"through a delegate: {e.Message}"); }
+                try { throw null; } catch (NullReferenceException) { Debug.Log("throw null"); }
+                try { Debug.Log("no throw"); } catch { Debug.Log("never"); } finally { Debug.Log("done"); }
+                Debug.Log("end");
+                throw new MyError("uncaught", 1);
+            }
+        }"#;
+    let (h, r, vm) = run_src(src);
+    assert_eq!(
+        h.log,
+        [
+            "caught deep 42",
+            "arith: Attempted to divide by zero.",
+            "null: Object reference not set to an instance of an object.",
+            "index",
+            "format: The input string was not in a correct format.",
+            "overflow: Value was either too large or too small for an unsigned byte.",
+            "negative",
+            "no",
+            "finally after return",
+            "inner",
+            "caught from finally 1",
+            "outer",
+            "body 0",
+            "finally 0",
+            "finally 1",
+            "body 2",
+            "finally 2",
+            "finally 3",
+            "inner finally",
+            "outer: Operation is not valid due to the current state of the object.",
+            "rethrow",
+            "got 7",
+            "later 9",
+            "through a delegate: Value cannot be null.",
+            "throw null",
+            "no throw",
+            "done",
+            "end",
+        ]
+    );
+    assert_eq!(h.out, [2, 1]);
+    let f = r.unwrap_err();
+    assert!(
+        vm.fault_text(f)
+            .starts_with("uncaught MyError: uncaught in Program.Main at "),
+        "{}",
+        vm.fault_text(f)
+    );
+    for (src, want) in [
+        ("throw 1;", "`throw` takes an `Exception`, not `int`"),
+        ("try { } catch (string s) { }", "a `catch` takes an `Exception`"),
+        ("throw;", "`throw;` (again) is only for a `catch`"),
+        ("try { } finally { return; }", "a `finally` can't `return`"),
+        ("while (true) { try { } finally { break; } }", "a `finally` can't be left"),
+        ("try { }", "a `try` needs a `catch` or a `finally`"),
+    ] {
+        let e = error(&format!("class Program {{ void Main() {{ {src} }} }}"));
+        assert!(e.contains(want), "{src}: {e}");
+    }
+    let e = error("class Program { int F() { try { return 1; } catch { } } void Main() { } }");
+    assert!(e.contains("not all code paths return a value"), "{e}");
+    // ok: a loop in a `finally`, a method that only throws
+    build("class Program { int F() { throw new Exception(); } void Main() { try { } finally { for (int i = 0; i < 2; i++) { break; } } } }").unwrap();
+    // the loader: a handler past the code, or into a register of ints
+    let fw = framework();
+    let good = build_app(
+        "class Program { void Main() { try { Debug.Log(\"x\"); } catch (Exception e) { } } }",
+        std::slice::from_ref(&fw),
+    )
+    .unwrap();
+    let main = good.methods.iter().position(|m| !m.handlers.is_empty()).unwrap();
+    for bad in [
+        |h: &mut ferrite_format::module::Handler, len: usize| h.end = len as u16 + 1,
+        |h: &mut ferrite_format::module::Handler, _| h.target = h.start + 1,
+        |h: &mut ferrite_format::module::Handler, _| h.class = 9999,
+    ] {
+        let mut m = good.clone();
+        let len = m.methods[main].code.len();
+        bad(&mut m.methods[main].handlers[0], len);
+        assert!(load(vec![fw.clone(), m]).is_err());
+    }
+    let mut m = good.clone();
+    let regs = m.methods[main].regs as usize;
+    m.methods[main].ref_regs = vec![0; regs.div_ceil(8)];
+    m.methods[main].ref_regs[0] = 1;
+    assert!(load(vec![fw.clone(), m]).is_err());
+    load(vec![fw, good]).unwrap();
+}
+
 /// `byte` and packed `byte[]`: wrapping, casts, constants, widening,
 /// `foreach`, compound assignment on elements, UTF-8, the memory it
 /// takes, and its faults.
@@ -1893,7 +2069,6 @@ fn bytes_and_byte_arrays() {
     assert_eq!(f("byte[] a = new byte[3]; Debug.Print(a[-1]);"), Fault::IndexOutOfRange);
     assert_eq!(f("byte[] a = null; Debug.Print(a[0]);"), Fault::NullReference);
     assert_eq!(f("byte[] a = new byte[-1];"), Fault::NegativeSize);
-    assert_eq!(f("byte b = byte.Parse(\"300\");"), Fault::Format);
     for (src, want) in [
         ("byte b = 256;", "expected `byte`, found `int`"),
         ("int i = 1; byte b = i;", "expected `byte`, found `int`"),
@@ -2690,10 +2865,8 @@ fn messages_dropped_and_faults() {
     vm.start().unwrap();
     vm.resume(&mut h, u64::MAX).unwrap();
     vm.deliver(4, 0, None);
-    assert_eq!(
-        vm.resume(&mut h, u64::MAX).unwrap_err().fault,
-        Fault::NullReference
-    );
+    let f = vm.resume(&mut h, u64::MAX).unwrap_err().fault;
+    assert_eq!(plain(&vm, f), Fault::NullReference);
     assert!(!vm.deliver(1, 0, None), "ended");
     assert_eq!(vm.resume(&mut h, u64::MAX).unwrap(), Slice::Done);
 }

@@ -50,11 +50,11 @@ public class Byte {
         return Int.ToString(v, format);
     }
 
-    // 0..=255, else a `Format` fault
+    // 0..=255 (else an OverflowException; not a number: a FormatException)
     public static byte Parse(string s) {
         int v = Int.Parse(s);
         if (v < 0 || v > 255) {
-            return (byte)Int.Parse("x");
+            throw new OverflowException("Value was either too large or too small for an unsigned byte.");
         }
         return (byte)v;
     }

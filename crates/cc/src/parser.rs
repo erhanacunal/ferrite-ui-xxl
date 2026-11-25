@@ -676,6 +676,55 @@ impl Parser {
                 body: self.body()?,
             });
         }
+        if self.eat("throw") {
+            let value = if self.is(";") {
+                None
+            } else {
+                Some(self.expr()?)
+            };
+            self.expect(";")?;
+            return Ok(Stmt::Throw { value, pos });
+        }
+        if self.eat("try") {
+            let body = self.block()?;
+            let mut catches = Vec::new();
+            while self.is("catch") {
+                let cpos = self.pos();
+                self.bump();
+                let (ty, name) = if self.eat("(") {
+                    let ty = self.ty()?;
+                    let name = if matches!(self.peek(), Tok::Ident(_)) {
+                        Some(self.ident()?)
+                    } else {
+                        None
+                    };
+                    self.expect(")")?;
+                    (Some(ty), name)
+                } else {
+                    (None, None)
+                };
+                catches.push(Catch {
+                    ty,
+                    name,
+                    body: self.block()?,
+                    pos: cpos,
+                });
+            }
+            let finally = if self.eat("finally") {
+                Some(self.block()?)
+            } else {
+                None
+            };
+            if catches.is_empty() && finally.is_none() {
+                return Err(Diag::new(pos, "a `try` needs a `catch` or a `finally`"));
+            }
+            return Ok(Stmt::Try {
+                body,
+                catches,
+                finally,
+                pos,
+            });
+        }
         if self.eat("foreach") {
             self.expect("(")?;
             let ty = if self.eat("var") {

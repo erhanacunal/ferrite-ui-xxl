@@ -97,6 +97,19 @@ pub fn module(m: &Module) -> String {
             )
             .unwrap();
             out.push_str(&code(m, &d.code));
+            for h in &d.handlers {
+                let class = if h.class == NONE {
+                    "any".to_string()
+                } else {
+                    m.class_name(h.class).to_string()
+                };
+                writeln!(
+                    out,
+                    "       catch {}..{} -> {}  {class} in r{}",
+                    h.start, h.end, h.target, h.reg
+                )
+                .unwrap();
+            }
         }
     }
     out

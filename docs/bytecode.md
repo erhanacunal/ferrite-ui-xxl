@@ -27,8 +27,12 @@ id string + minimum version). Then the tables:
   no default, 1 a word (an int, char, bool or float's bits), 2 a string,
   3 null, and the value; for a compiler calling the method with named or
   left-out arguments: the loader drops them),
-  register count, reference-register bitmap, code. A constructor is named
-  `.ctor`.
+  register count, reference-register bitmap, code, handlers (count u16,
+  each: start, end, target (code offsets, u16), class (u32, `NONE`: any),
+  register (u8)): an exception thrown by an instruction in `start..end`
+  that is a `class` goes into the register and the code goes on at
+  `target`; the first that takes it, in order (the compiler puts inner
+  `try`s' first). A constructor is named `.ctor`. (Format version 9.)
 - **resources:** the package's files under `res/` (images and the like):
   name (its path there, `/`-separated; length u16 + UTF-8), data (length
   u32 + bytes), as they are.
@@ -76,6 +80,7 @@ code offsets), immediates four.
 | `const` 02 | a imm32 | a = imm |
 | `ret` 04 / `ret.void` 05 | a / – | return |
 | `jmp` 06 / `jz` 07 / `jnz` 08 | target / a target | jump (if a == 0 / != 0) |
+| `throw` 09 | a | throw exception a (null: a `NullReferenceException`): the frame's first handler that covers it and takes its class, else the caller's (at its call), ...; none: the program ends (`Fault::Thrown`). The VM throws its own faults the same way, as the framework's classes (`NullReference`, `DivideByZero`, `InvalidCast`, `IndexOutOfRange`, `NegativeSize` as `OverflowException`, `Format`), when the framework has them; a stack overflow, running out of memory, a bad access aren't exceptions |
 | `add`…`ushr` 10–1A | a b c | int a = b op c (wrapping; `div` / `rem` by 0 fault; shifts use 5 bits) |
 | `neg` 1B, `not` 1C, `inv` 1D | a b | a = -b / (b == 0) / ~b |
 | `eq`…`ge` 20–25 | a b c | a = (b op c) as 0 / 1 (`eq` / `ne` also compare handles) |
@@ -142,7 +147,9 @@ Every instruction decodes, register operands are inside the frame, branch
 targets are instruction starts, indices are in range, a call passes the
 callee's parameter count (its argument and destination registers inside
 the frame), `ret` matches the return kind, code ends in
-`ret` / `ret.void` / `jmp`, superclasses come first, imports and natives
+`ret` / `ret.void` / `jmp` / `throw`, a handler covers whole instructions
+(`start < end`), goes to an instruction start, names a class (or none)
+and a reference register, superclasses come first, imports and natives
 resolve, `new` names a concrete class, `call` targets a method with code,
 `call.virt` a virtual one, `call.iface` an interface method; interfaces
 have only abstract instance methods and no fields, `sconst` names a string

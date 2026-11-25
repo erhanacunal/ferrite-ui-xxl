@@ -85,13 +85,13 @@ pub struct Unit {
 
 pub type Block = Vec<Stmt>;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Lambda {
     pub params: Vec<LambdaParam>,
     pub body: LambdaBody,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct LambdaParam {
     pub name: String,
     /// written type (`(int x) => ...`), else from the delegate
@@ -99,13 +99,13 @@ pub struct LambdaParam {
     pub pos: Pos,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum LambdaBody {
     Expr(Box<Expr>),
     Block(Block),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Stmt {
     /// `T x = e;` or `var x = e;` (`ty` None)
     Local {
@@ -145,6 +145,27 @@ pub enum Stmt {
         body: Block,
         pos: Pos,
     },
+    /// `throw e;`, `throw;` (in a `catch`: its exception again)
+    Throw {
+        value: Option<Expr>,
+        pos: Pos,
+    },
+    /// `try { } catch (T e) { } ... finally { }`
+    Try {
+        body: Block,
+        catches: Vec<Catch>,
+        finally: Option<Block>,
+        pos: Pos,
+    },
+}
+
+/// `catch (T name) { }`, `catch (T) { }`, `catch { }` (any exception).
+#[derive(Clone, Debug)]
+pub struct Catch {
+    pub ty: Option<Type>,
+    pub name: Option<String>,
+    pub body: Block,
+    pub pos: Pos,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,13 +198,13 @@ pub enum UnOp {
     Inv,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Expr {
     pub kind: ExprKind,
     pub pos: Pos,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum ExprKind {
     Int(i64),
     Float(f32),

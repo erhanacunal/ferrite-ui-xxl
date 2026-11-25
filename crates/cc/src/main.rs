@@ -262,19 +262,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 "[{} steps, {} objects live, {} collections]",
                 vm.steps, st.live_objects, st.collections
             );
-            r.map_err(|f| {
-                let p = &vm.prog;
-                let at = p
-                    .methods
-                    .get(f.method as usize)
-                    .map_or("?".to_string(), |d| {
-                        format!(
-                            "{}.{}",
-                            p.classes[d.class as usize].name, p.method_names[f.method as usize]
-                        )
-                    });
-                format!("fault: {:?} in {at} at {}", f.fault, f.pc)
-            })
+            r.map_err(|f| vm.fault_text(f))
         }
         c => Err(format!("unknown command `{c}`")),
     }

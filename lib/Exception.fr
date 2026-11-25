@@ -1,0 +1,118 @@
+namespace Ferrite;
+
+// What `throw` throws and `catch` takes (C#'s System.Exception). An
+// exception no `catch` takes ends the process, as a fault does (its class
+// and message are reported). The VM throws the ones below its own faults
+// stand for: NullReferenceException, DivideByZeroException,
+// IndexOutOfRangeException, InvalidCastException, OverflowException (a
+// negative array size), FormatException (`int.Parse`, a number format);
+// a stack overflow and running out of memory aren't exceptions.
+public class Exception {
+    private string message;
+
+    public Exception(string message = null) {
+        this.message = message;
+    }
+
+    // what happened: the message it was given, else its class's
+    public string Message => message != null ? message : DefaultMessage();
+
+    protected virtual string DefaultMessage() {
+        return "Exception of type 'Ferrite.Exception' was thrown.";
+    }
+
+    public string ToString() {
+        return Message;
+    }
+}
+
+public class NullReferenceException : Exception {
+    public NullReferenceException(string message = null) : base(message) { }
+    protected override string DefaultMessage() {
+        return "Object reference not set to an instance of an object.";
+    }
+}
+
+public class IndexOutOfRangeException : Exception {
+    public IndexOutOfRangeException(string message = null) : base(message) { }
+    protected override string DefaultMessage() {
+        return "Index was outside the bounds of the array.";
+    }
+}
+
+public class InvalidCastException : Exception {
+    public InvalidCastException(string message = null) : base(message) { }
+    protected override string DefaultMessage() {
+        return "Specified cast is not valid.";
+    }
+}
+
+public class FormatException : Exception {
+    public FormatException(string message = null) : base(message) { }
+    protected override string DefaultMessage() {
+        return "The input string was not in a correct format.";
+    }
+}
+
+public class ArithmeticException : Exception {
+    public ArithmeticException(string message = null) : base(message) { }
+    protected override string DefaultMessage() {
+        return "Overflow or underflow in the arithmetic operation.";
+    }
+}
+
+public class DivideByZeroException : ArithmeticException {
+    public DivideByZeroException(string message = null) : base(message) { }
+    protected override string DefaultMessage() {
+        return "Attempted to divide by zero.";
+    }
+}
+
+public class OverflowException : ArithmeticException {
+    public OverflowException(string message = null) : base(message) { }
+    protected override string DefaultMessage() {
+        return "Arithmetic operation resulted in an overflow.";
+    }
+}
+
+public class ArgumentException : Exception {
+    public ArgumentException(string message = null) : base(message) { }
+    protected override string DefaultMessage() {
+        return "Value does not fall within the expected range.";
+    }
+}
+
+public class ArgumentNullException : ArgumentException {
+    public ArgumentNullException(string message = null) : base(message) { }
+    protected override string DefaultMessage() {
+        return "Value cannot be null.";
+    }
+}
+
+public class ArgumentOutOfRangeException : ArgumentException {
+    public ArgumentOutOfRangeException(string message = null) : base(message) { }
+    protected override string DefaultMessage() {
+        return "Specified argument was out of the range of valid values.";
+    }
+}
+
+public class InvalidOperationException : Exception {
+    public InvalidOperationException(string message = null) : base(message) { }
+    protected override string DefaultMessage() {
+        return "Operation is not valid due to the current state of the object.";
+    }
+}
+
+public class NotSupportedException : Exception {
+    public NotSupportedException(string message = null) : base(message) { }
+    protected override string DefaultMessage() {
+        return "Specified method is not supported.";
+    }
+}
+
+public class NotImplementedException : Exception {
+    public NotImplementedException(string message = null) : base(message) { }
+    protected override string DefaultMessage() {
+        return "The method or operation is not implemented.";
+    }
+}

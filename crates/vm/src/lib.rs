@@ -232,6 +232,8 @@ pub enum Fault {
     Native(u32),
     /// `Vm::stop` asked for it (the program was stopped from outside)
     Stopped,
+    /// an exception no handler took (its handle; `Vm::exception_text`)
+    Thrown(u32),
 }
 
 /// The framework's delegate posted to the looper.
@@ -371,6 +373,10 @@ pub struct Vm {
     literals: Vec<u32>,
     ret: u32,
     limits: Limits,
+    /// the pc of the instruction `step` runs (a fault's place)
+    at: u32,
+    /// where the exception in flight was thrown: method, pc
+    thrown_at: (u32, u32),
     /// instructions executed
     pub steps: u64,
     /// run with threaded dispatch (`tc`); off: every instruction in `step`
@@ -517,6 +523,8 @@ impl Vm {
             heap: Heap::new(limits.heap_initial_words, limits.heap_limit_words),
             regs: Vec::new(),
             frames: Vec::with_capacity(limits.max_frames),
+            at: 0,
+            thrown_at: (NONE, 0),
             pinned: Vec::new(),
             literals: Vec::new(),
             ret: 0,
@@ -936,13 +944,9 @@ impl Vm {
                 Ok(true) => continue,
                 Ok(false) => return Ok(Slice::Yield),
                 Err(fault) => {
-                    let f = self.frames.last().copied();
+                    let (method, pc) = self.fault_place(fault);
                     self.end();
-                    return Err(FaultAt {
-                        fault,
-                        method: f.map_or(NONE, |f| f.method),
-                        pc: f.map_or(0, |f| f.pc),
-                    });
+                    return Err(FaultAt { fault, method, pc });
                 }
             }
         }
@@ -984,14 +988,125 @@ impl Vm {
                 .map(|_| self.ret)
         };
         result.map_err(|fault| {
-            let f = self.frames.last().copied();
+            let (method, pc) = match self.fault_place(fault) {
+                (NONE, _) => (mi, 0),
+                p => p,
+            };
             self.frames.truncate(depth);
-            FaultAt {
-                fault,
-                method: f.map_or(mi, |f| f.method),
-                pc: f.map_or(0, |f| f.pc),
-            }
+            FaultAt { fault, method, pc }
         })
+    }
+
+    /// Where `fault` happened: an exception where it was thrown, else the
+    /// top frame's instruction.
+    fn fault_place(&self, fault: Fault) -> (u32, u32) {
+        if let Fault::Thrown(_) = fault {
+            return self.thrown_at;
+        }
+        match self.frames.last() {
+            Some(f) => (f.method, f.pc),
+            None => (NONE, 0),
+        }
+    }
+
+    /// The exception class a fault is thrown as (the framework's), if it
+    /// is one a program may catch.
+    fn exception_class(&self, fault: Fault) -> Option<u32> {
+        let name = match fault {
+            Fault::NullReference => "Ferrite.NullReferenceException",
+            Fault::DivideByZero => "Ferrite.DivideByZeroException",
+            Fault::InvalidCast => "Ferrite.InvalidCastException",
+            Fault::IndexOutOfRange => "Ferrite.IndexOutOfRangeException",
+            Fault::NegativeSize => "Ferrite.OverflowException",
+            Fault::Format => "Ferrite.FormatException",
+            _ => return None,
+        };
+        self.prog.class(name)
+    }
+
+    /// `fault` in the frames above `depth` as an exception: the first
+    /// handler that covers the instruction and takes it, from the top
+    /// frame down (a frame without one is left). Err: none did (the frames
+    /// are back to `depth`), or a fault that isn't an exception.
+    fn catch(&mut self, fault: Fault, depth: usize) -> Result<(), Fault> {
+        let exc = match fault {
+            Fault::Thrown(h) => h,
+            f => {
+                let Some(class) = self.exception_class(f) else {
+                    return Err(f);
+                };
+                let method = self.frames.last().map_or(NONE, |f| f.method);
+                let h = self.new_object(class)?;
+                // the instruction that faulted
+                self.thrown_at = (method, self.at);
+                h
+            }
+        };
+        // the top frame's instruction is `at`; a caller's, its call (its
+        // pc is past it)
+        let mut at = self.at;
+        while self.frames.len() > depth {
+            let f = *self.frames.last().unwrap();
+            let class = self.heap.class_of(exc).ok_or(Fault::BadAccess)?;
+            let m = &self.prog.methods[f.method as usize];
+            let found = m.handlers.iter().find(|h| {
+                (h.start as u32) <= at
+                    && at < h.end as u32
+                    && (h.class == NONE || self.prog.is_instance(class, h.class))
+            });
+            if let Some(h) = found {
+                let (reg, target) = (f.base as usize + h.reg as usize, h.target as u32);
+                self.regs[reg] = exc;
+                self.frames.last_mut().unwrap().pc = target;
+                return Ok(());
+            }
+            self.frames.pop();
+            at = self.frames.last().map_or(0, |f| f.pc.wrapping_sub(1));
+        }
+        Err(Fault::Thrown(exc))
+    }
+
+    /// How a program ended by `f`: `fault: NullReference in A.B at 12`, or
+    /// for an exception no handler took `uncaught Ferrite.FormatException:
+    /// its message in A.B at 12`.
+    pub fn fault_text(&self, f: FaultAt) -> String {
+        let at = match self.prog.methods.get(f.method as usize) {
+            Some(d) => alloc::format!(
+                " in {}.{} at {}",
+                self.prog.classes[d.class as usize].name,
+                self.prog.method_names[f.method as usize],
+                f.pc
+            ),
+            None => String::new(),
+        };
+        match f.fault {
+            Fault::Thrown(h) => alloc::format!("uncaught {}{at}", self.exception_text(h)),
+            fault => alloc::format!("fault: {fault:?}{at}"),
+        }
+    }
+
+    /// An exception's text: its class and its message (`Ferrite.Exception`'s
+    /// `message` field), as an uncaught one is reported.
+    pub fn exception_text(&self, h: u32) -> String {
+        let Some(class) = self.heap.class_of(h) else {
+            return "an exception".into();
+        };
+        let name = self
+            .prog
+            .classes
+            .get(class as usize)
+            .map_or("?", |c| c.name.as_str());
+        let message = self
+            .prog
+            .class("Ferrite.Exception")
+            .and_then(|e| self.prog.find_field(e, "message"))
+            .and_then(|slot| self.heap.get(h, slot as usize))
+            .filter(|&s| s != 0)
+            .and_then(|s| read_str(&self.heap, s));
+        match message {
+            Some(m) => alloc::format!("{name}: {m}"),
+            None => name.into(),
+        }
     }
 
     /// Make room for method `mi`'s frame at `base`.
@@ -1452,8 +1567,10 @@ impl Vm {
                     tc::Exit::Slow => {}
                 }
             }
-            if self.step(host, depth)? {
-                return Ok(true);
+            match self.step(host, depth) {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(fault) => self.catch(fault, depth)?,
             }
             if self.steps & STOP_CHECK == 0 && self.stop.is_some_and(|f| f()) {
                 return Err(Fault::Stopped);
@@ -1479,6 +1596,7 @@ impl Vm {
         let frame_regs = method.regs as usize;
         let code = &method.code;
         let o = code[pc];
+        self.at = pc as u32;
         let a = || code[pc + 1] as usize + base;
         let b = || code[pc + 2] as usize + base;
         let c = || code[pc + 3] as usize + base;
@@ -1522,6 +1640,14 @@ impl Vm {
                 return Ok(false);
             }
             op::JMP => next = u16_at(1),
+            op::THROW => {
+                let e = self.regs[a()];
+                if e == 0 {
+                    return Err(Fault::NullReference);
+                }
+                self.thrown_at = (f.method, pc as u32);
+                return Err(Fault::Thrown(e));
+            }
             op::JZ | op::JNZ => {
                 if (self.regs[a()] == 0) == (o == op::JZ) {
                     next = u16_at(2);

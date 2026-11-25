@@ -418,14 +418,7 @@ fn spawn(pid: u32, app: &str, mct: Mct) -> Result<Proc, String> {
 }
 
 fn fault_text(vm: &Vm, f: FaultAt) -> String {
-    let p = &vm.prog;
-    match p.methods.get(f.method as usize) {
-        Some(d) => format!(
-            "fault: {:?} in {}.{} at {}",
-            f.fault, p.classes[d.class as usize].name, p.method_names[f.method as usize], f.pc
-        ),
-        None => format!("fault: {:?}", f.fault),
-    }
+    vm.fault_text(f)
 }
 
 /// Process `p` has ended with `result`: its numbers printed, the table told.

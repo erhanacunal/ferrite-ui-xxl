@@ -1,0 +1,83 @@
+namespace ErrorsDemo;
+
+using Ferrite;
+
+// Exceptions: each button does something that can go wrong (a parse, a
+// division, an index, a null, a rule of the app's own) inside a `try`;
+// what was caught is shown, and a `finally` counts the tries either way.
+// "Uncaught" throws one no `catch` takes: the process ends and the board
+// prints it. Key q (or a message 0) quits.
+class EmptyName : ArgumentException {
+    public EmptyName() : base("A name can't be empty.") { }
+}
+
+class Program {
+    Window window;
+    TextView result;
+    TextView count;
+    int tries;
+    int caught;
+
+    int Divide(int a, int b) { return a / b; }
+
+    void Check(string name) {
+        if (name.Length == 0) { throw new EmptyName(); }
+    }
+
+    void Try(string what, Action action) {
+        try {
+            action();
+            Show($"{what}: fine", 0xff81c784);
+        } catch (ArgumentException e) {
+            caught++;
+            Show($"{what}: the app's rule: {e.Message}", 0xffffb74d);
+        } catch (Exception e) {
+            caught++;
+            Show($"{what}: {e.Message}", 0xffe57373);
+        } finally {
+            tries++;
+            count.Text = $"{tries} tries, {caught} caught";
+        }
+    }
+
+    void Show(string text, int color) {
+        result.Text = text;
+        result.TextColor = color;
+    }
+
+    Button Case(string text, Action action) {
+        return new Button(text, onClick: b => Try(text, action));
+    }
+
+    void On(int what, int arg, string text) {
+        if (what == 0 || (Input.IsKey(what) && arg == 'q')) {
+            Looper.Quit();
+        }
+    }
+
+    void Main() {
+        result = new TextView("Tap one.", size: 30);
+        count = new TextView("", size: 24, color: 0xffcfd8dc);
+        string none = null;
+        int[] three = new int[3];
+        window = new Window(new Container(
+            color: 0xff11171a,
+            padding: 32,
+            child: new Column(
+                crossAxis: CrossAxis.Start,
+                spacing: 16,
+                children: new View[] {
+                    new TextView("Exceptions", size: 40),
+                    Case("Parse \"42\"", () => Debug.Print(int.Parse("42"))),
+                    Case("Parse \"x\"", () => Debug.Print(int.Parse("x"))),
+                    Case("Divide by 0", () => Debug.Print(Divide(1, 0))),
+                    Case("Index 5 of 3", () => three[5] = 1),
+                    Case("A null's length", () => Debug.Print(none.Length)),
+                    Case("An empty name", () => Check("")),
+                    new Button("Uncaught", onClick: b => { throw new InvalidOperationException("No one catches this."); }),
+                    result,
+                    count
+                })));
+        window.Handler = On;
+    }
+}

@@ -102,6 +102,10 @@ ops! {
     JZ       = 0x07, RL,   "jz";
     /// jump if `a != 0`
     JNZ      = 0x08, RL,   "jnz";
+    /// throw exception `a` (null: a `NullReferenceException`): to the
+    /// first of the method's handlers that covers this instruction and
+    /// takes its class, else the caller's, and so on
+    THROW    = 0x09, R,    "throw";
 
     // int arithmetic: `a = b op c` (wrapping; DIV/REM fault on 0)
     ADD      = 0x10, RRR,  "add";
