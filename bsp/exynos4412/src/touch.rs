@@ -1,5 +1,6 @@
 //! The touch screen (CPU0): the Atmel mXT1664S on I2C5, its touches as
-//! messages to the foreground process (`procs::send`).
+//! messages to the window under the finger (`procs::send`: where it went
+//! down, the status bar or the app in front).
 //!
 //! [`task`] sleeps on the CHG line's interrupt (low while the controller
 //! holds messages) and reads each message with an async I2C transfer. A T9
@@ -94,7 +95,7 @@ pub async fn task(t: Touch) {
             arg: (x | y << 12 | (id as u32) << 24) as i32,
             text: None,
         };
-        // no process, or its queue full: the touch is lost
+        // no window, or its queue full: the touch is lost
         let _ = procs::send(None, msg);
     }
 }

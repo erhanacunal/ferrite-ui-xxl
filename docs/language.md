@@ -43,7 +43,12 @@ carry no state).
   label = "Shapes"            # display name (optional)
   kind = "app"                # or "library" (default: app)
   permissions = ["storage"]   # an app's: internet, storage, location,
-                              # audio, settings, packages
+                              # audio, settings, packages, windows
+  window = "app"              # an app's window: "app" (default: the
+                              # screen's size, one in front) or
+                              # "statusbar" (a strip along the top, over
+                              # the app); any but "app" needs the
+                              # permission `windows`
 
   [requires]                  # libraries with minimum versions
   "com.example.geo" = 2
@@ -53,7 +58,7 @@ carry no state).
   their path there (`res/icons/star.png` is `icons/star.png`): images for
   `Image.Load`.
 
-  The module records the package id, version, label, permissions and what
+  The module records the package id, version, label, permissions, window and what
   it requires: the manifest's libraries, plus every package its code imports
   from (at the version compiled against; the framework `ferrite.framework`
   is always available). The loader refuses a module whose required packages
@@ -163,7 +168,12 @@ carry no state).
   clipped) record a frame,
   `Screen.Show()` hands it to the display, which shows the foreground app's
   latest (the newest app that has shown one); `Screen.Width()` /
-  `Height()`. `Screen.DrawText(x, y, text, size, color)` draws text in the
+  `Height()`: the app's window (an app's: the screen; the status bar's:
+  its strip). `Screen.Inset(edge)` (0 left, 1 top, 2 right, 3 bottom;
+  `InsetLeft()`, `InsetTop()`, ...) is how much of the window's edge the
+  system covers (the status bar along an app's top); a message
+  `Input.Insets` (`Input.IsInsets(what)`) comes when they change, and
+  `Window` keeps its content inside them. `Screen.DrawText(x, y, text, size, color)` draws text in the
   default font (Roboto, FreeType, anti-aliased) at `size` pixels per em,
   its baseline from (x, y); `Screen.TextWidth(text, size)`,
   `TextAscent(size)`, `LineHeight(size)` measure (`examples/text`).
@@ -321,7 +331,9 @@ carry no state).
   `Animator.MixColor(from, to, t)` is a color between two. Frames:
   `Looper.PostFrame(action)` runs with the next frame's work (Android's
   `Choreographer`): everything posted until then together, a frame's time
-  (16.7 ms) after the last such turn, before the window draws; a step
+  (16.7 ms; on the board the display's, at its vsync) after the last such
+  turn, before the window draws; none while the app's window isn't on the
+  screen (what was posted runs when it is again); a step
   posts itself again from there (`ScrollView`'s fling does). In the
   widgets: a `Switch`'s thumb slides, `ProgressBar.AnimateTo(value,
   duration)`, `ProgressBar.Indeterminate`; a `CompoundButton` subclass

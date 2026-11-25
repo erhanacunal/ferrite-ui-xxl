@@ -158,11 +158,15 @@ public class Window {
     private void Traverse() {
         scheduled = false;
         if (content.LayoutRequested) {
-            // the screen, exactly
-            int w = Screen.Width();
-            int h = Screen.Height();
+            // the window less what the system covers of it, exactly
+            int left = Screen.InsetLeft();
+            int top = Screen.InsetTop();
+            int w = Screen.Width() - left - Screen.InsetRight();
+            int h = Screen.Height() - top - Screen.InsetBottom();
+            if (w < 0) { w = 0; }
+            if (h < 0) { h = 0; }
             content.Layout(w, w, h, h);
-            content.MoveTo(0, 0);
+            content.MoveTo(left, top);
         }
         content.Update(canvas);
         content.Show();
@@ -171,7 +175,14 @@ public class Window {
     private void OnMessage(int what, int arg, string text) {
         if (Input.IsTouch(what)) {
             // the first finger only
-            if (Input.Finger(arg) == 0) { content.DispatchTouch(what, Input.X(arg), Input.Y(arg)); }
+            if (Input.Finger(arg) == 0) {
+                int x = Input.X(arg);
+                int y = Input.Y(arg);
+                content.DispatchTouch(what, content.LocalX(x, y), content.LocalY(x, y));
+            }
+        } else if (Input.IsInsets(what)) {
+            content.RequestLayout();
+            Schedule();
         } else if (Handler != null) {
             Handler(what, arg, text);
         }

@@ -16,8 +16,18 @@ namespace Ferrite;
 // Android: the last one called acts first), a Clear apart. Save / Restore
 // take the clip and the matrix back.
 public class Screen {
+    // the app's window, in pixels (an app's: the screen)
     public static extern int Width();
     public static extern int Height();
+    // how much of the window's edge `edge` (0 left, 1 top, 2 right, 3
+    // bottom) something of the system covers, in pixels: the status bar
+    // along an app's top. What is drawn there doesn't show; Window keeps
+    // its content inside. A message Input.Insets tells when they change.
+    public static extern int Inset(int edge);
+    public static int InsetLeft() { return Inset(0); }
+    public static int InsetTop() { return Inset(1); }
+    public static int InsetRight() { return Inset(2); }
+    public static int InsetBottom() { return Inset(3); }
     // the whole screen in `color` (what was recorded before it is dropped);
     // under a ClipRect, the clip only
     public static extern void Clear(int color);

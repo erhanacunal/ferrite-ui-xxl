@@ -10,5 +10,5 @@ pub mod op;
 
 pub use module::{
     ClassDef, FieldDef, Kind, MemberRef, MethodDef, Module, ReadError, Require, TypeRef,
-    permissions,
+    permissions, window,
 };

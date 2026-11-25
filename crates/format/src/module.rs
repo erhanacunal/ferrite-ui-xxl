@@ -15,7 +15,7 @@
 //! Layout (little-endian):
 //!
 //! ```text
-//! magic "FRX\0"  version u16  flags u16
+//! magic "FRX\0"  version u16  flags u16 (bits 0-3: an app's window, `window`)
 //! name u32 (string: package id)  package version u32  entry u32 (own class or NONE)
 //! label u32 (string or NONE)  permissions u32
 //! requires:       count u16, each: package id u32, minimum version u32
@@ -81,20 +81,47 @@ pub mod permissions {
     pub const SETTINGS: u32 = 1 << 4;
     /// install / remove packages
     pub const PACKAGES: u32 = 1 << 5;
+    /// a window that isn't an app's (`window`: the status bar)
+    pub const WINDOWS: u32 = 1 << 6;
 
     /// Manifest names, by bit.
-    pub const NAMES: [(&str, u32); 6] = [
+    pub const NAMES: [(&str, u32); 7] = [
         ("internet", INTERNET),
         ("storage", STORAGE),
         ("location", LOCATION),
         ("audio", AUDIO),
         ("settings", SETTINGS),
         ("packages", PACKAGES),
+        ("windows", WINDOWS),
     ];
     pub const ALL: u32 = (1 << NAMES.len()) - 1;
 
     pub fn by_name(name: &str) -> Option<u32> {
         NAMES.iter().find(|(n, _)| *n == name).map(|&(_, b)| b)
+    }
+}
+
+/// What an app's window is (its manifest's `window`; the module's flags,
+/// bits 0-3): where the window manager puts it and how large it is. Any
+/// but [`APP`](window::APP) needs the permission `windows`.
+pub mod window {
+    /// the screen's size, one in front at a time
+    pub const APP: u16 = 0;
+    /// a strip along the top, over the app in front
+    pub const STATUS_BAR: u16 = 1;
+
+    /// the flags' bits it is in
+    pub const MASK: u16 = 0xf;
+
+    /// Manifest names, by value.
+    pub const NAMES: [(&str, u16); 2] = [("app", APP), ("statusbar", STATUS_BAR)];
+
+    pub fn by_name(name: &str) -> Option<u16> {
+        NAMES.iter().find(|(n, _)| *n == name).map(|&(_, v)| v)
+    }
+
+    pub fn name(v: u16) -> Option<&'static str> {
+        NAMES.iter().find(|(_, w)| *w == v).map(|&(n, _)| n)
     }
 }
 
@@ -296,6 +323,8 @@ pub struct Module {
     pub label: u32,
     /// `permissions` bits an app asks for (a library: 0)
     pub permissions: u32,
+    /// an app's [`window`] (a library: 0)
+    pub window: u16,
     /// packages it imports from (or declared it needs), with minimum versions
     pub requires: Vec<Require>,
     /// its files, by name
@@ -343,7 +372,7 @@ impl Module {
         let mut w = Vec::new();
         w.extend_from_slice(&MAGIC);
         put16(&mut w, VERSION);
-        put16(&mut w, 0);
+        put16(&mut w, self.window & window::MASK);
         put32(&mut w, self.name);
         put32(&mut w, self.package_version);
         put32(&mut w, self.entry);
@@ -431,8 +460,12 @@ impl Module {
         if r.u16()? != VERSION {
             return Err(ReadError::Version);
         }
-        r.u16()?;
+        let flags = r.u16()?;
+        if flags & !window::MASK != 0 {
+            return Err(ReadError::Version);
+        }
         let mut m = Module {
+            window: flags,
             name: r.u32()?,
             package_version: r.u32()?,
             entry: r.u32()?,
@@ -645,6 +678,7 @@ mod tests {
             entry: 0,
             label: 3,
             permissions: permissions::INTERNET | permissions::AUDIO,
+            window: window::STATUS_BAR,
             requires: vec![Require {
                 name: 3,
                 version: 2,

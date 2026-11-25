@@ -16,6 +16,13 @@
 //! message not due, or none) is woken by a message or a kill. A woken one
 //! goes first: the one running on its core gives up the rest of its slice
 //! ([`woken`], looked at every [`CHUNK`] instructions).
+//!
+//! The windows (docs/plan.md, "Windows and the compositor"): a process
+//! that has shown a frame is one, of its app's kind
+//! (`ferrite_format::window`). The display task says which are on the
+//! screen ([`set_shown`]: the others' frames are held) and what the status
+//! bar covers of the apps ([`set_insets`]); a touch goes to the window
+//! under the finger where it went down, until it lifts ([`send`]).
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -29,6 +36,7 @@ use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
 use exynos_4412_rs::drivers::power::BootMode;
 use exynos_4412_rs::smp::SpinLock;
+use ferrite_format::window;
 use ferrite_gfx::List;
 
 /// Instructions per turn: ~5 ms at 1400 MHz.
@@ -66,8 +74,20 @@ static NEXT_WAKE: [AtomicU64; CORES.len()] = [const { AtomicU64::new(u64::MAX) }
 /// process showed a frame, or one that had one ended.
 pub static FRAME: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
-/// Counts every [`send`]: a process looks at its mailbox only when it moved.
+/// Counts every [`send`] and change of a window's state: a process looks
+/// at its mailbox only when it moved.
 static SENT: AtomicU32 = AtomicU32::new(0);
+
+/// The frame clock (the display's frame interrupt): when the last vsync
+/// began (µs, `Instant`; 0: none known) and the time from one to the next.
+pub static VSYNC_US: AtomicU64 = AtomicU64::new(0);
+pub static FRAME_US: AtomicU32 = AtomicU32::new(16_667);
+
+/// What the status bar covers of an app's top, in pixels ([`set_insets`]).
+static INSET_TOP: AtomicU32 = AtomicU32::new(0);
+
+/// Fingers a touch screen tells apart (`arg`'s bits 24-27).
+const FINGERS: usize = 16;
 
 /// A message for a process's looper (`Vm::deliver`).
 pub struct Msg {
@@ -87,6 +107,28 @@ struct Mailbox {
     waker: Option<Waker>,
     /// the last frame it showed (`Screen.Show()`)
     frame: Option<Arc<List>>,
+    /// its window's kind (`ferrite_format::window`)
+    kind: u16,
+    /// frames come: it has no window yet, or its window is on the screen
+    shown: bool,
+    /// `shown` or its insets changed: its task hasn't taken it ([`take`])
+    changed: bool,
+}
+
+/// A window: a process that has shown a frame, its newest one.
+pub struct Window {
+    pub pid: u32,
+    pub kind: u16,
+    pub frame: Arc<List>,
+}
+
+/// What a process's task takes ([`take`]).
+#[derive(Default)]
+pub struct Mail {
+    pub msgs: VecDeque<Msg>,
+    /// its window's state, if it changed: whether frames come, and its
+    /// top inset
+    pub state: Option<(bool, u32)>,
 }
 
 #[derive(Clone)]
@@ -99,6 +141,8 @@ pub struct Info {
     pub steps: u64,
     /// "" while it runs; then "ok", "killed", a fault or a load error
     pub result: String,
+    /// its window's kind (an app's until it is loaded)
+    pub kind: u16,
     /// asked to end: its task ends after the slice it is in
     kill: bool,
 }
@@ -109,6 +153,10 @@ struct Shared {
     /// the running ones'
     boxes: Vec<Mailbox>,
     last_pid: u32,
+    /// the windows on the screen: the app, the status bar
+    on: [Option<u32>; 2],
+    /// per finger down: the process its touch goes to (0: none)
+    fingers: [u32; FINGERS],
 }
 
 impl Shared {
@@ -116,11 +164,32 @@ impl Shared {
         self.boxes.iter_mut().find(|b| b.pid == pid)
     }
 
-    /// The foreground process: the newest one that has shown a frame, else
-    /// the newest one.
+    /// The foreground process: the newest app that has shown a frame, else
+    /// the newest app.
     fn foreground(&self) -> Option<&Mailbox> {
-        let drawn = self.boxes.iter().rev().find(|b| b.frame.is_some());
-        drawn.or(self.boxes.last())
+        let mut apps = self.boxes.iter().rev().filter(|b| b.kind == window::APP);
+        let drawn = apps.clone().find(|b| b.frame.is_some());
+        drawn.or(apps.next())
+    }
+
+    /// Who a touch (`what` -2 down, -3 moved, -4 lifted; `arg`'s y in bits
+    /// 12-23, finger in 24-27) goes to: the window under the finger where
+    /// it went down (the status bar over its lines, else the app in
+    /// front), until it lifts. Both windows start at the screen's corner:
+    /// the point is the window's as it is.
+    fn touched(&mut self, what: i32, arg: i32) -> Option<u32> {
+        let finger = (arg >> 24) as usize & (FINGERS - 1);
+        let y = (arg >> 12) as u32 & 0xfff;
+        if what == -2 {
+            let bar = self.on[1].filter(|_| y < INSET_TOP.load(Ordering::Relaxed));
+            let to = bar.or(self.on[0]).or(self.foreground().map(|b| b.pid));
+            self.fingers[finger] = to.unwrap_or(0);
+        }
+        let to = self.fingers[finger];
+        if what == -4 {
+            self.fingers[finger] = 0;
+        }
+        (to != 0).then_some(to)
     }
 
     /// `NEXT_WAKE` of core `at` after a change.
@@ -129,7 +198,13 @@ impl Shared {
             .boxes
             .iter()
             .filter(|b| b.at == at && b.waiting)
-            .map(|b| if b.msgs.is_empty() { b.wake_at } else { 0 })
+            .map(|b| {
+                if b.msgs.is_empty() && !b.changed {
+                    b.wake_at
+                } else {
+                    0
+                }
+            })
             .min()
             .unwrap_or(u64::MAX);
         NEXT_WAKE[at].store(t, Ordering::Release);
@@ -140,6 +215,8 @@ static SHARED: SpinLock<Shared> = SpinLock::new(Shared {
     procs: Vec::new(),
     boxes: Vec::new(),
     last_pid: 0,
+    on: [None; 2],
+    fingers: [0; FINGERS],
 });
 
 /// Asks for package `app` to run: its pid, or None when [`MAX`] run or
@@ -167,6 +244,9 @@ pub fn run(app: &str) -> Option<u32> {
         wake_at: u64::MAX,
         waker: None,
         frame: None,
+        kind: window::APP,
+        shown: true,
+        changed: false,
     });
     s.procs.push(Info {
         pid,
@@ -175,20 +255,90 @@ pub fn run(app: &str) -> Option<u32> {
         running: true,
         steps: 0,
         result: String::new(),
+        kind: window::APP,
         kill: false,
     });
     Some(pid)
 }
 
-/// Ends process `pid` (None: every one) after its current slice, or at
-/// once if it waits.
+/// Process `pid`'s app is loaded: its window is of `kind`.
+pub fn set_kind(pid: u32, kind: u16) {
+    let mut s = SHARED.lock();
+    if let Some(p) = s.procs.iter_mut().find(|p| p.pid == pid) {
+        p.kind = kind;
+    }
+    if let Some(b) = s.mailbox(pid) {
+        b.kind = kind;
+        // its insets, at its first look
+        b.changed = true;
+        SENT.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// The display's: the windows on the screen now (the app, the status
+/// bar). A process whose window isn't gets no frames meanwhile.
+pub fn set_shown(on: &[Option<u32>; 2]) {
+    let mut wake = Vec::new();
+    {
+        let mut s = SHARED.lock();
+        s.on = *on;
+        let mut cores = 0u32;
+        for b in s.boxes.iter_mut() {
+            let shown = b.frame.is_none() || on.contains(&Some(b.pid));
+            if shown != b.shown {
+                b.shown = shown;
+                b.changed = true;
+                cores |= 1 << b.at;
+                wake.extend(b.waker.take());
+            }
+        }
+        changed(&s, cores);
+    }
+    wake.into_iter().for_each(Waker::wake);
+}
+
+/// The display's: the status bar covers `top` pixels of the apps' top.
+pub fn set_insets(top: u32) {
+    if INSET_TOP.swap(top, Ordering::AcqRel) == top {
+        return;
+    }
+    let mut wake = Vec::new();
+    {
+        let mut s = SHARED.lock();
+        let mut cores = 0u32;
+        for b in s.boxes.iter_mut().filter(|b| b.kind == window::APP) {
+            b.changed = true;
+            cores |= 1 << b.at;
+            wake.extend(b.waker.take());
+        }
+        changed(&s, cores);
+    }
+    wake.into_iter().for_each(Waker::wake);
+}
+
+/// Mailboxes on `cores` (bits: indices in [`CORES`]) changed.
+fn changed(s: &Shared, cores: u32) {
+    if cores != 0 {
+        SENT.fetch_add(1, Ordering::Release);
+    }
+    for at in (0..CORES.len()).filter(|at| cores & 1 << at != 0) {
+        s.rewake(at);
+    }
+}
+
+/// Ends process `pid` (None: every app; what isn't one, the status bar,
+/// only by its pid) after its current slice, or at once if it waits.
 pub fn kill(pid: Option<u32>) {
     let mut wake = Vec::new();
     {
         let mut s = SHARED.lock();
         let Shared { procs, boxes, .. } = &mut *s;
         for p in procs.iter_mut() {
-            if p.running && pid.is_none_or(|w| w == p.pid) {
+            let meant = match pid {
+                Some(w) => w == p.pid,
+                None => p.kind == window::APP,
+            };
+            if p.running && meant {
                 p.kill = true;
                 let b = boxes.iter_mut().find(|b| b.pid == p.pid);
                 wake.extend(b.and_then(|b| b.waker.take()));
@@ -198,13 +348,17 @@ pub fn kill(pid: Option<u32>) {
     wake.into_iter().for_each(Waker::wake);
 }
 
-/// A message for process `pid`'s looper (None: the foreground, the newest
-/// that has shown a frame, else the newest): the pid it went to.
+/// A message for process `pid`'s looper: the pid it went to. None: a
+/// touch to the window it is on (`Shared::touched`), anything else to the
+/// foreground (the newest app that has shown a frame, else the newest).
 pub fn send(pid: Option<u32>, msg: Msg) -> Result<u32, &'static str> {
     let (pid, waker) = {
         let mut s = SHARED.lock();
         let pid = match pid {
             Some(p) => p,
+            None if (-4..=-2).contains(&msg.what) => {
+                s.touched(msg.what, msg.arg).ok_or("no window there")?
+            }
             None => s.foreground().ok_or("no process runs")?.pid,
         };
         let b = s.mailbox(pid).ok_or("no such process")?;
@@ -232,31 +386,42 @@ pub fn show(pid: u32, frame: List) {
 }
 
 /// The windows: each process that has shown a frame with its last one,
-/// oldest first. The last is the foreground, what the screen shows.
-pub fn windows() -> Vec<(u32, Arc<List>)> {
+/// oldest first. The last of a kind is the one the screen shows.
+pub fn windows() -> Vec<Window> {
     let s = SHARED.lock();
     s.boxes
         .iter()
-        .filter_map(|b| Some((b.pid, b.frame.clone()?)))
+        .filter_map(|b| {
+            Some(Window {
+                pid: b.pid,
+                kind: b.kind,
+                frame: b.frame.clone()?,
+            })
+        })
         .collect()
 }
 
-/// The messages for process `pid`, taken, if any was sent since `seen`
-/// (updated).
-pub fn take(pid: u32, seen: &mut u32) -> VecDeque<Msg> {
+/// The messages for process `pid` and its window's state if it changed,
+/// taken, if anything was sent since `seen` (updated).
+pub fn take(pid: u32, seen: &mut u32) -> Mail {
     let sent = SENT.load(Ordering::Acquire);
     if sent == *seen {
-        return VecDeque::new();
+        return Mail::default();
     }
     *seen = sent;
     let mut s = SHARED.lock();
     match s.mailbox(pid) {
-        Some(b) if !b.msgs.is_empty() => {
+        Some(b) if !b.msgs.is_empty() || b.changed => {
+            let top = match b.kind {
+                window::APP => INSET_TOP.load(Ordering::Relaxed),
+                _ => 0,
+            };
+            let state = core::mem::take(&mut b.changed).then_some((b.shown, top));
             let (at, msgs) = (b.at, core::mem::take(&mut b.msgs));
             s.rewake(at);
-            msgs
+            Mail { msgs, state }
         }
-        _ => VecDeque::new(),
+        _ => Mail::default(),
     }
 }
 
@@ -272,13 +437,13 @@ pub fn wait(pid: u32, t: Option<u64>) {
     }
 }
 
-/// Whether waiting process `pid` is to run: a message or a kill came
-/// (otherwise `waker` is woken when one does).
+/// Whether waiting process `pid` is to run: a message or a kill came, or
+/// its window's state changed (otherwise `waker` is woken when one does).
 pub fn poll_wake(pid: u32, waker: &Waker) -> bool {
     let mut s = SHARED.lock();
     let killed = s.procs.iter().any(|p| p.pid == pid && p.kill);
     match s.mailbox(pid) {
-        Some(b) if !killed && b.msgs.is_empty() => {
+        Some(b) if !killed && b.msgs.is_empty() && !b.changed => {
             match &mut b.waker {
                 Some(w) => w.clone_from(waker),
                 None => b.waker = Some(waker.clone()),
@@ -346,9 +511,13 @@ pub fn ended(pid: u32, steps: u64, result: String) {
     }
 }
 
-/// Running processes (asked for or started).
+/// Running apps (asked for or started); not the status bar.
 pub fn running() -> usize {
-    SHARED.lock().procs.iter().filter(|p| p.running).count()
+    let s = SHARED.lock();
+    s.procs
+        .iter()
+        .filter(|p| p.running && p.kind == window::APP)
+        .count()
 }
 
 /// Every process known: running ones and the last ended ones.

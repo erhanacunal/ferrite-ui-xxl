@@ -2,10 +2,11 @@
 //! (`lib/`) and the app (`FERRITE_APP`, a package directory; default
 //! `examples/hello`) into `bundle.bin`, which the firmware runs. Libraries
 //! the app requires besides the framework are `<id>.frx` files in the
-//! `FERRITE_LIBS` directories (`;`-separated).
+//! `FERRITE_LIBS` directories (`;`-separated). The status bar
+//! (`examples/statusbar`) goes in too: the firmware runs it at boot.
 //!
-//! bundle.bin: count u32, then each module (dependencies first, the app
-//! last): length u32 + its `.frx` bytes.
+//! bundle.bin: count u32, then each module (dependencies first, the status
+//! bar, the app last): length u32 + its `.frx` bytes.
 
 use std::path::{Path, PathBuf};
 use std::{env, fs};
@@ -33,7 +34,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=FERRITE_APP");
     println!("cargo:rerun-if-env-changed=FERRITE_LIBS");
     println!("cargo:rerun-if-env-changed=FERRITE_MHZ");
-    for d in [&lib, &app].into_iter().chain(&dirs) {
+    let bar = root.join("examples/statusbar");
+    for d in [&lib, &app, &bar].into_iter().chain(&dirs) {
         println!("cargo:rerun-if-changed={}", d.display());
     }
 
@@ -53,6 +55,10 @@ fn main() {
     let mut modules = libs
         .closure(&requires_ids(&app_mod))
         .unwrap_or_else(|e| fail(e));
+    let (bar_mod, bar_man) = build_package(&bar, Some(&libs)).unwrap_or_else(|e| fail(e));
+    if bar_man.id != man.id {
+        modules.push(bar_mod);
+    }
     modules.push(app_mod);
 
     let mut bundle = (modules.len() as u32).to_le_bytes().to_vec();

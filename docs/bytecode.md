@@ -5,7 +5,9 @@ it, the VM reads it. This page explains; the code is the reference.
 
 ## Module (`.frx`)
 
-Little-endian. Header `FRX\0`, version (8), flags, package id (string),
+Little-endian. Header `FRX\0`, version (8), flags (bits 0-3: an app's
+window, `window::NAMES`: 0 an app's, 1 the status bar; the others 0),
+package id (string),
 package version, entry class (an own class, `Program`, or `NONE` =
 0xFFFFFFFF for a library), label (string or `NONE`), permission bits
 (`permissions::NAMES`; a library: 0), requires (count u16, each a package

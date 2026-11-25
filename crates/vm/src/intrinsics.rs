@@ -55,6 +55,7 @@ enum Op {
     Send,
     ScreenWidth,
     ScreenHeight,
+    ScreenInset,
     ScreenClear,
     FillRect,
     ScreenShow,
@@ -153,6 +154,7 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (PROCESS, "Send", Op::Send, &[I, I, I, S], B),
     (SCREEN, "Width", Op::ScreenWidth, &[], I),
     (SCREEN, "Height", Op::ScreenHeight, &[], I),
+    (SCREEN, "Inset", Op::ScreenInset, &[I], I),
     (SCREEN, "Clear", Op::ScreenClear, &[I], V),
     (SCREEN, "FillRect", Op::FillRect, &[I, I, I, I, I], V),
     (SCREEN, "Show", Op::ScreenShow, &[], V),
@@ -412,6 +414,7 @@ impl Vm {
             Op::ProcessId => self.pid,
             Op::ScreenWidth => self.screen.0,
             Op::ScreenHeight => self.screen.1,
+            Op::ScreenInset => self.insets[(a(0) & 3) as usize],
             Op::ScreenClear => {
                 self.drawing()?.clear(a(0));
                 0

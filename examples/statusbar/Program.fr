@@ -1,0 +1,52 @@
+namespace StatusBar;
+
+using Ferrite;
+
+// The status bar: an app like any other, its window a strip along the
+// screen's top, over the app in front (package.toml: window = "statusbar",
+// with the permission `windows`). The time since the board started, every
+// second; a touch on it is its own (counted, to show it).
+class Bar : Container {
+    public Action Tapped;
+
+    public Bar(View child) : base(child, color: 0xff0b1014, padding: 4) { }
+
+    public override bool OnTouch(int action, int x, int y) {
+        if (Input.IsUp(action) && Tapped != null) { Tapped(); }
+        return true;
+    }
+}
+
+class Program {
+    Window window;
+    TextView clock;
+    TextView taps;
+    int count;
+
+    string Two(int n) { return n < 10 ? "0" + n : "" + n; }
+
+    void Tick() {
+        int s = Looper.Millis() / 1000;
+        clock.Text = Two(s / 3600) + ":" + Two(s / 60 % 60) + ":" + Two(s % 60);
+        Looper.PostDelayed(1000 - Looper.Millis() % 1000, Tick);
+    }
+
+    void Tap() {
+        count++;
+        taps.Text = count + (count == 1 ? " tap" : " taps");
+    }
+
+    void Main() {
+        clock = new TextView(size: 20, color: 0xffeceff1);
+        taps = new TextView(size: 20, color: 0xff90a4ae);
+        Bar bar = new Bar(new Row(spacing: 12, children: new View[] {
+            new TextView("Ferrite", size: 20, color: 0xff4fc3f7),
+            new Spacer(),
+            taps,
+            clock,
+        }));
+        bar.Tapped = Tap;
+        window = new Window(bar);
+        Tick();
+    }
+}

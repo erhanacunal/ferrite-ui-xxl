@@ -66,9 +66,13 @@ Working branch: `main`.
   into the image; `main.rs` runs apps as processes (`procs.rs`: a task each
   on CPU1-2's executors, mailboxes for their loopers; CPU0 keys/restarts),
   `display.rs` (CPU0: the panel; a surface per window, two buffers of the
-  screen's size and the player's `Retained`: the foreground's newest list
-  played into its own, window 0 switched to it; the two windows behind keep
-  theirs, older ones are played whole when they show again;
+  window's size and the player's `Retained`: the newest app's list
+  played into its own, FIMD window 0 switched to it, the status bar's
+  (`examples/statusbar`, in the image, run at boot; manifest `window =
+  "statusbar"`) on FIMD window 1 over it; the two apps behind keep
+  theirs, older ones are played whole when they show again; the FIMD's
+  frame interrupt (`on_interrupt`) is the frame clock: `procs::VSYNC_US` /
+  `FRAME_US` to each VM, frames held for windows not on the screen;
   `GET /api/screen[?scale=N]` a BMP of it), `gpu.rs` (the Mali-400
   player, one for all windows: what it keeps from frame to frame is the
   surface's, `Retained`, swapped in for a play: a list as `ui_flat` quads, a glyph atlas, image textures, in
@@ -82,7 +86,8 @@ Working branch: `main`.
   `tools/shaderc` in WSL: `shaderc.py -o src/shaders.rs shaders/ui_flat.vert
   shaders/ui_solid.vert`, then the header by hand; `ui_flat` is xl's,
   `ui_solid` the same without the texel, for plain colours), `touch.rs` (CPU0: mXT
-  touches as messages to the foreground),
+  touches as messages to the window under the finger: `procs::send`, which
+  also keeps the windows' state: kind, shown, insets),
   `storage.rs` (USERDATA ext4: `xxl/packages/<id>.frx`, `xxl/boot.txt`;
   `system/` WiFi files shared with uart_boot and ferrite-ui-xl), `net.rs`
   (CPU3: WiFi + the HTTP API, table in its header), `apps.rs` (package

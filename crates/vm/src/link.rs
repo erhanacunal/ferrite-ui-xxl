@@ -19,7 +19,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use ferrite_format::module::{NONE, class_flags, flags};
 use ferrite_format::op::{self, Fmt};
-use ferrite_format::{Kind, MethodDef, Module, TypeRef, permissions};
+use ferrite_format::{Kind, MethodDef, Module, TypeRef, permissions, window};
 
 use crate::heap::{Layout, Refs};
 
@@ -40,6 +40,9 @@ pub enum LoadError {
     NotRequired(String),
     /// unknown permission bits, or permissions on a library
     BadPermissions,
+    /// an unknown window, one on a library, or one that isn't an app's
+    /// without the permission `windows`
+    BadWindow,
     /// an imported class no loaded module defines
     MissingClass(String),
     /// `Class.method` / `Class.field` not found along the class chain
@@ -128,6 +131,8 @@ pub struct Program {
     pub packages: Vec<Package>,
     /// granted permissions: the app's (`permissions` bits)
     pub permissions: u32,
+    /// the app's window (`ferrite_format::window`)
+    pub window: u16,
     by_name: BTreeMap<String, u32>,
 }
 
@@ -188,7 +193,7 @@ impl Program {
     /// program is left as it was.
     pub fn load(&mut self, module: Module, natives: &mut impl Natives) -> Result<(), LoadError> {
         let (nc, nm, nl) = (self.classes.len(), self.methods.len(), self.literals.len());
-        let (entry, perms) = (self.entry, self.permissions);
+        let (entry, perms, win) = (self.entry, self.permissions, self.window);
         let r = self.link(module, natives);
         if r.is_err() {
             for c in self.classes.drain(nc..) {
@@ -204,6 +209,7 @@ impl Program {
             }
             self.entry = entry;
             self.permissions = perms;
+            self.window = win;
         }
         r
     }
@@ -283,6 +289,12 @@ impl Program {
         }
         if m.permissions & !permissions::ALL != 0 || m.entry == NONE && m.permissions != 0 {
             return Err(LoadError::BadPermissions);
+        }
+        if window::name(m.window).is_none()
+            || m.window != window::APP
+                && (m.entry == NONE || m.permissions & permissions::WINDOWS == 0)
+        {
+            return Err(LoadError::BadWindow);
         }
         let mut required = Vec::with_capacity(m.requires.len());
         for r in &m.requires {
@@ -493,6 +505,7 @@ impl Program {
         }
         if m.entry != NONE {
             self.permissions = m.permissions;
+            self.window = m.window;
         }
         self.packages.push(Package {
             id: m.str(m.name).to_string(),

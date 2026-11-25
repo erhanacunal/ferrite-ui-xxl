@@ -140,6 +140,8 @@ struct Message {
     due: u64,
     /// posting order, among equal `due`
     seq: u64,
+    /// posted for a frame (`Looper.PostFrame`): held with the frames
+    frame: bool,
     work: Work,
 }
 
@@ -268,6 +270,15 @@ pub struct Vm {
     pub frame_us: u64,
     /// the frame `Looper.PostFrame` last posted to: its time
     frame_at: u64,
+    /// a time the display's frames begin at (µs, as `now`; 0: none known):
+    /// they tick every `frame_us` from it, and `Looper.PostFrame`'s frames
+    /// follow the ticks (the host sets it: its last vsync)
+    pub vsync: u64,
+    /// no frame comes (`hold_frames`): what `Looper.PostFrame` posts waits
+    frames_held: bool,
+    /// what covers the window's edges, in pixels: left, top, right, bottom
+    /// (`Screen.Inset`; the host sets it)
+    pub insets: [u32; 4],
     /// `Looper.Quit()` was called: done once the running method returns
     quit: bool,
     /// `Ferrite.Action.Invoke`'s vtable slot (`start`), NONE without one
@@ -386,6 +397,9 @@ impl Vm {
             posted: 0,
             frame_us: 16_667,
             frame_at: 0,
+            vsync: 0,
+            frames_held: false,
+            insets: [0; 4],
             quit: false,
             invoke_slot: NONE,
             handler: 0,
@@ -478,6 +492,7 @@ impl Vm {
         self.messages.push(Message {
             due: self.now,
             seq: self.posted,
+            frame: false,
             work: Work::External {
                 what,
                 arg,
@@ -579,22 +594,59 @@ impl Vm {
 
     /// `Looper.Post` / `PostDelayed`: `action` to run `delay_us` from now.
     pub(crate) fn post(&mut self, action: u32, delay_us: u64) -> Result<(), Fault> {
-        self.post_at(action, self.now.saturating_add(delay_us))
+        self.post_at(action, self.now.saturating_add(delay_us), false)
     }
 
     /// `Looper.PostFrame`: `action` to run with the next frame's: at the
     /// frame others already wait for, else a frame's time after the last
     /// one (now, when that has passed). So what is posted from a frame's
-    /// callbacks runs a frame later, however long they took.
+    /// callbacks runs a frame later, however long they took. With the
+    /// display's ticks known (`vsync`), that later frame is at the tick
+    /// nearest to a frame's time on: the frames then come with the
+    /// display's. While frames are held, it waits for them.
     pub(crate) fn post_frame(&mut self, action: u32) -> Result<(), Fault> {
-        if self.frame_at <= self.now {
-            self.frame_at = self.frame_at.saturating_add(self.frame_us).max(self.now);
+        if self.frames_held {
+            return self.post_at(action, u64::MAX, true);
         }
-        self.post_at(action, self.frame_at)
+        if self.frame_at <= self.now {
+            let next = self.frame_at.saturating_add(self.frame_us);
+            self.frame_at = if next <= self.now {
+                self.now
+            } else if self.vsync != 0 && self.frame_us != 0 && next >= self.vsync {
+                let ticks = (next - self.vsync + self.frame_us / 2) / self.frame_us;
+                let at = self.vsync + ticks * self.frame_us;
+                if at <= self.now {
+                    at + self.frame_us
+                } else {
+                    at
+                }
+            } else {
+                next
+            };
+        }
+        self.post_at(action, self.frame_at, true)
     }
 
-    /// `action` to run once `now` reaches `due`.
-    fn post_at(&mut self, action: u32, due: u64) -> Result<(), Fault> {
+    /// No frame comes from now on (`hold`: the window isn't shown), or
+    /// frames come again: what `Looper.PostFrame` posted and posts waits
+    /// meanwhile, and runs at once after (an animation stands still while
+    /// its window is hidden, and costs nothing).
+    pub fn hold_frames(&mut self, hold: bool) {
+        if hold == self.frames_held {
+            return;
+        }
+        self.frames_held = hold;
+        let due = if hold { u64::MAX } else { self.now };
+        for m in self.messages.iter_mut().filter(|m| m.frame) {
+            m.due = due;
+        }
+        if !hold {
+            self.frame_at = self.now;
+        }
+    }
+
+    /// `action` to run once `now` reaches `due` (`frame`: for a frame).
+    fn post_at(&mut self, action: u32, due: u64, frame: bool) -> Result<(), Fault> {
         let class = self.heap.class_of(action).ok_or(Fault::NullReference)?;
         let action_class = self.prog.class(ACTION).ok_or(Fault::BadAccess)?;
         if !self.prog.is_instance(class, action_class) || self.invoke_slot == NONE {
@@ -605,6 +657,7 @@ impl Vm {
             self.messages.push(Message {
                 due,
                 seq: self.posted,
+                frame,
                 work: Work::Action(action),
             });
         }

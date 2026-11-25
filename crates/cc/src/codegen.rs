@@ -153,6 +153,8 @@ pub struct Options<'a> {
     pub label: Option<&'a str>,
     /// `permissions` bits (an app's)
     pub permissions: u32,
+    /// an app's window (`ferrite_format::window`)
+    pub window: u16,
     /// libraries the manifest names, with minimum versions; each must be
     /// among the libraries compiled against. A library the code imports
     /// from is required anyway, at the version compiled against.
@@ -168,6 +170,7 @@ impl<'a> Options<'a> {
             require_entry,
             label: None,
             permissions: 0,
+            window: 0,
             requires: &[],
         }
     }
@@ -347,6 +350,7 @@ pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
         entry,
         label,
         permissions: opts.permissions,
+        window: opts.window,
         requires,
         resources: Vec::new(),
     };

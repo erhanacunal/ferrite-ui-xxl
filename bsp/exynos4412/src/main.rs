@@ -69,8 +69,11 @@ extern "C" fn handle_irq(_frame: &mut ExceptionFrame) {
     let Some(irq) = gic.acknowledge() else {
         return;
     };
-    // the MCT (embassy time: every core's timers), the WiFi host wake, …
-    embassy::on_interrupt(irq.id());
+    // the display's frame interrupt; the MCT (embassy time: every core's
+    // timers), the WiFi host wake, …
+    if !display::on_interrupt(irq.id()) {
+        embassy::on_interrupt(irq.id());
+    }
     gic.end_of_interrupt(irq);
 }
 
@@ -119,6 +122,10 @@ fn main(_args: BootArgs) -> ! {
             stop(&format!("CPU{core}: {e:?}"));
         }
     }
+    // the status bar (installed, or the image's), then the app
+    if boot != STATUS_BAR {
+        procs::run(STATUS_BAR);
+    }
     procs::run(&boot);
     embassy::run(|spawner| {
         spawner.spawn(keys_task().unwrap());
@@ -148,6 +155,9 @@ struct Proc {
     /// MCT counts spent in its slices
     busy: u64,
 }
+
+/// The package run at boot besides the app: the status bar.
+const STATUS_BAR: &str = "ferrite.statusbar";
 
 /// Processes whose task runs (for the `[pid]` tags).
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
@@ -188,11 +198,23 @@ async fn process_task(mut p: Proc, mct: Mct, at: usize) {
     // the MCT's count (embassy's `Instant` is it in µs)
     let mut t = mct.count();
     let result = loop {
-        for m in procs::take(p.pid, &mut seen) {
-            p.vm.deliver(m.what, m.arg, m.text.as_deref());
-        }
         let tagged = RUNNING.load(Ordering::Relaxed) > 1;
         p.vm.now = t / COUNTS_PER_US;
+        let mail = procs::take(p.pid, &mut seen);
+        if let Some((shown, top)) = mail.state {
+            // its window on the screen or not, and what covers its top
+            p.vm.hold_frames(!shown);
+            if p.vm.insets[1] != top {
+                p.vm.insets[1] = top;
+                p.vm.deliver(INSETS, top as i32, None);
+            }
+        }
+        for m in mail.msgs {
+            p.vm.deliver(m.what, m.arg, m.text.as_deref());
+        }
+        // the frame clock: the display's
+        p.vm.vsync = procs::VSYNC_US.load(Ordering::Acquire);
+        p.vm.frame_us = u64::from(procs::FRAME_US.load(Ordering::Relaxed));
         let r =
             p.vm.resume(&mut Console { pid: p.pid, tagged }, procs::CHUNK);
         let end = mct.count();
@@ -251,6 +273,9 @@ async fn process_task(mut p: Proc, mct: Mct, at: usize) {
     RUNNING.fetch_sub(1, Ordering::Relaxed);
     report(&p, &result);
 }
+
+/// `Ferrite.Input.Insets`: a window's insets changed.
+const INSETS: i32 = -6;
 
 /// Until `t` (µs; MAX: no time), a message for process `pid` or its kill.
 async fn wake(pid: u32, t: u64) {
@@ -322,7 +347,11 @@ fn spawn(pid: u32, app: &str, mct: Mct) -> Result<Proc, String> {
     vm.clock = Some(cpu::read_cycle_counter);
     vm.pid = pid;
     vm.send = Some(send_message);
-    vm.screen = (display::PANEL.width as u32, display::PANEL.height as u32);
+    // its window: of its kind's size
+    let kind = vm.prog.window;
+    let (w, h) = display::window_size(kind);
+    vm.screen = (w as u32, h as u32);
+    procs::set_kind(pid, kind);
     #[cfg(feature = "prof")]
     {
         vm.prof.clock = Some(cpu::read_cycle_counter);

@@ -4,7 +4,7 @@ use std::fmt::Write;
 
 use ferrite_format::module::{NONE, field_flags, flags};
 use ferrite_format::op::{self, Fmt};
-use ferrite_format::{Kind, Module, TypeRef, permissions};
+use ferrite_format::{Kind, Module, TypeRef, permissions, window};
 
 pub fn module(m: &Module) -> String {
     let mut out = String::new();
@@ -30,6 +30,9 @@ pub fn module(m: &Module) -> String {
         .collect();
     if !perms.is_empty() {
         writeln!(out, "permissions {}", perms.join(", ")).unwrap();
+    }
+    if m.window != window::APP {
+        writeln!(out, "window {}", window::name(m.window).unwrap_or("?")).unwrap();
     }
     for r in &m.requires {
         writeln!(out, "requires {} v{}", m.str(r.name), r.version).unwrap();

@@ -6,6 +6,7 @@
 //! label = "Hello"                # display name (optional)
 //! kind = "app"                   # or "library" (default: app)
 //! permissions = ["internet"]     # an app's (docs/language.md "Packages")
+//! window = "statusbar"           # an app's window (default: "app")
 //!
 //! [requires]                     # libraries, minimum versions
 //! "com.example.geo" = 2
@@ -14,7 +15,7 @@
 //! A TOML subset: `key = value` lines (strings, integers, one-line arrays of
 //! strings), `#` comments, the one table `[requires]`.
 
-use ferrite_format::permissions;
+use ferrite_format::{permissions, window};
 
 use crate::{Diag, Pos};
 
@@ -26,6 +27,8 @@ pub struct Manifest {
     pub library: bool,
     /// `permissions` bits
     pub permissions: u32,
+    /// `window` value
+    pub window: u16,
     /// package id, minimum version
     pub requires: Vec<(String, u32)>,
 }
@@ -43,6 +46,7 @@ pub fn parse(file: u16, text: &str) -> Result<Manifest, Diag> {
     let mut label = None;
     let mut library = false;
     let mut perms = 0;
+    let mut win = window::APP;
     let mut requires: Vec<(String, u32)> = vec![];
     let mut seen: Vec<String> = vec![];
     let mut in_requires = false;
@@ -126,10 +130,21 @@ pub fn parse(file: u16, text: &str) -> Result<Manifest, Diag> {
                 }
             }
             ("permissions", _) => return Err(wrong("a list of strings")),
+            ("window", Value::Str(s)) => match window::by_name(&s) {
+                Some(w) => win = w,
+                None => {
+                    let known: Vec<&str> = window::NAMES.iter().map(|(n, _)| *n).collect();
+                    return Err(Diag::new(
+                        pos(vcol),
+                        format!("unknown window `{s}` (known: {})", known.join(", ")),
+                    ));
+                }
+            },
+            ("window", _) => return Err(wrong("a string")),
             _ => {
                 return Err(Diag::new(
                     pos(indent),
-                    format!("unknown key `{key}` (id, version, label, kind, permissions)"),
+                    format!("unknown key `{key}` (id, version, label, kind, permissions, window)"),
                 ));
             }
         }
@@ -147,6 +162,15 @@ pub fn parse(file: u16, text: &str) -> Result<Manifest, Diag> {
             "a library has no permissions (the app using it asks for them)",
         ));
     }
+    if win != window::APP && library {
+        return Err(Diag::new(start, "a library has no window"));
+    }
+    if win != window::APP && perms & permissions::WINDOWS == 0 {
+        return Err(Diag::new(
+            start,
+            "a window that isn't an app's needs the permission `windows`",
+        ));
+    }
     if requires.iter().any(|(r, _)| *r == id) {
         return Err(Diag::new(start, "a package can't require itself"));
     }
@@ -156,6 +180,7 @@ pub fn parse(file: u16, text: &str) -> Result<Manifest, Diag> {
         label,
         library,
         permissions: perms,
+        window: win,
         requires,
     })
 }
@@ -285,6 +310,18 @@ mod tests {
             (
                 "id = \"a\"\nversion = 1\nkind = \"library\"\npermissions = [\"audio\"]",
                 "has no permissions",
+            ),
+            (
+                "id = \"a\"\nversion = 1\nwindow = \"dock\"",
+                "unknown window `dock`",
+            ),
+            (
+                "id = \"a\"\nversion = 1\nwindow = \"statusbar\"",
+                "needs the permission `windows`",
+            ),
+            (
+                "id = \"a\"\nversion = 1\nkind = \"library\"\nwindow = \"statusbar\"",
+                "has no window",
             ),
             ("id = \"a\"\nversion = 1\n[deps]", "only table"),
             (

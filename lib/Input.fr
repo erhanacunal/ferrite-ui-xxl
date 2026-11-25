@@ -15,6 +15,9 @@ public class Input {
     // a view's touch taken away (the system sends none)
     public static int Cancel => -5;
     public static bool IsCancel(int what) { return what == -5; }
+    // the window's insets changed (Screen.Inset): from the system
+    public static int Insets => -6;
+    public static bool IsInsets(int what) { return what == -6; }
     public static int X(int arg) { return arg & 4095; }
     public static int Y(int arg) { return (arg >> 12) & 4095; }
     // which finger, from 0 (several may touch at once)

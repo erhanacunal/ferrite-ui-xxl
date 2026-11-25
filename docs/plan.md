@@ -156,7 +156,8 @@ opaque.
 
 - The FIMD's frame interrupt (the HAL sleeps on it in `wait_vsync`)
   wakes the compositor's task at each vsync, instead of the scan address
-  polled every 500 us. It is also the frame clock: the compositor sends
+  polled every 500 us (done in step 2: the VM gets the last vsync's time
+  and the period rather than a message per frame). It is also the frame clock: the compositor sends
   the frame's time to each visible process waiting in `Looper.PostFrame`
   (Android's Choreographer; `Vm::frame_us`'s 16.7 ms stays for the host
   and the tests). A hidden window gets none: its animations stand still
@@ -217,7 +218,8 @@ opaque.
    players, drawn by no list on the board yet.
 2. A second window: the status bar (an app, `examples/statusbar`) on a
    FIMD window, insets, touches by the hit test, the software screenshot;
-   the frame interrupt and the frame clock.
+   the frame interrupt and the frame clock. Done (2026-11-25, below);
+   the windows' bookkeeping is in `procs.rs` until step 3's `crates/wm`.
 3. The manager: order, focus, switching between apps with slides and
    fades (registers only).
 4. `SURFACE` and the GPU's composition: opening and closing by scale,
@@ -817,6 +819,45 @@ opaque.
   meanwhile, played whole) pixel for pixel what it was. A SURFACE
   hasn't been drawn on the board
   (no list has one before step 4): its GPU path is untested there.
+- 2026-11-25: a second window, the compositor's step 2. An app's
+  manifest says what its window is (`window = "statusbar"`, with the new
+  permission `windows`; default `"app"`): in the module's flags (bits
+  0-3, `ferrite_format::window`), checked by the loader (`BadWindow`),
+  `Program::window`. `examples/statusbar` (`ferrite.statusbar`: the time
+  since the start, its taps counted) is in the image beside the app and
+  started at boot; `fr stop` without a pid and the idle restart leave it
+  alone. Board: a window's size is its kind's (`display::window_size`:
+  the bar 1280 x 32), `Screen.Width` / `Height`; `display.rs` plays the
+  newest app's and the bar's lists into their surfaces (one player, a
+  `Retained` each) and the FIMD scans them, the bar as its window 1 over
+  window 0 (opaque: the software player's target writes alpha 255, the
+  GPU's clear has it), both windows' registers written under one hold.
+  Insets: `Screen.Inset(edge)` / `InsetTop()`... (`Vm::insets`), a
+  message `Input.Insets` (-6) when they change; `Window` lays its content
+  out inside them (an app's own drawing is still the whole screen:
+  edge to edge). Touches: `procs::send` without a pid sends a touch to
+  the window under the finger where it went down (the bar over its
+  lines, else the app in front) until it lifts. The screenshot is put
+  together from the scanned buffers (the bar's lines its own). The frame
+  interrupt (HAL: `Fimd::enable_frame_interrupt` /
+  `take_frame_interrupt`; `display::on_interrupt` from `handle_irq`)
+  wakes the wait for a switch (no more polling; the scan address is
+  looked at for 2 ms after it) and is the frame clock: the last vsync's
+  time and the measured period go to every process's VM (`Vm::vsync`,
+  `frame_us`), `Looper.PostFrame` posts to the display's ticks; a
+  process whose window isn't on the screen has its frames held
+  (`Vm::hold_frames`, `procs::set_shown`). If the interrupt doesn't
+  clear (1000 in a second) it is turned off: polling and a free clock
+  again. Measured (GPU, 1000 MHz): a vsync every 17.234 ms (58.0 Hz);
+  `examples/animation` 582 frames in 10 s, each shown at the vsync after
+  its tick (1.9 ms to draw, 15.2 ms waiting for the vsync); behind
+  `examples/views` its process runs no instruction (10 724 226 steps
+  before and after), in front again 582 frames; a tap on the bar counts
+  there, one on a button of the app under it there, a finger down in the
+  app and lifted over the bar stays the app's; the bar stopped, the app
+  lays out to the whole screen again; GPU = software within 3 (but the
+  clock's digits, a second apart). Not done: a touch's coordinates are
+  the screen's (both windows start at its corner).
 
 ## Next steps
 

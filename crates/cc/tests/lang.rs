@@ -1612,6 +1612,30 @@ fn loader_checks_packages() {
         load(vec![fw.clone(), geo.clone(), bad]).err(),
         Some(LoadError::BadPermissions)
     );
+    // a window: a known one, an app's own, with the permission
+    let mut bar = app.clone();
+    bar.window = ferrite_format::window::STATUS_BAR;
+    assert_eq!(
+        load(vec![fw.clone(), geo.clone(), bar.clone()]).err(),
+        Some(LoadError::BadWindow)
+    );
+    bar.permissions |= permissions::WINDOWS;
+    let prog = load(vec![fw.clone(), geo.clone(), bar.clone()]).unwrap();
+    assert_eq!(prog.window, ferrite_format::window::STATUS_BAR);
+    // (it is in the module as written)
+    let again = Module::read(&bar.write()).unwrap();
+    assert_eq!(again.window, bar.window);
+    bar.window = 9;
+    assert_eq!(
+        load(vec![fw.clone(), geo.clone(), bar]).err(),
+        Some(LoadError::BadWindow)
+    );
+    let mut lib = geo.clone();
+    lib.window = ferrite_format::window::STATUS_BAR;
+    assert_eq!(
+        load(vec![fw.clone(), lib]).err(),
+        Some(LoadError::BadWindow)
+    );
     // a failed load leaves the program as it was: loading the right one works
     let mut prog = load(vec![fw, geo]).unwrap();
     let mut missing = app.clone();
@@ -3481,6 +3505,74 @@ fn image_view_sizes_and_fits() {
     // as it is, and nothing under it
     assert!(dark(26, 1) && dark(30, 7) && light(34, 1) && light(38, 7));
     assert_eq!((at(26, 8), at(26, 19)), (back, back));
+}
+
+/// A window's frames and insets, which the host sets: `Looper.PostFrame`'s
+/// frames follow the display's ticks (`Vm::vsync`, `frame_us`), wait while
+/// the window isn't shown (`hold_frames`) and go on when it is again;
+/// `Screen.Inset` and the message `Input.Insets`.
+#[test]
+fn frames_follow_the_display() {
+    let fw = framework();
+    let app = build_app(
+        r#"
+        class Program {
+            int n;
+
+            void Frame() {
+                n++;
+                Debug.Print(Looper.Millis());
+                if (n < 4) { Looper.PostFrame(Frame); }
+            }
+
+            void On(int what, int arg, string text) {
+                Debug.Print(Input.IsInsets(what) ? 1 : 0);
+                Debug.Print(arg);
+                Debug.Print(Screen.InsetTop() + Screen.InsetLeft() + Screen.InsetRight() + Screen.InsetBottom());
+            }
+
+            void Main() {
+                Debug.Print(Screen.InsetTop());
+                Looper.SetHandler(On);
+                Looper.PostFrame(Frame);
+            }
+        }
+        "#,
+        std::slice::from_ref(&fw),
+    )
+    .unwrap();
+    for threaded in [true, false] {
+        let mut vm = Vm::new(
+            load(vec![fw.clone(), app.clone()]).unwrap(),
+            Limits::default(),
+        );
+        vm.threaded = threaded;
+        // a tick every 20 ms: at 5, 25, 45, ...
+        vm.vsync = 5_000;
+        vm.frame_us = 20_000;
+        let mut h = Rec::default();
+        vm.start().unwrap();
+        let mut go = |vm: &mut Vm, now: u64| {
+            vm.now = now;
+            vm.resume(&mut h, u64::MAX).unwrap()
+        };
+        // a frame from now, at the nearest tick; then tick by tick
+        assert_eq!(go(&mut vm, 0), Slice::Wait(25_000));
+        assert_eq!(go(&mut vm, 25_000), Slice::Wait(45_000));
+        // late: run at once, the next at its tick
+        assert_eq!(go(&mut vm, 52_000), Slice::Wait(65_000));
+        // hidden: no frame, however long
+        vm.hold_frames(true);
+        assert_eq!(go(&mut vm, 90_000), Slice::Wait(u64::MAX));
+        // shown again: one at once, the next at a tick
+        vm.hold_frames(false);
+        assert_eq!(go(&mut vm, 100_000), Slice::Wait(105_000));
+        assert_eq!(go(&mut vm, 105_000), Slice::Wait(u64::MAX));
+        vm.insets = [1, 32, 2, 3];
+        assert!(vm.deliver(-6, 32, None));
+        assert_eq!(go(&mut vm, 130_000), Slice::Wait(u64::MAX));
+        assert_eq!(h.out, [0, 25, 52, 100, 105, 1, 32, 38]);
+    }
 }
 
 /// Animations: an `Animator`'s values frame by frame (`Looper.PostFrame`),
