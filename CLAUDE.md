@@ -72,7 +72,8 @@ Working branch: `main`.
   Code on both cores shares state only through `smp::SpinLock` / atomics;
   nothing may take a `SpinLock` or allocate before `mmu::enable` and
   `heap::init`.
-- `vendor/exynos_4412_rs` — the HAL (git submodule, MIT; same commit as
+- `vendor/exynos_4412_rs` — the HAL (git submodule, MIT; ours: change it
+  there, commit and push its `main`, then the pointer here; now ahead of
   ferrite-ui-xl's). Its `jpeg` / `mfc` crates are GPL: never depend on them.
 - `vendor/freetype` — FreeType (git submodule, tag VER-2-13-3), used under
   the FreeType License (FTL, credit in the docs), not its GPL option.

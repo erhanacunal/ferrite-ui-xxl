@@ -445,6 +445,14 @@ impl Player {
                 break;
             }
         }
+        // the last strip's PPs (a failed strip's predecessor's too)
+        match self.gpu.finish() {
+            Ok(t) => {
+                self.times.run_us += t.total_us;
+                self.times.pp_us += t.pps_us;
+            }
+            Err(e) => result = result.and(Err(Fail::Gpu(e))),
+        }
         self.times.strips += Mct::new().count() - began;
         // textures of images gone
         self.textures.retain(|_, t| t.image.strong_count() > 0);
@@ -959,7 +967,9 @@ impl Player {
             }
         }
         result?;
-        let t = frame.show().map_err(Fail::Gpu)?;
+        // the PPs draw it while the next strip is put together and goes
+        // through the GP (`play` waits for the last)
+        let t = frame.start().map_err(Fail::Gpu)?;
         self.times.frames += 1;
         self.times.run_us += t.total_us;
         self.times.clean_us += t.clean_us;

@@ -442,6 +442,17 @@ platform port, so the render tree is ported once, onto the new view model.
   6.6 -> 5.6, GP 1.66 -> 1.46), `examples/matrix` 13.7 -> 13.3; GPU
   against software as before.
 
+- 2026-11-25: the CPU no longer waits for each strip. The HAL's frames
+  take two sets of memory in turn and `Frame::start` returns once the PPs
+  have the strip (HAL commit a5292df, ahead of ferrite-ui-xl's): the
+  next strip is put together and goes through the GP while they draw,
+  `Gpu::finish` waits for the last. The GP is slower beside the PPs
+  (canvas 1.5 -> 4.0 ms, the PPs' 5.6 -> 6.4), but it is hidden under
+  them: `examples/canvas` 14.9 -> 13.8 ms a frame, `examples/matrix`
+  13.4 -> 12.5; GPU against software as before. (The log's GP and PP
+  times now overlap: a strip's PPs are timed to when the next strip saw
+  them done.)
+
 ## Next steps
 
 1. The display side next: what is left of a frame is the GPU's floor
@@ -451,9 +462,7 @@ platform port, so the render tree is ported once, onto the new view model.
    and the CPU remaking what didn't change
    (masks 3.8 ms and tessellation 1.9 ms of the matrix example's 13.3:
    cache masks / tessellations of unchanged
-   shapes, with the views); the CPU waits while the GPU runs (the HAL's
-   `Frame::show` blocks: the next strip can't be assembled, nor the GP
-   run, during the PPs); turned text as glyph quads on the GPU (no
+   shapes, with the views); turned text as glyph quads on the GPU (no
    mask); filtered image
    scaling (turned images are the nearest pixel: jagged inside); a clip
    that isn't a rectangle (a `ClipRect` under a `Rotate`, `ClipPath`);
