@@ -50,7 +50,12 @@
 //! A node is a view's own list and its box in its parent (Android's
 //! RenderNode): a NODE moves to the box's corner, cuts to the box if the
 //! node clips, and plays the node's list with a paint of its own; after it
-//! the clip, the matrix and the paint are as before. The lists of a frame
+//! the clip, the matrix and the paint are as before. A node's own matrix
+//! (a view's translation, scale and rotation: where it is drawn, from its
+//! box) comes after the move to the corner, and its alpha fades everything
+//! in it, each thing drawn on its own (no layer: where two overlap, the
+//! one under shows through the one over). Changing either plays the same
+//! list: an animation records nothing. The lists of a frame
 //! name nodes by id and the frame's list carries the table, a snapshot:
 //! a view that didn't change keeps its list (the same `Arc`) from frame to
 //! frame, one that only moved its list too.
@@ -195,22 +200,52 @@ pub const fn alpha(color: u32) -> u8 {
 
 /// What a NODE op draws: a list, and where (a view's drawing and its box
 /// in its parent's coordinates).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Node {
     pub list: Arc<List>,
     pub x: i32,
     pub y: i32,
     pub width: i32,
     pub height: i32,
-    /// nothing of it shows outside its box
+    /// nothing of it shows outside its box (as its matrix puts it: turned,
+    /// the box around that)
     pub clip: bool,
+    /// in the box's own coordinates ((0, 0) its corner): where the box and
+    /// what is in it are drawn
+    pub matrix: Matrix,
+    /// 0 (nothing shows) ..= 255
+    pub alpha: u8,
+}
+
+impl Node {
+    /// `list` in a box, as it is.
+    pub fn new(list: Arc<List>, x: i32, y: i32, width: i32, height: i32, clip: bool) -> Node {
+        Node {
+            list,
+            x,
+            y,
+            width,
+            height,
+            clip,
+            matrix: Matrix::IDENTITY,
+            alpha: 255,
+        }
+    }
+}
+
+/// `color` with its alpha times `a` / 255.
+pub const fn fade(color: u32, a: u8) -> u32 {
+    if a == 255 {
+        return color;
+    }
+    (((color >> 24) * a as u32 + 127) / 255) << 24 | color & 0x00ff_ffff
 }
 
 /// How deep nodes may nest (a node that draws itself stops there).
 const NODE_DEPTH: usize = 64;
 
 /// A recorded frame.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct List {
     words: Vec<u32>,
     /// a frame's: the nodes its lists' NODE ops name
@@ -517,8 +552,9 @@ impl List {
                 y,
                 w,
                 h,
+                alpha,
                 clip,
-            } => image(s, clip, img, x, y, w, h),
+            } => image(s, clip, img, x, y, w, h, alpha),
             Draw::Tris {
                 tris, fill, dx, dy, ..
             } => raster::tris(s, tris, &fill, dx, dy),
@@ -553,6 +589,7 @@ impl List {
             shader: None,
             m: Matrix::IDENTITY,
             inv: Some(Matrix::IDENTITY),
+            alpha: 255,
         };
         self.run(self, st, 0, sc, &mut f);
         sc.cache.store();
@@ -600,7 +637,7 @@ impl List {
             {
                 let Scratch { cache, baked, .. } = &mut *sc;
                 let fill = match ink {
-                    cache::Ink::Solid(c) => Some(Fill::Solid(c)),
+                    cache::Ink::Solid(c) => Some(Fill::Solid(fade(c, rs.alpha))),
                     cache::Ink::Paint => fill_of(&rs, baked),
                 };
                 // (no fill: nothing shows)
@@ -640,10 +677,19 @@ impl List {
                 Op::Clear(c) => {
                     // over black
                     let color = blend(0, c, alpha(c)) | 0xff00_0000;
-                    if !st.clip.is_empty() {
+                    if st.clip.is_empty() {
+                        continue;
+                    }
+                    if st.alpha == 255 {
                         f(Draw::Clear {
                             color,
                             clip: st.clip,
+                        });
+                    } else {
+                        // in a node that fades
+                        f(Draw::FillRect {
+                            rect: st.clip,
+                            color: fade(color, st.alpha),
                         });
                     }
                     continue;
@@ -667,7 +713,10 @@ impl List {
                         )
                         .meet(rs.clip);
                         if !r.is_empty() {
-                            g(Draw::FillRect { rect: r, color });
+                            g(Draw::FillRect {
+                                rect: r,
+                                color: fade(color, rs.alpha),
+                            });
                         }
                     } else if rs.inv.is_some() {
                         // under a matrix: a shape of that color
@@ -695,6 +744,7 @@ impl List {
                     color,
                     text,
                 } => {
+                    let color = fade(color, st.alpha);
                     if st.clip.is_empty() || alpha(color) == 0 {
                         continue;
                     }
@@ -722,6 +772,7 @@ impl List {
                             y,
                             w,
                             h,
+                            alpha: rs.alpha,
                             clip: rs.clip,
                         });
                     } else if let Some(inv) = &rs.inv {
@@ -741,11 +792,14 @@ impl List {
                     let Some(n) = root.nodes.get(&id) else {
                         continue;
                     };
-                    if depth >= NODE_DEPTH || st.inv.is_none() {
+                    if depth >= NODE_DEPTH || st.inv.is_none() || n.alpha == 0 {
                         continue;
                     }
                     // (the node's ops keep their own)
-                    let m = st.m.concat(&Matrix::translate(n.x as f32, n.y as f32));
+                    let mut m = st.m.concat(&Matrix::translate(n.x as f32, n.y as f32));
+                    if !n.matrix.is_identity() {
+                        m = m.concat(&n.matrix);
+                    }
                     let mut clip = st.clip;
                     if n.clip {
                         let (r, b) = (n.width as f32, n.height as f32);
@@ -764,8 +818,9 @@ impl List {
                         shader: None,
                         m,
                         inv: if m.is_finite() { m.invert() } else { None },
+                        alpha: ((st.alpha as u32 * n.alpha as u32 + 127) / 255) as u8,
                     };
-                    if !clip.is_empty() && inner.inv.is_some() {
+                    if !clip.is_empty() && inner.inv.is_some() && inner.alpha != 0 {
                         let saved = sc.stack.len();
                         n.list.run(root, inner, depth + 1, sc, &mut *f);
                         sc.cache.store();
@@ -896,6 +951,8 @@ struct State<'a> {
     /// from pixels back; None: the matrix flattens everything onto a
     /// line, nothing shows
     inv: Option<Matrix>,
+    /// of the nodes it is in: times every color's
+    alpha: u8,
 }
 
 /// A gradient baked: its stops' address, the paint's alpha and the matrix
@@ -928,7 +985,13 @@ fn fill_of<'s>(st: &State, baked: &'s mut Option<BakedFor>) -> Option<Fill<'s>> 
     match &st.shader {
         Some(g) => {
             let inv = st.inv?;
-            let key = (g.stops.as_ptr() as usize, alpha(st.paint.color));
+            let key = (
+                g.stops.as_ptr() as usize,
+                alpha(fade(st.paint.color, st.alpha)),
+            );
+            if key.1 == 0 {
+                return None;
+            }
             if baked
                 .as_ref()
                 .is_none_or(|b| (b.0, b.1) != key || b.2 != inv)
@@ -937,8 +1000,8 @@ fn fill_of<'s>(st: &State, baked: &'s mut Option<BakedFor>) -> Option<Fill<'s>> 
             }
             baked.as_ref().map(|b| Fill::Gradient(&b.3))
         }
-        None if alpha(st.paint.color) == 0 => None,
-        None => Some(Fill::Solid(st.paint.color)),
+        None if alpha(fade(st.paint.color, st.alpha)) == 0 => None,
+        None => Some(Fill::Solid(fade(st.paint.color, st.alpha))),
     }
 }
 
@@ -1299,6 +1362,7 @@ fn image_under(
                 y: n(p0.1),
                 w,
                 h,
+                alpha: st.alpha,
                 clip: st.clip,
             });
         }
@@ -1319,7 +1383,7 @@ fn image_under(
     if clip_mesh(sc, st.clip) {
         f(Draw::Tris {
             tris: &sc.clipped,
-            fill: Fill::Image(image, to_image),
+            fill: Fill::Image(image, to_image, st.alpha),
             id: 0,
             dx: 0,
             dy: 0,
@@ -1580,6 +1644,8 @@ pub enum Draw<'a> {
         y: i32,
         w: i32,
         h: i32,
+        /// times the image's own
+        alpha: u8,
         clip: IRect,
     },
     /// a shape: triangles (three [`Vtx`] each, inside the clip)
@@ -1655,6 +1721,7 @@ impl<'a> Draw<'a> {
                 y,
                 w,
                 h,
+                alpha,
                 clip,
             } => Draw::Image {
                 image,
@@ -1662,6 +1729,7 @@ impl<'a> Draw<'a> {
                 y: y.saturating_add(dy),
                 w,
                 h,
+                alpha,
                 clip: clip.moved(dx, dy),
             },
             Draw::Tris {
@@ -1929,8 +1997,9 @@ pub(crate) const SPAN: usize = 256;
 /// `img` scaled to `w` x `h` at (x, y), clipped: each target pixel takes
 /// the source pixel its position falls in (16.16 fixed point, stepped: no
 /// division per pixel, which the A9 does in software for 64 bits).
-fn image(s: &mut impl Target, c: IRect, img: &Image, x: i32, y: i32, w: i32, h: i32) {
-    if w <= 0 || h <= 0 {
+#[allow(clippy::too_many_arguments)]
+fn image(s: &mut impl Target, c: IRect, img: &Image, x: i32, y: i32, w: i32, h: i32, fade: u8) {
+    if w <= 0 || h <= 0 || fade == 0 {
         return;
     }
     let c = c.meet(screen(s));
@@ -1962,7 +2031,7 @@ fn image(s: &mut impl Target, c: IRect, img: &Image, x: i32, y: i32, w: i32, h: 
                 *p = src[(pos >> 16) as usize];
                 pos = pos.wrapping_add(step);
             }
-            if img.opaque {
+            if img.opaque && fade == 255 {
                 for p in row.iter_mut() {
                     *p &= 0x00ff_ffff;
                 }
@@ -1970,7 +2039,8 @@ fn image(s: &mut impl Target, c: IRect, img: &Image, x: i32, y: i32, w: i32, h: 
                 let u = &mut under[..n];
                 s.read(cx as usize, dy as usize, u);
                 for (p, &b) in row.iter_mut().zip(u.iter()) {
-                    *p = blend(b, *p & 0x00ff_ffff, (*p >> 24) as u8);
+                    let a = alpha(crate::fade(*p, fade));
+                    *p = blend(b, *p & 0x00ff_ffff, a);
                 }
             }
             s.write(cx as usize, dy as usize, row);
@@ -2687,13 +2757,8 @@ mod tests {
         frame.node(99);
         frame.restore();
         frame.fill_rect(30, 0, 1, 1, BLUE);
-        let node = |list: List, x, y, width, height, clip| Node {
-            list: Arc::new(list),
-            x,
-            y,
-            width,
-            height,
-            clip,
+        let node = |list: List, x, y, width, height, clip| {
+            Node::new(Arc::new(list), x, y, width, height, clip)
         };
         let mut nodes = BTreeMap::new();
         nodes.insert(1, node(parent, 4, 4, 20, 20, false));
@@ -2726,6 +2791,71 @@ mod tests {
         assert_eq!(px[1], RED & 0xff_ffff);
         assert_eq!(px[NODE_DEPTH], RED & 0xff_ffff);
         assert_eq!(px[NODE_DEPTH + 2], 0);
+    }
+
+    #[test]
+    fn nodes_move_scale_and_fade() {
+        const RED: u32 = 0xffff_0000;
+        let img = Arc::new(Image::new(1, 1, vec![0xffff_ffff]));
+        // a 4 x 4 box of red at (10, 10), a white image in its corner
+        let frame = |matrix: Matrix, alpha: u8, outer: u8| {
+            let mut child = List::new();
+            child.fill_rect(0, 0, 4, 4, RED);
+            child.image(&img, 0, 0, 1, 1);
+            let mut parent = List::new();
+            parent.node(2);
+            let mut frame = List::new();
+            frame.clear(0xff00_0000);
+            frame.node(1);
+            let mut nodes = BTreeMap::new();
+            let mut p = Node::new(Arc::new(parent), 0, 0, 32, 32, true);
+            p.alpha = outer;
+            let mut c = Node::new(Arc::new(child), 10, 10, 4, 4, true);
+            (c.matrix, c.alpha) = (matrix, alpha);
+            nodes.insert(1, p);
+            nodes.insert(2, c);
+            frame.set_nodes(nodes);
+            frame
+        };
+        let red = |px: &[u32], x: usize, y: usize| px[y * 32 + x] >> 16;
+        // as it is
+        let px = play_list(&frame(Matrix::IDENTITY, 255, 255), 32, 32);
+        assert_eq!((px[10 * 32 + 10], px[10 * 32 + 11]), (0xffffff, 0xff0000));
+        assert_eq!((red(&px, 13, 13), red(&px, 14, 13)), (255, 0));
+        // moved by whole pixels: the same rectangle and image, there
+        let moved = frame(Matrix::translate(3.0, -2.0), 255, 255);
+        let (mut rects, mut images) = (0, 0);
+        moved.render(32, 32, &mut Scratch::default(), |d| match d {
+            Draw::FillRect { rect, .. } => {
+                rects += (rect == IRect::of(13, 8, 17, 12)) as u32;
+            }
+            Draw::Image { x: 13, y: 8, .. } => images += 1,
+            _ => {}
+        });
+        assert_eq!((rects, images), (1, 1));
+        // twice as large about its middle: (8, 8) .. (16, 16), box and all
+        let m = Matrix::translate(2.0, 2.0)
+            .concat(&Matrix::scale(2.0, 2.0))
+            .concat(&Matrix::translate(-2.0, -2.0));
+        let px = play_list(&frame(m, 255, 255), 32, 32);
+        assert_eq!((red(&px, 8, 12), red(&px, 15, 15)), (255, 255));
+        assert_eq!((red(&px, 7, 12), red(&px, 16, 15)), (0, 0));
+        assert_eq!(px[9 * 32 + 9], 0xffffff);
+        // half there: the rectangle and the image over black; in a node
+        // half there itself, a quarter
+        let px = play_list(&frame(Matrix::IDENTITY, 128, 255), 32, 32);
+        assert!(
+            red(&px, 12, 12).abs_diff(128) <= 1,
+            "{:x}",
+            px[12 * 32 + 12]
+        );
+        let w = px[10 * 32 + 10];
+        assert!((w & 255).abs_diff(128) <= 2 && (w >> 16) > 190, "{w:x}");
+        let px = play_list(&frame(m, 128, 128), 32, 32);
+        assert!(red(&px, 14, 14).abs_diff(64) <= 1, "{:x}", px[14 * 32 + 14]);
+        // not at all
+        let px = play_list(&frame(m, 0, 255), 32, 32);
+        assert!(px.iter().all(|p| *p == 0));
     }
 
     #[test]

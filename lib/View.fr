@@ -9,6 +9,16 @@ public delegate void ClickHandler(View view);
 // the VM), and played every frame until Invalidate() asks for it again: a
 // view that didn't change, or only moved, isn't drawn again.
 //
+// Where and how it is drawn can change without drawing it again
+// (Android's view properties): TranslationX / TranslationY move it from
+// its place in the layout, ScaleX / ScaleY and Rotation (degrees,
+// clockwise) size and turn it about its pivot (PivotX / PivotY: -1 .. 1
+// across the box, 0 the middle), Alpha (0 .. 1) fades it, all of them
+// with what is inside it; the layout doesn't know (its box stays), touches
+// do. They are properties of its render node: setting one plays the same
+// list, so they are what an animation changes every frame (FadeTo,
+// SlideTo, ScaleTo, RotateTo; an Animator for anything else).
+//
 // Layout is Flutter's: constraints go down, sizes come up, the parent sets
 // the position. A parent calls child.Layout(minWidth, maxWidth, minHeight,
 // maxHeight); the child answers in OnLayout with SetSize (a size within
@@ -40,6 +50,8 @@ public class View {
 
     private int background;
     private bool hidden;
+    // translation, scale, rotation, alpha: none until one is set
+    private Motion motion;
     // its list must be recorded again; a view below it must
     private bool dirty = true;
     private bool stale = true;
@@ -70,6 +82,196 @@ public class View {
                 RequestLayout();
             }
         }
+    }
+
+    private Motion Moving() {
+        if (motion == null) { motion = new Motion(); }
+        return motion;
+    }
+
+    // pixels from its place in the layout (alone, to the nearest pixel)
+    public float TranslationX {
+        get { return motion == null ? 0.0 : motion.X; }
+        set {
+            if (TranslationX != value) {
+                Moving().X = value;
+                Moved();
+            }
+        }
+    }
+
+    public float TranslationY {
+        get { return motion == null ? 0.0 : motion.Y; }
+        set {
+            if (TranslationY != value) {
+                Moving().Y = value;
+                Moved();
+            }
+        }
+    }
+
+    // 1: as large as its box
+    public float ScaleX {
+        get { return motion == null ? 1.0 : motion.ScaleX; }
+        set {
+            if (ScaleX != value) {
+                Moving().ScaleX = value;
+                Moved();
+            }
+        }
+    }
+
+    public float ScaleY {
+        get { return motion == null ? 1.0 : motion.ScaleY; }
+        set {
+            if (ScaleY != value) {
+                Moving().ScaleY = value;
+                Moved();
+            }
+        }
+    }
+
+    // degrees clockwise
+    public float Rotation {
+        get { return motion == null ? 0.0 : motion.Rotation; }
+        set {
+            if (Rotation != value) {
+                Moving().Rotation = value;
+                Moved();
+            }
+        }
+    }
+
+    // what scales and turns stay around: -1 the left / top edge, 0 the
+    // middle, 1 the right / bottom
+    public float PivotX {
+        get { return motion == null ? 0.0 : motion.PivotX; }
+        set {
+            if (PivotX != value) {
+                Moving().PivotX = value;
+                Moved();
+            }
+        }
+    }
+
+    public float PivotY {
+        get { return motion == null ? 0.0 : motion.PivotY; }
+        set {
+            if (PivotY != value) {
+                Moving().PivotY = value;
+                Moved();
+            }
+        }
+    }
+
+    // 0 (nothing shows) .. 1: times the alpha of everything it draws,
+    // each thing on its own (where two overlap, the one under shows
+    // through). A view that doesn't show still takes touches.
+    public float Alpha {
+        get { return motion == null ? 1.0 : motion.Alpha; }
+        set {
+            float a = value;
+            if (a < 0) { a = 0; }
+            if (a > 1) { a = 1; }
+            if (Alpha != a) {
+                Moving().Alpha = a;
+                Moved();
+            }
+        }
+    }
+
+    // the node's properties from the motion's; a frame
+    private void Moved() {
+        Motion m = motion;
+        Transform(this, m.X, m.Y, m.ScaleX, m.ScaleY, m.Rotation, m.PivotLeft(Width), m.PivotTop(Height), m.Alpha);
+        Stale();
+    }
+
+    // Animations of those properties, from what they are to what is
+    // given over `duration` milliseconds by `curve` (null: Material's
+    // FastOutSlowIn), then `onEnd`. Each returns its Animator, started; a
+    // new one of a kind takes over from the one before it.
+    public Animator FadeTo(float alpha, int duration = 300, Curve curve = null, Action onEnd = null) {
+        Motion m = Moving();
+        m.Fade = Animate(m.Fade, Alpha, alpha, duration, curve, FadeStep, onEnd);
+        return m.Fade;
+    }
+
+    // (TranslationX, TranslationY)
+    public Animator SlideTo(float x, float y, int duration = 300, Curve curve = null, Action onEnd = null) {
+        Motion m = Moving();
+        m.FromX = m.X;
+        m.FromY = m.Y;
+        m.ToX = x;
+        m.ToY = y;
+        m.Slide = Animate(m.Slide, 0, 1, duration, curve, SlideStep, onEnd);
+        return m.Slide;
+    }
+
+    // (ScaleX and ScaleY)
+    public Animator ScaleTo(float scale, int duration = 300, Curve curve = null, Action onEnd = null) {
+        Motion m = Moving();
+        m.FromScaleX = m.ScaleX;
+        m.FromScaleY = m.ScaleY;
+        m.ToScale = scale;
+        m.Scale = Animate(m.Scale, 0, 1, duration, curve, ScaleStep, onEnd);
+        return m.Scale;
+    }
+
+    public Animator RotateTo(float degrees, int duration = 300, Curve curve = null, Action onEnd = null) {
+        Motion m = Moving();
+        m.Turn = Animate(m.Turn, Rotation, degrees, duration, curve, TurnStep, onEnd);
+        return m.Turn;
+    }
+
+    private static Animator Animate(Animator old, float from, float to, int duration, Curve curve,
+        ValueHandler step, Action onEnd) {
+        if (old != null) { old.Cancel(); }
+        Animator a = new Animator(from, to, duration, step, curve == null ? Curves.FastOutSlowIn : curve);
+        a.OnEnd = onEnd;
+        return a.Start();
+    }
+
+    private void FadeStep(float v) {
+        Alpha = v;
+    }
+
+    private void SlideStep(float t) {
+        Motion m = motion;
+        TranslationX = m.FromX + (m.ToX - m.FromX) * t;
+        TranslationY = m.FromY + (m.ToY - m.FromY) * t;
+    }
+
+    private void ScaleStep(float t) {
+        Motion m = motion;
+        ScaleX = m.FromScaleX + (m.ToScale - m.FromScaleX) * t;
+        ScaleY = m.FromScaleY + (m.ToScale - m.FromScaleY) * t;
+    }
+
+    private void TurnStep(float v) {
+        Rotation = v;
+    }
+
+    // Whether the parent's point (x, y) is on the view as it is drawn,
+    // and where on it (in its own coordinates): through its translation,
+    // scale and rotation back.
+    public bool Contains(int x, int y) {
+        if (motion == null) {
+            return x >= Left && y >= Top && x < Left + Width && y < Top + Height;
+        }
+        int lx = LocalX(x, y);
+        int ly = LocalY(x, y);
+        return lx >= 0 && ly >= 0 && lx < Width && ly < Height;
+    }
+
+    public int LocalX(int x, int y) {
+        if (motion == null) { return x - Left; }
+        return motion.Back(x - Left, y - Top, Width, Height, true);
+    }
+
+    public int LocalY(int x, int y) {
+        if (motion == null) { return y - Top; }
+        return motion.Back(x - Left, y - Top, Width, Height, false);
     }
 
     // What the view shows changed: OnDraw runs again before the next frame.
@@ -139,6 +341,8 @@ public class View {
             // drawn for another size
             dirty = true;
             Stale();
+            // (its pivot is elsewhere)
+            if (motion != null) { Moved(); }
         }
         Place(this, Left, Top, Width, Height, true);
     }
@@ -253,11 +457,73 @@ public class View {
 
     // The view's render node, kept by the VM (crates/vm): what is drawn
     // between Record and Recorded becomes its list; Place sets its box in
-    // its parent (nothing shows outside it); DrawNode draws a view's node
+    // its parent (nothing shows outside it); Transform how the box and
+    // what is in it are drawn (moved by (x, y), scaled and turned about
+    // the pivot, a point of the box; faded); DrawNode draws a view's node
     // in the list being recorded; ShowNode makes the frame.
     private static extern void Record(View view);
     private static extern void Recorded();
     private static extern void Place(View view, int x, int y, int width, int height, bool clip);
+    private static extern void Transform(View view, float x, float y, float scaleX, float scaleY, float degrees,
+        float pivotX, float pivotY, float alpha);
     private static extern void DrawNode(View view);
     private static extern void ShowNode(View view);
+}
+
+// A view's translation, scale, rotation and alpha, and the animations of
+// them it runs (View's properties; kept apart: most views have none).
+public class Motion {
+    public float X;
+    public float Y;
+    public float ScaleX = 1;
+    public float ScaleY = 1;
+    public float Rotation;
+    public float PivotX;
+    public float PivotY;
+    public float Alpha = 1;
+
+    public Animator Fade;
+    public Animator Slide;
+    public Animator Scale;
+    public Animator Turn;
+    // what Slide and Scale go between
+    public float FromX;
+    public float FromY;
+    public float ToX;
+    public float ToY;
+    public float FromScaleX;
+    public float FromScaleY;
+    public float ToScale;
+
+    // the pivot in a box that wide / high, from its corner
+    public float PivotLeft(int width) {
+        return width * (PivotX + 1) / 2;
+    }
+
+    public float PivotTop(int height) {
+        return height * (PivotY + 1) / 2;
+    }
+
+    // The point (x, y), from the corner of the box (width x height) in
+    // its place, as a point of the box as it is drawn: its x or its y.
+    public int Back(int x, int y, int width, int height, bool wantX) {
+        if (ScaleX == 1 && ScaleY == 1 && Rotation == 0) {
+            // (as it is drawn: to the nearest pixel)
+            return wantX ? x - Math.Floor(X + 0.5) : y - Math.Floor(Y + 0.5);
+        }
+        float px = PivotLeft(width);
+        float py = PivotTop(height);
+        float u = x + 0.5 - X - px;
+        float v = y + 0.5 - Y - py;
+        float a = Rotation * Math.Pi / 180;
+        float c = Math.Cos(a);
+        float s = Math.Sin(a);
+        if (wantX) {
+            // (flat: nowhere on it)
+            if (ScaleX == 0) { return -1; }
+            return Math.Floor((u * c + v * s) / ScaleX + px);
+        }
+        if (ScaleY == 0) { return -1; }
+        return Math.Floor((v * c - u * s) / ScaleY + py);
+    }
 }

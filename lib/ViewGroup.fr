@@ -79,8 +79,8 @@ public class ViewGroup : View {
             // the topmost child under the finger that takes it
             for (int i = count - 1; i >= 0; i--) {
                 View c = children[i];
-                if (c.Visible && x >= c.Left && y >= c.Top && x < c.Left + c.Width && y < c.Top + c.Height) {
-                    if (c.DispatchTouch(action, x - c.Left, y - c.Top)) {
+                if (c.Visible && c.Contains(x, y)) {
+                    if (c.DispatchTouch(action, c.LocalX(x, y), c.LocalY(x, y))) {
                         touched = c;
                         return true;
                     }
@@ -91,7 +91,7 @@ public class ViewGroup : View {
         if (touched != null) {
             View c = touched;
             if (Input.IsUp(action) || Input.IsCancel(action)) { touched = null; }
-            return c.DispatchTouch(action, x - c.Left, y - c.Top);
+            return c.DispatchTouch(action, c.LocalX(x, y), c.LocalY(x, y));
         }
         return OnTouch(action, x, y);
     }

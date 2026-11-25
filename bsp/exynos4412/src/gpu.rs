@@ -976,6 +976,7 @@ impl Player {
                 y,
                 w,
                 h,
+                alpha,
                 clip,
             } => {
                 self.texture(image)?;
@@ -983,7 +984,8 @@ impl Player {
                 self.quad(
                     [x0, y0, x0 + w as f32, y0 + h as f32],
                     [0.0, 0.0, 1.0, 1.0],
-                    [1.0; 4],
+                    // (premultiplied: a faded node's image)
+                    [alpha as f32 / 255.0; 4],
                     Tex::Image(Arc::as_ptr(image) as usize),
                     clip,
                 );
@@ -1089,12 +1091,14 @@ impl Player {
                         }
                     }
                     // an image under a matrix: each corner's place in it
-                    Fill::Image(image, to_image) => {
+                    Fill::Image(image, to_image, alpha) => {
                         self.texture(image)?;
                         let tex = Tex::Image(Arc::as_ptr(image) as usize);
                         let mut hash = Hash::new(self.tex_key(tex));
                         hash.floats(&to_image.0);
+                        hash.word(alpha as u32);
                         let key = hash.get();
+                        let fade = alpha as f32 / 255.0;
                         let (iw, ih) = (image.width() as f32, image.height() as f32);
                         let at = self.verts.len();
                         for v in tris {
@@ -1102,7 +1106,7 @@ impl Player {
                             self.verts.push(Vert {
                                 pos: [v.x, v.y],
                                 uv: [u / iw, t / ih],
-                                color: [v.c; 4],
+                                color: [v.c * fade; 4],
                             });
                         }
                         self.ran(tex, at, key, true);

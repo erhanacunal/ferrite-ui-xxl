@@ -16,6 +16,11 @@ public class Looper {
     public static extern void Post(Action action);
     // runs `ms` milliseconds from now, at the earliest
     public static extern void PostDelayed(int ms, Action action);
+    // runs with the next frame's work (Android's Choreographer): what
+    // is posted until then runs together, in order, a frame's time after
+    // the last such turn (at once when that has passed), before the
+    // window draws; an animation's step posts itself again from there
+    public static extern void PostFrame(Action action);
     // ends the app once the running method returns; what's posted is dropped
     public static extern void Quit();
     // milliseconds on the system's clock, as of this turn of the looper

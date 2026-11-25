@@ -212,8 +212,9 @@ pub enum Fill<'a> {
     Solid(u32),
     Gradient(&'a Baked),
     /// an image under a matrix: a pixel position through the matrix gives
-    /// the image's pixel there (the nearest; past its edges, the edge's)
-    Image(&'a Arc<Image>, Matrix),
+    /// the image's pixel there (the nearest; past its edges, the edge's),
+    /// its alpha times the last / 255
+    Image(&'a Arc<Image>, Matrix, u8),
 }
 
 /// `p` (ARGB, straight alpha) premultiplied.
@@ -234,14 +235,17 @@ impl Fill<'_> {
         match self {
             Fill::Solid(c) => premultiplied(*c),
             Fill::Gradient(g) => g.sample(g.t(x, y)),
-            Fill::Image(img, m) => {
+            Fill::Image(img, m, a) => {
                 let (u, v) = m.apply((x, y));
                 let at = |v: f32, n: u32| (libm::floorf(v).max(0.0) as u32).min(n - 1) as usize;
                 let (w, h) = (img.width(), img.height());
                 if w == 0 || h == 0 {
                     return 0;
                 }
-                premultiplied(img.pixels()[at(v, h) * w as usize + at(u, w)])
+                premultiplied(crate::fade(
+                    img.pixels()[at(v, h) * w as usize + at(u, w)],
+                    *a,
+                ))
             }
         }
     }

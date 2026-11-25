@@ -291,6 +291,42 @@ carry no state).
   `Fill`, `None`, `ScaleDown`), as large as the picture or as `width` /
   `height` say (one given: the other by the picture's shape), smaller with
   its shape kept where there is less room.
+- **Animation** (`lib/Animation.fr`, `examples/animation`): a view is
+  moved, sized, turned and faded without drawing it again, by properties
+  of its render node (Android's view properties): `TranslationX` /
+  `TranslationY` (pixels from its place in the layout; alone, to the
+  nearest pixel), `ScaleX` / `ScaleY`, `Rotation` (degrees clockwise)
+  about the pivot (`PivotX` / `PivotY`, -1 .. 1 across the box, 0 the
+  middle), `Alpha` (0 .. 1: times the alpha of each thing it draws, no
+  layer, so where two overlap the one under shows through), all with what
+  is inside it. The layout doesn't know (the box stays, and a parent
+  still cuts its children to its own box); touches do: a view is hit
+  where it is drawn (`Contains`, `LocalX`, `LocalY`). `view.FadeTo(alpha,
+  duration, curve, onEnd)`, `SlideTo(x, y, ...)`, `ScaleTo(scale, ...)`,
+  `RotateTo(degrees, ...)` animate them from what they are (300 ms,
+  `Curves.FastOutSlowIn` unless given) and return the `Animator`; a new
+  one of a kind takes over from the last. `Animator(from, to, duration,
+  onUpdate, curve, delay, repeat, reverse, onEnd)` (Android's
+  `ValueAnimator`) is any value over time: `Start()` (returns it),
+  `Cancel()` (stops where it is, no `OnEnd`), `End()` (to its end at
+  once), `Running`, `Value`; `OnUpdate` (a `ValueHandler`) gets each
+  frame's value, the last one `To`; `Repeat` more runs (-1: until
+  cancelled), with `Reverse` every other one back. A running animator
+  keeps the looper busy, so the app alive. `Curve.At(t)` takes time 0 .. 1
+  to progress (Flutter's curves, the same numbers): `Curves.Linear`,
+  `Ease`, `EaseIn`, `EaseOut`, `EaseInOut`, `FastOutSlowIn`, `Decelerate`,
+  `Accelerate`, `Overshoot`, `Anticipate`, `BounceOut`, `BounceIn`,
+  `ElasticOut`; `new Cubic(x1, y1, x2, y2)` (CSS's cubic-bezier),
+  `Bounce`, `Elastic(period)`, `Flipped(curve)`, or a subclass.
+  `Animator.MixColor(from, to, t)` is a color between two. Frames:
+  `Looper.PostFrame(action)` runs with the next frame's work (Android's
+  `Choreographer`): everything posted until then together, a frame's time
+  (16.7 ms) after the last such turn, before the window draws; a step
+  posts itself again from there (`ScrollView`'s fling does). In the
+  widgets: a `Switch`'s thumb slides, `ProgressBar.AnimateTo(value,
+  duration)`, `ProgressBar.Indeterminate`; a `CompoundButton` subclass
+  hears of a change in `CheckedChanged()`. `Math.Sin` / `Cos` (radians),
+  `Math.Pi`, `Math.Floor`.
 - **Closures:** as C#, a lambda captures variables, not values: captured
   locals and parameters live in an environment object per scope (one per
   loop pass), shared by every lambda that uses them; `this` is captured too.

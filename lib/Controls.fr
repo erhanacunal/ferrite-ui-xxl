@@ -25,6 +25,7 @@ public class CompoundButton : TextView {
             if (on != value) {
                 on = value;
                 Invalidate();
+                CheckedChanged();
                 if (OnChanged != null) { OnChanged(on); }
             }
         }
@@ -49,6 +50,10 @@ public class CompoundButton : TextView {
         OnChanged = onChanged;
         Clickable = true;
     }
+
+    // Checked has changed (before OnChanged is called): a mark that
+    // moves from one state to the other sets out here.
+    public virtual void CheckedChanged() { }
 
     // the mark's height: the text's line
     public int MarkSize => Screen.LineHeight(TextSize);
@@ -207,12 +212,27 @@ public class RadioButton : CompoundButton {
 }
 
 // A track with a thumb at its right when on, at its left when off
-// (Android's Switch).
+// (Android's Switch); the thumb slides across when it changes.
 public class Switch : CompoundButton {
     private Paint paint = new Paint();
+    // where the thumb is: 0 off .. 1 on
+    private float at;
+    private Animator slide;
 
     public Switch(string text = "", bool value = false, CheckHandler onChanged = null, int size = 24,
-        int padding = 8, int color = 0xff5c6bc0) : base(text, value, onChanged, size, padding, color) { }
+        int padding = 8, int color = 0xff5c6bc0) : base(text, value, onChanged, size, padding, color) {
+        at = value ? 1 : 0;
+    }
+
+    public override void CheckedChanged() {
+        if (slide != null) { slide.Cancel(); }
+        slide = new Animator(at, Checked ? 1 : 0, 150, Slide, Curves.FastOutSlowIn).Start();
+    }
+
+    private void Slide(float v) {
+        at = v;
+        Invalidate();
+    }
 
     public override int MarkWidth() {
         return MarkSize * 7 / 4;
@@ -223,10 +243,10 @@ public class Switch : CompoundButton {
         float h = height - 2 * d;
         float r = h / 2;
         paint.Style = Paint.Fill;
-        paint.Color = Checked ? Color : 0xff546e7a;
+        paint.Color = Animator.MixColor(0xff546e7a, Color, at);
         canvas.DrawRoundRect(x, y + d, x + width, y + d + h, r, r, paint);
-        paint.Color = Checked ? 0xffffffff : 0xffcfd8dc;
-        float cx = Checked ? x + width - r : x + r;
+        paint.Color = Animator.MixColor(0xffcfd8dc, 0xffffffff, at);
+        float cx = x + r + (width - 2 * r) * at;
         canvas.DrawCircle(cx, y + d + r, r - 3, paint);
     }
 }
@@ -373,10 +393,16 @@ public class Slider : View {
 
 // How far something has got (Android's ProgressBar, the horizontal one):
 // Value from 0 to 1 of a rounded bar, `height` high and as wide as the
-// room offered (200 where there is no limit).
+// room offered (200 where there is no limit). AnimateTo takes Value there
+// over a time; Indeterminate (how far isn't known) runs a piece of the bar
+// along the track until it is set false.
 public class ProgressBar : View {
     private Paint paint = new Paint();
     private float progress;
+    private Animator move;
+    private Animator run;
+    // an indeterminate bar's piece: where along its way, 0 .. 1
+    private float phase;
     private int height;
     private int color;
     private int trackColor;
@@ -392,6 +418,35 @@ public class ProgressBar : View {
                 Invalidate();
             }
         }
+    }
+
+    // Value goes to `value` over `duration` milliseconds.
+    public void AnimateTo(float value, int duration = 300) {
+        if (move != null) { move.Cancel(); }
+        move = new Animator(progress, value, duration, Step, Curves.FastOutSlowIn).Start();
+    }
+
+    private void Step(float v) {
+        Value = v;
+    }
+
+    public bool Indeterminate {
+        get { return run != null; }
+        set {
+            if (value == (run != null)) { return; }
+            if (value) {
+                run = new Animator(0, 1, 1400, Run, repeat: -1).Start();
+            } else {
+                run.Cancel();
+                run = null;
+            }
+            Invalidate();
+        }
+    }
+
+    private void Run(float v) {
+        phase = v;
+        Invalidate();
     }
 
     public ProgressBar(float value = 0, int height = 8, int color = 0xff5c6bc0, int trackColor = 0xff37474f) {
@@ -410,6 +465,17 @@ public class ProgressBar : View {
         paint.Style = Paint.Fill;
         paint.Color = trackColor;
         canvas.DrawRoundRect(0, 0, Width, Height, r, r, paint);
+        if (run != null) {
+            // a piece 0.4 of the track long, from before its start to
+            // past its end
+            float x0 = Width * (phase * 1.4 - 0.4);
+            float x1 = x0 + Width * 0.4;
+            if (x0 < 0) { x0 = 0; }
+            if (x1 > Width) { x1 = Width; }
+            paint.Color = color;
+            if (x1 - x0 >= Height) { canvas.DrawRoundRect(x0, 0, x1, Height, r, r, paint); }
+            return;
+        }
         if (progress <= 0) { return; }
         // (never shorter than it is high: its ends stay round)
         float w = Width * progress;

@@ -1,0 +1,173 @@
+namespace AnimationDemo;
+
+using Ferrite;
+
+// A ring with a gap, to turn.
+class Spinner : View {
+    Paint paint = new Paint();
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(56, 56);
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        paint.Style = Paint.Stroke;
+        paint.StrokeWidth = 6;
+        paint.StrokeCap = Paint.CapRound;
+        paint.Color = 0xff26a69a;
+        canvas.DrawArc(6, 6, Width - 6, Height - 6, 0, 270, false, paint);
+    }
+}
+
+// Animations: dots that go back and forth, each by its curve (an
+// Animator that repeats, moving a view's TranslationX); a card that
+// fades, slides, grows and turns at a tap of its buttons (View.FadeTo /
+// SlideTo / ScaleTo / RotateTo: nothing is drawn again, and the card
+// takes its taps where it is); a spinner, a switch and progress bars.
+// Message 1 does what button `arg` does; key q (or message 0) quits.
+class Program {
+    Window window;
+    View card;
+    TextView taps;
+    ProgressBar bar;
+    Spinner spinner;
+    Animator spin;
+    Animator[] runs = new Animator[8];
+    int lanes;
+    int tapped;
+    bool faded;
+    bool slid;
+    bool grown;
+    bool turned;
+
+    View Card(View child) {
+        return new Container(color: 0xff1c262b, radius: 12, padding: 16, child: child);
+    }
+
+    // A dot that runs along its lane by `curve`, there and back.
+    View Lane(string name, Curve curve, int color) {
+        View dot = new Container(width: 28, height: 28, color: color, radius: 14);
+        View lane = new Align(dot, -1, 0);
+        runs[lanes] = new Animator(0, 1, 1200, v => {
+            // (room at the end for the curves that go past it)
+            dot.TranslationX = v * (lane.Width - dot.Width - 60);
+        }, curve, repeat: -1, reverse: true).Start();
+        lanes++;
+        return new Row(
+            spacing: 16,
+            children: new View[] {
+                new SizedBox(width: 200, child: new TextView(name, size: 22, color: 0xffb0bec5)),
+                new Expanded(new SizedBox(height: 32, child: lane))
+            });
+    }
+
+    void Act(int what) {
+        if (what == 0) {
+            faded = !faded;
+            card.FadeTo(faded ? 0.25 : 1.0);
+        } else if (what == 1) {
+            slid = !slid;
+            card.SlideTo(slid ? 260 : 0, 0, 500, Curves.Overshoot);
+        } else if (what == 2) {
+            grown = !grown;
+            card.ScaleTo(grown ? 1.25 : 1.0, 600, Curves.ElasticOut);
+        } else if (what == 3) {
+            turned = !turned;
+            card.RotateTo(turned ? 180 : 0, 500);
+        } else if (what == 4) {
+            bar.AnimateTo(bar.Value > 0.5 ? 0.1 : 0.9, 800);
+        } else if (what == 5) {
+            Spin(!spin.Running);
+        }
+    }
+
+    void Spin(bool on) {
+        if (on) {
+            spin.From = spinner.Rotation;
+            spin.To = spinner.Rotation + 360;
+            spin.Start();
+        } else {
+            spin.Cancel();
+        }
+    }
+
+    View Do(string text, int what) {
+        return new Button(text, v => { Act(what); }, size: 22, padding: 12);
+    }
+
+    void On(int what, int arg, string text) {
+        if (what == 1) {
+            Act(arg);
+        } else if (what == 0 || (Input.IsKey(what) && arg == 'q')) {
+            Looper.Quit();
+        }
+    }
+
+    void Main() {
+        taps = new TextView("Tap me", size: 26, centered: true);
+        card = new Container(
+            color: 0xff5c6bc0,
+            radius: 16,
+            padding: 20,
+            child: new Column(
+                spacing: 8,
+                shrink: true,
+                children: new View[] {
+                    new ImageView(Image.Load("star.png"), height: 64),
+                    taps
+                }));
+        card.OnClick = v => {
+            tapped++;
+            taps.Text = tapped + (tapped == 1 ? " tap" : " taps");
+        };
+        spinner = new Spinner();
+        spin = new Animator(0, 360, 900, v => { spinner.Rotation = v; }, repeat: -1);
+        Spin(true);
+        bar = new ProgressBar(0.1);
+        ProgressBar busy = new ProgressBar();
+        busy.Indeterminate = true;
+
+        View page = new Column(
+            crossAxis: CrossAxis.Stretch,
+            spacing: 16,
+            children: new View[] {
+                new TextView("Animation", size: 48),
+                Card(new Column(
+                    crossAxis: CrossAxis.Stretch,
+                    spacing: 6,
+                    children: new View[] {
+                        Lane("Linear", Curves.Linear, 0xffef5350),
+                        Lane("EaseInOut", Curves.EaseInOut, 0xffffca28),
+                        Lane("FastOutSlowIn", Curves.FastOutSlowIn, 0xff66bb6a),
+                        Lane("Overshoot", Curves.Overshoot, 0xff42a5f5),
+                        Lane("BounceOut", Curves.BounceOut, 0xffab47bc),
+                        Lane("ElasticOut", Curves.ElasticOut, 0xff26a69a)
+                    })),
+                new Expanded(Card(new Column(
+                    crossAxis: CrossAxis.Stretch,
+                    spacing: 12,
+                    children: new View[] {
+                        new Row(
+                            spacing: 12,
+                            children: new View[] {
+                                Do("Fade", 0), Do("Slide", 1), Do("Scale", 2), Do("Rotate", 3)
+                            }),
+                        new Expanded(new Align(card, -0.6, 0))
+                    }))),
+                Card(new Row(
+                    spacing: 24,
+                    children: new View[] {
+                        spinner,
+                        new Switch("Spin", true, on => { Spin(on); }),
+                        new Expanded(new Column(
+                            crossAxis: CrossAxis.Stretch,
+                            spacing: 14,
+                            children: new View[] { bar, busy })),
+                        Do("Progress", 4)
+                    }))
+            });
+
+        window = new Window(new Container(color: 0xff11171a, padding: 24, child: page));
+        window.Handler = On;
+    }
+}

@@ -3482,3 +3482,133 @@ fn image_view_sizes_and_fits() {
     assert!(dark(26, 1) && dark(30, 7) && light(34, 1) && light(38, 7));
     assert_eq!((at(26, 8), at(26, 19)), (back, back));
 }
+
+/// Animations: an `Animator`'s values frame by frame (`Looper.PostFrame`),
+/// the curves, and a view's translation, scale and alpha, which move and
+/// fade what it drew once and take its touches along.
+#[test]
+fn animations_run_by_frames() {
+    let fw = framework();
+    let app = build_app(
+        r#"
+        class Box : View {
+            public int Draws { get; private set; }
+
+            public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+                SetSize(10, 10);
+            }
+
+            public override void OnDraw(Canvas canvas) {
+                Draws++;
+                canvas.FillRect(0, 0, 10, 10, 0xffff0000);
+            }
+        }
+
+        class Program {
+            Box a;
+            Window window;
+            Animator back;
+            Animator stopped;
+            int updates;
+            float last;
+            int clicks;
+            int step;
+
+            void Percent(float v) {
+                Debug.Print((int)(v * 100 + 0.5));
+            }
+
+            void Tap(int x, int y) {
+                Process.Send(Process.Id(), -2, Input.Touch(x, y, 0), null);
+                Process.Send(Process.Id(), -4, Input.Touch(x, y, 0), null);
+            }
+
+            void Main() {
+                a = new Box();
+                a.OnClick = v => { clicks++; };
+                window = new Window(new Align(a, -1, -1));
+                Looper.PostDelayed(50, Next);
+            }
+
+            void Next() {
+                step++;
+                int wait = 200;
+                if (step == 1) {
+                    Percent(Curves.EaseInOut.At(0.5));
+                    Percent(Curves.Ease.At(0.5));
+                    Percent(Curves.Linear.At(0.25));
+                    Percent(Curves.BounceOut.At(0.5));
+                    Percent(Curves.BounceIn.At(0.5));
+                    Percent(Curves.ElasticOut.At(1));
+                    Percent(Curves.Overshoot.At(0.7) > 1 ? 1 : 0);
+                    Debug.Print(Animator.MixColor(0xff000000, 0xffffffff, 0.5) & 0xffffff);
+                    // 100 ms of frames, each with its value
+                    new Animator(0, 100, 100, v => {
+                        updates++;
+                        last = v;
+                    }, onEnd: () => {
+                        Debug.Print(updates);
+                        Debug.Print((int)last);
+                    }).Start();
+                } else if (step == 2) {
+                    a.SlideTo(20, 10, 100);
+                    back = new Animator(0, 1, 50, repeat: 1, reverse: true).Start();
+                    stopped = new Animator(0, 1, 1000).Start();
+                    wait = 40;
+                } else if (step == 3) {
+                    stopped.Cancel();
+                    Debug.Print(stopped.Running ? 1 : 0);
+                    Debug.Print(stopped.Value > 0 && stopped.Value < 0.1 ? 1 : 0);
+                    Debug.Print(a.TranslationX > 0 && a.TranslationX < 20 ? 1 : 0);
+                } else if (step == 4) {
+                    Debug.Print((int)a.TranslationX);
+                    Debug.Print((int)a.TranslationY);
+                    // there and back
+                    Percent(back.Value);
+                    Debug.Print(back.Running ? 1 : 0);
+                    Percent(stopped.Value > 0.1 ? 1 : 0);
+                    a.Alpha = 0.5;
+                    a.ScaleTo(2, 50);
+                } else if (step == 5) {
+                    Debug.Print(a.Draws);
+                    Debug.Print((int)a.ScaleX);
+                    // where it is drawn; where the layout has it
+                    Tap(33, 23);
+                    Tap(2, 2);
+                    wait = 50;
+                } else {
+                    Debug.Print(clicks);
+                    Looper.Quit();
+                    return;
+                }
+                Looper.PostDelayed(wait, Next);
+            }
+        }
+        "#,
+        std::slice::from_ref(&fw),
+    )
+    .unwrap();
+    let mut vm = Vm::new(load(vec![fw, app]).unwrap(), Limits::default());
+    vm.screen = (60, 40);
+    let mut h = Rec::default();
+    vm.run_main(&mut h).unwrap();
+    // the curves, grey; the animator: its start, then a frame every 16.7
+    // ms (at 0, 16, .. 83) and its end; one cancelled on its way, the
+    // slide on its; slid; there and back, done, the cancelled one no
+    // further; drawn once, twice as large, one tap on it
+    let curves = [50, 80, 25, 77, 23, 100, 100, 0x808080];
+    let rest = [8, 100, 0, 1, 1, 20, 10, 0, 0, 0, 1, 2, 1];
+    assert_eq!(h.out, [&curves[..], &rest[..]].concat());
+    let f = vm.take_frame().unwrap();
+    let mut px = vec![0u32; 60 * 40];
+    f.play(&mut ferrite_gfx::Surface::new(&mut px, 60, 40, 60).unwrap());
+    let at = |x: usize, y: usize| px[y * 60 + x];
+    // 10 x 10 at (20, 10), twice as large about its middle, half there
+    for (x, y) in [(16, 6), (33, 23), (25, 15)] {
+        assert!((at(x, y) >> 16).abs_diff(128) <= 1, "{:x}", at(x, y));
+    }
+    assert_eq!(
+        (at(13, 15), at(36, 15), at(25, 3), at(25, 26), at(2, 2)),
+        (0, 0, 0, 0, 0)
+    );
+}

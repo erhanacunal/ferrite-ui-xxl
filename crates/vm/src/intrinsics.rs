@@ -43,11 +43,14 @@ enum Op {
     CharToLower,
     Post,
     PostDelayed,
+    PostFrame,
     Quit,
     SetHandler,
     Millis,
     Exp,
     Sqrt,
+    Sin,
+    Cos,
     ProcessId,
     Send,
     ScreenWidth,
@@ -82,6 +85,7 @@ enum Op {
     ViewRecord,
     ViewRecorded,
     ViewPlace,
+    ViewTransform,
     ViewDraw,
     ViewShow,
 }
@@ -137,11 +141,14 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (CHR, "ToLower", Op::CharToLower, &[C], C),
     (LOOPER, "Post", Op::Post, &[R], V),
     (LOOPER, "PostDelayed", Op::PostDelayed, &[I, R], V),
+    (LOOPER, "PostFrame", Op::PostFrame, &[R], V),
     (LOOPER, "Quit", Op::Quit, &[], V),
     (LOOPER, "SetHandler", Op::SetHandler, &[R], V),
     (LOOPER, "Millis", Op::Millis, &[], I),
     ("Ferrite.Math", "Exp", Op::Exp, &[F], F),
     ("Ferrite.Math", "Sqrt", Op::Sqrt, &[F], F),
+    ("Ferrite.Math", "Sin", Op::Sin, &[F], F),
+    ("Ferrite.Math", "Cos", Op::Cos, &[F], F),
     (PROCESS, "Id", Op::ProcessId, &[], I),
     (PROCESS, "Send", Op::Send, &[I, I, I, S], B),
     (SCREEN, "Width", Op::ScreenWidth, &[], I),
@@ -191,6 +198,13 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (VIEW, "Record", Op::ViewRecord, &[R], V),
     (VIEW, "Recorded", Op::ViewRecorded, &[], V),
     (VIEW, "Place", Op::ViewPlace, &[R, I, I, I, I, B], V),
+    (
+        VIEW,
+        "Transform",
+        Op::ViewTransform,
+        &[R, F, F, F, F, F, F, F, F],
+        V,
+    ),
     (VIEW, "DrawNode", Op::ViewDraw, &[R], V),
     (VIEW, "ShowNode", Op::ViewShow, &[R], V),
     (IMAGE, "Decode", Op::ImageDecode, &[R, S], B),
@@ -377,6 +391,10 @@ impl Vm {
                 self.post(a(1), ms * 1000)?;
                 0
             }
+            Op::PostFrame => {
+                self.post_frame(a(0))?;
+                0
+            }
             Op::Quit => {
                 self.quit();
                 0
@@ -389,6 +407,8 @@ impl Vm {
             Op::Millis => (self.now / 1000) as u32,
             Op::Exp => libm::expf(f32::from_bits(a(0))).to_bits(),
             Op::Sqrt => libm::sqrtf(f32::from_bits(a(0))).to_bits(),
+            Op::Sin => libm::sinf(f32::from_bits(a(0))).to_bits(),
+            Op::Cos => libm::cosf(f32::from_bits(a(0))).to_bits(),
             Op::ProcessId => self.pid,
             Op::ScreenWidth => self.screen.0,
             Op::ScreenHeight => self.screen.1,
@@ -571,8 +591,37 @@ impl Vm {
                     _ => i.height(),
                 })
             }
-            Op::ViewRecord | Op::ViewPlace | Op::ViewDraw | Op::ViewShow if a(0) == 0 => {
+            Op::ViewRecord | Op::ViewPlace | Op::ViewTransform | Op::ViewDraw | Op::ViewShow
+                if a(0) == 0 =>
+            {
                 return Err(Fault::NullReference);
+            }
+            Op::ViewTransform => {
+                use ferrite_gfx::Matrix;
+                // (a number that isn't one: as if not given)
+                let f = |k: usize, or: f32| {
+                    let v = f32::from_bits(a(k));
+                    if v.is_finite() { v } else { or }
+                };
+                let (tx, ty) = (f(1, 0.0), f(2, 0.0));
+                let (sx, sy, turn) = (f(3, 1.0), f(4, 1.0), f(5, 0.0));
+                let (px, py) = (f(6, 0.0), f(7, 0.0));
+                let matrix = if (sx, sy, turn) == (1.0, 1.0, 0.0) {
+                    // only moved: by whole pixels, so what it draws is
+                    // what it drew (kept shapes, text and images as they
+                    // are)
+                    Matrix::translate(libm::floorf(tx + 0.5), libm::floorf(ty + 0.5))
+                } else {
+                    // scaled, then turned, about the pivot; then moved
+                    Matrix::translate(tx + px, ty + py)
+                        .concat(&Matrix::rotate(turn))
+                        .concat(&Matrix::scale(sx, sy))
+                        .concat(&Matrix::translate(-px, -py))
+                };
+                let alpha = libm::floorf(f(8, 1.0).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                let n = self.node(a(0));
+                (n.matrix, n.alpha) = (matrix, alpha);
+                0
             }
             Op::ViewRecord => {
                 self.record(a(0))?;

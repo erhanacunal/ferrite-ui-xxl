@@ -600,15 +600,45 @@ platform port, so the render tree is ported once, onto the new view model.
   drag sent over HTTP tick, choose, switch (the card it hides is laid out
   away) and slide; the screen as the host's.
 
+- 2026-11-25: animation. A render node has a matrix and an alpha
+  (`gfx::Node`): a NODE plays its list under the matrix (after the move
+  to its box's corner; the box's clip is the box around where it lands)
+  and every color in it times the alpha (the state's, through nested
+  nodes: fills, text, gradients baked with it, images by a new alpha of
+  `Draw::Image` / `Fill::Image`); no layer, each thing fades on its own.
+  `View.Transform` (VM) makes the matrix: scaled, then turned, about the
+  pivot, then moved; a translation alone is rounded to whole pixels, so a
+  slide draws the kept shapes, text and images as a scroll does. A frame
+  clock in the VM, `Looper.PostFrame` (`Vm::frame_us`, 16.7 ms: what is
+  posted before a frame's time runs together at it, then the window's
+  traversal posted from there, one frame for all of them; virtual time in
+  the tests, so they are exact). Framework, in the language
+  (`lib/Animation.fr`): `Animator` (Android's `ValueAnimator`: from / to,
+  duration, delay, repeat, reverse, a curve), Flutter's curves (`Cubic`
+  by bisection, `Bounce`, `Elastic`, `Flipped`, `Curves`), `View`'s
+  `TranslationX/Y`, `ScaleX/Y`, `Rotation`, `PivotX/Y`, `Alpha` (kept in
+  a `Motion` object only a view that moves has) and `FadeTo` / `SlideTo`
+  / `ScaleTo` / `RotateTo`; a touch goes through a view's motion back
+  (`Contains`, `LocalX/Y`), so a view is tapped where it is drawn. The
+  switch's thumb slides, `ProgressBar.AnimateTo` / `Indeterminate`, the
+  scroll's fling steps by the frame clock. `examples/animation` (six dots
+  by six curves, a card that fades, slides, grows and turns, a spinner).
+  Board: the example at the panel's 58 frames a second, 1.9 ms a frame
+  (95 tiles; 32 draws kept, 5 made: the spinner turned and the bar);
+  taps sent over HTTP land on the card where it is drawn, turned and
+  slid; GPU = software within 6 but the turned image's edges (the nearest
+  pixel, each its own way: as before).
+
 ## Next steps
 
 1. Views next: a scroll frame's rest (the GPU's 2.4 ms of 4.35: every
    tile changes; the rows' damage adds), a scroll bar and overscroll, the full
    gesture set as recognizers (long press, double tap, scale) when
-   something needs them; text input with a keyboard, a switch's and a
-   progress bar's animation, a disabled state, gravity and alignment, focus and keys,
-   animations (a view's translation / alpha / scale as node properties,
-   without recording it again), then windows: a surface per app, the
+   something needs them; text input with a keyboard, a disabled state, gravity and alignment, focus and keys,
+   animation's rest (a faded group as one layer, which needs drawing
+   into a buffer; a clip that turns with its view; the frame clock from
+   the panel's vsync instead of 16.7 ms; springs; a ripple on a press;
+   transitions when a view is added or removed), then windows: a surface per app, the
    compositor, the status bar, switching. The display side: the triangle count (~1.3 us each,
    CPU + GP + PP: small round shapes as cached coverage, like glyphs);
    turned text as glyph quads on the GPU (no mask: 4 ms of the matrix

@@ -4,6 +4,17 @@ public class Math {
     // e to the x
     public static extern float Exp(float x);
     public static extern float Sqrt(float x);
+    // of an angle in radians
+    public static extern float Sin(float x);
+    public static extern float Cos(float x);
+
+    public static float Pi => 3.14159265;
+
+    // the whole number at or below x
+    public static int Floor(float x) {
+        int n = (int)x;
+        return x < n ? n - 1 : n;
+    }
 
     public static float Abs(float x) {
         return x < 0 ? -x : x;

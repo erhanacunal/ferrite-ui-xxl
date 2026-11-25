@@ -162,7 +162,7 @@ public class ScrollView : Wrapper {
         flinging = true;
         if (!posted) {
             posted = true;
-            Looper.PostDelayed(16, Step);
+            Looper.PostFrame(Step);
         }
     }
 
@@ -181,6 +181,6 @@ public class ScrollView : Wrapper {
             return;
         }
         posted = true;
-        Looper.PostDelayed(16, Step);
+        Looper.PostFrame(Step);
     }
 }

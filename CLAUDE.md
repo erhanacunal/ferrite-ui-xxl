@@ -95,13 +95,18 @@ Working branch: `main`.
   `Padding`, `Stack`, ...) on the one retained tree, `Widgets.fr` with
   `TextView`, `Button`, `Window`, `Controls.fr`: `CheckBox`, `RadioButton`,
   `Switch`, `Slider`, `ProgressBar`, `Divider`, `ImageView.fr`, `Canvas.fr`,
-  `Scroll.fr`: `ScrollView`,
+  `Scroll.fr`: `ScrollView`, `Animation.fr`: `Animator`, Flutter's curves
+  (a view's `TranslationX` / `Scale` / `Rotation` / `Alpha` and `FadeTo` /
+  `SlideTo` / ... are in `View.fr`),
   `Gesture.fr`: Flutter's constants and velocity tracker, from
   ferrite-ui-xl's `gesture.rs`);
   the VM keeps a render node per `View` object (`Vm::nodes`: its display
-  list and box; `View.Record` / `Recorded` / `Place` / `DrawNode` /
-  `ShowNode` in `intrinsics.rs`), gfx plays a node inside a list
-  (`op::NODE`, the frame's list carrying the table). A board keeps the
+  list, its box, its matrix and alpha; `View.Record` / `Recorded` /
+  `Place` / `Transform` / `DrawNode` / `ShowNode` in `intrinsics.rs`), gfx
+  plays a node inside a list (`op::NODE`, the frame's list carrying the
+  table; under the node's matrix, every color times its alpha: an
+  animation records nothing). Animations step by the VM's frame clock
+  (`Looper.PostFrame`, `Vm::frame_us`). A board keeps the
   framework it has installed: after changing `lib/`, `fr run --host`
   installs the new one.
 - `examples/` — programs.

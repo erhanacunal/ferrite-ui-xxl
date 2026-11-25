@@ -263,6 +263,11 @@ pub struct Vm {
     /// posting order; its actions are roots
     messages: Vec<Message>,
     posted: u64,
+    /// the time between two frames in µs (`Looper.PostFrame`; the host may
+    /// set its display's)
+    pub frame_us: u64,
+    /// the frame `Looper.PostFrame` last posted to: its time
+    frame_at: u64,
     /// `Looper.Quit()` was called: done once the running method returns
     quit: bool,
     /// `Ferrite.Action.Invoke`'s vtable slot (`start`), NONE without one
@@ -379,6 +384,8 @@ impl Vm {
             now: 0,
             messages: Vec::new(),
             posted: 0,
+            frame_us: 16_667,
+            frame_at: 0,
             quit: false,
             invoke_slot: NONE,
             handler: 0,
@@ -511,13 +518,9 @@ impl Vm {
 
     /// View `view`'s node, made empty at first.
     pub(crate) fn node(&mut self, view: u32) -> &mut ferrite_gfx::Node {
-        self.nodes.entry(view).or_insert_with(|| ferrite_gfx::Node {
-            list: alloc::sync::Arc::new(ferrite_gfx::List::new()),
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-            clip: false,
+        self.nodes.entry(view).or_insert_with(|| {
+            let list = alloc::sync::Arc::new(ferrite_gfx::List::new());
+            ferrite_gfx::Node::new(list, 0, 0, 0, 0, false)
         })
     }
 
@@ -576,6 +579,22 @@ impl Vm {
 
     /// `Looper.Post` / `PostDelayed`: `action` to run `delay_us` from now.
     pub(crate) fn post(&mut self, action: u32, delay_us: u64) -> Result<(), Fault> {
+        self.post_at(action, self.now.saturating_add(delay_us))
+    }
+
+    /// `Looper.PostFrame`: `action` to run with the next frame's: at the
+    /// frame others already wait for, else a frame's time after the last
+    /// one (now, when that has passed). So what is posted from a frame's
+    /// callbacks runs a frame later, however long they took.
+    pub(crate) fn post_frame(&mut self, action: u32) -> Result<(), Fault> {
+        if self.frame_at <= self.now {
+            self.frame_at = self.frame_at.saturating_add(self.frame_us).max(self.now);
+        }
+        self.post_at(action, self.frame_at)
+    }
+
+    /// `action` to run once `now` reaches `due`.
+    fn post_at(&mut self, action: u32, due: u64) -> Result<(), Fault> {
         let class = self.heap.class_of(action).ok_or(Fault::NullReference)?;
         let action_class = self.prog.class(ACTION).ok_or(Fault::BadAccess)?;
         if !self.prog.is_instance(class, action_class) || self.invoke_slot == NONE {
@@ -584,7 +603,7 @@ impl Vm {
         if !self.quit {
             self.posted += 1;
             self.messages.push(Message {
-                due: self.now.saturating_add(delay_us),
+                due,
                 seq: self.posted,
                 work: Work::Action(action),
             });
