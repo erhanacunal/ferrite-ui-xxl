@@ -30,7 +30,10 @@ Working branch: `main`.
   (`raster.rs`), the GPU draws them, so the two agree to rounding. A
   path's fill (unless one convex contour) is exact coverage (`mask.rs`,
   font-rs's accumulation, non-zero / even-odd): blended in software, a
-  texture of the frame on the GPU. `cache.rs`: what a shape renders to
+  texture of the frame on the GPU. A SURFACE op draws a picture the
+  player has under an id (a window's pixels, for the compositor's lists):
+  `List::play_over` takes the software player's, `gpu::Player::set_pictures`
+  the GPU's. `cache.rs`: what a shape renders to
   (triangles, coverage) is kept in the player's `Scratch` by a number of
   what it depends on, while it is drawn every frame; anything new that
   changes a shape's triangles or coverage must be in `cache::key`. Not
@@ -62,9 +65,13 @@ Working branch: `main`.
   `armv7a-ferrite-eabihf.json`: no frame pointers, build-std, `divide.rs`): `build.rs` compiles `lib/` and the image's app
   into the image; `main.rs` runs apps as processes (`procs.rs`: a task each
   on CPU1-2's executors, mailboxes for their loopers; CPU0 keys/restarts),
-  `display.rs` (CPU0: the panel, two framebuffers, plays the foreground's
-  frame; `GET /api/screen[?scale=N]` a BMP of it), `gpu.rs` (the Mali-400
-  player: a list as `ui_flat` quads, a glyph atlas, image textures, in
+  `display.rs` (CPU0: the panel; a surface per window, two buffers of the
+  screen's size and the player's `Retained`: the foreground's newest list
+  played into its own, window 0 switched to it; the two windows behind keep
+  theirs, older ones are played whole when they show again;
+  `GET /api/screen[?scale=N]` a BMP of it), `gpu.rs` (the Mali-400
+  player, one for all windows: what it keeps from frame to frame is the
+  surface's, `Retained`, swapped in for a play: a list as `ui_flat` quads, a glyph atlas, image textures, in
   strips of 1024 tiles; `Damage`: only the tiles whose draws changed are
   rendered, so whatever changes a draw's pixels must change its number; `Shape`:
   a kept draw's vertices and numbers, in its own place (an `Item`'s `off`

@@ -36,6 +36,14 @@
 //! `off`), so what scrolls, and the same shape or text in many places, is
 //! made once.
 //!
+//! One player draws every window, each into its own buffers (docs/plan.md,
+//! "Windows and the compositor"): what is kept from frame to frame is a
+//! surface's ([`Retained`]: gfx's kept shapes, their vertices and textures
+//! here, the buffers' tiles), handed to [`Player::play`] with the list; the
+//! GPU, the programs, the glyph atlas and the images' textures are all the
+//! windows'. A SURFACE op's picture is a buffer the player is told of
+//! ([`Player::set_pictures`]), sampled where it is.
+//!
 //! [`start`] brings the GPU up (the heap mapped: the framebuffers, textures
 //! and atlas are heap memory; the clock raised to 400 MHz) and runs a
 //! self-test; any failure leaves the display on the software player.
@@ -382,9 +390,25 @@ struct Texture {
     serial: u64,
 }
 
+/// A SURFACE op's picture: pixels the GPU drew (premultiplied ARGB, or
+/// opaque), sampled where they are.
+#[derive(Clone, Copy)]
+pub struct Picture {
+    /// the first pixel's address, a multiple of 64, in the mapped heap
+    pub address: usize,
+    pub width: usize,
+    pub height: usize,
+    /// bytes from a line to the next
+    pub stride: usize,
+    /// changes whenever the pixels do (for [`Damage`])
+    pub serial: u64,
+}
+
 /// What a triangle samples.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tex {
+    /// a SURFACE's picture, by its id (`pictures`)
+    Surface(u32),
     /// nothing: a plain colour (`ui_solid`)
     None,
     Atlas,
@@ -566,6 +590,36 @@ pub struct Times {
 /// What [`Times::render`] and [`Times::draw`] are split by.
 pub const KINDS: [&str; 5] = ["rect", "text", "image", "mask", "tris"];
 
+/// What the player keeps of one surface from frame to frame: what gfx
+/// keeps of its lists (`Scratch`: its numbers for shapes and coverages are
+/// its own), what those came to here, and what its buffers hold. A frame
+/// drops what it didn't draw, so each surface has its own: two windows'
+/// lists through one of these would throw out each other's.
+#[derive(Default)]
+pub struct Retained {
+    scratch: Scratch,
+    kept: BTreeMap<u64, (MaskTex, u32)>,
+    shapes: BTreeMap<u64, (Arc<Shape>, u32)>,
+    last: Vec<u64>,
+    seen: Vec<u64>,
+    frame: u32,
+    damage: Damage,
+}
+
+impl Retained {
+    /// Something else drew into `fb` (the software player): all of the
+    /// next frame played into it is rendered.
+    pub fn lost(&mut self, fb: &Framebuffer) {
+        self.damage.lost(fb.address());
+    }
+
+    /// gfx's part, for the software player (the same lists: what it keeps
+    /// serves both).
+    pub fn scratch(&mut self) -> &mut Scratch {
+        &mut self.scratch
+    }
+}
+
 pub struct Player {
     gpu: Gpu,
     flat: Shaders,
@@ -575,6 +629,8 @@ pub struct Player {
     argb: TexelFormat,
     atlas: Atlas,
     textures: BTreeMap<usize, Texture>,
+    /// what SURFACE ops draw, by id
+    pictures: BTreeMap<u32, Picture>,
     /// this frame's gradients (kept for the next ones' to reuse)
     gradients: Vec<Buffer>,
     used_gradients: usize,
@@ -583,6 +639,8 @@ pub struct Player {
     used_masks: usize,
     /// their numbers for [`Damage`]
     mask_keys: Vec<u64>,
+    /// (of the surface being played, [`Retained`]'s while it isn't: this,
+    /// `frame`, `damage`, `shapes`, `last`, `seen`, `scratch`)
     /// the coverages gfx keeps (`Draw::Mask`'s `id`) as textures, and the
     /// frame each was last drawn in: made once, gone when not drawn
     kept: BTreeMap<u64, (MaskTex, u32)>,
@@ -698,6 +756,7 @@ pub fn start(mct: Mct, first: &Framebuffer, pmic: Max77686) -> Option<Player> {
         argb: TexelFormat::BGRA_BYTES,
         atlas,
         textures: BTreeMap::new(),
+        pictures: BTreeMap::new(),
         gradients: Vec::new(),
         used_gradients: 0,
         masks: Vec::new(),
@@ -769,8 +828,34 @@ fn premultiplied(c: u32) -> [f32; 4] {
 
 impl Player {
     /// Plays `list` into `fb` (a framebuffer the CPU doesn't touch till
-    /// this returns).
-    pub fn play(&mut self, list: &List, fb: &Framebuffer) -> Result<(), Fail> {
+    /// this returns), a buffer of the surface `kept` is of.
+    pub fn play(&mut self, list: &List, fb: &Framebuffer, kept: &mut Retained) -> Result<(), Fail> {
+        self.swap(kept);
+        let result = self.play_kept(list, fb);
+        self.swap(kept);
+        result
+    }
+
+    /// The pictures SURFACE ops draw from now on, by id. (No list on the
+    /// board has a SURFACE yet: the compositor's GPU frames will, step 4.)
+    #[allow(dead_code)]
+    pub fn set_pictures(&mut self, pictures: BTreeMap<u32, Picture>) {
+        self.pictures = pictures;
+    }
+
+    /// `kept` in, what was in out.
+    fn swap(&mut self, kept: &mut Retained) {
+        use core::mem::swap;
+        swap(&mut self.scratch, &mut kept.scratch);
+        swap(&mut self.kept, &mut kept.kept);
+        swap(&mut self.shapes, &mut kept.shapes);
+        swap(&mut self.last, &mut kept.last);
+        swap(&mut self.seen, &mut kept.seen);
+        swap(&mut self.frame, &mut kept.frame);
+        swap(&mut self.damage, &mut kept.damage);
+    }
+
+    fn play_kept(&mut self, list: &List, fb: &Framebuffer) -> Result<(), Fail> {
         let (w, h) = (fb.width(), fb.height());
         let lines = ((FRAME_TILES / w.div_ceil(TILE)).max(1) * TILE).min(h);
         self.lines = lines;
@@ -843,12 +928,6 @@ impl Player {
         result
     }
 
-    /// Something else drew into `fb` (the software player): all of the
-    /// next frame played into it is rendered.
-    pub fn lost(&mut self, fb: &Framebuffer) {
-        self.damage.lost(fb.address());
-    }
-
     /// The list as triangles on a `w` x `h` screen (`List::render`), the
     /// textures it needs made.
     fn build(&mut self, list: &List, w: usize, h: usize) -> Result<(), Fail> {
@@ -875,7 +954,7 @@ impl Player {
             let kind = match d {
                 Draw::Clear { .. } | Draw::FillRect { .. } => 0,
                 Draw::Text { .. } => 1,
-                Draw::Image { .. } => 2,
+                Draw::Image { .. } | Draw::Surface { .. } => 2,
                 Draw::Mask { .. } => 3,
                 Draw::Tris { .. } => 4,
             };
@@ -989,6 +1068,27 @@ impl Player {
                     Tex::Image(Arc::as_ptr(image) as usize),
                     clip,
                 );
+            }
+            Draw::Surface {
+                id,
+                x,
+                y,
+                w,
+                h,
+                alpha,
+                clip,
+            } => {
+                // (one the player wasn't told of: nothing)
+                if self.pictures.contains_key(&id) {
+                    let (x0, y0) = (x as f32, y as f32);
+                    self.quad(
+                        [x0, y0, x0 + w as f32, y0 + h as f32],
+                        [0.0, 0.0, 1.0, 1.0],
+                        [alpha as f32 / 255.0; 4],
+                        Tex::Surface(id),
+                        clip,
+                    );
+                }
             }
             Draw::Mask {
                 rect,
@@ -1111,6 +1211,31 @@ impl Player {
                         }
                         self.ran(tex, at, key, true);
                     }
+                    // a surface's picture under a matrix: each corner's
+                    // place in it (the matrix gives it as a unit square)
+                    Fill::Surface(sid, to_unit, alpha) => {
+                        if !self.pictures.contains_key(&sid) {
+                            return Ok(());
+                        }
+                        let tex = Tex::Surface(sid);
+                        let mut hash = Hash::new(self.tex_key(tex));
+                        hash.floats(&to_unit.0);
+                        hash.word(alpha as u32);
+                        let key = hash.get();
+                        let fade = alpha as f32 / 255.0;
+                        let at = self.verts.len();
+                        for v in tris {
+                            let (u, t) = to_unit.apply((v.x, v.y));
+                            self.verts.push(Vert {
+                                pos: [v.x, v.y],
+                                uv: [u, t],
+                                color: [v.c * fade; 4],
+                            });
+                        }
+                        self.ran(tex, at, key, true);
+                    }
+                    // (the software player's own)
+                    Fill::Picture(..) => {}
                 }
             }
         }
@@ -1238,6 +1363,12 @@ impl Player {
             Tex::Gradient(_) => 3,
             Tex::Mask(k) => self.mask_keys[k],
             Tex::Kept(id) => 4 + (id << 8),
+            Tex::Surface(id) => {
+                let mut hash = Hash::new(5);
+                let serial = self.pictures.get(&id).map_or(0, |p| p.serial);
+                hash.words(&[id, serial as u32, (serial >> 32) as u32]);
+                hash.get()
+            }
         }
     }
 
@@ -1694,6 +1825,12 @@ impl Player {
                     let m = &self.kept[&id].0;
                     format = COVERAGE;
                     (m.texels.addr(), m.w, m.h, m.stride, Filter::Nearest)
+                }
+                Tex::Surface(id) => {
+                    let Some(p) = self.pictures.get(&id) else {
+                        continue;
+                    };
+                    (p.address, p.width, p.height, p.stride, Filter::Nearest)
                 }
                 Tex::Gradient(k) => (
                     self.gradients[k].addr(),

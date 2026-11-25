@@ -215,6 +215,14 @@ pub enum Fill<'a> {
     /// the image's pixel there (the nearest; past its edges, the edge's),
     /// its alpha times the last / 255
     Image(&'a Arc<Image>, Matrix, u8),
+    /// a SURFACE's picture under a matrix, by its id: a pixel position
+    /// through the matrix gives the place in the picture, (0, 0) its top
+    /// left and (1, 1) its bottom right (the player has its size); its
+    /// alpha times the last / 255. [`Fill::sample`] has no pixels for it:
+    /// a player makes it a [`Fill::Picture`] or draws its own.
+    Surface(u32, Matrix, u8),
+    /// that picture's pixels: as [`Fill::Image`], premultiplied
+    Picture(crate::Picture<'a>, Matrix, u8),
 }
 
 /// `p` (ARGB, straight alpha) premultiplied.
@@ -246,6 +254,18 @@ impl Fill<'_> {
                     img.pixels()[at(v, h) * w as usize + at(u, w)],
                     *a,
                 ))
+            }
+            Fill::Surface(..) => 0,
+            Fill::Picture(pic, m, a) => {
+                let (u, v) = m.apply((x, y));
+                let at = |v: f32, n: usize| (libm::floorf(v).max(0.0) as usize).min(n - 1);
+                let p = pic.get(at(u, pic.width), at(v, pic.height));
+                if *a == 255 {
+                    return p;
+                }
+                let k = *a as u32;
+                let m = |s: u32| (((p >> s & 255) * k + 127) / 255) << s;
+                m(24) | m(16) | m(8) | m(0)
             }
         }
     }

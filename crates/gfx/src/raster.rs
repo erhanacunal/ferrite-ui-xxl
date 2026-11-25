@@ -122,7 +122,7 @@ pub fn mask(s: &mut impl Target, r: crate::IRect, cov: &[u8], fill: &Fill, dx: i
 }
 
 /// `src` (premultiplied ARGB) at coverage `c` over the opaque `dst`.
-fn over(dst: u32, src: u32, c: f32) -> u32 {
+pub(crate) fn over(dst: u32, src: u32, c: f32) -> u32 {
     let k = (c * 256.0) as u32;
     let a = ((src >> 24) * k) >> 8;
     let mix = |s: u32| {

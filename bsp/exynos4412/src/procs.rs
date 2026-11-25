@@ -231,9 +231,14 @@ pub fn show(pid: u32, frame: List) {
     FRAME.signal(());
 }
 
-/// What the screen shows: the foreground's last frame.
-pub fn foreground_frame() -> Option<Arc<List>> {
-    SHARED.lock().foreground().and_then(|b| b.frame.clone())
+/// The windows: each process that has shown a frame with its last one,
+/// oldest first. The last is the foreground, what the screen shows.
+pub fn windows() -> Vec<(u32, Arc<List>)> {
+    let s = SHARED.lock();
+    s.boxes
+        .iter()
+        .filter_map(|b| Some((b.pid, b.frame.clone()?)))
+        .collect()
 }
 
 /// The messages for process `pid`, taken, if any was sent since `seen`

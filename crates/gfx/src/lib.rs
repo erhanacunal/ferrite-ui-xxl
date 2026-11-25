@@ -46,6 +46,7 @@
 //! | [`op::LINE`] | x0, y0, x1, y1 (f32; always stroked) |
 //! | [`op::PATH`] | flags (1: even-odd, else non-zero), word count n, n words of verbs: [`verb`] then its points (f32) |
 //! | [`op::NODE`] | id: the [`Node`] of that id in the frame's table ([`List::set_nodes`]) drawn here |
+//! | [`op::SURFACE`] | id, x, y, width, height: the picture the player has under that id, over that box |
 //!
 //! A node is a view's own list and its box in its parent (Android's
 //! RenderNode): a NODE moves to the box's corner, cuts to the box if the
@@ -59,6 +60,14 @@
 //! name nodes by id and the frame's list carries the table, a snapshot:
 //! a view that didn't change keeps its list (the same `Arc`) from frame to
 //! frame, one that only moved its list too.
+//!
+//! A SURFACE draws pixels that aren't the list's: a window's picture, as
+//! the compositor's list names it (docs/plan.md, "Windows and the
+//! compositor"). The list has only its id; the player has the pixels
+//! ([`Picture`]: premultiplied ARGB, or opaque) and draws them over the
+//! box, under the matrix, the clip and the alpha as an image (the nearest
+//! pixel), each player from its own table: an id it doesn't have draws
+//! nothing.
 //!
 //! Shapes are anti-aliased triangles ([`tess`]) both players draw: the
 //! GPU, and the software one ([`raster`]); [`List::render`] works out the
@@ -109,6 +118,7 @@ pub mod op {
     pub const PATH: u32 = 15;
     pub const CONCAT: u32 = 16;
     pub const NODE: u32 = 17;
+    pub const SURFACE: u32 = 18;
 }
 
 /// A PATH's verbs (each followed by its points' coordinates, f32).
@@ -230,6 +240,46 @@ impl Node {
             matrix: Matrix::IDENTITY,
             alpha: 255,
         }
+    }
+}
+
+/// What a SURFACE op draws, as the software player takes it: `height`
+/// rows of `stride` words, the first `width` of each shown.
+#[derive(Clone, Copy, Debug)]
+pub struct Picture<'a> {
+    pub pixels: &'a [u32],
+    pub width: usize,
+    pub height: usize,
+    pub stride: usize,
+    /// every pixel covers (its alpha byte isn't read: what a list was
+    /// played into is XRGB); else premultiplied ARGB
+    pub opaque: bool,
+}
+
+impl<'a> Picture<'a> {
+    /// None when `pixels` is too small or a side is 0.
+    pub fn new(
+        pixels: &'a [u32],
+        width: usize,
+        height: usize,
+        stride: usize,
+        opaque: bool,
+    ) -> Option<Self> {
+        (width > 0 && height > 0 && stride >= width && pixels.len() >= stride * height).then_some(
+            Picture {
+                pixels,
+                width,
+                height,
+                stride,
+                opaque,
+            },
+        )
+    }
+
+    /// The pixel (x, y) (inside), premultiplied ARGB.
+    pub fn get(&self, x: usize, y: usize) -> u32 {
+        let p = self.pixels[y * self.stride + x];
+        if self.opaque { p | 0xff00_0000 } else { p }
     }
 }
 
@@ -521,6 +571,22 @@ impl List {
         ]);
     }
 
+    /// The picture the player has under `id`, over `width` x `height`
+    /// at (x, y).
+    pub fn surface(&mut self, id: u32, x: i32, y: i32, width: i32, height: i32) {
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        self.words.extend_from_slice(&[
+            op::SURFACE,
+            id,
+            x as u32,
+            y as u32,
+            width as u32,
+            height as u32,
+        ]);
+    }
+
     /// Its ops in order; an undecodable one ends it there.
     pub fn ops(&self) -> Ops<'_> {
         Ops { list: self, at: 0 }
@@ -534,6 +600,17 @@ impl List {
     /// As [`play`](Self::play), working in `sc`: kept from frame to frame,
     /// it keeps what the shapes render to ([`cache`]).
     pub fn play_with(&self, s: &mut impl Target, sc: &mut Scratch) {
+        self.play_over(s, sc, &|_| None);
+    }
+
+    /// As [`play_with`](Self::play_with), with the pictures its SURFACE
+    /// ops draw: `pictures` gives the one of an id (None: nothing drawn).
+    pub fn play_over<'p>(
+        &self,
+        s: &mut impl Target,
+        sc: &mut Scratch,
+        pictures: &dyn Fn(u32) -> Option<Picture<'p>>,
+    ) {
         let (w, h) = s.size();
         self.render(w, h, sc, |d| match d {
             Draw::Clear { color, clip } => fill(s, clip, color),
@@ -555,6 +632,32 @@ impl List {
                 alpha,
                 clip,
             } => image(s, clip, img, x, y, w, h, alpha),
+            Draw::Surface {
+                id,
+                x,
+                y,
+                w,
+                h,
+                alpha,
+                clip,
+            } => {
+                if let Some(p) = pictures(id) {
+                    picture(s, clip, &p, x, y, w, h, alpha);
+                }
+            }
+            Draw::Tris {
+                tris,
+                fill: Fill::Surface(id, m, a),
+                dx,
+                dy,
+                ..
+            } => {
+                // the box's unit square to the picture's pixels
+                if let Some(p) = pictures(id) {
+                    let m = Matrix::scale(p.width as f32, p.height as f32).concat(&m);
+                    raster::tris(s, tris, &Fill::Picture(p, m, a), dx, dy);
+                }
+            }
             Draw::Tris {
                 tris, fill, dx, dy, ..
             } => raster::tris(s, tris, &fill, dx, dy),
@@ -776,7 +879,25 @@ impl List {
                             clip: rs.clip,
                         });
                     } else if let Some(inv) = &rs.inv {
-                        image_under(sc, &rs, inv, image, [x, y, w, h], &mut g);
+                        image_under(sc, &rs, inv, Pixels::Image(image), [x, y, w, h], &mut g);
+                    }
+                }
+                Op::Surface { id, x, y, w, h } => {
+                    if st.clip.is_empty() || w <= 0 || h <= 0 {
+                        continue;
+                    }
+                    if rs.m.is_identity() {
+                        g(Draw::Surface {
+                            id,
+                            x,
+                            y,
+                            w,
+                            h,
+                            alpha: rs.alpha,
+                            clip: rs.clip,
+                        });
+                    } else if let Some(inv) = &rs.inv {
+                        image_under(sc, &rs, inv, Pixels::Surface(id), [x, y, w, h], &mut g);
                     }
                 }
                 Op::Save => sc.stack.push((st.clip, st.m)),
@@ -1333,13 +1454,21 @@ fn text_under(
     }
 }
 
-/// An image under a matrix: still on whole pixels and upright, an image
-/// there; else its rectangle as a shape filled with it.
+/// What an IMAGE or a SURFACE op draws over its box.
+#[derive(Clone, Copy)]
+enum Pixels<'a> {
+    Image(&'a Arc<Image>),
+    Surface(u32),
+}
+
+/// An image (a surface's picture) under a matrix: still on whole pixels
+/// and upright, an image there; else its rectangle as a shape filled with
+/// it.
 fn image_under(
     sc: &mut Scratch,
     st: &State,
     inv: &Matrix,
-    image: &Arc<Image>,
+    image: Pixels<'_>,
     [x, y, w, h]: [i32; 4],
     f: &mut impl FnMut(Draw<'_>),
 ) {
@@ -1356,14 +1485,26 @@ fn image_under(
         let n = |v: f32| floorf(v + 0.5) as i32;
         let (w, h) = (n(p1.0) - n(p0.0), n(p1.1) - n(p0.1));
         if w > 0 && h > 0 {
-            f(Draw::Image {
-                image,
-                x: n(p0.0),
-                y: n(p0.1),
-                w,
-                h,
-                alpha: st.alpha,
-                clip: st.clip,
+            let (x, y, alpha, clip) = (n(p0.0), n(p0.1), st.alpha, st.clip);
+            f(match image {
+                Pixels::Image(image) => Draw::Image {
+                    image,
+                    x,
+                    y,
+                    w,
+                    h,
+                    alpha,
+                    clip,
+                },
+                Pixels::Surface(id) => Draw::Surface {
+                    id,
+                    x,
+                    y,
+                    w,
+                    h,
+                    alpha,
+                    clip,
+                },
             });
         }
         return;
@@ -1373,17 +1514,23 @@ fn image_under(
         .extend_from_slice(&[(l, t), (r, t), (r, b), (l, b)]);
     sc.mesh.clear();
     fill_shape(sc, &st.m, false);
-    // a pixel back to the rectangle, then to the image's pixels
-    let to_image = Matrix::scale(
-        image.width() as f32 / w as f32,
-        image.height() as f32 / h as f32,
-    )
-    .concat(&Matrix::translate(-l, -t))
-    .concat(inv);
+    // a pixel back to the rectangle, then to the image's pixels (a
+    // surface's: to the rectangle as a unit square, the player knows its
+    // picture's size)
+    let (iw, ih) = match image {
+        Pixels::Image(image) => (image.width() as f32, image.height() as f32),
+        Pixels::Surface(_) => (1.0, 1.0),
+    };
+    let to_image = Matrix::scale(iw / w as f32, ih / h as f32)
+        .concat(&Matrix::translate(-l, -t))
+        .concat(inv);
     if clip_mesh(sc, st.clip) {
         f(Draw::Tris {
             tris: &sc.clipped,
-            fill: Fill::Image(image, to_image, st.alpha),
+            fill: match image {
+                Pixels::Image(image) => Fill::Image(image, to_image, st.alpha),
+                Pixels::Surface(id) => Fill::Surface(id, to_image, st.alpha),
+            },
             id: 0,
             dx: 0,
             dy: 0,
@@ -1648,6 +1795,18 @@ pub enum Draw<'a> {
         alpha: u8,
         clip: IRect,
     },
+    /// the picture the player has under `id` (a SURFACE op), over `w` x
+    /// `h` at (x, y)
+    Surface {
+        id: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        /// times the picture's own
+        alpha: u8,
+        clip: IRect,
+    },
     /// a shape: triangles (three [`Vtx`] each, inside the clip)
     ///
     /// `id`: 0, or a number that stays with these triangles from frame to
@@ -1725,6 +1884,23 @@ impl<'a> Draw<'a> {
                 clip,
             } => Draw::Image {
                 image,
+                x: x.saturating_add(dx),
+                y: y.saturating_add(dy),
+                w,
+                h,
+                alpha,
+                clip: clip.moved(dx, dy),
+            },
+            Draw::Surface {
+                id,
+                x,
+                y,
+                w,
+                h,
+                alpha,
+                clip,
+            } => Draw::Surface {
+                id,
                 x: x.saturating_add(dx),
                 y: y.saturating_add(dy),
                 w,
@@ -1840,6 +2016,14 @@ pub enum Op<'a> {
     },
     /// the node of this id ([`List::set_nodes`])
     Node(u32),
+    /// the player's picture of this id over a box
+    Surface {
+        id: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    },
 }
 
 /// [`List::ops`].
@@ -1900,6 +2084,16 @@ impl<'a> Iterator for Ops<'a> {
                 6,
             ),
             op::NODE => (Op::Node(arg(1)?), 2),
+            op::SURFACE => (
+                Op::Surface {
+                    id: arg(1)?,
+                    x: i32_(2)?,
+                    y: i32_(3)?,
+                    w: i32_(4)?,
+                    h: i32_(5)?,
+                },
+                6,
+            ),
             op::SAVE => (Op::Save, 1),
             op::RESTORE => (Op::Restore, 1),
             op::CLIP_RECT => (Op::ClipRect(fs(1)?), 5),
@@ -2042,6 +2236,54 @@ fn image(s: &mut impl Target, c: IRect, img: &Image, x: i32, y: i32, w: i32, h: 
                     let a = alpha(crate::fade(*p, fade));
                     *p = blend(b, *p & 0x00ff_ffff, a);
                 }
+            }
+            s.write(cx as usize, dy as usize, row);
+            cx += n as i64;
+        }
+    }
+}
+
+/// `pic` scaled to `w` x `h` at (x, y), clipped, over what is there: as
+/// [`image`] (the pixel under each centre), its pixels premultiplied.
+#[allow(clippy::too_many_arguments)]
+fn picture(s: &mut impl Target, c: IRect, pic: &Picture, x: i32, y: i32, w: i32, h: i32, fade: u8) {
+    if w <= 0 || h <= 0 || fade == 0 {
+        return;
+    }
+    let c = c.meet(screen(s));
+    let (x, y, w, h) = (x as i64, y as i64, w as i64, h as i64);
+    let (x0, x1) = (
+        (x).clamp(c.x0 as i64, c.x1 as i64),
+        (x + w).clamp(c.x0 as i64, c.x1 as i64),
+    );
+    let (y0, y1) = (
+        (y).clamp(c.y0 as i64, c.y1 as i64),
+        (y + h).clamp(c.y0 as i64, c.y1 as i64),
+    );
+    let (iw, ih) = (pic.width as i64, pic.height as i64);
+    let k = fade as f32 / 255.0;
+    let plain = pic.opaque && fade == 255;
+    let mut buf = [0u32; SPAN];
+    for dy in y0..y1 {
+        let sy = ((2 * (dy - y) + 1) * ih / (2 * h)) as usize;
+        let src = &pic.pixels[sy * pic.stride..][..pic.width];
+        let mut cx = x0;
+        while cx < x1 {
+            let n = ((x1 - cx) as usize).min(SPAN);
+            let row = &mut buf[..n];
+            if !plain {
+                s.read(cx as usize, dy as usize, row);
+            }
+            for (i, p) in row.iter_mut().enumerate() {
+                let sx = ((2 * (cx + i as i64 - x) + 1) * iw / (2 * w)) as usize;
+                let v = src[sx];
+                *p = if plain {
+                    v & 0x00ff_ffff
+                } else if pic.opaque {
+                    raster::over(*p, v | 0xff00_0000, k)
+                } else {
+                    raster::over(*p, v, k)
+                };
             }
             s.write(cx as usize, dy as usize, row);
             cx += n as i64;
@@ -2791,6 +3033,96 @@ mod tests {
         assert_eq!(px[1], RED & 0xff_ffff);
         assert_eq!(px[NODE_DEPTH], RED & 0xff_ffff);
         assert_eq!(px[NODE_DEPTH + 2], 0);
+    }
+
+    #[test]
+    fn surfaces_draw_the_players_pictures() {
+        const WHITE: u32 = 0xffff_ffff;
+        // 1: 2 x 2, opaque (its alpha bytes aren't read), a row of 3 words;
+        // 2: 2 x 1, premultiplied: half red, nothing
+        let one = [0x00ff_0000, 0x0000_ff00, 9, 0x0000_00ff, 0x00ff_ff00, 9];
+        let two = [0x8080_0000, 0];
+        let pictures = |id: u32| match id {
+            1 => Picture::new(&one, 2, 2, 3, true),
+            2 => Picture::new(&two, 2, 1, 2, false),
+            _ => None,
+        };
+        let play = |l: &List, w: usize, h: usize| {
+            let mut px = vec![0u32; w * h];
+            let mut s = Surface::new(&mut px, w, h, w).unwrap();
+            l.play_over(&mut s, &mut Scratch::default(), &pictures);
+            px
+        };
+        let mut l = List::new();
+        l.clear(WHITE);
+        // as it is; twice the size, its right half past the clip; over
+        // white; one the player doesn't have
+        l.surface(1, 1, 1, 2, 2);
+        l.save();
+        l.clip_rect(0.0, 0.0, 6.0, 8.0);
+        l.surface(1, 4, 0, 4, 4);
+        l.restore();
+        l.surface(2, 0, 4, 2, 1);
+        l.surface(3, 0, 0, 8, 8);
+        let px = play(&l, 8, 6);
+        let at = |x: usize, y: usize| px[y * 8 + x];
+        assert_eq!((at(1, 1), at(2, 1)), (0xff0000, 0x00ff00));
+        assert_eq!((at(1, 2), at(2, 2)), (0x0000ff, 0xffff00));
+        assert_eq!(
+            (at(0, 1), at(3, 1), at(1, 3)),
+            (0xffffff, 0xffffff, 0xffffff)
+        );
+        assert_eq!(
+            (at(4, 0), at(5, 1), at(4, 2), at(5, 3)),
+            (0xff0000, 0xff0000, 0x0000ff, 0x0000ff)
+        );
+        assert_eq!((at(6, 0), at(7, 3)), (0xffffff, 0xffffff));
+        // half red over white, nothing over white
+        assert_eq!((at(0, 4), at(1, 4)), (0xff7f7f, 0xffffff));
+        // plays without the pictures: only the clear
+        assert!(play_list(&l, 8, 6).iter().all(|&p| p == 0xffffff));
+        // in a node that fades: half of it over black
+        let mut inner = List::new();
+        inner.surface(1, 0, 0, 2, 2);
+        let mut frame = List::new();
+        frame.clear(0xff00_0000);
+        frame.node(1);
+        let mut node = Node::new(Arc::new(inner), 3, 1, 2, 2, true);
+        node.alpha = 128;
+        frame.set_nodes(BTreeMap::from([(1, node.clone())]));
+        let px = play(&frame, 8, 4);
+        assert_eq!((px[8 + 3], px[8 + 4], px[8 + 2]), (0x7f0000, 0x007f00, 0));
+        // under a matrix off the grid: a shape filled with it, each pixel
+        // the picture's under its centre
+        node.alpha = 255;
+        node.matrix = Matrix::scale(2.25, 2.25);
+        node.clip = false;
+        frame.set_nodes(BTreeMap::from([(1, node)]));
+        let mut fills = 0;
+        frame.render(16, 8, &mut Scratch::default(), |d| {
+            if let Draw::Tris {
+                fill: Fill::Surface(1, ..),
+                ..
+            } = d
+            {
+                fills += 1;
+            }
+        });
+        assert_eq!(fills, 1);
+        let px = play(&frame, 16, 8);
+        let at = |x: usize, y: usize| px[y * 16 + x];
+        // the box is 4.5 x 4.5 from (3, 1): its quarters
+        assert_eq!(
+            (at(4, 2), at(6, 2), at(4, 4), at(6, 4)),
+            (0xff0000, 0x00ff00, 0x0000ff, 0xffff00)
+        );
+        assert_eq!((at(2, 2), at(9, 2), at(4, 7)), (0, 0, 0));
+        // a list that ends in the op's middle draws what came before
+        let cut = List {
+            words: vec![op::CLEAR, WHITE, op::SURFACE, 1, 0, 0],
+            ..List::new()
+        };
+        assert!(play(&cut, 2, 2).iter().all(|&p| p == 0xffffff));
     }
 
     #[test]

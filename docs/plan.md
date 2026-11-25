@@ -138,7 +138,8 @@ opaque.
   alpha and clip, as a NODE): a dim, a shadow, a rounded clip are
   ordinary ops between the layers, damage works by tile as for any list
   (a surface's content number is in its draw's number), and the software
-  player does the same on the host.
+  player does the same on the host. (The op is in: both players take the
+  nearest pixel, as for images, until images are filtered too.)
 - What it costs, from the measurements above: direct, nothing over
   today (a window's frame is its own tiles, once). By the GPU about 3.1
   ms for each changed screen (a whole-screen texture), 1.3 ms more a
@@ -211,7 +212,9 @@ opaque.
 
 1. Surfaces: the player split, a surface per process, its frames played
    into its own buffers, window 0 showing the top app's. What the screen
-   shows doesn't change; hidden windows give their buffers back.
+   shows doesn't change; hidden windows give their buffers back. Done
+   (2026-11-25, below); `SURFACE` of step 4 with it, in gfx and both
+   players, drawn by no list on the board yet.
 2. A second window: the status bar (an app, `examples/statusbar`) on a
    FIMD window, insets, touches by the hit test, the software screenshot;
    the frame interrupt and the frame clock.
@@ -787,6 +790,33 @@ opaque.
   taps sent over HTTP land on the card where it is drawn, turned and
   slid; GPU = software within 6 but the turned image's edges (the nearest
   pixel, each its own way: as before).
+
+- 2026-11-25: surfaces, the compositor's step 1, and gfx's SURFACE op.
+  gfx: `op::SURFACE` (id, box): the picture the player has under the id
+  (`Picture`: premultiplied ARGB or opaque), over the box under the
+  matrix, the clip and the alpha as an image is (`Draw::Surface`; off
+  the grid its rectangle's triangles with `Fill::Surface`, the place in
+  the picture as a unit square); the software player takes the pictures
+  from the caller (`List::play_over`), the GPU's is told the buffers
+  (`set_pictures`: sampled where they are). Board: the GPU player keeps
+  nothing of its own from frame to frame any more: gfx's `Scratch`, the
+  kept shapes, coverages and texts and the buffers' tiles are a
+  surface's (`gpu::Retained`, swapped in for a play); the GPU, the
+  programs, the atlas and images' textures stay everyone's. `display.rs`:
+  a surface per window (two buffers of the screen's size, its
+  `Retained`, the list its front buffer holds); the foreground's newest
+  list is played into its own back buffer and the FIMD's window 0
+  switched to it; a window behind isn't drawn (its newest list waits in
+  `procs`), the two shown last keep their surfaces, older ones give the
+  buffers back; with no window, a blank buffer. Board (taps over HTTP):
+  views, then animation over it (1.99 ms a frame, 1.9 before), stopped:
+  views is back by a switch alone, the screen pixel for pixel what it
+  was; taps sent to views while it was behind show when it is back,
+  GPU = software within 3; five windows opened and closed one by one,
+  the one under each coming back, the first (its buffers given up
+  meanwhile, played whole) pixel for pixel what it was. A SURFACE
+  hasn't been drawn on the board
+  (no list has one before step 4): its GPU path is untested there.
 
 ## Next steps
 
