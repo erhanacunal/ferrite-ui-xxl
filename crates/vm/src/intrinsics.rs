@@ -76,6 +76,11 @@ enum Op {
     Translate,
     Scale,
     Rotate,
+    ViewRecord,
+    ViewRecorded,
+    ViewPlace,
+    ViewDraw,
+    ViewShow,
 }
 
 /// A parameter / return type: kind and array dimensions.
@@ -99,6 +104,7 @@ const LOOPER: &str = "Ferrite.Looper";
 const PROCESS: &str = "Ferrite.Process";
 const SCREEN: &str = "Ferrite.Screen";
 const IMAGE: &str = "Ferrite.Image";
+const VIEW: &str = "Ferrite.View";
 
 /// class, method, op, parameters, return
 const TABLE: &[(&str, &str, Op, &[T], T)] = &[
@@ -176,6 +182,11 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (SCREEN, "Translate", Op::Translate, &[F, F], V),
     (SCREEN, "Scale", Op::Scale, &[F, F], V),
     (SCREEN, "Rotate", Op::Rotate, &[F], V),
+    (VIEW, "Record", Op::ViewRecord, &[R], V),
+    (VIEW, "Recorded", Op::ViewRecorded, &[], V),
+    (VIEW, "Place", Op::ViewPlace, &[R, I, I, I, I, B], V),
+    (VIEW, "DrawNode", Op::ViewDraw, &[R], V),
+    (VIEW, "ShowNode", Op::ViewShow, &[R], V),
     (IMAGE, "Decode", Op::ImageDecode, &[R, S], B),
     (IMAGE, "WidthOf", Op::ImageWidth, &[R], I),
     (IMAGE, "HeightOf", Op::ImageHeight, &[R], I),
@@ -549,6 +560,31 @@ impl Vm {
                     Op::ImageWidth => i.width(),
                     _ => i.height(),
                 })
+            }
+            Op::ViewRecord | Op::ViewPlace | Op::ViewDraw | Op::ViewShow if a(0) == 0 => {
+                return Err(Fault::NullReference);
+            }
+            Op::ViewRecord => {
+                self.record(a(0))?;
+                0
+            }
+            Op::ViewRecorded => {
+                self.recorded();
+                0
+            }
+            Op::ViewPlace => {
+                let i = |k: usize| a(k) as i32;
+                let n = self.node(a(0));
+                (n.x, n.y, n.width, n.height, n.clip) = (i(1), i(2), i(3), i(4), a(5) != 0);
+                0
+            }
+            Op::ViewDraw => {
+                self.drawing()?.node(a(0));
+                0
+            }
+            Op::ViewShow => {
+                self.show_view(a(0));
+                0
             }
             Op::DrawImage | Op::DrawImageScaled => {
                 if a(0) == 0 {

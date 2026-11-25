@@ -1,0 +1,103 @@
+namespace ViewsDemo;
+
+using Ferrite;
+
+// A view of its own: a dial drawn in OnDraw. It is drawn again only when
+// its level changes (Invalidate); the rest of the tree keeps its lists.
+class Gauge : View {
+    Paint p = new Paint();
+    int level;
+
+    public int Level {
+        get { return level; }
+        set {
+            if (level != value) {
+                level = value;
+                Invalidate();
+            }
+        }
+    }
+
+    public override void OnMeasure(int widthSpec, int heightSpec) {
+        SetMeasured(MeasureSpec.Resolve(240, widthSpec), MeasureSpec.Resolve(240, heightSpec));
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        float cx = Width / 2.0;
+        float cy = Height / 2.0;
+        float r = int.Min(Width, Height) / 2.0 - 16;
+        p.Style = Paint.Stroke;
+        p.StrokeWidth = 18;
+        p.StrokeCap = Paint.CapRound;
+        p.Color = 0xff37474f;
+        canvas.DrawArc(cx - r, cy - r, cx + r, cy + r, 135, 270, false, p);
+        if (level > 0) {
+            p.Color = 0xff4fc3f7;
+            canvas.DrawArc(cx - r, cy - r, cx + r, cy + r, 135, 270 * level / 100.0, false, p);
+        }
+        string s = level + "%";
+        canvas.DrawText((int)cx - Screen.TextWidth(s, 64) / 2, (int)cy + 22, s, 64, 0xffffffff);
+    }
+}
+
+// Views: a column of a title, a line of text, a dial and a row of buttons.
+// The buttons change the level; key q (or a message) quits.
+class Program {
+    Window window;
+    TextView status;
+    Gauge gauge;
+    int level = 40;
+
+    void Set(int value) {
+        level = int.Max(0, int.Min(100, value));
+        gauge.Level = level;
+        status.Text = "Level " + level + " of 100";
+    }
+
+    Button Key(string text, ClickHandler onClick) {
+        Button b = new Button(text, onClick);
+        b.TextSize = 30;
+        b.Weight = 1;
+        b.Margin = 8;
+        return b;
+    }
+
+    void On(int what, int arg, string text) {
+        if (what == 0 || (Input.IsKey(what) && arg == 'q')) { Looper.Quit(); }
+    }
+
+    void Main() {
+        LinearLayout root = new LinearLayout(LinearLayout.Vertical);
+        root.Background = 0xff11171a;
+        root.Padding = 24;
+
+        TextView title = new TextView("Views");
+        title.TextSize = 48;
+        root.Add(title);
+
+        status = new TextView("");
+        status.TextColor = 0xffb0bec5;
+        root.Add(status);
+
+        gauge = new Gauge();
+        gauge.LayoutWidth = View.MatchParent;
+        gauge.Weight = 1;
+        gauge.Margin = 8;
+        gauge.Background = 0xff1c262b;
+        root.Add(gauge);
+
+        LinearLayout row = new LinearLayout(LinearLayout.Horizontal);
+        row.LayoutWidth = View.MatchParent;
+        row.Add(Key("- 10", v => Set(level - 10)));
+        row.Add(Key("+ 10", v => Set(level + 10)));
+        Button reset = Key("Reset", v => Set(40));
+        reset.Color = 0xff00897b;
+        reset.PressedColor = 0xff00695c;
+        row.Add(reset);
+        root.Add(row);
+
+        Set(level);
+        window = new Window(root);
+        window.Handler = On;
+    }
+}

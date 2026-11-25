@@ -45,6 +45,15 @@
 //! | [`op::ARC`] | left, top, right, bottom, start, sweep (f32, degrees clockwise from 3 o'clock), use center (0 / 1) |
 //! | [`op::LINE`] | x0, y0, x1, y1 (f32; always stroked) |
 //! | [`op::PATH`] | flags (1: even-odd, else non-zero), word count n, n words of verbs: [`verb`] then its points (f32) |
+//! | [`op::NODE`] | id: the [`Node`] of that id in the frame's table ([`List::set_nodes`]) drawn here |
+//!
+//! A node is a view's own list and its box in its parent (Android's
+//! RenderNode): a NODE moves to the box's corner, cuts to the box if the
+//! node clips, and plays the node's list with a paint of its own; after it
+//! the clip, the matrix and the paint are as before. The lists of a frame
+//! name nodes by id and the frame's list carries the table, a snapshot:
+//! a view that didn't change keeps its list (the same `Arc`) from frame to
+//! frame, one that only moved its list too.
 //!
 //! Shapes are anti-aliased triangles ([`tess`]) both players draw: the
 //! GPU, and the software one ([`raster`]); [`List::render`] works out the
@@ -59,6 +68,7 @@
 
 extern crate alloc;
 
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use libm::floorf;
@@ -91,6 +101,7 @@ pub mod op {
     pub const LINE: u32 = 14;
     pub const PATH: u32 = 15;
     pub const CONCAT: u32 = 16;
+    pub const NODE: u32 = 17;
 }
 
 /// A PATH's verbs (each followed by its points' coordinates, f32).
@@ -180,10 +191,28 @@ pub const fn alpha(color: u32) -> u8 {
     (color >> 24) as u8
 }
 
+/// What a NODE op draws: a list, and where (a view's drawing and its box
+/// in its parent's coordinates).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Node {
+    pub list: Arc<List>,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    /// nothing of it shows outside its box
+    pub clip: bool,
+}
+
+/// How deep nodes may nest (a node that draws itself stops there).
+const NODE_DEPTH: usize = 64;
+
 /// A recorded frame.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct List {
     words: Vec<u32>,
+    /// a frame's: the nodes its lists' NODE ops name
+    nodes: BTreeMap<u32, Node>,
     /// what its IMAGE ops draw, each once
     images: Vec<Arc<Image>>,
     /// the last PAINT's operands, the last SHADER's words (not recorded
@@ -201,6 +230,7 @@ impl List {
     pub const fn new() -> List {
         List {
             words: Vec::new(),
+            nodes: BTreeMap::new(),
             images: Vec::new(),
             paint: None,
             shader: None,
@@ -213,6 +243,20 @@ impl List {
     /// The images it draws (IMAGE's index).
     pub fn images(&self) -> &[Arc<Image>] {
         &self.images
+    }
+
+    /// The node `id` drawn here.
+    pub fn node(&mut self, id: u32) {
+        self.words.extend_from_slice(&[op::NODE, id]);
+    }
+
+    /// The nodes this frame's NODE ops (its own and its nodes') name.
+    pub fn set_nodes(&mut self, nodes: BTreeMap<u32, Node>) {
+        self.nodes = nodes;
+    }
+
+    pub fn nodes(&self) -> &BTreeMap<u32, Node> {
+        &self.nodes
     }
 
     /// Its encoding (the table in the module's header).
@@ -486,13 +530,28 @@ impl List {
         sc.stack.clear();
         // (one baked for a list that is gone could pass for this one's)
         sc.baked = None;
-        let mut st = State {
+        let st = State {
             clip: screen,
             paint: Paint::default(),
             shader: None,
             m: Matrix::IDENTITY,
             inv: Some(Matrix::IDENTITY),
         };
+        self.run(self, st, 0, sc, &mut f);
+    }
+
+    /// This list's ops from state `st` (its own copy: the caller's stays),
+    /// its NODE ops looked up in `root`'s table.
+    fn run<'a, F: FnMut(Draw<'_>)>(
+        &'a self,
+        root: &'a List,
+        mut st: State<'a>,
+        depth: usize,
+        sc: &mut Scratch,
+        mut f: &mut F,
+    ) {
+        // what was saved before this list isn't its to restore
+        let base = sc.stack.len();
         for op in self.ops() {
             // a shape's outline: into sc.contour (its own coordinates),
             // closed or not, and its half thickness (a wider stroke
@@ -594,9 +653,45 @@ impl List {
                 }
                 Op::Save => sc.stack.push((st.clip, st.m)),
                 Op::Restore => {
-                    if let Some((c, m)) = sc.stack.pop() {
+                    if sc.stack.len() > base
+                        && let Some((c, m)) = sc.stack.pop()
+                    {
                         (st.clip, st.m) = (c, m);
                         st.inv = m.invert();
+                    }
+                }
+                Op::Node(id) => {
+                    let Some(n) = root.nodes.get(&id) else {
+                        continue;
+                    };
+                    if depth >= NODE_DEPTH || st.inv.is_none() {
+                        continue;
+                    }
+                    let m = st.m.concat(&Matrix::translate(n.x as f32, n.y as f32));
+                    let mut clip = st.clip;
+                    if n.clip {
+                        let (r, b) = (n.width as f32, n.height as f32);
+                        let round =
+                            |v: f32| floorf(v + 0.5).clamp(i32::MIN as f32, i32::MAX as f32) as i64;
+                        let [l, t, r, b] = bounds(
+                            [(0.0, 0.0), (r, 0.0), (r, b), (0.0, b)]
+                                .iter()
+                                .map(|p| m.apply(*p)),
+                        );
+                        clip = clip.meet(IRect::of(round(l), round(t), round(r), round(b)));
+                    }
+                    let inner = State {
+                        clip,
+                        paint: Paint::default(),
+                        shader: None,
+                        m,
+                        inv: if m.is_finite() { m.invert() } else { None },
+                    };
+                    if !clip.is_empty() && inner.inv.is_some() {
+                        let saved = sc.stack.len();
+                        n.list.run(root, inner, depth + 1, sc, &mut *f);
+                        // what it saved and didn't restore
+                        sc.stack.truncate(saved);
                     }
                 }
                 Op::ClipRect(r) => {
@@ -1415,6 +1510,8 @@ pub enum Op<'a> {
         even_odd: bool,
         words: &'a [u32],
     },
+    /// the node of this id ([`List::set_nodes`])
+    Node(u32),
 }
 
 /// [`List::ops`].
@@ -1474,6 +1571,7 @@ impl<'a> Iterator for Ops<'a> {
                 },
                 6,
             ),
+            op::NODE => (Op::Node(arg(1)?), 2),
             op::SAVE => (Op::Save, 1),
             op::RESTORE => (Op::Restore, 1),
             op::CLIP_RECT => (Op::ClipRect(fs(1)?), 5),
@@ -2301,6 +2399,73 @@ mod tests {
         assert_eq!(px[20 + 6], 0xff0000);
         assert!((px[20 + 4] >> 16).abs_diff(128) < 3, "{:x}", px[20 + 4]);
         assert!((px[20 + 12] & 255).abs_diff(128) < 3, "{:x}", px[20 + 12]);
+    }
+
+    #[test]
+    fn nodes_draw_their_lists_in_their_boxes() {
+        const RED: u32 = 0xffff_0000;
+        const BLUE: u32 = 0xff00_00ff;
+        // a child that fills more than its box, restores what it didn't
+        // save and leaves a clip behind
+        let mut child = List::new();
+        child.restore();
+        child.fill_rect(-5, -5, 100, 100, RED);
+        child.save();
+        child.clip_rect(0.0, 0.0, 1.0, 1.0);
+        // its own child, by id
+        let mut inner = List::new();
+        inner.fill_rect(0, 0, 2, 2, BLUE);
+        let mut parent = List::new();
+        parent.node(7);
+        parent.fill_rect(0, 0, 1, 1, BLUE);
+        let mut frame = List::new();
+        frame.clear(0xff00_0000);
+        frame.save();
+        frame.translate(2.0, 0.0);
+        frame.node(1);
+        // not in the table: nothing
+        frame.node(99);
+        frame.restore();
+        frame.fill_rect(30, 0, 1, 1, BLUE);
+        let node = |list: List, x, y, width, height, clip| Node {
+            list: Arc::new(list),
+            x,
+            y,
+            width,
+            height,
+            clip,
+        };
+        let mut nodes = BTreeMap::new();
+        nodes.insert(1, node(parent, 4, 4, 20, 20, false));
+        nodes.insert(7, node(child, 3, 3, 4, 4, true));
+        nodes.insert(8, node(inner, 0, 0, 2, 2, true));
+        frame.set_nodes(nodes);
+        let px = play_list(&frame, 32, 16);
+        let at = |x: usize, y: usize| px[y * 32 + x];
+        // the child's box: frame +2, parent +4, child +3 = (9, 7), 4 x 4
+        assert_eq!(at(9, 7), RED & 0xff_ffff);
+        assert_eq!(at(12, 10), RED & 0xff_ffff);
+        assert_eq!(at(8, 7), 0);
+        assert_eq!(at(13, 10), 0);
+        assert_eq!(at(9, 6), 0);
+        // the parent goes on after it, in its own place; the frame after
+        // the parent, its translation restored and no clip left
+        assert_eq!(at(6, 4), BLUE & 0xff_ffff);
+        assert_eq!(at(30, 0), BLUE & 0xff_ffff);
+        // a node that draws itself ends
+        let mut again = List::new();
+        again.fill_rect(0, 0, 1, 1, RED);
+        again.node(1);
+        let mut frame = List::new();
+        frame.clear(0xff00_0000);
+        frame.node(1);
+        let mut nodes = BTreeMap::new();
+        nodes.insert(1, node(again, 1, 0, 8, 8, false));
+        frame.set_nodes(nodes);
+        let px = play_list(&frame, 80, 1);
+        assert_eq!(px[1], RED & 0xff_ffff);
+        assert_eq!(px[NODE_DEPTH], RED & 0xff_ffff);
+        assert_eq!(px[NODE_DEPTH + 2], 0);
     }
 
     #[test]

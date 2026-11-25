@@ -1,0 +1,216 @@
+namespace Ferrite;
+
+// A view that holds others (Android's ViewGroup): it measures and places
+// its children (a subclass, in OnMeasure and OnLayout), draws them over
+// itself in order (the last added on top) and passes touches to the one
+// under the finger.
+public class ViewGroup : View {
+    private View[] children = new View[4];
+    private int count;
+    // the child that took the touch being followed
+    private View touched;
+
+    public int ChildCount => count;
+
+    public View ChildAt(int index) {
+        return children[index];
+    }
+
+    public void Add(View child) {
+        if (child.Parent != null) { child.Parent.Remove(child); }
+        if (count == children.Length) {
+            View[] more = new View[count * 2];
+            for (int i = 0; i < count; i++) { more[i] = children[i]; }
+            children = more;
+        }
+        children[count] = child;
+        count++;
+        child.Parent = this;
+        Invalidate();
+        child.Invalidate();
+        RequestLayout();
+    }
+
+    public void Remove(View child) {
+        for (int i = 0; i < count; i++) {
+            if (children[i] == child) {
+                for (int k = i; k < count - 1; k++) { children[k] = children[k + 1]; }
+                count--;
+                children[count] = null;
+                child.Parent = null;
+                if (touched == child) { touched = null; }
+                Invalidate();
+                RequestLayout();
+                return;
+            }
+        }
+    }
+
+    public void RemoveAll() {
+        while (count > 0) { Remove(children[count - 1]); }
+    }
+
+    // A child's size specs from this group's and the child's LayoutWidth /
+    // LayoutHeight: `spec` is the group's, `used` what is taken already
+    // (padding, margins, other children), `wanted` the child's.
+    public static int ChildSpec(int spec, int used, int wanted) {
+        int mode = MeasureSpec.Mode(spec);
+        int room = MeasureSpec.Size(spec) - used;
+        if (room < 0) { room = 0; }
+        if (wanted >= 0) { return MeasureSpec.Make(wanted, MeasureSpec.Exactly); }
+        if (mode == MeasureSpec.Unspecified) { return MeasureSpec.Make(0, MeasureSpec.Unspecified); }
+        if (wanted == View.MatchParent && mode == MeasureSpec.Exactly) {
+            return MeasureSpec.Make(room, MeasureSpec.Exactly);
+        }
+        return MeasureSpec.Make(room, MeasureSpec.AtMost);
+    }
+
+    public void MeasureChild(View child, int widthSpec, int widthUsed, int heightSpec, int heightUsed) {
+        int around = 2 * Padding + 2 * child.Margin;
+        child.Measure(ChildSpec(widthSpec, widthUsed + around, child.LayoutWidth),
+            ChildSpec(heightSpec, heightUsed + around, child.LayoutHeight));
+    }
+
+    public override void DrawChildren() {
+        for (int i = 0; i < count; i++) { DrawChild(children[i]); }
+    }
+
+    public override void UpdateChildren(Canvas canvas) {
+        for (int i = 0; i < count; i++) { children[i].Update(canvas); }
+    }
+
+    public override bool DispatchTouch(int action, int x, int y) {
+        if (Input.IsDown(action)) {
+            touched = null;
+            // the topmost child under the finger that takes it
+            for (int i = count - 1; i >= 0; i--) {
+                View c = children[i];
+                if (c.Visible && x >= c.Left && y >= c.Top && x < c.Left + c.Width && y < c.Top + c.Height) {
+                    if (c.DispatchTouch(action, x - c.Left, y - c.Top)) {
+                        touched = c;
+                        return true;
+                    }
+                }
+            }
+            return OnTouch(action, x, y);
+        }
+        if (touched != null) {
+            View c = touched;
+            if (Input.IsUp(action)) { touched = null; }
+            return c.DispatchTouch(action, x - c.Left, y - c.Top);
+        }
+        return OnTouch(action, x, y);
+    }
+}
+
+// Children on top of each other, each at the top left inside the padding
+// (Android's FrameLayout).
+public class FrameLayout : ViewGroup {
+    public override void OnMeasure(int widthSpec, int heightSpec) {
+        int w = 0;
+        int h = 0;
+        for (int i = 0; i < ChildCount; i++) {
+            View c = ChildAt(i);
+            if (!c.Visible) { continue; }
+            MeasureChild(c, widthSpec, 0, heightSpec, 0);
+            w = int.Max(w, c.MeasuredWidth + 2 * c.Margin);
+            h = int.Max(h, c.MeasuredHeight + 2 * c.Margin);
+        }
+        SetMeasured(MeasureSpec.Resolve(w + 2 * Padding, widthSpec), MeasureSpec.Resolve(h + 2 * Padding, heightSpec));
+    }
+
+    public override void OnLayout() {
+        for (int i = 0; i < ChildCount; i++) {
+            View c = ChildAt(i);
+            if (!c.Visible) { continue; }
+            c.Layout(Padding + c.Margin, Padding + c.Margin, c.MeasuredWidth, c.MeasuredHeight);
+        }
+    }
+}
+
+// Children in a row or a column, one after the other (Android's
+// LinearLayout): each as large as it asks; the room left over goes to the
+// children with a Weight, in proportion.
+public class LinearLayout : ViewGroup {
+    public static int Horizontal => 0;
+    public static int Vertical => 1;
+
+    private int orientation = 1;
+
+    public int Orientation {
+        get { return orientation; }
+        set {
+            orientation = value;
+            RequestLayout();
+        }
+    }
+
+    public LinearLayout(int orientation) {
+        this.orientation = orientation;
+    }
+
+    public override void OnMeasure(int widthSpec, int heightSpec) {
+        bool vertical = orientation == 1;
+        int mainSpec = vertical ? heightSpec : widthSpec;
+        int used = 0;
+        int across = 0;
+        float weights = 0;
+        // each child at the size it asks for
+        for (int i = 0; i < ChildCount; i++) {
+            View c = ChildAt(i);
+            if (!c.Visible) { continue; }
+            weights += c.Weight;
+            if (vertical) {
+                MeasureChild(c, widthSpec, 0, heightSpec, used);
+                used += c.MeasuredHeight + 2 * c.Margin;
+                across = int.Max(across, c.MeasuredWidth + 2 * c.Margin);
+            } else {
+                MeasureChild(c, widthSpec, used, heightSpec, 0);
+                used += c.MeasuredWidth + 2 * c.Margin;
+                across = int.Max(across, c.MeasuredHeight + 2 * c.Margin);
+            }
+        }
+        // the room left over, to the weighted ones
+        int spare = MeasureSpec.Size(mainSpec) - 2 * Padding - used;
+        if (weights > 0 && spare > 0 && MeasureSpec.Mode(mainSpec) != MeasureSpec.Unspecified) {
+            for (int i = 0; i < ChildCount; i++) {
+                View c = ChildAt(i);
+                if (!c.Visible || c.Weight <= 0) { continue; }
+                int share = (int)(spare * c.Weight / weights);
+                int around = 2 * Padding + 2 * c.Margin;
+                if (vertical) {
+                    c.Measure(ChildSpec(widthSpec, around, c.LayoutWidth),
+                        MeasureSpec.Make(c.MeasuredHeight + share, MeasureSpec.Exactly));
+                    across = int.Max(across, c.MeasuredWidth + 2 * c.Margin);
+                } else {
+                    c.Measure(MeasureSpec.Make(c.MeasuredWidth + share, MeasureSpec.Exactly),
+                        ChildSpec(heightSpec, around, c.LayoutHeight));
+                    across = int.Max(across, c.MeasuredHeight + 2 * c.Margin);
+                }
+                used += share;
+            }
+        }
+        if (vertical) {
+            SetMeasured(MeasureSpec.Resolve(across + 2 * Padding, widthSpec), MeasureSpec.Resolve(used + 2 * Padding, heightSpec));
+        } else {
+            SetMeasured(MeasureSpec.Resolve(used + 2 * Padding, widthSpec), MeasureSpec.Resolve(across + 2 * Padding, heightSpec));
+        }
+    }
+
+    public override void OnLayout() {
+        bool vertical = orientation == 1;
+        int at = Padding;
+        for (int i = 0; i < ChildCount; i++) {
+            View c = ChildAt(i);
+            if (!c.Visible) { continue; }
+            at += c.Margin;
+            if (vertical) {
+                c.Layout(Padding + c.Margin, at, c.MeasuredWidth, c.MeasuredHeight);
+                at += c.MeasuredHeight + c.Margin;
+            } else {
+                c.Layout(at, Padding + c.Margin, c.MeasuredWidth, c.MeasuredHeight);
+                at += c.MeasuredWidth + c.Margin;
+            }
+        }
+    }
+}

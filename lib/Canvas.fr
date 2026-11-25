@@ -1,0 +1,62 @@
+namespace Ferrite;
+
+// What a view draws on in OnDraw (Android's Canvas): the view's own
+// coordinates, (0, 0) its top left corner, float pixels, anti-aliased.
+// What is drawn is recorded as the view's display list and kept until the
+// view is invalidated. The calls are Screen's (the recording is the VM's).
+public class Canvas {
+    public void FillRect(int x, int y, int width, int height, int color) {
+        Screen.FillRect(x, y, width, height, color);
+    }
+
+    public void DrawRect(float left, float top, float right, float bottom, Paint paint) {
+        Screen.DrawRect(left, top, right, bottom, paint);
+    }
+
+    public void DrawRoundRect(float left, float top, float right, float bottom, float rx, float ry, Paint paint) {
+        Screen.DrawRoundRect(left, top, right, bottom, rx, ry, paint);
+    }
+
+    public void DrawCircle(float cx, float cy, float radius, Paint paint) {
+        Screen.DrawCircle(cx, cy, radius, paint);
+    }
+
+    public void DrawOval(float left, float top, float right, float bottom, Paint paint) {
+        Screen.DrawOval(left, top, right, bottom, paint);
+    }
+
+    public void DrawArc(float left, float top, float right, float bottom, float startAngle, float sweepAngle, bool useCenter, Paint paint) {
+        Screen.DrawArc(left, top, right, bottom, startAngle, sweepAngle, useCenter, paint);
+    }
+
+    public void DrawLine(float startX, float startY, float stopX, float stopY, Paint paint) {
+        Screen.DrawLine(startX, startY, stopX, stopY, paint);
+    }
+
+    public void DrawPath(Path path, Paint paint) {
+        Screen.DrawPath(path, paint);
+    }
+
+    // `text` at `size` pixels per em, its baseline starting at (x, y)
+    public void DrawText(int x, int y, string text, int size, int color) {
+        Screen.DrawText(x, y, text, size, color);
+    }
+
+    public void DrawImage(Image image, int x, int y) {
+        Screen.DrawImage(image, x, y);
+    }
+
+    public void DrawImageScaled(Image image, int x, int y, int width, int height) {
+        Screen.DrawImageScaled(image, x, y, width, height);
+    }
+
+    public void ClipRect(float left, float top, float right, float bottom) {
+        Screen.ClipRect(left, top, right, bottom);
+    }
+
+    public void Save() { Screen.Save(); }
+    public void Restore() { Screen.Restore(); }
+    public void Translate(float dx, float dy) { Screen.Translate(dx, dy); }
+    public void Scale(float sx, float sy) { Screen.Scale(sx, sy); }
+    public void Rotate(float degrees) { Screen.Rotate(degrees); }
+}

@@ -1,0 +1,238 @@
+namespace Ferrite;
+
+// Called when a view is tapped.
+public delegate void ClickHandler(View view);
+
+// How much room a parent offers a child it measures (Android's
+// MeasureSpec): a size and a mode in one int.
+public class MeasureSpec {
+    // any size
+    public static int Unspecified => 0;
+    // this size
+    public static int Exactly => 1;
+    // at most this size
+    public static int AtMost => 2;
+
+    public static int Make(int size, int mode) { return (size & 0x3fffffff) | (mode << 30); }
+    public static int Mode(int spec) { return spec >>> 30; }
+    public static int Size(int spec) { return spec & 0x3fffffff; }
+
+    // `wanted` as the spec allows
+    public static int Resolve(int wanted, int spec) {
+        int mode = Mode(spec);
+        int size = Size(spec);
+        if (mode == 1) { return size; }
+        if (mode == 2 && wanted > size) { return size; }
+        return wanted;
+    }
+}
+
+// A rectangle of the screen that draws itself and takes touches (Android's
+// View). A subclass draws in OnDraw(Canvas), in its own coordinates; what
+// it draws is recorded once, as the view's display list (its render node,
+// kept by the VM), and played every frame until Invalidate() asks for it
+// again: a view that didn't change, or only moved, isn't drawn again.
+// Sizes come from the parent: it calls Measure (the view answers in
+// OnMeasure with SetMeasured), then Layout with the view's box. A tree of
+// views is shown by a Window.
+public class View {
+    // LayoutWidth / LayoutHeight besides a size in pixels
+    public static int MatchParent => -1;
+    public static int WrapContent => -2;
+
+    // the box in the parent's coordinates
+    public int Left { get; private set; }
+    public int Top { get; private set; }
+    public int Width { get; private set; }
+    public int Height { get; private set; }
+    // what OnMeasure answered
+    public int MeasuredWidth { get; private set; }
+    public int MeasuredHeight { get; private set; }
+
+    public ViewGroup Parent { get; set; }
+    // set on a tree's root by its Window
+    public Window Root { get; set; }
+
+    // what the parent's layout goes by: a size in pixels, MatchParent or
+    // WrapContent; the room left around the view; its share of a
+    // LinearLayout's spare room
+    public int LayoutWidth { get; set; } = -2;
+    public int LayoutHeight { get; set; } = -2;
+    public int Margin { get; set; }
+    public float Weight { get; set; }
+    // room inside the box, around what the view draws
+    public int Padding { get; set; }
+
+    // called when the view is tapped (a view with one takes touches)
+    public ClickHandler OnClick { get; set; }
+    // a finger is down on it
+    public bool Pressed { get; private set; }
+
+    private int background;
+    private bool hidden;
+    // its list must be recorded again; a view below it must
+    private bool dirty = true;
+    private bool stale = true;
+    private bool layoutRequested = true;
+
+    // a color filling the box under what OnDraw draws (0: none)
+    public int Background {
+        get { return background; }
+        set {
+            if (background != value) {
+                background = value;
+                Invalidate();
+            }
+        }
+    }
+
+    public bool Visible {
+        get { return !hidden; }
+        set {
+            if (hidden == value) {
+                hidden = !value;
+                if (Parent != null) { Parent.Invalidate(); }
+                RequestLayout();
+            }
+        }
+    }
+
+    // What the view shows changed: OnDraw runs again before the next frame.
+    public void Invalidate() {
+        dirty = true;
+        Stale();
+    }
+
+    // The view's size may have changed: the tree is measured and laid out
+    // again before the next frame.
+    public void RequestLayout() {
+        View v = this;
+        while (v != null) {
+            v.layoutRequested = true;
+            if (v.Root != null) { v.Root.Schedule(); }
+            v = v.Parent;
+        }
+    }
+
+    public bool LayoutRequested => layoutRequested;
+
+    // marks the way up to the root, and asks its window for a frame
+    private void Stale() {
+        View v = this;
+        while (v != null) {
+            if (v.Root != null) { v.Root.Schedule(); }
+            if (v.stale && v != this) { return; }
+            v.stale = true;
+            v = v.Parent;
+        }
+    }
+
+    // The parent asks for the view's size within the specs.
+    public void Measure(int widthSpec, int heightSpec) {
+        OnMeasure(widthSpec, heightSpec);
+    }
+
+    // Answers with SetMeasured. The default: the padding alone, or what
+    // the specs say exactly.
+    public virtual void OnMeasure(int widthSpec, int heightSpec) {
+        SetMeasured(MeasureSpec.Resolve(2 * Padding, widthSpec), MeasureSpec.Resolve(2 * Padding, heightSpec));
+    }
+
+    public void SetMeasured(int width, int height) {
+        MeasuredWidth = width;
+        MeasuredHeight = height;
+    }
+
+    // The parent gives the view its box.
+    public void Layout(int left, int top, int width, int height) {
+        if (width != Width || height != Height) {
+            // drawn for another size
+            dirty = true;
+            Stale();
+        }
+        Left = left;
+        Top = top;
+        Width = width;
+        Height = height;
+        Place(this, left, top, width, height, true);
+        layoutRequested = false;
+        OnLayout();
+    }
+
+    // A group places its children here.
+    public virtual void OnLayout() { }
+
+    // Draws the view, (0, 0) its top left corner, Width x Height.
+    public virtual void OnDraw(Canvas canvas) { }
+
+    // A group draws its children here (DrawChild), over its own drawing.
+    public virtual void DrawChildren() { }
+
+    // A group updates its children here.
+    public virtual void UpdateChildren(Canvas canvas) { }
+
+    public void DrawChild(View child) {
+        if (child.Visible) { DrawNode(child); }
+    }
+
+    // Records again what changed in this view and below it.
+    public void Update(Canvas canvas) {
+        if (!stale) { return; }
+        stale = false;
+        if (dirty) {
+            dirty = false;
+            Record(this);
+            if (background != 0) { canvas.FillRect(0, 0, Width, Height, background); }
+            OnDraw(canvas);
+            DrawChildren();
+            Recorded();
+        }
+        UpdateChildren(canvas);
+    }
+
+    // The tree from this view as the app's frame.
+    public void Show() {
+        ShowNode(this);
+    }
+
+    // A touch at (x, y) in the view's coordinates: `action` is the
+    // message's (Input.IsDown / IsMove / IsUp). True: the view takes it,
+    // and the touches after it until the finger lifts.
+    public virtual bool DispatchTouch(int action, int x, int y) {
+        return OnTouch(action, x, y);
+    }
+
+    // The default: a view with OnClick is pressed while a finger is on it
+    // and clicked when the finger lifts inside it.
+    public virtual bool OnTouch(int action, int x, int y) {
+        if (OnClick == null) { return false; }
+        bool inside = x >= 0 && y >= 0 && x < Width && y < Height;
+        if (Input.IsDown(action)) {
+            SetPressed(true);
+        } else if (Input.IsMove(action)) {
+            SetPressed(inside);
+        } else if (Input.IsUp(action)) {
+            bool was = Pressed;
+            SetPressed(false);
+            if (was && inside) { OnClick(this); }
+        }
+        return true;
+    }
+
+    private void SetPressed(bool pressed) {
+        if (Pressed != pressed) {
+            Pressed = pressed;
+            Invalidate();
+        }
+    }
+
+    // The view's render node, kept by the VM (crates/vm): what is drawn
+    // between Record and Recorded becomes its list; Place sets its box in
+    // its parent (nothing shows outside it); DrawNode draws a view's node
+    // in the list being recorded; ShowNode makes the frame.
+    private static extern void Record(View view);
+    private static extern void Recorded();
+    private static extern void Place(View view, int x, int y, int width, int height, bool clip);
+    private static extern void DrawNode(View view);
+    private static extern void ShowNode(View view);
+}

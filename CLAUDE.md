@@ -79,6 +79,14 @@ Working branch: `main`.
   the FreeType License (FTL, credit in the docs), not its GPL option.
 - `lib/*.fr` — the framework (namespace `Ferrite`), its own library module
   (`ferrite.framework`); apps import from it and the loader links them.
+  Views are here, in the language (`View.fr`, `ViewGroup.fr` with the
+  layouts, `Widgets.fr` with `TextView`, `Button`, `Window`, `Canvas.fr`);
+  the VM keeps a render node per `View` object (`Vm::nodes`: its display
+  list and box; `View.Record` / `Recorded` / `Place` / `DrawNode` /
+  `ShowNode` in `intrinsics.rs`), gfx plays a node inside a list
+  (`op::NODE`, the frame's list carrying the table). A board keeps the
+  framework it has installed: after changing `lib/`, `fr run --host`
+  installs the new one.
 - `examples/` — programs.
 
 ## Commands

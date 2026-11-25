@@ -124,6 +124,8 @@ const ACTION: &str = "Ferrite.Action";
 
 /// Longest frame a program may record (`Screen`), in words.
 const FRAME_WORDS: usize = 1 << 20;
+/// How deep `View.Record` may nest.
+const RECORDING_DEPTH: usize = 64;
 
 /// The framework's delegate receiving messages from outside the app.
 const HANDLER: &str = "Ferrite.MessageHandler";
@@ -284,6 +286,13 @@ pub struct Vm {
     /// entry goes when the collector frees its object (a frame that draws
     /// it keeps its own reference)
     pub(crate) images: alloc::collections::BTreeMap<u32, alloc::sync::Arc<ferrite_gfx::Image>>,
+    /// each `Ferrite.View` object's render node, by its handle: the list
+    /// its last drawing recorded and its box in its parent; goes with its
+    /// object, as an image's pixels
+    pub(crate) nodes: alloc::collections::BTreeMap<u32, ferrite_gfx::Node>,
+    /// the views being recorded (`View.Record`), innermost last: each
+    /// with the list that was recording before it
+    pub(crate) recording: Vec<(u32, ferrite_gfx::List)>,
     /// frame depth the running `run` returns at
     depth: usize,
     /// the top frame's code while `tc` runs
@@ -380,6 +389,8 @@ impl Vm {
             drawing: ferrite_gfx::List::new(),
             shown: None,
             images: alloc::collections::BTreeMap::new(),
+            nodes: alloc::collections::BTreeMap::new(),
+            recording: Vec::new(),
             depth: 0,
             code: core::ptr::null(),
             tc_exit: tc::Exit::Done,
@@ -491,6 +502,68 @@ impl Vm {
     /// one starts empty.
     pub(crate) fn show(&mut self) {
         self.shown = Some(core::mem::take(&mut self.drawing));
+    }
+
+    /// `Ferrite.View` objects with a render node.
+    pub fn nodes_live(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// View `view`'s node, made empty at first.
+    pub(crate) fn node(&mut self, view: u32) -> &mut ferrite_gfx::Node {
+        self.nodes.entry(view).or_insert_with(|| ferrite_gfx::Node {
+            list: alloc::sync::Arc::new(ferrite_gfx::List::new()),
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            clip: false,
+        })
+    }
+
+    /// `View.Record`: what is drawn from now on is `view`'s own list.
+    pub(crate) fn record(&mut self, view: u32) -> Result<(), Fault> {
+        if self.recording.len() >= RECORDING_DEPTH {
+            return Err(Fault::StackOverflow);
+        }
+        let outer = core::mem::take(&mut self.drawing);
+        self.recording.push((view, outer));
+        Ok(())
+    }
+
+    /// `View.Recorded`: the list recorded since `View.Record` becomes the
+    /// innermost view's; drawing goes on where it was.
+    pub(crate) fn recorded(&mut self) {
+        if let Some((view, outer)) = self.recording.pop() {
+            let list = core::mem::replace(&mut self.drawing, outer);
+            self.node(view).list = alloc::sync::Arc::new(list);
+        }
+    }
+
+    /// `View.Show`: the frame is `root`'s node over black, with the nodes
+    /// it reaches as they are now (their lists shared, not copied).
+    pub(crate) fn show_view(&mut self, root: u32) {
+        let mut frame = ferrite_gfx::List::new();
+        frame.clear(0xff00_0000);
+        frame.node(root);
+        let mut table = alloc::collections::BTreeMap::new();
+        let mut todo = alloc::vec![root];
+        while let Some(id) = todo.pop() {
+            if table.contains_key(&id) {
+                continue;
+            }
+            let Some(node) = self.nodes.get(&id) else {
+                continue;
+            };
+            for op in node.list.ops() {
+                if let ferrite_gfx::Op::Node(child) = op {
+                    todo.push(child);
+                }
+            }
+            table.insert(id, node.clone());
+        }
+        frame.set_nodes(table);
+        self.shown = Some(frame);
     }
 
     /// `Process.Send`: to this process itself, else through `send`.
@@ -1018,6 +1091,7 @@ impl Vm {
             messages,
             handler,
             images,
+            nodes,
             ..
         } = self;
         let methods = &prog.methods;
@@ -1046,6 +1120,7 @@ impl Vm {
         );
         // freed handles are reused only by later allocations
         images.retain(|&h, _| heap.is_live(h));
+        nodes.retain(|&h, _| heap.is_live(h));
     }
 
     /// Run until the frame stack is back to `depth`: threaded (`tc`), each

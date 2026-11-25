@@ -1,0 +1,168 @@
+namespace Ferrite;
+
+// A line of text (Android's TextView): as large as its text and padding
+// unless its parent says otherwise; the text at the left, or centered.
+public class TextView : View {
+    private string text = "";
+    private int size = 24;
+    private int color = 0xffffffff;
+    private bool centered;
+
+    public string Text {
+        get { return text; }
+        set {
+            string t = value == null ? "" : value;
+            if (t != text) {
+                text = t;
+                Invalidate();
+                RequestLayout();
+            }
+        }
+    }
+
+    // pixels per em
+    public int TextSize {
+        get { return size; }
+        set {
+            if (size != value) {
+                size = value;
+                Invalidate();
+                RequestLayout();
+            }
+        }
+    }
+
+    public int TextColor {
+        get { return color; }
+        set {
+            if (color != value) {
+                color = value;
+                Invalidate();
+            }
+        }
+    }
+
+    // the text in the middle of the box, not at its left
+    public bool Centered {
+        get { return centered; }
+        set {
+            if (centered != value) {
+                centered = value;
+                Invalidate();
+            }
+        }
+    }
+
+    public TextView(string text) {
+        this.text = text == null ? "" : text;
+    }
+
+    public override void OnMeasure(int widthSpec, int heightSpec) {
+        int w = Screen.TextWidth(text, size) + 2 * Padding;
+        int h = Screen.LineHeight(size) + 2 * Padding;
+        SetMeasured(MeasureSpec.Resolve(w, widthSpec), MeasureSpec.Resolve(h, heightSpec));
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        DrawLabel(canvas);
+    }
+
+    // the text, its line in the middle of the box's height
+    public void DrawLabel(Canvas canvas) {
+        int line = Screen.LineHeight(size);
+        int x = Padding;
+        if (centered) { x = (Width - Screen.TextWidth(text, size)) / 2; }
+        int y = (Height - line) / 2 + Screen.TextAscent(size);
+        canvas.DrawText(x, y, text, size, color);
+    }
+}
+
+// A text to tap (Android's Button): a rounded box, darker while a finger
+// is on it; OnClick is called when the finger lifts inside it.
+public class Button : TextView {
+    private Paint box = new Paint();
+    private int face = 0xff3949ab;
+    private int pressedFace = 0xff283593;
+
+    // the box's color, and while pressed
+    public int Color {
+        get { return face; }
+        set {
+            face = value;
+            Invalidate();
+        }
+    }
+
+    public int PressedColor {
+        get { return pressedFace; }
+        set {
+            pressedFace = value;
+            Invalidate();
+        }
+    }
+
+    public Button(string text, ClickHandler onClick) : base(text) {
+        Padding = 16;
+        Centered = true;
+        OnClick = onClick;
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        box.Color = Pressed ? pressedFace : face;
+        canvas.DrawRoundRect(0, 0, Width, Height, 10, 10, box);
+        DrawLabel(canvas);
+    }
+}
+
+// A tree of views on the screen (Android's Window and ViewRootImpl in
+// one): it gives the root the whole screen, and before each frame measures
+// and lays out the tree if a view asked (RequestLayout), has the views
+// that changed record their drawing again (Invalidate) and shows the
+// frame. Touches go to the view under the finger; other messages (keys,
+// Process.Send) to Handler.
+public class Window {
+    private View content;
+    private Canvas canvas = new Canvas();
+    private bool scheduled;
+
+    // who gets the messages that aren't touches (null: no one)
+    public MessageHandler Handler { get; set; }
+
+    public View Content => content;
+
+    public Window(View content) {
+        this.content = content;
+        content.Root = this;
+        Looper.SetHandler(OnMessage);
+        Schedule();
+    }
+
+    // A frame is due: once per turn of the looper, whoever asks.
+    public void Schedule() {
+        if (!scheduled) {
+            scheduled = true;
+            Looper.Post(Traverse);
+        }
+    }
+
+    private void Traverse() {
+        scheduled = false;
+        if (content.LayoutRequested) {
+            int w = Screen.Width();
+            int h = Screen.Height();
+            content.Measure(MeasureSpec.Make(w, MeasureSpec.Exactly), MeasureSpec.Make(h, MeasureSpec.Exactly));
+            content.Layout(0, 0, w, h);
+        }
+        content.Update(canvas);
+        content.Show();
+    }
+
+    private void OnMessage(int what, int arg, string text) {
+        if (Input.IsTouch(what)) {
+            // the first finger only
+            if (Input.Finger(arg) == 0) { content.DispatchTouch(what, Input.X(arg), Input.Y(arg)); }
+        } else if (Handler != null) {
+            Handler(what, arg, text);
+        }
+    }
+}

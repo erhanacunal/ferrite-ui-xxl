@@ -589,13 +589,13 @@ fn app_extends_a_library_class() {
     let fw = framework();
     let widgets = build_lib(WIDGETS, std::slice::from_ref(&fw), "test.widgets");
     let app = "using Widgets;
-        class Button : Widget {
+        class Knob : Widget {
             public int pressed = 1;
             public int Both() { return x * 10 + pressed; }
         }
         class Program {
             void Main() {
-                Button b = new Button();
+                Knob b = new Knob();
                 Debug.Print(b.Both());        // library field + own field
                 Debug.Print(b.Secret());      // a library method on its private field
                 b.x = 7;
@@ -2758,4 +2758,115 @@ fn canvas_paths() {
 /// `Input.Touch`'s packing, as the system makes a touch's arg.
 fn ferrite_touch(x: i32, y: i32, finger: i32) -> i32 {
     x | y << 12 | finger << 24
+}
+
+#[test]
+fn views_record_once_and_take_touches() {
+    let fw = framework();
+    let app = build_app(
+        r#"
+        class Box : View {
+            int color;
+            public int Draws { get; private set; }
+
+            public Box(int color) {
+                this.color = color;
+                LayoutWidth = 10;
+                LayoutHeight = 10;
+            }
+
+            public override void OnDraw(Canvas canvas) {
+                Draws++;
+                // more than its box: cut to it
+                canvas.FillRect(-5, -5, 100, 100, color);
+            }
+
+            public void Recolor(int c) {
+                color = c;
+                Invalidate();
+            }
+        }
+
+        class Program {
+            Box a;
+            Box b;
+            Window window;
+            int clicks;
+            int step;
+            int tries;
+
+            void Main() {
+                LinearLayout root = new LinearLayout(LinearLayout.Horizontal);
+                root.Padding = 2;
+                a = new Box(0xffff0000);
+                b = new Box(0xff00ff00);
+                b.Margin = 3;
+                b.OnClick = v => {
+                    clicks++;
+                    b.Recolor(0xff0000ff);
+                };
+                root.Add(a);
+                root.Add(b);
+                window = new Window(root);
+                Looper.Post(Next);
+            }
+
+            void Next() {
+                if (step == 0) {
+                    // after the first frame
+                    step = 1;
+                    Debug.Print(a.Draws);
+                    Debug.Print(b.Draws);
+                    Debug.Print(b.Left);
+                    Debug.Print(b.Top);
+                    Debug.Print(b.Width);
+                    // a tap on b
+                    Process.Send(Process.Id(), -2, Input.Touch(17, 7, 0), null);
+                    Process.Send(Process.Id(), -4, Input.Touch(18, 8, 0), null);
+                    // one on a, which takes none, lifted over b
+                    Process.Send(Process.Id(), -2, Input.Touch(4, 4, 0), null);
+                    Process.Send(Process.Id(), -4, Input.Touch(17, 7, 0), null);
+                    Looper.Post(Next);
+                } else if (step == 1) {
+                    tries++;
+                    if (clicks > 0 || tries > 10) { step = 2; }
+                    Looper.Post(Next);
+                } else if (step == 2) {
+                    // once more round: the frame the tap asked for is drawn
+                    step = 3;
+                    Looper.Post(Next);
+                } else {
+                    Debug.Print(clicks);
+                    Debug.Print(a.Draws);
+                    Debug.Print(b.Draws > 1 ? 1 : 0);
+                    Looper.Quit();
+                }
+            }
+        }
+        "#,
+        std::slice::from_ref(&fw),
+    )
+    .unwrap();
+    let mut vm = Vm::new(load(vec![fw, app]).unwrap(), Limits::default());
+    vm.screen = (40, 20);
+    let mut h = Rec::default();
+    vm.start().unwrap();
+    assert_eq!(vm.resume(&mut h, u64::MAX).unwrap(), Slice::Done);
+    // each drawn once; b laid out after a (2 + 10 + 3), its margin down;
+    // one click; a never drawn again, b for its press and its new color
+    assert_eq!(h.out, [1, 1, 15, 5, 10, 1, 1, 1]);
+    assert_eq!(vm.nodes_live(), 3);
+    let f = vm.take_frame().unwrap();
+    let mut px = vec![0u32; 40 * 20];
+    f.play(&mut ferrite_gfx::Surface::new(&mut px, 40, 20, 40).unwrap());
+    let at = |x: usize, y: usize| px[y * 40 + x];
+    assert_eq!(at(2, 2), 0xff0000);
+    assert_eq!(at(11, 11), 0xff0000);
+    assert_eq!(at(12, 11), 0);
+    assert_eq!(at(1, 2), 0);
+    assert_eq!(at(15, 5), 0x0000ff);
+    assert_eq!(at(24, 14), 0x0000ff);
+    assert_eq!(at(14, 5), 0);
+    assert_eq!(at(25, 14), 0);
+    assert_eq!(at(15, 4), 0);
 }

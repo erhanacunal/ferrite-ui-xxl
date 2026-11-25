@@ -203,6 +203,36 @@ carry no state).
   as messages: `what` -2 down, -3 moved, -4 lifted, `arg` the position and
   finger (`Input.X(arg)`, `Input.Y(arg)`, `Input.Finger(arg)`;
   `Input.IsTouch(what)` and the like). `examples/paint`.
+- **Views:** Android's view tree, written in the language (`lib/View.fr`,
+  `ViewGroup.fr`, `Widgets.fr`, `Canvas.fr`). A `View` is a box that draws
+  itself in `OnDraw(Canvas canvas)` (its own coordinates; `Canvas` has
+  `Screen`'s drawing calls) and is drawn again only after `Invalidate()`:
+  what it draws is recorded as its display list (a render node the VM
+  keeps) and played each frame, cut to its box. Sizes as on Android: the
+  parent calls `Measure(widthSpec, heightSpec)` (a `MeasureSpec`: `Make`,
+  `Mode`, `Size`, `Resolve`; modes `Unspecified`, `Exactly`, `AtMost`), the
+  view answers in `OnMeasure` with `SetMeasured(w, h)`, then gets its box
+  with `Layout(left, top, width, height)` (`Left`, `Top`, `Width`,
+  `Height`); `RequestLayout()` asks for both again. What the parent goes
+  by: `LayoutWidth` / `LayoutHeight` (pixels, `View.MatchParent`,
+  `View.WrapContent`, the default), `Margin`, `Weight`; `Padding` is the
+  view's own. `Background` (a color), `Visible`, `OnClick` (a
+  `ClickHandler`: `void (View view)`; a view with one takes touches, is
+  `Pressed` while a finger is on it and clicked when it lifts inside),
+  `OnTouch(action, x, y)` to handle touches oneself. `ViewGroup`: `Add`,
+  `Remove`, `RemoveAll`, `ChildCount`, `ChildAt`; children are drawn in
+  order over the group and a touch goes to the topmost one under the
+  finger that takes it, and stays with it until the finger lifts; a
+  layout of one's own overrides `OnMeasure` (`MeasureChild`, `ChildSpec`)
+  and `OnLayout`. `FrameLayout` (children on top of each other),
+  `LinearLayout(LinearLayout.Vertical | Horizontal)` (one after the other;
+  the room left over shared by `Weight`), `TextView(text)` (`Text`,
+  `TextSize`, `TextColor`, `Centered`), `Button(text, onClick)` (`Color`,
+  `PressedColor`). `new Window(root)` shows a tree on the whole screen:
+  each turn of the looper in which a view asked, it lays the tree out,
+  has the invalidated views draw and shows the frame; touches go to the
+  views, other messages to `window.Handler` (the window is the looper's
+  handler). `examples/views`.
 - **Closures:** as C#, a lambda captures variables, not values: captured
   locals and parameters live in an environment object per scope (one per
   loop pass), shared by every lambda that uses them; `this` is captured too.

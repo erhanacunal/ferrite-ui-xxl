@@ -16,8 +16,13 @@ global variables, no low-end targets.
   creates it and calls its instance method `void Main()`.
 - Compiler in Rust, in this workspace. Opcodes and the module format are
   defined once in `crates/format`, used by both the compiler and the VM.
-- Views are native framework classes (Rust) seen as classes by programs;
-  a program may subclass `View` and draw in `OnDraw(Canvas)`.
+- Views (2026-11-25, replacing "views are native Rust classes"): Android's
+  own split. `View`, `ViewGroup`, the layouts and the widgets are framework
+  classes written in the language (`lib/*.fr`: updated without a firmware,
+  and an app writes layouts and views of its own, drawing in
+  `OnDraw(Canvas)`); each view has a native render node in the VM (its
+  display list and its box), and recording, the frame's snapshot, playing
+  and caching stay in Rust.
 
 ## Android mapping
 
@@ -453,9 +458,39 @@ platform port, so the render tree is ported once, onto the new view model.
   times now overlap: a strip's PPs are timed to when the next strip saw
   them done.)
 
+- 2026-11-25, phase 5 begins: views. gfx: a list draws another by id
+  (`op::NODE`; a `Node` is a list and its box, clipped to it; the frame's
+  list carries the table of the nodes it reaches, a snapshot of shared
+  `Arc`s, so the display plays a consistent tree while the app goes on).
+  VM: a node per `Ferrite.View` object, by its handle (gone with it, as an
+  image's pixels): `View.Record` / `Recorded` make what is drawn between
+  them the view's list, `Place` its box, `DrawNode` a NODE in the list
+  being recorded, `ShowNode` the frame (black, the root's node, the table).
+  Framework, in the language: `Canvas` (Screen's calls on an object),
+  `MeasureSpec`, `View` (measure / layout, `OnDraw`, `Invalidate`,
+  `RequestLayout`, `Background`, `Visible`, `OnClick`, `Pressed`),
+  `ViewGroup` (children, touch to the one under the finger, `ChildSpec`),
+  `FrameLayout`, `LinearLayout` (weights), `TextView`, `Button`, `Window`
+  (the root's box, a traversal a looper turn: layout if asked, the dirty
+  views recorded again, the frame shown; touches dispatched, other
+  messages to its `Handler`). A view is recorded only when invalidated; a
+  parent's list names its children's nodes, so a child that changes or
+  moves doesn't touch its parent's. `examples/views` (a column: title,
+  status, a dial drawn in `OnDraw`, a row of buttons). Board: taps sent
+  with `/api/send` change the dial and the text; a frame only when
+  something changed, 3-4 ms each; GPU against software equal.
+
 ## Next steps
 
-1. The display side next: what is left of a frame is the GPU's floor
+1. Views next: the player keeping what a node's list renders to
+   (triangles, masks) while the list and its matrix stay, and not
+   drawing tiles nothing changed in (below); scrolling (`ScrollView`: a
+   node's offset, a fling), more widgets (image, check box, slider, text
+   input with the keyboard), gravity and alignment, focus and keys,
+   animations (a view's translation / alpha / scale as node properties,
+   without recording it again), then windows: a surface per app, the
+   compositor, the status bar, switching. The display side: what is left
+   of a frame is the GPU's floor
    (3 ms: only not drawing tiles that didn't change would lower it: the
    PPs' tile lists are ours to write), the triangle count (~1.3 us each,
    CPU + GP + PP: small round shapes as cached coverage, like glyphs)
