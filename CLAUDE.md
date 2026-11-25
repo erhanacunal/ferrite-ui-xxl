@@ -61,7 +61,9 @@ Working branch: `main`.
   strips of 1024 tiles; self-tested at start, else the software player;
   `POST /api/gpu?on=0|1` switches it, the two agree to rounding),
   `shaders.rs` (generated from `shaders/*.vert|frag` by the HAL's
-  `tools/shaderc` in WSL; `ui_flat` is xl's, copied), `touch.rs` (CPU0: mXT
+  `tools/shaderc` in WSL: `shaderc.py -o src/shaders.rs shaders/ui_flat.vert
+  shaders/ui_solid.vert`, then the header by hand; `ui_flat` is xl's,
+  `ui_solid` the same without the texel, for plain colours), `touch.rs` (CPU0: mXT
   touches as messages to the foreground),
   `storage.rs` (USERDATA ext4: `xxl/packages/<id>.frx`, `xxl/boot.txt`;
   `system/` WiFi files shared with uart_boot and ferrite-ui-xl), `net.rs`

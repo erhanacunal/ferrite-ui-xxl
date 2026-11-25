@@ -3,11 +3,14 @@
 //! framebuffer, as xl's GPU player does.
 //!
 //! The list as `List::render` gives it (the software player's state and
-//! shapes) is triangles of one program (`ui_flat`: texel x a premultiplied
-//! vertex colour, blended "over"): rectangles and shapes sample a white
-//! block and text the glyphs, both in one atlas (premultiplied white x
-//! coverage, filled from `ferrite_text`'s cache as glyphs are first drawn),
-//! so a run of them is one draw; a shape's anti-aliasing is its vertices'
+//! shapes) is triangles of two programs, blended "over": `ui_flat` (texel
+//! x a premultiplied vertex colour) for text, gradients, images and masks,
+//! `ui_solid` (the colour alone: one instruction a pixel instead of two,
+//! and the PPs fill twice as fast) for plain rectangles and shapes. Text
+//! samples the glyphs in an atlas (premultiplied white x coverage, filled
+//! from `ferrite_text`'s cache as glyphs are first drawn); a small plain
+//! shape after text samples the atlas's white block instead, in the
+//! text's draw (`Player::ran`); a shape's anti-aliasing is its vertices'
 //! coverage (gfx `tess`) times their colour; a gradient is a 256-texel
 //! texture of the frame, sampled bilinear; an image is a premultiplied copy
 //! of its pixels, made the first time it is drawn and kept while the image
@@ -33,7 +36,7 @@ use exynos_4412_rs::{heap, mmu};
 use ferrite_gfx::{Baked, Draw, Fill, IRect, Image, List, Scratch, alpha};
 
 use crate::out::say;
-use crate::shaders::UI_FLAT;
+use crate::shaders::{UI_FLAT, UI_SOLID};
 
 /// The most tiles of one GPU frame: xl's measured best (past
 /// `gpu::MAX_TILES` tiles share polygon list blocks).
@@ -42,6 +45,9 @@ const TILE: usize = mali::TILE;
 /// Side of the glyph atlas, texels (ARGB: 4 MiB). Texel coordinates are
 /// exact across 1280 texels (the self-test).
 const ATLAS: usize = 1024;
+/// The least pixels of plain colour that get a draw of their own after
+/// text (see `Player::ran`).
+const PLAIN_PIXELS: f32 = 4096.0;
 /// The white block at the atlas's top left (rectangles sample its middle).
 const WHITE: usize = 2;
 /// Linux's top GPU operating point that the 800 MHz MPLL divides to (xl).
@@ -200,6 +206,8 @@ struct Texture {
 /// What a triangle samples.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tex {
+    /// nothing: a plain colour (`ui_solid`)
+    None,
     Atlas,
     /// an image's texture, by its `Arc`'s address
     Image(usize),
@@ -272,6 +280,8 @@ pub const KINDS: [&str; 5] = ["rect", "text", "image", "mask", "tris"];
 pub struct Player {
     gpu: Gpu,
     flat: Shaders,
+    /// `ui_solid`: plain colour, one instruction a pixel
+    plain: Shaders,
     /// ARGB texels as the self-test found the GPU reads them
     argb: TexelFormat,
     atlas: Atlas,
@@ -336,10 +346,18 @@ pub fn start(mct: Mct, first: &Framebuffer, pmic: Max77686) -> Option<Player> {
             return None;
         }
     };
+    let plain = match gpu.shaders(&UI_SOLID) {
+        Ok(s) => s,
+        Err(e) => {
+            say!("gpu: shaders: {e:?}");
+            return None;
+        }
+    };
     let atlas = Atlas::new()?;
     let mut p = Player {
         gpu,
         flat,
+        plain,
         argb: TexelFormat::BGRA_BYTES,
         atlas,
         textures: BTreeMap::new(),
@@ -577,7 +595,7 @@ impl Player {
                             uv: [white, white],
                             color: [c[0] * v.c, c[1] * v.c, c[2] * v.c, c[3] * v.c],
                         }));
-                        self.ran(Tex::Atlas, at);
+                        self.ran(Tex::None, at);
                     }
                     Fill::Gradient(g) => {
                         let k = self.gradient(g)?;
@@ -684,7 +702,7 @@ impl Player {
             r,
             [white, white, white, white],
             premultiplied(color),
-            Tex::Atlas,
+            Tex::None,
             all,
         );
     }
@@ -731,6 +749,18 @@ impl Player {
     /// texture, else a new one.
     fn ran(&mut self, tex: Tex, at: usize) {
         let lines = self.lines as f32;
+        // a small plain shape after text goes on in the text's draw, as
+        // the atlas's white: a draw of its own costs more than its texels
+        let small = tex == Tex::None && {
+            let twice: f32 = self.verts[at..]
+                .chunks_exact(3)
+                .map(|t| {
+                    let (a, b, c) = (t[0].pos, t[1].pos, t[2].pos);
+                    ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs()
+                })
+                .sum();
+            twice < 2.0 * PLAIN_PIXELS
+        };
         let Some(last) = self.strips.len().checked_sub(1) else {
             return;
         };
@@ -756,7 +786,7 @@ impl Player {
                     s.color.push(v.color);
                 }
                 match s.runs.last_mut() {
-                    Some(r) if r.tex == tex => r.to = from + 3,
+                    Some(r) if r.tex == tex || (small && r.tex == Tex::Atlas) => r.to = from + 3,
                     _ => s.runs.push(Run {
                         tex,
                         from,
@@ -807,7 +837,7 @@ impl Player {
             }
             for (d, &p) in dst.iter_mut().zip(src) {
                 let a = p >> 24;
-                let m = |s: u32| (((p >> s) & 0xff) * a + 127) / 255 << s;
+                let m = |s: u32| ((((p >> s) & 0xff) * a + 127) / 255) << s;
                 *d = a << 24 | m(16) | m(8) | m(0);
             }
         }
@@ -845,11 +875,29 @@ impl Player {
                     let at = run.from..run.to;
                     (run.tex, &s.pos[at.clone()], &s.uv[at.clone()], &s.color[at])
                 }
-                None => (Tex::Atlas, &blank.0[..], &blank.1[..], &blank.2[..]),
+                None => (Tex::None, &blank.0[..], &blank.1[..], &blank.2[..]),
             };
+            if tex == Tex::None {
+                let drawn = frame
+                    .mesh(&self.plain)
+                    .attribute("pos", pos)
+                    .attribute("color", color)
+                    .build()
+                    .map(|mesh| {
+                        frame
+                            .draw(&mesh)
+                            .uniform("scale", &scale)
+                            .blend(Blend::Premultiplied);
+                    });
+                if let Err(e) = drawn {
+                    result = Err(Fail::Gpu(e));
+                    break;
+                }
+                continue;
+            }
             let mut format = self.argb;
             let (addr, tw, th, stride, filter) = match tex {
-                Tex::Atlas => (
+                Tex::None | Tex::Atlas => (
                     self.atlas.texels.addr(),
                     ATLAS,
                     ATLAS,

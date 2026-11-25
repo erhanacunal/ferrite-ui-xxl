@@ -420,13 +420,40 @@ platform port, so the render tree is ported once, onto the new view model.
   (render 3.7, the player 3.0, strips 9.4 of which the GPU 8.5; 23.8
   before): both at the panel's 58 frames a second now.
 
+- 2026-11-25: the GPU's own time, measured with one-shape test apps on
+  the board (400 MHz, 5 strips, PP time of a 1280x800 frame). A floor of
+  3.0 ms whatever is drawn (clearing and writing the tiles back: 4 MB a
+  frame); the fill hides under it up to about two screens of pixels,
+  then 1.3 ms a screen with `ui_flat` (2 cycles a pixel a PP: its
+  fragment shader is two instructions, the texel and the product);
+  ~0.1 us for each triangle in each tile it reaches (345 circles of
+  r 20, 24000 triangles: PP 7.1 ms, GP 4.5, and 23 ms of CPU, against
+  3.0 / 0.25 / 1 for the same area as squares: the triangle count is
+  what costs, most of it on the CPU, ~1 us each); a texture costs
+  nothing more (a whole-screen image, mask or gradient: 3.1 ms);
+  blending neither. Strips: 9 of 512 tiles are no faster than 5 of 1024
+  (PP -0.5 ms, GP +0.7), the whole screen as one frame is slower (PP
+  5.6 ms for one layer: 8 tiles share a polygon list). Changed: plain
+  colours are drawn with a second program, `ui_solid` (no texel: one
+  instruction, half the fill time and a varying less for the GP); a
+  plain shape under 4096 pixels after text stays in the text's draw
+  (the atlas's white). 4 screens of plain colour 5.5 -> 3.2 ms, 8
+  screens 10.6 -> 5.4; `examples/canvas` 16.1 -> 14.9 ms a frame (PP
+  6.6 -> 5.6, GP 1.66 -> 1.46), `examples/matrix` 13.7 -> 13.3; GPU
+  against software as before.
+
 ## Next steps
 
-1. The display side next: what is left of a frame is the GPU itself
-   (fill: 5 strips, PP 4-7.7 ms) and the CPU remaking what didn't change
-   (masks 3.8 ms and tessellation 1.9 ms of the matrix example's 13.7:
+1. The display side next: what is left of a frame is the GPU's floor
+   (3 ms: only not drawing tiles that didn't change would lower it: the
+   PPs' tile lists are ours to write), the triangle count (~1.3 us each,
+   CPU + GP + PP: small round shapes as cached coverage, like glyphs)
+   and the CPU remaking what didn't change
+   (masks 3.8 ms and tessellation 1.9 ms of the matrix example's 13.3:
    cache masks / tessellations of unchanged
-   shapes, with the views); turned text as glyph quads on the GPU (no
+   shapes, with the views); the CPU waits while the GPU runs (the HAL's
+   `Frame::show` blocks: the next strip can't be assembled, nor the GP
+   run, during the PPs); turned text as glyph quads on the GPU (no
    mask); filtered image
    scaling (turned images are the nearest pixel: jagged inside); a clip
    that isn't a rectangle (a `ClipRect` under a `Rotate`, `ClipPath`);
