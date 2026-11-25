@@ -1,0 +1,128 @@
+namespace Ferrite;
+
+// A short message at the bottom of the window (Material's Snackbar):
+// a line or two of text and at most one action, over the content, above
+// the soft keyboard. It comes up and fades in, and goes by itself after
+// its Duration (Short, Long; Indefinite: when Dismiss is called or its
+// action is tapped). One shows at a time in a window: a new one takes the
+// place of the one showing.
+//
+//     Snackbar.Make(view, "Message archived.")
+//         .SetAction("Undo", v => Restore())
+//         .Show();
+//
+// As Android's, it isn't a view itself: it shows one (View, a
+// SnackbarView) in the window's root. The system shows one too, in the
+// app in front, when another app stops (Window's Input.Notice).
+public class Snackbar {
+    public static int Short => 1500;
+    public static int Long => 2750;
+    public static int Indefinite => -1;
+    // its width at most (narrower windows: theirs less a margin)
+    public static int MaxWidth => 600;
+    public static int Margin => 16;
+
+    private View anchor;
+    private SnackbarView view;
+    private TextView label;
+    private TextView action;
+    private Row row;
+    // which showing the timer is for (a new one, or a dismiss, stops it)
+    private int turn;
+    private bool showing;
+
+    // how long it shows, in milliseconds (Indefinite: till dismissed)
+    public int Duration { get; set; }
+    // called once it is dismissed (its time up, Dismiss, its action,
+    // another snackbar in its place)
+    public Action OnDismissed { get; set; }
+
+    public bool Showing => showing;
+    // what it shows
+    public View View => view;
+
+    public string Text {
+        get { return label.Text; }
+        set { label.Text = value; }
+    }
+
+    public Snackbar(View anchor, string text, int duration = 1500) {
+        this.anchor = anchor;
+        Duration = duration;
+        label = new TextView(text, size: 22, color: 0xfff1f1f1, maxLines: 2);
+        row = new Row(children: new View[] {
+            new Expanded(new Padding(label, horizontal: 20, vertical: 18))
+        });
+        view = new SnackbarView(row);
+    }
+
+    // A snackbar for the window `view` is in (or will be in when it
+    // shows), with `text`, for `duration` ms.
+    public static Snackbar Make(View view, string text, int duration = 1500) {
+        return new Snackbar(view, text, duration);
+    }
+
+    // Its action: a button at its end; a tap calls `onClick` and
+    // dismisses it. Returns it, for a chain.
+    public Snackbar SetAction(string text, ClickHandler onClick) {
+        if (action == null) {
+            action = new TextView(text, size: 22, color: 0xff8c9eff);
+            action.OnClick = v => {
+                if (onClick != null) { onClick(v); }
+                Dismiss();
+            };
+            row.Add(new Padding(action, left: 8, right: 20, vertical: 18));
+        } else {
+            action.Text = text;
+        }
+        return this;
+    }
+
+    // In its window (that of the view it was made for), in place of the
+    // one showing there. Throws an InvalidOperationException if the view
+    // is in no window.
+    public void Show() {
+        Window w = anchor.Window;
+        if (w == null) {
+            throw new InvalidOperationException("The snackbar's view is in no window.");
+        }
+        turn++;
+        showing = true;
+        w.ShowSnackbar(this);
+        view.Alpha = 0;
+        view.TranslationY = 32;
+        view.FadeTo(1, 150, Curves.Linear);
+        view.SlideTo(0, 0, 250, Curves.Decelerate);
+        if (Duration >= 0) {
+            int mine = turn;
+            Looper.PostDelayed(Duration, () => {
+                if (turn == mine) { Dismiss(); }
+            });
+        }
+    }
+
+    // It fades out and leaves its window (nothing if it doesn't show).
+    public void Dismiss() {
+        if (!showing) { return; }
+        showing = false;
+        turn++;
+        int mine = turn;
+        Window w = view.Window;
+        if (w != null) { w.SnackbarGone(this); }
+        view.FadeTo(0, 180, Curves.Linear, () => {
+            if (turn == mine && view.Parent != null) { view.Parent.RemoveNow(view); }
+        });
+        if (OnDismissed != null) { OnDismissed(); }
+    }
+}
+
+// What a Snackbar shows: a dark box with rounded corners. The window's
+// root lays it out (WindowRoot: at the bottom, centered, at most
+// Snackbar.MaxWidth wide); a touch on it is its own.
+public class SnackbarView : Container {
+    public SnackbarView(View child) : base(child, color: 0xff323232, radius: 6) { }
+
+    public override bool OnTouch(int action, int x, int y) {
+        return true;
+    }
+}

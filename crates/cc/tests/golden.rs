@@ -18,6 +18,7 @@ use ferrite_cc::sim::{self, Dirs, HEIGHT, LAUNCHER, STATUS_BAR, Sim, WIDTH};
 
 const VIEWS: &str = "com.example.views";
 const ANIMATION: &str = "com.example.animation";
+const ERRORS: &str = "com.example.errors";
 
 /// The golden hashes of test `name`.
 fn golden_file(name: &str) -> PathBuf {
@@ -266,5 +267,42 @@ fn input_fields_and_the_soft_keyboard() {
     }
     s.run_for(SECOND);
     g.step(&s, "3-sent", &[INPUT]);
+    g.finish();
+}
+
+/// Snackbars: an app's own (a caught exception, with an action), and the
+/// system's in the app in front (the launcher) when an app stops by an
+/// exception no one catches; each goes by itself.
+#[test]
+fn snackbars() {
+    let packages = Dirs::examples(&["statusbar", "launcher", "errors"]).unwrap();
+    let mut s = Sim::new(Box::new(packages));
+    let mut g = Golden::new_in("snackbars");
+    s.boot(&[]).unwrap();
+    s.run_for(SECOND);
+    s.tap(tile(0).0, tile(0).1);
+    s.settle(SECOND);
+    // "Parse \"x\"": a FormatException, caught
+    s.tap(100, 234);
+    s.run_for(400_000);
+    g.step(&s, "1-caught", &[ERRORS]);
+    // its action: again (a new one in its place)
+    s.tap(WIDTH / 2 + 260, HEIGHT - 16 - 30);
+    s.run_for(400_000);
+    assert!(s.log.iter().all(|l| !l.contains("ended")), "{:?}", s.log);
+    g.step(&s, "2-again", &[ERRORS]);
+    // "Uncaught": the app ends, the launcher tells
+    s.tap(100, 614);
+    s.run_for(SECOND);
+    let pid = s.pid(ERRORS);
+    assert!(pid.is_none(), "{:?}", s.log);
+    assert!(
+        s.log.iter().any(|l| l.contains("uncaught Ferrite.InvalidOperationException")),
+        "{:?}",
+        s.log
+    );
+    g.step(&s, "3-stopped", &[LAUNCHER]);
+    s.run_for(4 * SECOND);
+    g.step(&s, "4-gone", &[LAUNCHER]);
     g.finish();
 }

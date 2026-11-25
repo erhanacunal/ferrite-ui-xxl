@@ -1,0 +1,8 @@
+1-caught.errors 810195384160d9c7
+1-caught.screen c348b369cb4cd1ab
+2-again.errors 2349dce69cf422d3
+2-again.screen 1fad62ecd8ffe911
+3-stopped.launcher e4a1b058ce65b00e
+3-stopped.screen 655752c4ec35ad4e
+4-gone.launcher 1830f227ce60716e
+4-gone.screen f740f805a210980a

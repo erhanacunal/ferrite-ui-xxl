@@ -396,6 +396,7 @@ public class Window {
     private bool first;
     private View focus;
     private Keyboard keyboard;
+    private Snackbar snackbar;
 
     // who gets the messages that aren't touches (null: no one)
     public MessageHandler Handler { get; set; }
@@ -408,6 +409,8 @@ public class Window {
     public View Focus => focus;
     // the soft keyboard shows
     public bool KeyboardShown => keyboard != null && keyboard.Visible;
+    // the snackbar showing (null: none)
+    public Snackbar ShownSnackbar => snackbar;
 
     public Window(View content) {
         this.content = content;
@@ -509,6 +512,20 @@ public class Window {
         return n;
     }
 
+    // Snackbar.Show's side: `s` over the content, in place of the one
+    // showing (it goes).
+    public void ShowSnackbar(Snackbar s) {
+        Snackbar old = snackbar;
+        snackbar = s;
+        if (old != null && old != s) { old.Dismiss(); }
+        if (s.View.Parent != root) { root.Add(s.View); }
+    }
+
+    // Snackbar.Dismiss's side: `s` goes.
+    public void SnackbarGone(Snackbar s) {
+        if (snackbar == s) { snackbar = null; }
+    }
+
     private void OnMessage(int what, int arg, string text) {
         if (Input.IsTouch(what)) {
             // the first finger to the view under it; the others, while
@@ -527,6 +544,9 @@ public class Window {
         } else if (Input.IsInsets(what)) {
             root.RequestLayout();
             Schedule();
+        } else if (Input.IsNotice(what)) {
+            // the system's (another app stopped)
+            Snackbar.Make(root, text, Snackbar.Long).Show();
         } else if (Handler != null) {
             Handler(what, arg, text);
         }
@@ -534,7 +554,8 @@ public class Window {
 }
 
 // The window's root: the content inside the system's insets, the soft
-// keyboard (when it shows) under it at the bottom.
+// keyboard (when it shows) under it at the bottom, a snackbar over the
+// content above the keyboard.
 public class WindowRoot : ViewGroup {
     private View content;
 
@@ -553,7 +574,7 @@ public class WindowRoot : ViewGroup {
         int kh = 0;
         for (int i = 0; i < ChildCount; i++) {
             View k = ChildAt(i);
-            if (k != content && k.Visible) {
+            if (k != content && !(k is SnackbarView) && k.Visible) {
                 k.Layout(w, w, 0, h);
                 kh = k.Height;
                 k.MoveTo(left, top + h - kh);
@@ -561,5 +582,14 @@ public class WindowRoot : ViewGroup {
         }
         content.Layout(w, w, h - kh, h - kh);
         content.MoveTo(left, top);
+        int m = Snackbar.Margin;
+        int sw = int.Max(0, int.Min(Snackbar.MaxWidth, w - 2 * m));
+        for (int i = 0; i < ChildCount; i++) {
+            View s = ChildAt(i);
+            if (s is SnackbarView) {
+                s.Layout(sw, sw, 0, h - kh);
+                s.MoveTo(left + (w - sw) / 2, top + h - kh - m - s.Height);
+            }
+        }
     }
 }

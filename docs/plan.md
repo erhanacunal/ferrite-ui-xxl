@@ -1055,6 +1055,16 @@ opaque.
   by their translation) and `Insert`. The frame clock was the panel's
   vsync already (`Vm::vsync`). Left: a faded group as one layer, a clip
   that turns (both in gfx and the GPU player).
+- 2026-11-25: Snackbar (the user's choice, for an app that stops). In the
+  framework (`lib/Snackbar.fr`): Android's API (`Make`, `SetAction`,
+  `Show`, `Dismiss`; not a view, it shows a `SnackbarView` in the
+  window's root, laid out above the keyboard). An app that stops by a
+  fault or an uncaught exception: the board (`procs::notice`, after
+  its window has left the window manager) and the simulator send the
+  app then in front `Input.Notice` with `Vm::stopped_notice` (`Errors has
+  stopped.`), its `Window` shows it as a Snackbar (Android shows a
+  dialog of the system's; ours has no window over the apps but the
+  status bar's strip). Golden test `snackbars`.
 - 2026-11-25: exceptions (the user's choice). A method's handlers (format
   9: start, end, target, class, register; the first that takes it) and
   `throw`; the VM's faults that a program can survive are thrown as the

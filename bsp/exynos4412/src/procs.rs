@@ -105,6 +105,8 @@ impl Msg {
 
 /// `Ferrite.Input`'s finger moved.
 const TOUCH_MOVE: i32 = -3;
+/// `Ferrite.Input.Notice`: for the user, the text (a Window's Snackbar).
+pub const NOTICE: i32 = -7;
 
 /// Messages dropped: a full queue (`/api/status`).
 pub static DROPPED: AtomicU32 = AtomicU32::new(0);
@@ -166,6 +168,8 @@ struct Shared {
     /// the running ones'
     boxes: Vec<Mailbox>,
     last_pid: u32,
+    /// for the user, to the app in front ([`take_notices`])
+    notices: Vec<String>,
 }
 
 impl Shared {
@@ -203,6 +207,7 @@ static SHARED: SpinLock<Shared> = SpinLock::new(Shared {
     procs: Vec::new(),
     boxes: Vec::new(),
     last_pid: 0,
+    notices: Vec::new(),
 });
 
 /// Asks for package `app` to run: its pid, or None when [`MAX`] run or
@@ -505,6 +510,19 @@ pub fn ended(pid: u32, steps: u64, result: String) {
         let i = s.procs.iter().position(|p| !p.running).unwrap();
         s.procs.remove(i);
     }
+}
+
+/// A notice for the user (an app stopped): the display gives it to the
+/// app in front once the window manager has the windows as they are now
+/// (`Input.Notice`, a Window shows it as a Snackbar).
+pub fn notice(text: String) {
+    SHARED.lock().notices.push(text);
+    FRAME.signal(());
+}
+
+/// The notices given since, taken.
+pub fn take_notices() -> Vec<String> {
+    core::mem::take(&mut SHARED.lock().notices)
 }
 
 /// Running apps (asked for or started); not the status bar.

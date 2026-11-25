@@ -385,6 +385,18 @@ carry no state).
   it (`Window.SoftKeyboard` false: none, `KeyboardShown`). `Enabled`
   false: a view takes no taps or keys and shows at `View.DisabledAlpha`
   (0.38) of its alpha (its node's).
+- **Snackbar** (Material's; `examples/errors`): `Snackbar.Make(view,
+  text, duration).SetAction(text, onClick).Show()`: a dark box at the
+  bottom of the window `view` is in (over the content, above the soft
+  keyboard, at most `Snackbar.MaxWidth` wide, centered), a line or two of
+  text and at most one action; it comes up and fades in and goes after
+  `Duration` (`Snackbar.Short` 1.5 s, `Long` 2.75 s, `Indefinite`: on
+  `Dismiss()` or its action); one at a time in a window (a new one takes
+  the place of the one showing; `Window.ShownSnackbar`), `OnDismissed`.
+  As Android's it isn't a view: it shows one (`View`, a `SnackbarView`).
+  The system's notices come as `Input.Notice` (what -7, the text) and a
+  `Window` shows them so: when an app stops by a fault or an exception no
+  one catches, the app in front then shows `<label> has stopped.`.
 - **Gestures** (`examples/gestures`): `GestureDetector(child, onTap,
   onDoubleTap, onLongPress, onScale)` (Flutter's GestureDetector,
   Android's GestureDetector and ScaleGestureDetector) wraps a child that

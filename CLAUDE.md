@@ -79,7 +79,8 @@ Working branch: `main`.
   software player, `Ferrite.System`) by a clock of its own: the same
   inputs give the same pixels. `tests/golden.rs` drives it (launcher, two
   apps, switching, the recent apps, a close) against hashes of the screen
-  and the windows in `tests/golden/<test>.txt` (`switching`, `scroll`); a
+  and the windows in `tests/golden/<test>.txt` (`switching`, `scroll`,
+  `snackbars`); a
   difference writes the pictures into `target/golden/<test>/`,
   `FERRITE_BLESS=1` takes new ones (look first).
   `fr sim` shows it in a window (`minifb`; mouse = finger, H home, R the
@@ -159,7 +160,9 @@ Working branch: `main`.
   long press, scale; fingers past the first reach views through
   `View.DispatchPointer`; `TextField.fr`, `Keyboard.fr`: a line to edit
   and the soft keyboard the `Window` shows under the tree while a view
-  that wants it has the focus; focus, keys and `Enabled` in `View.fr`);
+  that wants it has the focus; `Snackbar.fr`: Material's snackbar, also
+  the system's notices (`Input.Notice`: an app stopped, told to the app
+  in front); focus, keys and `Enabled` in `View.fr`);
   the VM keeps a render node per `View` object (`Vm::nodes`: its display
   list, its box, its matrix and alpha; `View.Record` / `Recorded` /
   `Place` / `Transform` / `DrawNode` / `ShowNode` in `intrinsics.rs`), gfx

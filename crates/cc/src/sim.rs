@@ -37,6 +37,8 @@ pub const LAUNCHER: &str = "ferrite.launcher";
 const SLICE: u64 = 1 << 20;
 /// `Ferrite.Input.Insets`.
 const INSETS: i32 = -6;
+/// `Ferrite.Input.Notice`: for the user, the text (a Window's Snackbar).
+const NOTICE: i32 = -7;
 
 /// Where the apps come from.
 pub trait Packages {
@@ -130,6 +132,8 @@ pub struct Sim {
     pub wm: Manager,
     procs: Vec<Proc>,
     pub ended: Vec<Ended>,
+    /// for the user, to the app in front at the next frame
+    notices: Vec<String>,
     packages: Box<dyn Packages>,
     last_pid: u32,
     next_vsync: u64,
@@ -149,6 +153,7 @@ impl Sim {
             wm: Manager::new(WIDTH, HEIGHT, BAR_HEIGHT),
             procs: Vec::new(),
             ended: Vec::new(),
+            notices: Vec::new(),
             packages,
             last_pid: 0,
             next_vsync: 0,
@@ -375,6 +380,11 @@ impl Sim {
     fn end(&mut self, i: usize, result: String) {
         let p = self.procs.remove(i);
         self.say(format!("[{}] {} ended: {result}", p.pid, p.app));
+        // stopped by a fault or an exception: the app in front is told
+        // (the next frame, the window manager without its window)
+        if result != "ok" && result != "killed" {
+            self.notices.push(p.vm.stopped_notice(&p.app));
+        }
         self.ended.push((p.pid, p.app, result));
     }
 
@@ -416,6 +426,11 @@ impl Sim {
         for pid in self.wm.take_closed() {
             if let Some(i) = self.procs.iter().position(|p| p.pid == pid) {
                 self.end(i, "killed".into());
+            }
+        }
+        if let Some(front) = self.wm.focus() {
+            for text in core::mem::take(&mut self.notices) {
+                self.send(Some(front), NOTICE, 0, Some(&text));
             }
         }
         let scene = self.wm.scene(self.now);

@@ -4,9 +4,11 @@ using Ferrite;
 
 // Exceptions: each button does something that can go wrong (a parse, a
 // division, an index, a null, a rule of the app's own) inside a `try`;
-// what was caught is shown, and a `finally` counts the tries either way.
-// "Uncaught" throws one no `catch` takes: the process ends and the board
-// prints it. Key q (or a message 0) quits.
+// what was caught is shown (and in a Snackbar, with an action to try it
+// again), and a `finally` counts the tries either way. "Uncaught" throws
+// one no `catch` takes: the process ends, the board prints it and the app
+// in front then tells the user (the system's Snackbar). Key q (or a
+// message 0) quits.
 class EmptyName : ArgumentException {
     public EmptyName() : base("A name can't be empty.") { }
 }
@@ -31,9 +33,13 @@ class Program {
         } catch (ArgumentException e) {
             caught++;
             Show($"{what}: the app's rule: {e.Message}", 0xffffb74d);
+            Snackbar.Make(result, e.Message).Show();
         } catch (Exception e) {
             caught++;
             Show($"{what}: {e.Message}", 0xffe57373);
+            Snackbar.Make(result, $"{e.Message}", Snackbar.Long)
+                .SetAction("Again", v => Try(what, action))
+                .Show();
         } finally {
             tries++;
             count.Text = $"{tries} tries, {caught} caught";

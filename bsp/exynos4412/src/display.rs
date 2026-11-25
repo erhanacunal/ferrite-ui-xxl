@@ -694,6 +694,16 @@ pub async fn task(mut d: Display) {
         for pid in closed {
             procs::kill(Some(pid));
         }
+        // the notices to the app in front (a process that stopped has left
+        // the window manager before its notice was given)
+        let notices = procs::take_notices();
+        if !notices.is_empty()
+            && let Some(front) = focus()
+        {
+            for text in notices {
+                let _ = procs::send(Some(front), procs::Msg::new(procs::NOTICE, 0, Some(text)));
+            }
+        }
         animating = scene.animating;
         let redraw = REDRAW.swap(false, Ordering::Relaxed);
         // what the FIMD shows itself, and what it can't (a scaled layer and

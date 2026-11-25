@@ -444,6 +444,11 @@ fn report(p: &Proc, result: &str) {
     #[cfg(feature = "prof")]
     print_profile(vm);
     procs::ended(pid, vm.steps, result.into());
+    // stopped by a fault or an exception: the user is told (after its
+    // window has gone: the app in front then gets it)
+    if result != "ok" && result != "killed" {
+        procs::notice(vm.stopped_notice(&p.app));
+    }
 }
 
 /// The console's keys: to the newest process (what -1, arg the byte);
