@@ -45,6 +45,9 @@ enum Op {
     PostDelayed,
     Quit,
     SetHandler,
+    Millis,
+    Exp,
+    Sqrt,
     ProcessId,
     Send,
     ScreenWidth,
@@ -136,6 +139,9 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (LOOPER, "PostDelayed", Op::PostDelayed, &[I, R], V),
     (LOOPER, "Quit", Op::Quit, &[], V),
     (LOOPER, "SetHandler", Op::SetHandler, &[R], V),
+    (LOOPER, "Millis", Op::Millis, &[], I),
+    ("Ferrite.Math", "Exp", Op::Exp, &[F], F),
+    ("Ferrite.Math", "Sqrt", Op::Sqrt, &[F], F),
     (PROCESS, "Id", Op::ProcessId, &[], I),
     (PROCESS, "Send", Op::Send, &[I, I, I, S], B),
     (SCREEN, "Width", Op::ScreenWidth, &[], I),
@@ -379,6 +385,10 @@ impl Vm {
                 self.set_handler(a(0))?;
                 0
             }
+            // (wraps after 49 days: differences stay right)
+            Op::Millis => (self.now / 1000) as u32,
+            Op::Exp => libm::expf(f32::from_bits(a(0))).to_bits(),
+            Op::Sqrt => libm::sqrtf(f32::from_bits(a(0))).to_bits(),
             Op::ProcessId => self.pid,
             Op::ScreenWidth => self.screen.0,
             Op::ScreenHeight => self.screen.1,

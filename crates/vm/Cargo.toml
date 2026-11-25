@@ -17,3 +17,4 @@ ferrite-format = { path = "../format" }
 ferrite-gfx = { path = "../gfx" }
 ferrite-text = { path = "../text" }
 ferrite-image = { path = "../image" }
+libm = "0.2"

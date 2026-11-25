@@ -542,10 +542,37 @@ platform port, so the render tree is ported once, onto the new view model.
   the changed arc's vertices and numbers and the kept shapes' numbers
   0.55, the list's walk 0.15.
 
+- 2026-11-25: scrolling. `ScrollView` (`lib/Scroll.fr`, in the language):
+  the child laid out without a limit along the axis and moved by the
+  offset (`MoveTo`: its node's box, cut to the view's; nothing recorded
+  again). Gestures are Flutter's as ferrite-ui-xl ported them
+  (`gesture.rs`), the parts a scroll needs, in the language
+  (`lib/Gesture.fr`): the constants (touch slop 18, fling 50 .. 8000
+  pixels a second), the velocity tracker (least squares over the last 100
+  ms, in floats: times in 100 ms and places from the newest keep it
+  well-conditioned), the drag recognizer's rules (the scroll starts where
+  the slop is passed; the fling test), xl's fling (the velocity to 1/e
+  every 330 ms, an end below 20). The arena is two rules on the views'
+  touch dispatch instead of an engine: a group that starts a gesture
+  cancels the view that had the touch (`Input.Cancel`), and a view that
+  starts one claims the touch from the groups above (`View.Claim`), the
+  deepest first; so a tap under a scroll and a scroll inside a scroll
+  come out as in the arena. VM: `Looper.Millis`, `Math.Exp` / `Sqrt`.
+  `examples/scroll` (40 rows with buttons, a sideways strip of chips
+  inside). Board: a fling at the panel's 58 frames a second, 5.5 ms a
+  frame of 3200 tiles (the GPU 2.4, shapes made again 0.9 + 0.8: a
+  shape's kept triangles are for its place, and every row moved), GPU =
+  software within 2. Touches there were sent over HTTP (too far apart in
+  time to fling: flung by a message); a finger on the panel is still to
+  try.
+
 ## Next steps
 
-1. Views next: scrolling (`ScrollView`: a
-   node's offset, a fling), more widgets (image, check box, slider, text
+1. Views next: kept shapes that move (a whole-pixel translation out of
+   `cache::key` and the player's names, added when drawn: a scroll frame
+   then makes nothing again), a scroll bar and overscroll, the full
+   gesture set as recognizers (long press, double tap, scale) when
+   something needs them; more widgets (image, check box, slider, text
    input with the keyboard), gravity and alignment, focus and keys,
    animations (a view's translation / alpha / scale as node properties,
    without recording it again), then windows: a surface per app, the

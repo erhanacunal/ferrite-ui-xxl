@@ -1,0 +1,139 @@
+namespace Ferrite;
+
+// Gestures, after Flutter's (packages/flutter/lib/src/gestures), as
+// ferrite-ui-xl took them (its gesture.rs): the constants (constants.dart),
+// in pixels and milliseconds.
+public class Gesture {
+    // a finger that has moved less than this is still a tap
+    public static int TouchSlop => 18;
+    // pixels a second: a finger lifted slower than the least doesn't
+    // fling; faster than the most flings at the most
+    public static float MinFlingVelocity => 50;
+    public static float MaxFlingVelocity => 8000;
+}
+
+// How fast a finger moves (velocity_tracker.dart): Add its positions as
+// they come, Estimate when it lifts. The velocity is the slope, at the
+// last position, of the parabola that fits best (least squares) the
+// positions of the last 100 ms, up to a pause of more than 40 ms.
+public class VelocityTracker {
+    private int[] times = new int[20];
+    private float[] xs = new float[20];
+    private float[] ys = new float[20];
+    private int count;
+    // the newest sample's index
+    private int head;
+    // the samples fitted: time (in 100 ms, 0 the newest) and place (from
+    // the newest)
+    private float[] t = new float[20];
+    private float[] v = new float[20];
+
+    // pixels a second, after Estimate
+    public float X { get; private set; }
+    public float Y { get; private set; }
+    // how far the finger went over the samples the estimate used
+    public float OffsetX { get; private set; }
+    public float OffsetY { get; private set; }
+
+    public void Reset() {
+        count = 0;
+    }
+
+    // The finger is at (x, y) at `ms` (Looper.Millis()).
+    public void Add(int ms, float x, float y) {
+        head = count == 0 ? 0 : (head + 1) % 20;
+        times[head] = ms;
+        xs[head] = x;
+        ys[head] = y;
+        if (count < 20) { count++; }
+    }
+
+    // Works out X, Y and the offsets as of `now`: zero when the finger
+    // has rested since its last position (more than 40 ms) or with less
+    // than three positions to go by.
+    public void Estimate(int now) {
+        X = 0;
+        Y = 0;
+        OffsetX = 0;
+        OffsetY = 0;
+        if (count == 0) { return; }
+        int newest = times[head];
+        int n = 0;
+        int before = newest;
+        int oldest = head;
+        int i = head;
+        while (n < count) {
+            int age = newest - times[i];
+            int gap = before - times[i];
+            before = times[i];
+            if (age > 100 || gap > 40) { break; }
+            oldest = i;
+            t[n] = -age / 100.0;
+            n++;
+            i = i == 0 ? 19 : i - 1;
+        }
+        OffsetX = xs[head] - xs[oldest];
+        OffsetY = ys[head] - ys[oldest];
+        if (n < 3 || now - newest > 40) { return; }
+        X = Slope(xs, n) * 10;
+        Y = Slope(ys, n) * 10;
+    }
+
+    // The velocity along one axis worth a fling (Estimate first): 0 for
+    // a finger slower than Gesture.MinFlingVelocity or that moved no more
+    // than the touch slop meanwhile, at most Gesture.MaxFlingVelocity.
+    public float Fling(bool horizontal) {
+        float speed = horizontal ? X : Y;
+        float offset = horizontal ? OffsetX : OffsetY;
+        if (Math.Abs(speed) <= Gesture.MinFlingVelocity || Math.Abs(offset) <= Gesture.TouchSlop) { return 0; }
+        if (speed > Gesture.MaxFlingVelocity) { return Gesture.MaxFlingVelocity; }
+        if (speed < -Gesture.MaxFlingVelocity) { return -Gesture.MaxFlingVelocity; }
+        return speed;
+    }
+
+    // The slope at t = 0 of the parabola through the `n` newest of
+    // `values` over `t` (least squares); of the line, when the times
+    // don't tell a parabola; 0 when they don't tell a line either.
+    private float Slope(float[] values, int n) {
+        float first = values[head];
+        int k = head;
+        for (int j = 0; j < n; j++) {
+            v[j] = values[k] - first;
+            k = k == 0 ? 19 : k - 1;
+        }
+        // the normal equations of c0 + c1 t + c2 t^2
+        float s0 = n;
+        float s1 = 0;
+        float s2 = 0;
+        float s3 = 0;
+        float s4 = 0;
+        float r0 = 0;
+        float r1 = 0;
+        float r2 = 0;
+        for (int j = 0; j < n; j++) {
+            float a = t[j];
+            float b = a * a;
+            s1 += a;
+            s2 += b;
+            s3 += b * a;
+            s4 += b * b;
+            r0 += v[j];
+            r1 += a * v[j];
+            r2 += b * v[j];
+        }
+        float d = Det(s0, s1, s2, s1, s2, s3, s2, s3, s4);
+        if (Math.Abs(d) > 0.0001 * s0 * s2 * s4) {
+            return Det(s0, r0, s2, s1, r1, s3, s2, r2, s4) / d;
+        }
+        float d2 = s0 * s2 - s1 * s1;
+        if (d2 > 0.000001 * s0 * s2) {
+            return (s0 * r1 - s1 * r0) / d2;
+        }
+        return 0;
+    }
+
+    // A 3 x 3 determinant, row after row.
+    private static float Det(float a, float b, float c, float d, float e, float f, float g, float h, float i) {
+        return a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    }
+}

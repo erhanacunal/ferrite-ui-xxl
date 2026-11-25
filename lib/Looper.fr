@@ -18,6 +18,9 @@ public class Looper {
     public static extern void PostDelayed(int ms, Action action);
     // ends the app once the running method returns; what's posted is dropped
     public static extern void Quit();
+    // milliseconds on the system's clock, as of this turn of the looper
+    // (for the time between two events; it wraps)
+    public static extern int Millis();
     // who gets the messages from outside (null: no one, they are dropped)
     public static extern void SetHandler(MessageHandler handler);
 }

@@ -1,0 +1,77 @@
+namespace ScrollDemo;
+
+using Ferrite;
+
+// A list longer than the screen in a ScrollView: drag it, fling it, tap a
+// row's button (a tap, unless the finger moves: then it scrolls). The
+// strip under the title scrolls sideways, inside the list's own scroll.
+// Key q (or a message) quits; a message `what` 1 flings the list at `arg`
+// pixels a second (`fr send --what 1 --arg 3000`).
+class Program {
+    Window window;
+    ScrollView list;
+    TextView status;
+    int taps;
+
+    View Item(int n) {
+        TextView count = new TextView("0", size: 28, color: 0xffb0bec5);
+        int k = 0;
+        return new Container(
+            color: n % 2 == 0 ? 0xff1c262b : 0xff222e34,
+            radius: 12,
+            padding: 16,
+            child: new Row(
+                spacing: 16,
+                children: new View[] {
+                    new TextView("Row " + n, size: 30),
+                    new Spacer(),
+                    count,
+                    new Button("+ 1", v => {
+                        k++;
+                        taps++;
+                        count.Text = "" + k;
+                        status.Text = taps + " taps";
+                    }, size: 26)
+                }));
+    }
+
+    View Chips() {
+        View[] chips = new View[16];
+        for (int i = 0; i < chips.Length; i++) {
+            chips[i] = new Container(
+                color: 0xff00897b,
+                radius: 20,
+                padding: 14,
+                child: new TextView("Chip " + i, size: 24));
+        }
+        return new ScrollView(new Row(spacing: 12, children: chips), horizontal: true);
+    }
+
+    void On(int what, int arg, string text) {
+        if (what == 1) {
+            list.Fling(arg);
+        } else if (what == 0 || (Input.IsKey(what) && arg == 'q')) {
+            Looper.Quit();
+        }
+    }
+
+    void Main() {
+        status = new TextView("0 taps", color: 0xffb0bec5);
+        View[] rows = new View[41];
+        rows[0] = Chips();
+        for (int i = 1; i < rows.Length; i++) { rows[i] = Item(i); }
+        list = new ScrollView(new Column(crossAxis: CrossAxis.Stretch, spacing: 12, children: rows));
+        window = new Window(new Container(
+            color: 0xff11171a,
+            padding: 24,
+            child: new Column(
+                crossAxis: CrossAxis.Stretch,
+                spacing: 16,
+                children: new View[] {
+                    new TextView("Scroll", size: 48),
+                    status,
+                    new Expanded(list)
+                })));
+        window.Handler = On;
+    }
+}

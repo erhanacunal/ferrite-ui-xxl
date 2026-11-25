@@ -377,6 +377,7 @@ dependencies = [
  "ferrite-gfx",
  "ferrite-image",
  "ferrite-text",
+ "libm",
 ]
 
 [[package]]

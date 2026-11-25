@@ -3092,3 +3092,143 @@ fn named_and_optional_arguments() {
         assert!(e.contains(msg), "{src}: {e}");
     }
 }
+
+/// A `ScrollView`: a tap inside still clicks; a finger that moves past
+/// the slop scrolls (the view under it is cancelled, no click), lifted
+/// moving it flings on and slows to a stop; a touch stops a fling and
+/// scrolls at once. Time is the looper's (`Looper.Millis`, virtual here).
+#[test]
+fn scroll_view_drags_and_flings() {
+    let fw = framework();
+    let app = build_app(
+        r#"
+        class Tile : View {
+            public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+                SetSize(40, 10);
+            }
+        }
+
+        class Program {
+            Window window;
+            ScrollView list;
+            int clicks;
+            int step;
+
+            void Send(int what, int y) {
+                Process.Send(Process.Id(), what, Input.Touch(5, y, 0), null);
+            }
+
+            void Main() {
+                View[] tiles = new View[20];
+                for (int i = 0; i < tiles.Length; i++) {
+                    tiles[i] = new Tile();
+                    tiles[i].OnClick = v => { clicks++; };
+                }
+                list = new ScrollView(new Column(children: tiles));
+                window = new Window(list);
+                Looper.PostDelayed(10, Next);
+            }
+
+            void Next() {
+                step++;
+                int wait = 10;
+                if (step == 1) {
+                    Debug.Print(list.MaxOffset);
+                    // a tap
+                    Send(-2, 25);
+                    Send(-4, 25);
+                } else if (step == 2) {
+                    Debug.Print(clicks);
+                    Send(-2, 45);
+                } else if (step <= 22) {
+                    // 2 pixels up every 10 ms: 200 pixels a second
+                    Send(-3, 45 - 2 * (step - 2));
+                } else if (step == 23) {
+                    // past the slop after 20 pixels, the other 20 scrolled
+                    Debug.Print(list.Offset);
+                    Send(-4, 5);
+                } else if (step == 24) {
+                    Debug.Print(clicks);
+                    Debug.Print(list.Flinging ? 1 : 0);
+                    wait = 3000;
+                } else if (step == 25) {
+                    Debug.Print(list.Flinging ? 1 : 0);
+                    Debug.Print(list.Offset);
+                    list.Offset = 0;
+                    list.Fling(1000);
+                    wait = 50;
+                } else if (step == 26) {
+                    // caught: the touch scrolls from its first move
+                    Debug.Print(list.Offset > 30 ? 1 : 0);
+                    Send(-2, 30);
+                } else if (step == 27) {
+                    Debug.Print(list.Flinging ? 1 : 0);
+                    step = 100 + list.Offset;
+                    Send(-3, 27);
+                    Send(-4, 27);
+                } else {
+                    Debug.Print(list.Offset - (step - 101));
+                    Debug.Print(clicks);
+                    // to the end and no further
+                    list.Offset = 1000;
+                    Debug.Print(list.Offset);
+                    Looper.Quit();
+                    return;
+                }
+                Looper.PostDelayed(wait, Next);
+            }
+        }
+        "#,
+        std::slice::from_ref(&fw),
+    )
+    .unwrap();
+    let mut vm = Vm::new(load(vec![fw, app]).unwrap(), Limits::default());
+    vm.screen = (40, 50);
+    let mut h = Rec::default();
+    vm.run_main(&mut h).unwrap();
+    // 200 pixels a second fall off to 20 over (200 - 20) * 0.33 = 59
+    // pixels more (each step to the nearest pixel)
+    assert_eq!(h.out, [150, 1, 20, 1, 1, 0, 80, 1, 0, 3, 1, 150]);
+}
+
+/// `VelocityTracker`: the slope of what the positions of the last 100 ms
+/// fit, none after a rest.
+#[test]
+fn velocity_tracker_fits_the_last_positions() {
+    let out = run(r#"
+        class Program {
+            void Main() {
+                VelocityTracker t = new VelocityTracker();
+                // steady: 3 pixels every 8 ms right, 1 up
+                for (int i = 0; i < 30; i++) { t.Add(1000 + 8 * i, 3 * i, -i); }
+                t.Estimate(1000 + 8 * 29);
+                Debug.Print((int)(t.X + 0.5));
+                Debug.Print((int)(t.Y - 0.5));
+                Debug.Print((int)t.OffsetX);
+                Debug.Print((int)(t.Fling(true) + 0.5));
+                // too slow, and too short, to fling
+                Debug.Print((int)t.Fling(false));
+                // speeding up: x = t * t / 100 (t in ms), 2 t / 100 a ms
+                t.Reset();
+                for (int i = 0; i <= 20; i++) { t.Add(5 * i, 0.25 * i * i, 0); }
+                t.Estimate(100);
+                Debug.Print((int)(t.X + 0.5));
+                // rested since
+                t.Estimate(141);
+                Debug.Print((int)t.X);
+                // two positions aren't enough
+                t.Reset();
+                t.Add(0, 0, 0);
+                t.Add(10, 50, 0);
+                t.Estimate(10);
+                Debug.Print((int)t.X);
+                // faster than the most
+                t.Add(20, 200, 0);
+                t.Add(30, 400, 0);
+                t.Estimate(30);
+                Debug.Print((int)t.Fling(true));
+            }
+        }
+    "#);
+    assert_eq!(out, [375, -125, 36, 375, 0, 2000, 0, 0, 8000]);
+}

@@ -247,6 +247,26 @@ carry no state).
   lays the tree out, has the invalidated views draw and shows the frame;
   touches go to the views, other messages to `window.Handler` (the window
   is the looper's handler). `examples/views`.
+- **Scrolling and gestures:** `ScrollView(child, horizontal)` shows a
+  child longer than the room there is (as wide as the view and as tall as
+  it likes; `horizontal`: the other way) from `Offset` on (0 ..
+  `MaxOffset`; `OnScroll`, a `ScrollHandler`: `void (int offset)`);
+  scrolling moves the child's box, nothing is drawn again. A finger that
+  moves more than `Gesture.TouchSlop` (18 pixels) along the axis scrolls:
+  the view that had the touch gets `Input.Cancel` (no click; `OnTouch`'s
+  `action` may now be one, `Input.IsCancel`), and lifted while moving it
+  flings the child on (`Fling(pixelsPerSecond)`, `Flinging`), slowing to
+  1/e every 330 ms; a touch stops a fling and scrolls at once. A view that
+  takes a touch for a gesture of its own calls `Claim()`: the groups above
+  stop watching it (`ViewGroup.OnClaimed`), so a `ScrollView` inside
+  another keeps what it started. The pieces, after Flutter's gestures (as
+  ferrite-ui-xl has them): `Gesture` (`TouchSlop`, `MinFlingVelocity` 50,
+  `MaxFlingVelocity` 8000 pixels a second), `VelocityTracker` (`Add(ms, x,
+  y)`, `Estimate(now)`, then `X` / `Y` in pixels a second, `OffsetX` /
+  `OffsetY`, `Fling(horizontal)`: a least-squares fit of the last 100
+  ms). `Looper.Millis()` is the time of the looper's turn (milliseconds;
+  for differences), `Math.Exp`, `Math.Sqrt`, `Math.Abs` (floats).
+  `examples/scroll`.
 - **Closures:** as C#, a lambda captures variables, not values: captured
   locals and parameters live in an environment object per scope (one per
   loop pass), shared by every lambda that uses them; `this` is captured too.

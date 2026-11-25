@@ -196,14 +196,28 @@ public class View {
     }
 
     // A touch at (x, y) in the view's coordinates: `action` is the
-    // message's (Input.IsDown / IsMove / IsUp). True: the view takes it,
-    // and the touches after it until the finger lifts.
+    // message's (Input.IsDown / IsMove / IsUp), or Input.Cancel. True:
+    // the view takes it, and the touches after it until the finger lifts
+    // (or the touch is cancelled).
     public virtual bool DispatchTouch(int action, int x, int y) {
         return OnTouch(action, x, y);
     }
 
+    // The touch being followed is this view's alone from here on: the
+    // groups above stop watching it for a gesture of their own (a
+    // ScrollView for the start of a scroll). As a winner in Flutter's
+    // gesture arena.
+    public void Claim() {
+        ViewGroup p = Parent;
+        while (p != null) {
+            p.OnClaimed(this);
+            p = p.Parent;
+        }
+    }
+
     // The default: a view with OnClick is pressed while a finger is on it
-    // and clicked when the finger lifts inside it.
+    // and clicked when the finger lifts inside it (not when the touch is
+    // cancelled).
     public virtual bool OnTouch(int action, int x, int y) {
         if (OnClick == null) { return false; }
         bool inside = x >= 0 && y >= 0 && x < Width && y < Height;
@@ -215,6 +229,8 @@ public class View {
             bool was = Pressed;
             SetPressed(false);
             if (was && inside) { OnClick(this); }
+        } else {
+            SetPressed(false);
         }
         return true;
     }

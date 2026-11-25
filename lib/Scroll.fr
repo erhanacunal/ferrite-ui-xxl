@@ -1,0 +1,186 @@
+namespace Ferrite;
+
+// Called when a ScrollView has scrolled: its new offset.
+public delegate void ScrollHandler(int offset);
+
+// A child longer than the room there is, moved under a finger (Flutter's
+// SingleChildScrollView): the child is as wide as the view and as tall as
+// it likes (`horizontal`: as tall, and as wide as it likes), and shows
+// from Offset on. Scrolling moves the child's box: nothing is drawn again.
+//
+// Touches, as Flutter's drag recognizer has them (monodrag.dart, through
+// ferrite-ui-xl's): a finger down goes to the views inside as ever; once
+// it has moved more than Gesture.TouchSlop along the axis the touch is the
+// scroll's (the view inside is told Input.Cancel: no tap) and the child
+// follows the finger from there. A view inside that claims the touch
+// first (View.Claim: another ScrollView, on its own axis or the same)
+// keeps it. Lifted while moving, the finger flings the child on: its
+// velocity falls off to 1/e every 330 ms until it is under 20 pixels a
+// second or an end is reached; a touch stops a fling and scrolls at once.
+public class ScrollView : Wrapper {
+    private bool horizontal;
+    private int offset;
+    // the most Offset can be
+    private int limit;
+    // a touch is followed; it scrolls; a view inside claimed it
+    private bool tracking;
+    private bool dragging;
+    private bool lost;
+    // where the finger went down and was last, along the axis
+    private int start;
+    private int last;
+    private VelocityTracker tracker = new VelocityTracker();
+    // a fling: pixels a second, where it is, when it was last moved
+    private bool flinging;
+    private bool posted;
+    private float velocity;
+    private float position;
+    private int stamp;
+
+    // called after every change of Offset
+    public ScrollHandler OnScroll { get; set; }
+
+    public ScrollView(View child = null, bool horizontal = false) : base(child) {
+        this.horizontal = horizontal;
+    }
+
+    // how far the child is scrolled: 0 .. MaxOffset
+    public int Offset {
+        get { return offset; }
+        set {
+            flinging = false;
+            MoveBy(value - offset);
+        }
+    }
+
+    public int MaxOffset => limit;
+    public bool Flinging => flinging;
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        View c = Child;
+        if (c == null || !c.Visible) {
+            SetSize(0, 0);
+            limit = 0;
+            offset = 0;
+            return;
+        }
+        if (horizontal) {
+            c.Layout(0, View.Unbounded, minHeight, maxHeight);
+        } else {
+            c.Layout(minWidth, maxWidth, 0, View.Unbounded);
+        }
+        SetSize(c.Width, c.Height);
+        limit = int.Max(0, horizontal ? c.Width - Width : c.Height - Height);
+        offset = View.Clamp(offset, 0, limit);
+        Put();
+    }
+
+    private void Put() {
+        View c = Child;
+        if (c == null) { return; }
+        if (horizontal) {
+            c.MoveTo(-offset, 0);
+        } else {
+            c.MoveTo(0, -offset);
+        }
+    }
+
+    // Scrolls by `delta` as far as there is: whether that was all of it.
+    private bool MoveBy(int delta) {
+        int to = View.Clamp(offset + delta, 0, limit);
+        bool all = to == offset + delta;
+        if (to != offset) {
+            offset = to;
+            Put();
+            if (OnScroll != null) { OnScroll(offset); }
+        }
+        return all;
+    }
+
+    public override void OnClaimed(View by) {
+        lost = true;
+    }
+
+    public override bool DispatchTouch(int action, int x, int y) {
+        int at = horizontal ? x : y;
+        int now = Looper.Millis();
+        if (Input.IsDown(action)) {
+            tracking = true;
+            lost = false;
+            start = at;
+            last = at;
+            tracker.Reset();
+            tracker.Add(now, x, y);
+            if (flinging) {
+                // caught: the scroll's from the start, no tap under it
+                flinging = false;
+                dragging = true;
+                Claim();
+                return true;
+            }
+            dragging = false;
+            base.DispatchTouch(action, x, y);
+            return true;
+        }
+        if (!tracking) { return base.DispatchTouch(action, x, y); }
+        if (Input.IsMove(action)) {
+            tracker.Add(now, x, y);
+            if (dragging) {
+                MoveBy(last - at);
+                last = at;
+                return true;
+            }
+            // (a view inside may claim it here)
+            base.DispatchTouch(action, x, y);
+            if (!lost && limit > 0 && int.Abs(at - start) > Gesture.TouchSlop) {
+                // the scroll starts where it is recognised
+                dragging = true;
+                last = at;
+                base.DispatchTouch(Input.Cancel, x, y);
+                Claim();
+            }
+            return true;
+        }
+        // lifted, or taken away by a view above
+        tracking = false;
+        if (!dragging) { return base.DispatchTouch(action, x, y); }
+        dragging = false;
+        if (Input.IsUp(action)) {
+            tracker.Estimate(now);
+            float v = tracker.Fling(horizontal);
+            // (the child goes the finger's way: the offset the other)
+            if (v != 0) { Fling(-v); }
+        }
+        return true;
+    }
+
+    // Scrolls on at `pixelsPerSecond` (of Offset), slowing down.
+    public void Fling(float pixelsPerSecond) {
+        velocity = pixelsPerSecond;
+        position = offset;
+        stamp = Looper.Millis();
+        flinging = true;
+        if (!posted) {
+            posted = true;
+            Looper.PostDelayed(16, Step);
+        }
+    }
+
+    private void Step() {
+        posted = false;
+        if (!flinging) { return; }
+        int now = Looper.Millis();
+        float dt = int.Min(now - stamp, 100);
+        stamp = now;
+        float k = Math.Exp(-dt / 330.0);
+        position += velocity * 0.33 * (1 - k);
+        velocity *= k;
+        int to = (int)(position + (position < 0 ? -0.5 : 0.5));
+        if (!MoveBy(to - offset) || Math.Abs(velocity) < 20) {
+            flinging = false;
+            return;
+        }
+        posted = true;
+        Looper.PostDelayed(16, Step);
+    }
+}
