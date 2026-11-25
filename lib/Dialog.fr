@@ -1,0 +1,271 @@
+namespace Ferrite;
+
+public delegate void DialogHandler(Dialog dialog);
+// whether the dialog may be canceled now (false: it stays)
+public delegate bool CancelHandler(Dialog dialog);
+
+// A modal dialog (Android's AlertDialog, Material's dialog): a card in
+// the middle of the window over a scrim that dims the rest and takes its
+// touches; a title, a message, a view of the app's own (Content), and up
+// to three buttons (positive and negative at the end, neutral at the
+// start), each of which dismisses it after its handler.
+//
+//     new Dialog(view, "Delete the photo?", "It can't be brought back.")
+//         .SetPositiveButton("Delete", d => Delete())
+//         .SetNegativeButton("Cancel")
+//         .Show();
+//
+// Canceling (a tap on the scrim, the Escape key) is the user's way out:
+// Cancelable false stops both, CanceledOnTouchOutside false only the tap;
+// ShouldCancel may say no each time (unsaved changes, say). A cancel
+// that is refused makes the card pulse, so the user sees it is still
+// waiting. Cancel then calls OnCancel; any way it goes, OnDismiss.
+//
+// While it shows the keys go to it: the focus leaves the content (and
+// comes back after), Tab moves among the dialog's views, Escape cancels.
+// As Android's it isn't a view itself: it shows one (View, a DialogView)
+// in the window's root.
+public class Dialog {
+    // the card's width at most and at least, and its room from the edges
+    public static int MaxWidth => 560;
+    public static int MinWidth => 280;
+    public static int Margin => 48;
+
+    private View anchor;
+    private DialogView view;
+    private Container card;
+    private Column column;
+    private TextView title;
+    private TextView message;
+    private View content;
+    private Row buttons;
+    private Button neutral;
+    private Button negative;
+    private Button positive;
+    private View restore;
+    private bool showing;
+    private int turn;
+
+    // the user may cancel it (the scrim, Escape)
+    public bool Cancelable { get; set; }
+    // a tap on the scrim cancels it (when Cancelable)
+    public bool CanceledOnTouchOutside { get; set; }
+    // asked before the user cancels it: false keeps it (null: yes)
+    public CancelHandler ShouldCancel { get; set; }
+    // it was canceled (by the user, or Cancel)
+    public DialogHandler OnCancel { get; set; }
+    // it has gone, however (a button, Dismiss, Cancel)
+    public DialogHandler OnDismiss { get; set; }
+
+    public bool Showing => showing;
+    // what it shows: the scrim and the card
+    public View View => view;
+
+    public string Title {
+        get { return title.Text; }
+        set {
+            title.Text = value;
+            title.Visible = value != null && value.Length > 0;
+        }
+    }
+
+    public string Message {
+        get { return message.Text; }
+        set {
+            message.Text = value;
+            message.Visible = value != null && value.Length > 0;
+        }
+    }
+
+    // a view of the app's own under the message (a TextField, a list)
+    public View Content {
+        get { return content; }
+        set {
+            if (content != null) { column.RemoveNow(content); }
+            content = value;
+            if (value != null) { column.Insert(2, value); }
+        }
+    }
+
+    public Dialog(View anchor, string title = "", string message = "", View content = null) {
+        this.anchor = anchor;
+        Cancelable = true;
+        CanceledOnTouchOutside = true;
+        this.title = new TextView(title, size: 30, color: 0xffeceff1);
+        this.message = new TextView(message, size: 22, color: 0xffb0bec5);
+        buttons = new Row(spacing: 8, mainAxis: MainAxis.End);
+        column = new Column(crossAxis: CrossAxis.Stretch, spacing: 16, shrink: true,
+            children: new View[] { this.title, this.message, buttons });
+        card = new DialogCard(column);
+        view = new DialogView(this, card);
+        Title = title;
+        Message = message;
+        Content = content;
+        buttons.Visible = false;
+    }
+
+    // The button that agrees (at the end): `onClick` (null: none), then
+    // it is dismissed. Returns it, for a chain.
+    public Dialog SetPositiveButton(string text, DialogHandler onClick = null) {
+        positive = Put(positive, text, onClick, buttons.ChildCount);
+        return this;
+    }
+
+    // The button that declines (before the positive one).
+    public Dialog SetNegativeButton(string text, DialogHandler onClick = null) {
+        negative = Put(negative, text, onClick, positive == null ? buttons.ChildCount : buttons.ChildCount - 1);
+        return this;
+    }
+
+    // A third choice (at the start, apart from the others).
+    public Dialog SetNeutralButton(string text, DialogHandler onClick = null) {
+        if (neutral == null) {
+            neutral = Put(null, text, onClick, 0);
+            buttons.Insert(1, new Spacer());
+        } else {
+            neutral.Text = text;
+        }
+        return this;
+    }
+
+    private Button Put(Button b, string text, DialogHandler onClick, int at) {
+        if (b != null) {
+            b.Text = text;
+            b.OnClick = v => Clicked(onClick);
+            return b;
+        }
+        b = new Button(text, v => Clicked(onClick), size: 22, padding: 12,
+            color: 0xff2a3238, pressedColor: 0xff37424a);
+        b.TextColor = 0xff8c9eff;
+        b.Focusable = true;
+        buttons.Insert(at, b);
+        buttons.Visible = true;
+        return b;
+    }
+
+    // `v` is in a dialog that has been dismissed (and fades out)
+    private static bool Leaving(View v) {
+        for (View p = v; p != null; p = p.Parent) {
+            if (p is DialogView && !(p as DialogView).Owner.Showing) { return true; }
+        }
+        return false;
+    }
+
+    private void Clicked(DialogHandler onClick) {
+        if (!showing) { return; }
+        if (onClick != null) { onClick(this); }
+        Dismiss();
+    }
+
+    // Over its window (that of the view it was made for), above what is
+    // there (another dialog too). Throws an InvalidOperationException if
+    // the view is in no window.
+    public void Show() {
+        if (showing) { return; }
+        Window w = anchor.Window;
+        if (w == null) {
+            throw new InvalidOperationException("The dialog's view is in no window.");
+        }
+        showing = true;
+        turn++;
+        restore = w.Focus;
+        w.ShowDialog(this);
+        view.Alpha = 0;
+        view.FadeTo(1, 150, Curves.Linear);
+        card.ScaleX = 0.9;
+        card.ScaleY = 0.9;
+        card.ScaleTo(1, 220, Curves.Decelerate);
+    }
+
+    // The user asks to leave it (the scrim, Escape): canceled if it may
+    // be, else the card pulses.
+    public void RequestCancel(bool outside) {
+        if (!showing) { return; }
+        bool may = Cancelable && (!outside || CanceledOnTouchOutside);
+        if (may && ShouldCancel != null) { may = ShouldCancel(this); }
+        if (may) {
+            Cancel();
+        } else {
+            card.ScaleTo(1.04, 90, Curves.Decelerate, () => card.ScaleTo(1, 160));
+        }
+    }
+
+    // Canceled (whatever Cancelable says: the app's own call): OnCancel,
+    // then it goes.
+    public void Cancel() {
+        if (!showing) { return; }
+        if (OnCancel != null) { OnCancel(this); }
+        Dismiss();
+    }
+
+    // It fades out and leaves its window; the focus goes back where it
+    // was. Nothing if it doesn't show.
+    public void Dismiss() {
+        if (!showing) { return; }
+        showing = false;
+        turn++;
+        int mine = turn;
+        Window w = view.Window;
+        if (w != null) {
+            w.Focus(null);
+            if (restore != null && restore.Window == w && !Leaving(restore)) { restore.RequestFocus(); }
+        }
+        restore = null;
+        view.FadeTo(0, 150, Curves.Linear, () => {
+            if (turn == mine && view.Parent != null) { view.Parent.RemoveNow(view); }
+        });
+        if (OnDismiss != null) { OnDismiss(this); }
+    }
+}
+
+// What a Dialog shows: the scrim over the whole window (but the soft
+// keyboard: the window's root lays it out above it) and the card in its
+// middle. Every touch on it is its own: one that goes down and up on the
+// scrim asks the dialog to cancel.
+public class DialogView : ViewGroup {
+    private Dialog dialog;
+    private bool down;
+
+    public Dialog Owner => dialog;
+
+    public DialogView(Dialog dialog, View card) {
+        this.dialog = dialog;
+        Add(card);
+    }
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(maxWidth, maxHeight);
+        int m = Dialog.Margin;
+        int most = int.Max(0, int.Min(Dialog.MaxWidth, Width - 2 * m));
+        int least = int.Min(Dialog.MinWidth, most);
+        View c = Child;
+        c.Layout(least, most, 0, int.Max(0, Height - 2 * m));
+        c.MoveTo((Width - c.Width) / 2, (Height - c.Height) / 2);
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        canvas.FillRect(0, 0, Width, Height, 0x8a000000);
+    }
+
+    public override bool OnTouch(int action, int x, int y) {
+        if (Input.IsDown(action)) {
+            down = true;
+        } else if (Input.IsCancel(action)) {
+            down = false;
+        } else if (Input.IsUp(action) && down) {
+            down = false;
+            dialog.RequestCancel(true);
+        }
+        return true;
+    }
+}
+
+// The dialog's card: a touch on it (not on a button) is its own, not the
+// scrim's.
+public class DialogCard : Container {
+    public DialogCard(View child) : base(child, padding: 24, color: 0xff2a3238, radius: 24) { }
+
+    public override bool OnTouch(int action, int x, int y) {
+        return true;
+    }
+}

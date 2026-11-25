@@ -1055,6 +1055,12 @@ opaque.
   by their translation) and `Insert`. The frame clock was the panel's
   vsync already (`Vm::vsync`). Left: a faded group as one layer, a clip
   that turns (both in gfx and the GPU player).
+- 2026-11-25: Dialog (the user's choice). `lib/Dialog.fr`: AlertDialog's
+  API and Android's two switches (`Cancelable`,
+  `CanceledOnTouchOutside`), plus a veto (`ShouldCancel`, Compose's
+  `onDismissRequest` / Flutter's `PopScope` in spirit) and a pulse when a
+  cancel is refused. In the window's root over everything (snackbars
+  stay under dialogs); modal for keys. Golden test `dialogs`.
 - 2026-11-25: Snackbar (the user's choice, for an app that stops). In the
   framework (`lib/Snackbar.fr`): Android's API (`Make`, `SetAction`,
   `Show`, `Dismiss`; not a view, it shows a `SnackbarView` in the

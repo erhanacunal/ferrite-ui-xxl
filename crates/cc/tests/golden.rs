@@ -19,6 +19,7 @@ use ferrite_cc::sim::{self, Dirs, HEIGHT, LAUNCHER, STATUS_BAR, Sim, WIDTH};
 const VIEWS: &str = "com.example.views";
 const ANIMATION: &str = "com.example.animation";
 const ERRORS: &str = "com.example.errors";
+const DIALOGS: &str = "com.example.dialogs";
 
 /// The golden hashes of test `name`.
 fn golden_file(name: &str) -> PathBuf {
@@ -304,5 +305,63 @@ fn snackbars() {
     g.step(&s, "3-stopped", &[LAUNCHER]);
     s.run_for(4 * SECOND);
     g.step(&s, "4-gone", &[LAUNCHER]);
+    g.finish();
+}
+
+/// Dialogs: one with three buttons; one only its buttons close (a tap on
+/// the scrim and Escape refused: the card pulses); a form whose change a
+/// cancel would lose (ShouldCancel: a second dialog over it, above the
+/// soft keyboard), discarded from there.
+#[test]
+fn dialogs() {
+    let packages = Dirs::examples(&["statusbar", "launcher", "dialogs"]).unwrap();
+    let mut s = Sim::new(Box::new(packages));
+    let mut g = Golden::new_in("dialogs");
+    s.boot(&[]).unwrap();
+    s.run_for(SECOND);
+    s.tap(tile(0).0, tile(0).1);
+    s.settle(SECOND);
+    let pid = s.pid(DIALOGS).unwrap();
+    // "Delete the photo": three buttons
+    s.tap(100, 234);
+    s.run_for(500_000);
+    g.step(&s, "1-confirm", &[DIALOGS]);
+    // "Delete": its handler, then it goes
+    s.tap(852, 462);
+    s.run_for(500_000);
+    g.step(&s, "2-deleted", &[DIALOGS]);
+    // "Only buttons close it": the scrim, then Escape, refused
+    s.tap(100, 310);
+    s.run_for(500_000);
+    s.tap(1100, 700);
+    s.run_for(50_000);
+    g.step(&s, "3-pulse", &[DIALOGS]);
+    s.send(Some(pid), -1, 27, None);
+    s.run_for(500_000);
+    g.step(&s, "4-still", &[DIALOGS]);
+    // only "Not now" closes it
+    s.tap(752, 474);
+    s.run_for(500_000);
+    // a tap on the scrim of "About" closes it (cancelable)
+    s.tap(100, 156);
+    s.run_for(500_000);
+    s.tap(1100, 700);
+    s.run_for(500_000);
+    g.step(&s, "5-about-canceled", &[DIALOGS]);
+    // "Edit the name": a change, then a cancel is asked about
+    s.tap(100, 462);
+    s.run_for(500_000);
+    for c in "!?".chars() {
+        s.send(Some(pid), -1, c as i32, None);
+    }
+    s.run_for(300_000);
+    g.step(&s, "6-form", &[DIALOGS]);
+    s.send(Some(pid), -1, 27, None);
+    s.run_for(500_000);
+    g.step(&s, "7-discard", &[DIALOGS]);
+    // both go; the keyboard doesn't come back for the field that went
+    s.tap(846, 462);
+    s.run_for(600_000);
+    g.step(&s, "8-discarded", &[DIALOGS]);
     g.finish();
 }

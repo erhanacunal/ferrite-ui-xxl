@@ -1,0 +1,16 @@
+1-confirm.dialogs 2bc8b4a3dfc7eddd
+1-confirm.screen 8b097b0a5c62d279
+2-deleted.dialogs 03a5541d7e85ecc9
+2-deleted.screen d954528577d6efef
+3-pulse.dialogs 5319f2ffaf964e08
+3-pulse.screen 44198b50c1abfc48
+4-still.dialogs ce7b1b8a357000e8
+4-still.screen d9193936db0bfaa8
+5-about-canceled.dialogs b3572698b9e1121a
+5-about-canceled.screen 97031490cb921e3f
+6-form.dialogs 62d5a5b461858746
+6-form.screen 39d5508b774883b7
+7-discard.dialogs 9fedc3bbcad14f3b
+7-discard.screen 76e6fe6302e17624
+8-discarded.dialogs 39d3620f584c61e5
+8-discarded.screen d3a98e35615b7d41

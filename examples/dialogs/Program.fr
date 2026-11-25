@@ -1,0 +1,104 @@
+namespace DialogsDemo;
+
+using Ferrite;
+
+// Dialogs: one to read (a tap outside or Escape closes it), one to
+// confirm, one only a button closes (Cancelable false), one a tap outside
+// doesn't close (CanceledOnTouchOutside false: Escape still does), and a
+// form that asks before its changes are lost (ShouldCancel: a second
+// dialog over the first). What happened shows under the buttons. Key q
+// (or a message 0) quits.
+class Program {
+    Window window;
+    TextView result;
+    string name = "Ada";
+
+    void Said(string text) {
+        result.Text = text;
+    }
+
+    Button Case(string text, Action action) {
+        return new Button(text, onClick: v => action());
+    }
+
+    void Simple() {
+        Dialog d = new Dialog(result, "About", "Ferrite: a C#-like language, a VM and native views on an Exynos 4412 tablet.");
+        d.SetPositiveButton("OK", x => Said("About: OK"));
+        d.OnCancel = x => Said("About: canceled (outside or Escape)");
+        d.Show();
+    }
+
+    void Confirm() {
+        new Dialog(result, "Delete the photo?", "It can't be brought back.")
+            .SetPositiveButton("Delete", x => Said("Deleted"))
+            .SetNegativeButton("Cancel", x => Said("Kept"))
+            .SetNeutralButton("Later", x => Said("Asked again later"))
+            .Show();
+    }
+
+    void Blocking() {
+        Dialog d = new Dialog(result, "Update", "Only the buttons close this one: not a tap outside, nor Escape.");
+        d.Cancelable = false;
+        d.SetPositiveButton("Install", x => Said("Installing"));
+        d.SetNegativeButton("Not now", x => Said("Not now"));
+        d.Show();
+    }
+
+    void NoOutside() {
+        Dialog d = new Dialog(result, "Sign in", "A tap outside doesn't close this one; Escape does.");
+        d.CanceledOnTouchOutside = false;
+        d.OnCancel = x => Said("Sign in: canceled by Escape");
+        d.SetPositiveButton("OK", x => Said("Sign in: OK"));
+        d.Show();
+    }
+
+    void Form() {
+        TextField field = new TextField(name, hint: "Name");
+        Dialog d = new Dialog(result, "Your name", content: field);
+        d.SetPositiveButton("Save", x => {
+            name = field.Text;
+            Said($"Saved: {name}");
+        });
+        d.SetNegativeButton("Cancel", x => Said("Not saved"));
+        // a change is lost only if the user says so
+        d.ShouldCancel = x => {
+            if (field.Text == name) { return true; }
+            new Dialog(result, "Discard the change?", $"\"{field.Text}\" isn't saved.")
+                .SetPositiveButton("Discard", y => {
+                    d.Cancel();
+                    Said("Change discarded");
+                })
+                .SetNegativeButton("Keep editing")
+                .Show();
+            return false;
+        };
+        d.Show();
+        field.RequestFocus();
+    }
+
+    void On(int what, int arg, string text) {
+        if (what == 0 || (Input.IsKey(what) && arg == 'q')) {
+            Looper.Quit();
+        }
+    }
+
+    void Main() {
+        result = new TextView("Open one.", size: 26, color: 0xffcfd8dc);
+        window = new Window(new Container(
+            color: 0xff11171a,
+            padding: 32,
+            child: new Column(
+                crossAxis: CrossAxis.Start,
+                spacing: 16,
+                children: new View[] {
+                    new TextView("Dialogs", size: 40),
+                    Case("About", Simple),
+                    Case("Delete the photo", Confirm),
+                    Case("Only buttons close it", Blocking),
+                    Case("Not by a tap outside", NoOutside),
+                    Case("Edit the name", Form),
+                    result
+                })));
+        window.Handler = On;
+    }
+}

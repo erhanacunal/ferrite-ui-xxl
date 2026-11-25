@@ -397,6 +397,22 @@ carry no state).
   The system's notices come as `Input.Notice` (what -7, the text) and a
   `Window` shows them so: when an app stops by a fault or an exception no
   one catches, the app in front then shows `<label> has stopped.`.
+- **Dialog** (Android's AlertDialog; `examples/dialogs`): `new
+  Dialog(view, title, message, content)` with
+  `SetPositiveButton(text, onClick)` / `SetNegativeButton` /
+  `SetNeutralButton` (each dismisses it after its `DialogHandler`),
+  `Show()`, `Dismiss()`, `Cancel()`: a card in the middle of the window
+  over a scrim that dims it and takes its touches (above the soft
+  keyboard; dialogs over dialogs). The user cancels it by a tap on the
+  scrim or Escape: `Cancelable` false stops both,
+  `CanceledOnTouchOutside` false only the tap, `ShouldCancel` (a
+  `CancelHandler` returning bool) may refuse each time (unsaved changes:
+  it can ask in a second dialog and `Cancel()` from there); a refused
+  cancel makes the card pulse. `OnCancel`, `OnDismiss`. While it shows,
+  the keys are its (the focus leaves the content and comes back after;
+  Tab among its views; the window's `Handler` gets none);
+  `Window.TopDialog`. As Android's it isn't a view: it shows one (`View`,
+  a `DialogView`).
 - **Gestures** (`examples/gestures`): `GestureDetector(child, onTap,
   onDoubleTap, onLongPress, onScale)` (Flutter's GestureDetector,
   Android's GestureDetector and ScaleGestureDetector) wraps a child that

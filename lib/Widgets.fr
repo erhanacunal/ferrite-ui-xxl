@@ -473,6 +473,11 @@ public class Window {
     public void Key(int key) {
         if (key == 13) { key = Input.KeyEnter; }
         if (key == 127) { key = Input.KeyBackspace; }
+        Dialog top = TopDialog;
+        if (top != null && key == Input.KeyEscape) {
+            top.RequestCancel(false);
+            return;
+        }
         View f = focus;
         if (f != null && f.Enabled && f.OnKey(key)) { return; }
         if (key == Input.KeyTab) {
@@ -483,14 +488,16 @@ public class Window {
             f.PerformClick();
             return;
         }
-        if (Handler != null) { Handler(-1, key, null); }
+        // (a dialog is modal: the app's handler waits)
+        if (Handler != null && top == null) { Handler(-1, key, null); }
     }
 
     // The focus to the next view that can take it, in the tree's order
     // (after the last, the first).
     public void FocusNext() {
         View[] all = new View[64];
-        int n = Focusables(content, all, 0);
+        Dialog top = TopDialog;
+        int n = Focusables(top != null ? top.View : content, all, 0);
         if (n == 0) { return; }
         int at = -1;
         for (int i = 0; i < n; i++) {
@@ -518,7 +525,32 @@ public class Window {
         Snackbar old = snackbar;
         snackbar = s;
         if (old != null && old != s) { old.Dismiss(); }
-        if (s.View.Parent != root) { root.Add(s.View); }
+        if (s.View.Parent != root) {
+            // under the dialogs
+            int at = root.ChildCount;
+            while (at > 0 && root.ChildAt(at - 1) is DialogView) { at--; }
+            root.Insert(at, s.View);
+        }
+    }
+
+    // Dialog.Show's side: `d` over everything; the keys leave the content.
+    public void ShowDialog(Dialog d) {
+        Focus(null);
+        root.Add(d.View);
+    }
+
+    // the dialog on top (null: none); the keys are its
+    public Dialog TopDialog {
+        get {
+            for (int i = root.ChildCount - 1; i >= 0; i--) {
+                View v = root.ChildAt(i);
+                if (v is DialogView) {
+                    DialogView d = v as DialogView;
+                    if (d.Owner.Showing) { return d.Owner; }
+                }
+            }
+            return null;
+        }
     }
 
     // Snackbar.Dismiss's side: `s` goes.
@@ -555,7 +587,7 @@ public class Window {
 
 // The window's root: the content inside the system's insets, the soft
 // keyboard (when it shows) under it at the bottom, a snackbar over the
-// content above the keyboard.
+// content above the keyboard, dialogs over all that (above the keyboard).
 public class WindowRoot : ViewGroup {
     private View content;
 
@@ -574,7 +606,7 @@ public class WindowRoot : ViewGroup {
         int kh = 0;
         for (int i = 0; i < ChildCount; i++) {
             View k = ChildAt(i);
-            if (k != content && !(k is SnackbarView) && k.Visible) {
+            if (k != content && !(k is SnackbarView) && !(k is DialogView) && k.Visible) {
                 k.Layout(w, w, 0, h);
                 kh = k.Height;
                 k.MoveTo(left, top + h - kh);
@@ -589,6 +621,9 @@ public class WindowRoot : ViewGroup {
             if (s is SnackbarView) {
                 s.Layout(sw, sw, 0, h - kh);
                 s.MoveTo(left + (w - sw) / 2, top + h - kh - m - s.Height);
+            } else if (s is DialogView) {
+                s.Layout(w, w, h - kh, h - kh);
+                s.MoveTo(left, top);
             }
         }
     }
