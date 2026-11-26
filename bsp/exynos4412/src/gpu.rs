@@ -52,7 +52,9 @@
 //! `Layer`) is played by the GPU too, when it changes: into a buffer of
 //! its own (premultiplied over transparent, its own `Retained`: only its
 //! tiles that changed), whose texture gfx then draws as the layer's
-//! picture (`Player::play_layers`, gfx's `List::layers_to_play`).
+//! picture (`Player::play_layers`, gfx's `List::layers_to_play`). A
+//! CLIP_PATH's picture the same (`Player::play_clips`), its frame's last
+//! draw the path's coverage, blended "destination in" (`Tex::Cut`).
 //!
 //! [`start`] brings the GPU up (the heap mapped: the framebuffers, textures
 //! and atlas are heap memory; the clock raised to 400 MHz) and runs a
@@ -464,6 +466,9 @@ enum Tex {
     Mask(usize),
     /// a coverage kept from frame to frame, by its number (`kept`)
     Kept(u64),
+    /// a coverage of this frame (`masks`) what the frame holds is
+    /// multiplied by (a CLIP_PATH's picture cut to its path)
+    Cut(usize),
 }
 
 /// A path's coverage as a texture, `w` x `h`, lines `stride` bytes apart:
@@ -631,8 +636,9 @@ pub struct Times {
     /// draws that were kept ones, and that weren't
     pub kept: u64,
     pub made: u64,
-    /// layers played (into their own buffers)
+    /// layers and CLIP_PATHs' pictures played (into their own buffers)
     pub layers: u64,
+    pub clips: u64,
 }
 
 /// What [`Times::render`] and [`Times::draw`] are split by.
@@ -653,6 +659,10 @@ pub struct Retained {
     frame: u32,
     damage: Damage,
     layers: BTreeMap<u32, GpuLayer>,
+    /// the CLIP_PATHs' pictures' buffers, while gfx keeps the picture;
+    /// some that were, for the next of their size
+    clips: Vec<(Weak<Image>, GpuLayer)>,
+    spare: Vec<GpuLayer>,
 }
 
 /// A layer the GPU plays (gfx's [`ferrite_gfx::PlayLayer`]): its picture's buffer (its
@@ -670,6 +680,25 @@ struct GpuLayer {
 /// What a frame is (gfx's `List::render` or `render_layer` into the
 /// player's draws), with the surface's `Scratch`.
 type Render<'r> = &'r mut dyn FnMut(&mut Scratch, &mut dyn FnMut(Draw<'_>));
+
+impl GpuLayer {
+    /// A buffer of `width` x `height` (multiples of 16), clear.
+    fn new(width: usize, height: usize) -> Result<GpuLayer, Fail> {
+        let stride = width * 4;
+        let mut texels = Buffer::new(stride * height).ok_or(Fail::NoMemory)?;
+        // (nothing of the CPU's in the caches over it to come out later
+        // over the GPU's)
+        texels.words().fill(0);
+        texels.clean();
+        Ok(GpuLayer {
+            texels,
+            width,
+            height,
+            stride,
+            kept: Retained::default(),
+        })
+    }
+}
 
 /// Where a frame is played.
 #[derive(Clone, Copy)]
@@ -757,8 +786,14 @@ pub struct Player {
     /// a draw leaves the buffer as it was).
     clear: u32,
     scratch: Scratch,
-    /// (the surface's: [`Retained`]'s) its layers' buffers, by node id
+    /// (the surface's: [`Retained`]'s) its layers' buffers, by node id,
+    /// its CLIP_PATHs'
     layers: BTreeMap<u32, GpuLayer>,
+    clips: Vec<(Weak<Image>, GpuLayer)>,
+    spare: Vec<GpuLayer>,
+    /// what the frame being built is cut to last (a CLIP_PATH's picture:
+    /// its box at (0, 0), the path's coverage)
+    cut_by: Option<(IRect, Vec<u8>)>,
     pub times: Times,
 }
 
@@ -865,6 +900,9 @@ pub fn start(mct: Mct, first: &Framebuffer, pmic: Max77686) -> Option<Player> {
         clear: 0xff00_0000,
         scratch: Scratch::default(),
         layers: BTreeMap::new(),
+        clips: Vec::new(),
+        spare: Vec::new(),
+        cut_by: None,
         times: Times::default(),
     };
     match p.self_test() {
@@ -916,12 +954,88 @@ impl Player {
     /// this returns), a buffer of the surface `kept` is of.
     pub fn play(&mut self, list: &List, fb: &Framebuffer, kept: &mut Retained) -> Result<(), Fail> {
         self.swap(kept);
-        let result = self.play_layers(list).and_then(|()| self.play_kept(list, fb));
-        // the layers' buffers gfx no longer draws
+        let (w, h) = (fb.width(), fb.height());
+        let result = self
+            .play_layers(list)
+            .and_then(|()| self.play_clips(list, w, h))
+            .and_then(|()| self.play_kept(list, fb));
+        // the layers' buffers gfx no longer draws; the clips' as spares
         let sc = &self.scratch;
         self.layers.retain(|id, _| sc.holds_layer(*id));
+        let mut k = 0;
+        while k < self.clips.len() {
+            if self.clips[k].0.strong_count() == 0 {
+                let (_, b) = self.clips.swap_remove(k);
+                self.spare.push(b);
+            } else {
+                k += 1;
+            }
+        }
+        // (a few: the sizes in use)
+        if self.spare.len() > 4 {
+            self.spare.drain(..self.spare.len() - 4);
+        }
         self.swap(kept);
         result
+    }
+
+    /// The CLIP_PATHs of `list` (a `w` x `h` frame) whose pictures gfx
+    /// hasn't (gfx's [`List::clips_to_play`]), each played into a buffer
+    /// of its own (a spare one of its size, else new), cut to the path's
+    /// coverage by the frame's last draw ([`Tex::Cut`]), then given to
+    /// gfx as the picture, as a layer's is.
+    fn play_clips(&mut self, list: &List, w: usize, h: usize) -> Result<(), Fail> {
+        for mut c in list.clips_to_play(w, h, &mut self.scratch) {
+            let r = c.rect;
+            let (cw, ch) = ((r.x1 - r.x0) as usize, (r.y1 - r.y0) as usize);
+            let (bw, bh) = (cw.next_multiple_of(TILE), ch.next_multiple_of(TILE));
+            let mut buf = match self.spare.iter().position(|g| (g.width, g.height) == (bw, bh)) {
+                Some(k) => self.spare.swap_remove(k),
+                None => GpuLayer::new(bw, bh)?,
+            };
+            let at = buf.texels.addr();
+            // all of it: what it holds was cut to another coverage
+            buf.kept.damage.lost(at);
+            let dest = Dest {
+                address: at,
+                width: bw,
+                height: bh,
+                stride: buf.stride,
+                read: false,
+            };
+            let box_ = IRect {
+                x0: 0,
+                y0: 0,
+                x1: cw as i32,
+                y1: ch as i32,
+            };
+            self.cut_by = Some((box_, core::mem::take(&mut c.cov)));
+            self.swap(&mut buf.kept);
+            let result = self.play_into(dest, 0, &mut |sc, f| list.render_clip(&c, sc, f));
+            self.swap(&mut buf.kept);
+            self.cut_by = None;
+            let stride = buf.stride;
+            if let Err(e) = result {
+                self.spare.push(buf);
+                return Err(e);
+            }
+            let image = Arc::new(Image::elsewhere(cw as u32, ch as u32));
+            self.serials += 1;
+            self.textures.insert(
+                Arc::as_ptr(&image) as usize,
+                Texture {
+                    image: Arc::downgrade(&image),
+                    _texels: None,
+                    at,
+                    stride,
+                    serial: self.serials,
+                },
+            );
+            self.times.clips += 1;
+            self.clips.push((Arc::downgrade(&image), buf));
+            list.set_clip(&c, &mut self.scratch, image);
+        }
+        Ok(())
     }
 
     /// The layers of `list` that changed (gfx's [`List::layers_to_play`]),
@@ -934,21 +1048,7 @@ impl Player {
             let (bw, bh) = (w.next_multiple_of(TILE), h.next_multiple_of(TILE));
             let mut layer = match self.layers.remove(&l.id) {
                 Some(g) if (g.width, g.height) == (bw, bh) => g,
-                _ => {
-                    let stride = bw * 4;
-                    let mut texels = Buffer::new(stride * bh).ok_or(Fail::NoMemory)?;
-                    // (nothing of the CPU's in the caches over it to
-                    // come out later over the GPU's)
-                    texels.words().fill(0);
-                    texels.clean();
-                    GpuLayer {
-                        texels,
-                        width: bw,
-                        height: bh,
-                        stride,
-                        kept: Retained::default(),
-                    }
-                }
+                _ => GpuLayer::new(bw, bh)?,
             };
             let dest = Dest {
                 address: layer.texels.addr(),
@@ -999,6 +1099,8 @@ impl Player {
         swap(&mut self.frame, &mut kept.frame);
         swap(&mut self.damage, &mut kept.damage);
         swap(&mut self.layers, &mut kept.layers);
+        swap(&mut self.clips, &mut kept.clips);
+        swap(&mut self.spare, &mut kept.spare);
     }
 
     fn play_kept(&mut self, list: &List, fb: &Framebuffer) -> Result<(), Fail> {
@@ -1139,6 +1241,20 @@ impl Player {
             self.times.draw[kind] += last - begin;
         });
         self.scratch = sc;
+        if let Some((r, cov)) = self.cut_by.take()
+            && result.is_ok()
+        {
+            // all of it times the coverage
+            result = self.mask(r, &cov, &Fill::Solid(0xffff_ffff), 0, 0).map(|k| {
+                self.first = self.items.len();
+                self.adds.clear();
+                self.cover = None;
+                self.off = [0.0; 2];
+                self.cut = false;
+                let b = [r.x0, r.y0, r.x1, r.y1].map(|v| v as f32);
+                self.quad(b, [0.0, 0.0, 1.0, 1.0], [1.0; 4], Tex::Cut(k), r);
+            });
+        }
         let frame = self.frame;
         self.kept.retain(|_, k| k.1 == frame);
         self.shapes.retain(|_, s| s.1 == frame);
@@ -1673,6 +1789,7 @@ impl Player {
             // (only in triangles, numbered there)
             Tex::Gradient(_) => 3,
             Tex::Mask(k) => self.mask_keys[k],
+            Tex::Cut(k) => self.mask_keys[k] ^ 7,
             Tex::Kept(id) => 4 + (id << 8),
             Tex::Surface(id) => {
                 let mut hash = Hash::new(5);
@@ -2139,7 +2256,7 @@ impl Player {
                         Filter::Bilinear,
                     )
                 }
-                Tex::Mask(k) => {
+                Tex::Mask(k) | Tex::Cut(k) => {
                     let m = &self.masks[k];
                     if m.bytes == 1 {
                         format = COVERAGE;
@@ -2176,7 +2293,11 @@ impl Player {
                         .draw(&mesh)
                         .uniform("scale", &scale)
                         .texture("t", &texture)
-                        .blend(Blend::Premultiplied);
+                        .blend(if matches!(tex, Tex::Cut(_)) {
+                            Blend::DestinationIn
+                        } else {
+                            Blend::Premultiplied
+                        });
                 })
             });
             if let Err(e) = drawn {

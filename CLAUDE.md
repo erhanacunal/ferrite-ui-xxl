@@ -27,7 +27,8 @@ Working branch: `main`.
   player gets pixels; a clip turned by the matrix: the box around it, and
   its sides cut every draw under it, `turned.rs`; a CLIP_PATH: what
   follows played in software into a picture of the path's box, times its
-  coverage, kept in the `Scratch` like a layer's, `clip_layer`) and
+  coverage, kept in the `Scratch` like a layer's, `clip_layer`; the GPU
+  plays it itself: `clips_to_play` / `render_clip` / `set_clip`) and
   turns shapes into anti-aliased triangles (`tess.rs`: a 1 px coverage
   fringe, area-true curves) for both players: the software one fills them
   (`raster.rs`), the GPU draws them, so the two agree to rounding. A
@@ -125,7 +126,9 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   in its name; self-tested at start, else the software player;
   `POST /api/gpu?on=0|1` switches it, the two agree to rounding;
   `&damage=0` renders every tile every frame; a layer that changed is
-  played into a buffer of its own, `play_layers`),
+  played into a buffer of its own, `play_layers`, a ClipPath's picture
+  too, `play_clips`: cut by its coverage, the HAL's
+  `Blend::DestinationIn`),
   `shaders.rs` (generated from `shaders/*.vert|frag` by the HAL's
   `tools/shaderc` in WSL: `shaderc.py -o src/shaders.rs shaders/ui_flat.vert
   shaders/ui_solid.vert`, then the header by hand; `ui_flat` is xl's,

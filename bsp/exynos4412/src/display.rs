@@ -910,7 +910,7 @@ pub async fn task(mut d: Display) {
             if t.frames > 0 {
                 let each = |c: u64| c / COUNTS_PER_US / u64::from(frames);
                 say!(
-                    "display: us a frame: render {:?}, draw {:?} ({:?}), strips {} (gather {}, streams {}, meshes {}, GPU run {}, clean {}), {} vertices, {} tiles, {} draws kept, {} made, {} layers played",
+                    "display: us a frame: render {:?}, draw {:?} ({:?}), strips {} (gather {}, streams {}, meshes {}, GPU run {}, clean {}), {} vertices, {} tiles, {} draws kept, {} made, {} layers and {} clips played",
                     t.render.map(each),
                     t.draw.map(each),
                     gpu::KINDS,
@@ -924,7 +924,8 @@ pub async fn task(mut d: Display) {
                     t.tiles / u64::from(frames),
                     t.kept / u64::from(frames),
                     t.made / u64::from(frames),
-                    t.layers
+                    t.layers,
+                    t.clips
                 );
             }
             (frames, busy, since) = (0, 0, Instant::now());

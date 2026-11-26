@@ -1158,6 +1158,21 @@ opaque.
   next frames were drawn into them; no frame is played while one is
   taken now. `POST /api/gpu?damage=0` renders every tile every frame (to
   tell the damage's faults from the drawing's).
+- 2026-11-26: a `ClipPath`'s picture on the GPU. gfx finds the
+  CLIP_PATHs whose pictures the player hasn't by a run that only follows
+  the state (`List::clips_to_play`, `Scratch::dry`: the draws and layers
+  skipped; only when a list of the frame has a CLIP_PATH), each with its
+  ops (a list of their words and the images), the state at it, the box
+  and the path's coverage (`PlayClip`). The GPU plays each into a buffer
+  of its own (`render_clip`; a spare of its size, two taking turns when
+  it changes every frame), its last draw the coverage blended
+  "destination in" (the HAL's new `Blend::DestinationIn`: source ZERO,
+  destination SRC_ALPHA, 0x0C03_80D2), and gives gfx the picture
+  (`set_clip`). Board, `examples/canvas` (the stripes in the star move
+  every frame): 10.7 ms of work a frame (29.7 before), a clip played each
+  frame, every vsync shown; a still test (stripes and text in a star, an
+  even-odd ring, a turned circle): GPU against software within 8 (714
+  pixels over 2: the turned text and edges).
 - 2026-11-26: Settings: Battery (Android's). `battery.rs` (CPU0's
   `keys_task`): the MAX17040 gauge on I2C3 and the MAX8903's pins read
   every 2 s into atomics, the level sampled every 5 minutes (a day kept,
@@ -1383,8 +1398,8 @@ opaque.
    board's buttons as keys: the HAL has no driver for them yet; the
    selection's handles; an IME's composing text). The display side:
    the triangle count (~1.3 us each, CPU + GP + PP: small round shapes
-   as cached coverage, like glyphs); a `ClipPath`'s picture on the GPU
-   (played in software now, when what is under it changes). Later
+   as cached coverage, like glyphs); a layer or `ClipPath` inside another (in
+   the other's picture, played in software). Later
    for speed: inlining small methods (constructors and accessors that only
    move fields), a generational collector.
 2. (Done: interpolation, `StringBuilder`, packed `byte[]`.)
