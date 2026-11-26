@@ -440,7 +440,21 @@ carry no state).
   shows its `Keyboard` at the bottom (letters with Shift, a page of
   digits and signs, Del (held: it repeats, `RepeatKey`), Enter; it
   slides in) and lays the tree out above
-  it (`Window.SoftKeyboard` false: none, `KeyboardShown`). `Enabled`
+  it (`Window.SoftKeyboard` false: none, `KeyboardShown`). The keyboard
+  edits the focused view's text through its `InputConnection` (Android's;
+  `View.OnCreateInputConnection`, a TextField's itself, null for a
+  password: keys then): the word being typed (letters, digits, `'`, `_`)
+  is composed (`SetComposingText`: underlined in the field, replaced as
+  it grows, Del takes from it), a space, a sign or Enter finishes it
+  (`FinishComposingText`) and goes as a key; anything else that edits
+  the text or moves the caret (a key from elsewhere, a touch, a handle,
+  Cut / Paste, `Text`, the focus going) ends the composing, the word
+  left as it is, and tells the window (`Window.InputChanged`). A strip
+  over the keys shows the word and up to two words that begin with it
+  among those the keyboard learned (words it finished, the field's text
+  before the caret as it gets the keyboard; for the window's life, the
+  newest first, a capital typed a capital shown): a tap commits it
+  (`CommitText`) with a space after. `Enabled`
   false: a view takes no taps or keys and shows at `View.DisabledAlpha`
   (0.38) of its alpha (its node's).
 - **Snackbar** (Material's; `examples/errors`): `Snackbar.Make(view,

@@ -222,7 +222,8 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   `Clipboard.fr`: `System::clipboard`, the toolbar a `Window` popup, the selection's and the caret's handles
   `TextHandle` popups too) and
   the soft keyboard the `Window` shows under the tree while a view that
-  wants it has the focus (the focused view kept in sight above it:
+  wants it has the focus (it composes the word being typed through the
+  view's `InputConnection.fr`, Android's; a strip of learned words) (the focused view kept in sight above it:
   `View.RequestRectangle`, a ScrollView scrolls); keys with modifiers
   (`Input.Shift` / `Ctrl` / `Alt`), a terminal's bytes into keys:
   `ferrite_wm::keys::Decoder` (the board's console); `Snackbar.fr`: Material's snackbar; `Sound.fr`: sounds (SoundPool's);

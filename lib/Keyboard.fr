@@ -2,11 +2,24 @@ namespace Ferrite;
 
 // The soft keyboard (Android's input method, in the app's window): the
 // Window shows it at the bottom while a view that WantsKeyboard has the
-// focus, and gives its keys to Window.Key as a hardware key's. Letters
-// (Shift: the next one a capital), a page of digits and signs (?123 /
-// ABC), Del (Backspace: held, it repeats), Enter, space.
+// focus. Letters (Shift: the next one a capital), a page of digits and
+// signs (?123 / ABC), Del (Backspace: held, it repeats), Enter, space.
+// To a view with an InputConnection (a TextField) a word is composed as
+// it is typed (letters, digits, ' and _): Del takes from it, a space, a
+// sign or Enter finishes it, then goes as a key; the strip over the keys
+// shows the word and words that begin with it among those it has learned
+// (words finished here, the field's text before the caret when it gets
+// the keyboard; Android's personal dictionary, for the window's life): a
+// tap puts one in its place and a space after it. To a view without one
+// (a password) the keys go to Window.Key as a hardware key's.
 public class Keyboard : Container {
     private Window window;
+    private Column page;
+    private Row strip;
+    private Button[] slots = new Button[3];
+    private string[] shown = new string[] { "", "", "" };
+    private string[] learned = new string[256];
+    private int learnedCount;
     private Column letters;
     private Column signs;
     private Button[] letterKeys = new Button[26];
@@ -30,7 +43,122 @@ public class Keyboard : Container {
             Row("*\"':;!?_", null, Del(), 0),
             Bottom("ABC")
         });
-        Add(letters);
+        for (int i = 0; i < 3; i++) {
+            int which = i;
+            slots[i] = new Button("", v => { Pick(which); }, size: 22, padding: 10, color: 0xff263238,
+                pressedColor: 0xff37474f);
+            slots[i].TextColor = i == 0 ? 0xffb0bec5 : 0xffffffff;
+        }
+        strip = new Row(spacing: 8, children: new View[] {
+            new Expanded(slots[0], 1), new Expanded(slots[1], 1), new Expanded(slots[2], 1)
+        });
+        page = new Column(spacing: 8, shrink: true, children: new View[] { letters });
+        Add(new Column(spacing: 4, shrink: true, crossAxis: CrossAxis.Stretch, children: new View[] { strip, page }));
+    }
+
+    // the view with the focus now: its words learned, the strip for it
+    public void Attach() {
+        InputConnection ic = window.Connection;
+        if (ic != null) { LearnAll(ic.TextBeforeCursor(2000)); }
+        Refresh();
+    }
+
+    // the view's text or its composing text changed: the strip again
+    public void Refresh() {
+        InputConnection ic = window.Connection;
+        string w = ic != null ? ic.ComposingText : "";
+        shown[0] = w;
+        shown[1] = "";
+        shown[2] = "";
+        if (w.Length > 0) {
+            string low = w.ToLower();
+            int n = 1;
+            for (int i = learnedCount - 1; i >= 0 && n < 3; i--) {
+                string c = learned[i];
+                if (c.Length > w.Length && c.ToLower().StartsWith(low)) {
+                    // a capital typed: a capital shown
+                    if (Char.IsUpper(w[0])) { c = Char.ToString(Char.ToUpper(c[0])) + c.Substring(1, c.Length - 1); }
+                    shown[n] = c;
+                    n++;
+                }
+            }
+        }
+        for (int i = 0; i < 3; i++) {
+            if (slots[i].Text != shown[i]) { slots[i].Text = shown[i]; }
+        }
+    }
+
+    // a word of the strip in place of the one composed, a space after it
+    private void Pick(int i) {
+        InputConnection ic = window.Connection;
+        if (ic == null || shown[i].Length == 0) { return; }
+        string w = shown[i];
+        Learn(w);
+        ic.CommitText(w + " ");
+    }
+
+    private bool IsWord(char c) {
+        return Char.IsLetter(c) || Char.IsDigit(c) || c == '_' || c == '\'';
+    }
+
+    // the composed word finished (learned), the key after it
+    private void Finish(int key) {
+        InputConnection ic = window.Connection;
+        if (ic != null && ic.ComposingText.Length > 0) {
+            Learn(ic.ComposingText);
+            ic.FinishComposingText();
+        }
+        window.Key(key);
+    }
+
+    private void Type(char c) {
+        InputConnection ic = window.Connection;
+        if (ic != null && IsWord(c)) {
+            ic.SetComposingText(ic.ComposingText + c);
+        } else {
+            Finish(c);
+        }
+    }
+
+    private void Delete() {
+        InputConnection ic = window.Connection;
+        string w = ic != null ? ic.ComposingText : "";
+        if (w.Length > 0) {
+            ic.SetComposingText(w.Substring(0, w.Length - 1));
+        } else {
+            window.Key(Input.KeyBackspace);
+        }
+    }
+
+    // `w` the newest word known (two characters at least, a word's)
+    private void Learn(string w) {
+        if (w.Length < 2 || w.Length > 40) { return; }
+        for (int i = 0; i < w.Length; i++) {
+            if (!IsWord(w[i])) { return; }
+        }
+        // (a word that begins a sentence is kept small)
+        string low = w.ToLower();
+        int at = -1;
+        for (int i = 0; i < learnedCount; i++) {
+            if (learned[i].ToLower() == low) { at = i; }
+        }
+        if (at < 0 && learnedCount == learned.Length) { at = 0; }
+        if (at >= 0) {
+            for (int i = at; i < learnedCount - 1; i++) { learned[i] = learned[i + 1]; }
+            learnedCount--;
+        }
+        learned[learnedCount] = Char.IsUpper(w[0]) && !Char.IsUpper(w[w.Length - 1]) ? low : w;
+        learnedCount++;
+    }
+
+    private void LearnAll(string t) {
+        int from = 0;
+        for (int i = 0; i <= t.Length; i++) {
+            if (i == t.Length || !IsWord(t[i])) {
+                if (i > from) { Learn(t.Substring(from, i - from)); }
+                from = i + 1;
+            }
+        }
     }
 
     // back to the letters, small
@@ -40,10 +168,10 @@ public class Keyboard : Container {
         Shifted();
     }
 
-    private void Page(Column page) {
-        if (Child != page) {
-            RemoveAll();
-            Add(page);
+    private void Page(Column p) {
+        if (page.ChildAt(0) != p) {
+            page.RemoveAll();
+            page.Add(p);
         }
     }
 
@@ -54,7 +182,7 @@ public class Keyboard : Container {
     private Button Letter(string c) {
         return Key(c, v => {
             Button b = v as Button;
-            window.Key(b.Text[0]);
+            Type(b.Text[0]);
             if (shift) {
                 shift = false;
                 Shifted();
@@ -71,7 +199,7 @@ public class Keyboard : Container {
     }
 
     private Button Del() {
-        return new RepeatKey("Del", () => { window.Key(Input.KeyBackspace); }, KeySize, 0xff37474f);
+        return new RepeatKey("Del", () => { Delete(); }, KeySize, 0xff37474f);
     }
 
     // a row of `chars`, `before` and `after` them (1.5 keys wide),
@@ -114,12 +242,12 @@ public class Keyboard : Container {
         Column to = other == "ABC" ? letters : signs;
         return new Row(spacing: 8, children: new View[] {
             new Expanded(Key(other, v => {
-                if (Child == letters) { Page(signs); } else { Reset(); }
+                if (page.ChildAt(0) == letters) { Page(signs); } else { Reset(); }
             }, 0xff37474f), 3),
             new Expanded(Letter(","), 2),
-            new Expanded(Key(" ", v => { window.Key(' '); }), 10),
+            new Expanded(Key(" ", v => { Finish(' '); }), 10),
             new Expanded(Letter("."), 2),
-            new Expanded(Key("Enter", v => { window.Key(Input.KeyEnter); }, 0xff00897b), 3)
+            new Expanded(Key("Enter", v => { Finish(Input.KeyEnter); }, 0xff00897b), 3)
         });
     }
 

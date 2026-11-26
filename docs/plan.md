@@ -1455,13 +1455,29 @@ opaque.
   and a drum (WAVs at 22 kHz), a chord looping (stereo 44.1 kHz), the
   app's own volume. Board: all heard at once, at once, with headphones
   and without; the keys' volume and the app's both work.
+- 2026-11-26: an IME's composing text (the user's next step). The soft
+  keyboard edits a view's text through an `InputConnection` (Android's
+  subset: `ComposingText`, `SetComposingText`, `FinishComposingText`,
+  `CommitText`, `TextBeforeCursor`; `View.OnCreateInputConnection`): a
+  TextField is its own (not a password's: the keyboard sends keys
+  there). The word being typed is composed, underlined, Del takes from
+  it; a space, a sign or Enter finishes it; anything else that edits or
+  moves (keys from elsewhere, touches, handles, Cut / Paste, `Text`, the
+  focus) ends it and tells the keyboard (`Window.InputChanged`, as
+  `InputMethodManager.updateSelection`). A suggestion strip over the
+  keys (always there, Gboard's: the keyboard 44 px taller, the dialogs
+  over it higher, the `settings` test's taps moved): the word and two
+  learned words that begin with it (words finished on the keyboard, the
+  field's text before the caret when it gets the keyboard; 256, the
+  newest first); a tap commits one with a space. Golden `input`:
+  `19-composing`, `20-picked`.
 
 ## Next steps
 
 1. Views next: a scroll frame's rest (the GPU's 1.8 ms of 4: the tiles
-   with text or edges in them still change); text input's rest (an
-   IME's composing text); (done: sound, the volume keys; the
-   selection's handles). The display side:
+   with text or edges in them still change); a scroll for the
+   launcher; (done: sound, the volume keys; the selection's handles; an
+   IME's composing text). The display side:
    the triangle count (~1.3 us each, CPU + GP + PP: small round shapes
    as cached coverage, like glyphs); (done: layers and `ClipPath`s on the GPU,
    inside one another too). Later

@@ -54,6 +54,8 @@ public class View {
     public bool Focusable { get; set; }
     public bool Focused { get; private set; }
     public virtual bool WantsKeyboard => false;
+    // how the soft keyboard edits its text (null: it sends keys)
+    public virtual InputConnection OnCreateInputConnection() { return null; }
 
     // Off: it takes no taps and no keys (its touches go nowhere: not to
     // the views under it) and shows faded (its alpha times DisabledAlpha:

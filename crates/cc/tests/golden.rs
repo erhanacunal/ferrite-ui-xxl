@@ -388,6 +388,18 @@ fn input_fields_and_the_soft_keyboard() {
     s.touch(-4, 600, 240);
     s.run_for(SECOND / 2);
     g.step(&s, "18-long-press-past", &[INPUT]);
+    // the soft keyboard composes: a space, then "an" underlined; the
+    // strip has it and the words learned that begin with it ("AnkF",
+    // "ank": the city's text, before)
+    for (x, y) in [(640, 764), (134, 632), (896, 698)] {
+        s.tap(x, y);
+    }
+    s.run_for(SECOND / 2);
+    g.step(&s, "19-composing", &[INPUT]);
+    // the strip's middle word in its place, a space after it
+    s.tap(640, 510);
+    s.run_for(SECOND / 2);
+    g.step(&s, "20-picked", &[INPUT]);
     g.finish();
 }
 
@@ -578,7 +590,7 @@ fn settings() {
     }
     s.run_for(SECOND);
     g.step(&s, "1b-dns-typed", &[SETTINGS]);
-    s.tap(859, 410);
+    s.tap(859, 390);
     s.run_for(SECOND);
     assert_eq!(s.setting("net.dns").as_deref(), Some("4.2.2.5, 8.8.8.8"));
     g.step(&s, "1c-dns-set", &[SETTINGS]);
@@ -600,21 +612,21 @@ fn settings() {
     s.run_for(SECOND);
     g.step(&s, "4-password", &[SETTINGS]);
     // Connect: the wrong one, it says so
-    s.tap(843, 365);
+    s.tap(843, 340);
     s.run_for(SECOND);
     assert_eq!(s.setting_info("wifi").as_deref(), Some("failed"));
     g.step(&s, "5-wrong-password", &[SETTINGS]);
     // the failed network tapped: asked again, the password shown this time
     s.tap(700, 217);
     s.run_for(SECOND);
-    s.tap(404, 305);
+    s.tap(404, 280);
     for k in "ferrite123".chars() {
         s.send(pid, -1, k as i32, None);
         s.run_for(sim::FRAME_US);
     }
     s.run_for(SECOND);
     g.step(&s, "6-password-shown", &[SETTINGS]);
-    s.tap(843, 365);
+    s.tap(843, 340);
     s.run_for(SECOND);
     assert_eq!(s.setting_info("wifi").as_deref(), Some("connected"));
     assert_eq!(s.setting_info("wifi.ssid").as_deref(), Some("Workshop"));

@@ -466,6 +466,17 @@ public class Window {
                 keyboard.SlideTo(0, 0, 200);
             }
         }
+        // the keyboard to the new view's text
+        if (wants) { keyboard.Attach(); }
+    }
+
+    // how the soft keyboard edits the focused view's text (null: keys)
+    public InputConnection Connection => focus != null ? focus.OnCreateInputConnection() : null;
+
+    // `view`'s text, its caret or its composing text changed (Android's
+    // InputMethodManager.updateSelection): the keyboard asks again
+    public void InputChanged(View view) {
+        if (view == focus && KeyboardShown) { keyboard.Refresh(); }
     }
 
     // A key (a character or one of Input's Key*, with its modifiers): to

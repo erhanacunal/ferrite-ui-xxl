@@ -1,0 +1,24 @@
+namespace Ferrite;
+
+// How an input method (the soft keyboard, Keyboard) edits a view's text
+// (Android's InputConnection): the view with the focus gives one
+// (View.OnCreateInputConnection; null: the keyboard sends it keys). The
+// text being composed (a word the keyboard is still typing) is shown
+// underlined and replaced as it grows; finished, it stays as it is. The
+// view ends the composing itself when anything else edits its text or
+// moves its caret, and tells the window (Window.InputChanged), so the
+// keyboard asks again.
+public interface InputConnection {
+    // the text being composed ("": none)
+    string ComposingText { get; }
+    // `text` in place of the composing text (none: of the selection),
+    // composed, the caret after it ("": none composed then)
+    void SetComposingText(string text);
+    // the composing text stays, no longer composed
+    void FinishComposingText();
+    // `text` in place of the composing text (none: of the selection),
+    // the caret after it, nothing composed
+    void CommitText(string text);
+    // up to `n` characters before the caret (the selection's start)
+    string TextBeforeCursor(int n);
+}

@@ -24,7 +24,13 @@ public delegate void TextHandler(string text);
 // then scrolls; the caret's line is kept in sight (RequestVisible: in a
 // ScrollView above the keyboard too). The caret blinks while it has the
 // focus. `Password`: each character shown as a dot, one line, no copy.
-public class TextField : View {
+//
+// The soft keyboard edits it through its InputConnection: the word being
+// typed is composed (underlined, replaced as it grows); a key from
+// elsewhere, a touch, any edit or move of the caret but the keyboard's
+// own ends the composing, the word left as it is. A password's keyboard
+// sends keys (no InputConnection: nothing composed, nothing learned).
+public class TextField : View, InputConnection {
     private string text = "";
     private string hint = "";
     private int size = 28;
@@ -86,6 +92,9 @@ public class TextField : View {
     private bool tracking;
     private int placedLeft;
     private int placedTop;
+    // the composing text: from, to (-1: none)
+    private int composeStart = -1;
+    private int composeEnd = -1;
 
     public int Pad => 12;
 
@@ -97,6 +106,7 @@ public class TextField : View {
         set {
             string t = value == null ? "" : value;
             if (t != text) {
+                EndComposing();
                 text = t;
                 caret = int.Min(caret, text.Length);
                 anchor = caret;
@@ -119,6 +129,7 @@ public class TextField : View {
     public int Caret {
         get { return caret; }
         set {
+            EndComposing();
             caret = View.Clamp(value, 0, text.Length);
             anchor = caret;
             Edited(false);
@@ -131,6 +142,7 @@ public class TextField : View {
     public string SelectedText => text.Substring(SelectionStart, SelectionEnd - SelectionStart);
 
     public void Select(int start, int end) {
+        EndComposing();
         anchor = View.Clamp(start, 0, text.Length);
         caret = View.Clamp(end, 0, text.Length);
         Edited(false);
@@ -171,6 +183,7 @@ public class TextField : View {
         get { return password; }
         set {
             if (password != value) {
+                EndComposing();
                 password = value;
                 Broken(true);
                 Edited(false);
@@ -367,6 +380,12 @@ public class TextField : View {
             if (e > s) {
                 canvas.DrawText(Pad - scrollX, top + ascent, Shown(text.Substring(s, e - s)), size, color);
             }
+            // the composing text on this line, underlined
+            if (composeStart >= 0 && composeStart < e && composeEnd > s) {
+                int a = Pad - scrollX + Wide(s, int.Max(composeStart, s));
+                int b = Pad - scrollX + Wide(s, int.Min(composeEnd, e));
+                if (b > a) { canvas.FillRect(a, top + ascent + int.Max(3, size / 8), b - a, 2, color); }
+            }
         }
         if (Focused && caretOn && from == to) {
             canvas.FillRect(XOf(caret), TopOf(caret), 2, line, accent);
@@ -380,6 +399,7 @@ public class TextField : View {
         if (!Enabled) { return true; }
         if (Input.IsDown(action)) {
             RequestFocus();
+            EndComposing();
             downX = x;
             downY = y;
             moved = false;
@@ -518,12 +538,14 @@ public class TextField : View {
     }
 
     public void Cut() {
+        EndComposing();
         if (password || SelectionEnd == SelectionStart) { return; }
         Clipboard.Text = SelectedText;
         Replace("");
     }
 
     public void Copy() {
+        EndComposing();
         if (password || SelectionEnd == SelectionStart) { return; }
         Clipboard.Text = SelectedText;
         int end = SelectionEnd;
@@ -531,6 +553,7 @@ public class TextField : View {
     }
 
     public void Paste() {
+        EndComposing();
         string t = Clipboard.Text;
         if (t == null || t.Length == 0) { return; }
         if (!Multiline) { t = t.Replace("\n", " "); }
@@ -556,6 +579,7 @@ public class TextField : View {
         if (focused) {
             Blink();
         } else {
+            EndComposing();
             blink++;
             caretOn = false;
             HideToolbar();
@@ -601,6 +625,7 @@ public class TextField : View {
     }
 
     public override bool OnKey(int key) {
+        EndComposing();
         int code = Input.Code(key);
         bool shift = Input.HasShift(key);
         bool ctrl = Input.HasCtrl(key);
@@ -709,6 +734,63 @@ public class TextField : View {
             RequestVisible();
         }
         if (changed && OnChanged != null) { OnChanged(text); }
+        Window w = Window;
+        if (w != null && Focused) { w.InputChanged(this); }
+    }
+
+    // --- the input method's ---
+
+    public override InputConnection OnCreateInputConnection() {
+        return password ? null : this;
+    }
+
+    public string ComposingText => composeStart < 0 ? "" : text.Substring(composeStart, composeEnd - composeStart);
+
+    public void SetComposingText(string t) {
+        Put(t, true);
+    }
+
+    public void FinishComposingText() {
+        EndComposing();
+    }
+
+    public void CommitText(string t) {
+        Put(t, false);
+    }
+
+    public string TextBeforeCursor(int n) {
+        int s = SelectionStart;
+        int from = int.Max(0, s - int.Max(0, n));
+        return text.Substring(from, s - from);
+    }
+
+    // `t` in place of the composing text (none: of the selection), the
+    // caret after it; composed or not
+    private void Put(string t, bool composed) {
+        if (t == null) { t = ""; }
+        if (!Multiline) { t = t.Replace("\n", " "); }
+        int s = composeStart >= 0 ? composeStart : SelectionStart;
+        int e = composeStart >= 0 ? composeEnd : SelectionEnd;
+        text = text.Substring(0, s) + t + text.Substring(e, text.Length - e);
+        caret = s + t.Length;
+        anchor = caret;
+        goalX = -1;
+        composeStart = composed && t.Length > 0 ? s : -1;
+        composeEnd = composed && t.Length > 0 ? caret : -1;
+        HideToolbar();
+        Broken(true);
+        Edited(true);
+    }
+
+    // the composing ends, the text left as it is (something else edits it
+    // or moves the caret); the keyboard told
+    private void EndComposing() {
+        if (composeStart < 0) { return; }
+        composeStart = -1;
+        composeEnd = -1;
+        Invalidate();
+        Window w = Window;
+        if (w != null && Focused) { w.InputChanged(this); }
     }
 
     // the caret's line, in sight
@@ -823,6 +905,7 @@ public class TextField : View {
     // other stays, a character away at least), or the caret.
     public void HandleTouch(int kind, int action, int x, int y) {
         if (Input.IsDown(action)) {
+            EndComposing();
             dragging = kind;
             dragMoved = false;
             handleTimer++;
