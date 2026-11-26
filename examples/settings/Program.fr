@@ -9,9 +9,10 @@ using Ferrite;
 // system's (Ferrite.Settings, the permission `settings`): a change takes
 // effect at once and the system keeps it.
 //
-// Sections so far: Network & internet (the WiFi: Ferrite.Device, read
-// every two seconds while shown), Display (the backlight; who draws the
-// frames).
+// Sections so far: Network & internet (Ferrite.Wifi: the network, its
+// details, the networks found, joining one with its password, forgetting
+// it; read every two seconds while shown), Display (the backlight; who
+// draws the frames).
 
 // The colors (Material 3's dark scheme).
 class C {
@@ -43,6 +44,18 @@ class Icon : View {
     int size;
     bool bare;
     int level = 4;
+    bool locked;
+
+    // a small lock at its corner (a network with a password)
+    public bool Locked {
+        get { return locked; }
+        set {
+            if (locked != value) {
+                locked = value;
+                Invalidate();
+            }
+        }
+    }
 
     // how much of a WiFi glyph is lit: 0 (none) to 4 (all)
     public int Level {
@@ -81,6 +94,20 @@ class Icon : View {
         }
         if (glyph == Glyph.Display) { Sun(canvas, cx, cy, r, ink); }
         if (glyph == Glyph.Wifi) { Wifi(canvas, cx, cy, r, ink); }
+        if (locked) { Lock(canvas, cx + r * 0.55, cy + r * 0.45, r * 0.42, ink); }
+    }
+
+    // a padlock centered at (x, y), `h` high
+    void Lock(Canvas canvas, float x, float y, float h, int ink) {
+        float w = h * 0.9;
+        paint.Style = Paint.Fill;
+        paint.Color = C.Background;
+        canvas.DrawRoundRect(x - w / 2 - 2, y - h * 0.15 - 2, x + w / 2 + 2, y + h / 2 + 2, 3, 3, paint);
+        paint.Color = ink;
+        canvas.DrawRoundRect(x - w / 2, y - h * 0.15, x + w / 2, y + h / 2, 2, 2, paint);
+        paint.Style = Paint.Stroke;
+        paint.StrokeWidth = int.Max(2, size / 20);
+        canvas.DrawArc(x - w * 0.3, y - h * 0.55, x + w * 0.3, y + h * 0.05, 180, 180, false, paint);
     }
 
     // Android's WiFi: a quarter of a disc, pointing down, lit from its
@@ -206,25 +233,18 @@ class Program {
 
     // what the WiFi does, in a few words
     string WifiState() {
-        string state = Device.Info(Device.Wifi);
+        string state = Wifi.State;
         if (state == "connected") { return "Connected"; }
         if (state == "connecting") { return "Connecting…"; }
-        if (state == "failed") { return "Couldn't connect"; }
-        return "Off";
+        if (state == "failed") { return Or(Wifi.Error, "Couldn't connect"); }
+        return "Not connected";
     }
 
     string NetworkSummary() {
-        string ssid = Device.Info(Device.WifiSsid);
-        return Device.Info(Device.Wifi) == "connected" && ssid != null ? ssid : "Wi-Fi: " + WifiState();
-    }
-
-    // 0..4 bars of a signal in dBm (Android's thresholds)
-    int Bars(int dbm) {
-        if (dbm >= -55) { return 4; }
-        if (dbm >= -66) { return 3; }
-        if (dbm >= -77) { return 2; }
-        if (dbm >= -88) { return 1; }
-        return 0;
+        string ssid = Wifi.Ssid;
+        if (!Wifi.Available) { return "Wi-Fi unavailable"; }
+        if (ssid == null) { return "Not connected"; }
+        return Wifi.Connected ? ssid : $"{ssid}: {WifiState()}";
     }
 
     string Quality(int bars) {
@@ -236,41 +256,69 @@ class Program {
         return v == null ? none : v;
     }
 
+    // a network's row in the list: its signal (a lock if it has a
+    // password), its name; a tap asks for the password
+    View NetworkRow(WifiNetwork n) {
+        Icon icon = new Icon(Glyph.Wifi, n.Supported ? C.Title : C.Disabled, size: 40, bare: true);
+        icon.Level = n.Bars;
+        icon.Locked = n.Secure;
+        string why = n.Supported ? (n.Secure ? "Secured" : "Open")
+            : n.Secure ? "Not supported (WPA2-Personal only)" : "Open networks aren't supported";
+        Tile row = new Tile(new Row(spacing: 20, children: new View[] {
+            icon,
+            new Expanded(Texts(n.Ssid, Summary(why, n.Supported), n.Supported))
+        }));
+        if (n.Supported) { row.OnClick = v => AskPassword(n.Ssid); }
+        return row;
+    }
+
+    // Android's password dialog: the network's name, the password (dots,
+    // or shown), Cancel / Connect
+    void AskPassword(string ssid) {
+        TextField field = new TextField(hint: "Password", size: 24);
+        field.Password = true;
+        CheckBox show = new CheckBox("Show password", false, on => { field.Password = !on; }, size: 20,
+            color: C.Accent);
+        View content = new Column(spacing: 12, crossAxis: CrossAxis.Stretch, children: new View[] { field, show });
+        new Dialog(page, ssid, "", content)
+            .SetNegativeButton("Cancel")
+            .SetPositiveButton("Connect", d => {
+                if (Wifi.Connect(ssid, field.Text)) {
+                    network.Refresh();
+                } else {
+                    new Snackbar(page, "A password is 8 to 63 characters").Show();
+                }
+            })
+            .Show();
+        field.RequestFocus();
+    }
+
+    void AskForget() {
+        string ssid = Wifi.Ssid;
+        if (ssid == null) { return; }
+        Dialog.Ask(page, $"Forget {ssid}?",
+            "The device leaves the network and won't join it again. The boot loader uses the same "
+            + "setting: until another network is joined, the device can't be reached over Wi-Fi.",
+            "Forget", d => {
+                Wifi.Forget();
+                network.Refresh();
+            }).Show();
+    }
+
     View Network() {
         Icon icon = new Icon(Glyph.Wifi, C.Title, size: 40, bare: true);
         TextView name = new TextView("", size: 24, color: C.Title);
         TextView state = Summary("");
+        Button forget = new Button("Forget", v => AskForget(), size: 20, padding: 10, color: C.Chosen,
+            pressedColor: 0xff5b5369);
         TextView signal = Summary("");
         TextView band = Summary("");
         TextView ip = Summary("");
         TextView mac = Summary("");
         TextView host = Summary("");
         TextView api = Summary("");
-        network.Refresh = () => {
-            string wifi = Device.Info(Device.Wifi);
-            bool on = wifi == "connected";
-            name.Text = Or(Device.Info(Device.WifiSsid), "Wi-Fi");
-            state.Text = wifi == "off" || wifi == null ? "Not set up (system/wifi.txt on the device's storage)" : WifiState();
-            int dbm = Device.InfoInt(Device.WifiSignal, -1000);
-            int bars = dbm > -1000 ? Bars(dbm) : 0;
-            icon.Level = on ? bars : 0;
-            signal.Text = dbm > -1000 ? $"{Quality(bars)} ({dbm} dBm when it joined)" : "Unknown";
-            int ch = Device.InfoInt(Device.WifiChannel, 0);
-            band.Text = ch == 0 ? "Unknown" : ch <= 14 ? $"2.4 GHz, channel {ch}" : $"5 GHz, channel {ch}";
-            string addr = Device.Info(Device.WifiIp);
-            ip.Text = Or(addr, "None yet");
-            mac.Text = Or(Device.Info(Device.WifiMac), "Unknown");
-            host.Text = Or(Device.Info(Device.HostName), "Unknown");
-            api.Text = addr == null ? "When the device has an address" : $"http://{addr}/  (fr --host {addr})";
-            network.SummaryView.Text = NetworkSummary();
-        };
-        network.Refresh();
-        return new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
-            Category("Wi-Fi"),
-            new Tile(new Row(spacing: 20, children: new View[] {
-                icon,
-                new Expanded(new Column(spacing: 2, crossAxis: CrossAxis.Start, children: new View[] { name, state }))
-            })),
+        TextView scanning = Summary("");
+        Column details = new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
             Category("Network details"),
             InfoPref("Signal strength", signal),
             InfoPref("Frequency", band),
@@ -280,6 +328,70 @@ class Program {
             InfoPref("Device name", host),
             Category("Remote access"),
             InfoPref("HTTP API", api)
+        });
+        Column list = new Column(crossAxis: CrossAxis.Stretch);
+        string listed = "";
+        Button refresh = new Button("Refresh", v => {
+            if (Wifi.Scan()) { network.Refresh(); }
+        }, size: 18, padding: 8, color: 0, pressedColor: C.Pressed);
+        refresh.TextColor = C.Accent;
+        refresh.RippleColor = 0x33d0bcff;
+        network.Refresh = () => {
+            bool can = Wifi.Available;
+            string ssid = Wifi.Ssid;
+            bool on = Wifi.Connected;
+            name.Text = !can ? "Wi-Fi unavailable" : Or(ssid, "Not connected");
+            state.Text = !can ? "No Wi-Fi chip firmware on the device's storage"
+                : ssid == null ? "Choose a network below" : WifiState();
+            forget.Visible = ssid != null;
+            int dbm = Device.InfoInt(Device.WifiSignal, -1000);
+            int bars = dbm > -1000 ? Wifi.BarsOf(dbm) : 0;
+            icon.Level = on ? bars : 0;
+            details.Visible = on;
+            signal.Text = dbm > -1000 ? $"{Quality(bars)} ({dbm} dBm when it joined)" : "Unknown";
+            int ch = Device.InfoInt(Device.WifiChannel, 0);
+            band.Text = ch == 0 ? "Unknown" : ch <= 14 ? $"2.4 GHz, channel {ch}" : $"5 GHz, channel {ch}";
+            string addr = Device.Info(Device.WifiIp);
+            ip.Text = Or(addr, "None yet");
+            mac.Text = Or(Device.Info(Device.WifiMac), "Unknown");
+            host.Text = Or(Device.Info(Device.HostName), "Unknown");
+            api.Text = addr == null ? "When the device has an address" : $"http://{addr}/  (fr --host {addr})";
+            scanning.Text = Wifi.Scanning ? "Scanning…" : "";
+            scanning.Visible = Wifi.Scanning;
+            refresh.Visible = can;
+            // the networks found but the saved one, again only when they changed
+            WifiNetwork[] found = Wifi.Networks();
+            string key = Or(ssid, "") + "|" + Wifi.Scans;
+            foreach (WifiNetwork n in found) { key = key + "|" + n.Ssid + n.Bars; }
+            if (key != listed) {
+                listed = key;
+                list.RemoveAll();
+                foreach (WifiNetwork n in found) {
+                    if (n.Ssid != ssid) { list.Add(NetworkRow(n)); }
+                }
+            }
+            network.SummaryView.Text = NetworkSummary();
+        };
+        // the saved network; a tap when it failed asks for the password again
+        Tile current = new Tile(new Row(spacing: 20, children: new View[] {
+            icon,
+            new Expanded(new Column(spacing: 2, crossAxis: CrossAxis.Start, children: new View[] { name, state })),
+            forget
+        }));
+        current.OnClick = v => {
+            if (Wifi.State == "failed" && Wifi.Ssid != null) { AskPassword(Wifi.Ssid); }
+        };
+        network.Refresh();
+        return new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
+            Category("Wi-Fi"),
+            current,
+            new Row(children: new View[] {
+                new Expanded(Category("Available networks")),
+                new Padding(scanning, top: 16),
+                new Padding(refresh, top: 16)
+            }),
+            list,
+            details
         });
     }
 

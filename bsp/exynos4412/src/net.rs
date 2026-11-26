@@ -4,7 +4,11 @@
 //! `system/` on USERDATA (`wifi.txt`: `ssid=`, `password=`, optional
 //! `band=2.4|5`, `hostname=`; `wififw.bin`, `wifinv.txt`: the same files
 //! uart_boot and ferrite-ui-xl use), powers the chip (the PMIC is on I2C0,
-//! CPU0's) and starts CPU3, which joins as uart_boot does and serves:
+//! CPU0's) and starts CPU3, which joins as uart_boot does and serves (a
+//! network or none: the chip runs while there are its files). Settings
+//! changes the network while it runs ([`scan`], [`connect`], [`forget`]:
+//! `wifi.txt` rewritten, the network left and the new one joined, the
+//! stack the same: `wifi::port`); a lost one is joined again:
 //!
 //! | Request | Does |
 //! |---|---|
@@ -25,17 +29,21 @@
 //!
 //! The processes run on CPU1-2 (`procs`: requests, their table and
 //! mailboxes); this side only reads and writes storage (its lock) and that
-//! shared state. A lost link isn't joined again.
+//! shared state.
 
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::ptr::addr_of_mut;
-use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering,
+};
 
 use embassy_net::tcp::TcpSocket;
 use embassy_net::{Config, DhcpConfig, Stack, StackResources};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
 use embassy_time::{Duration, with_timeout};
 use exynos_4412_rs::crypto::{self, Hmac};
 use exynos_4412_rs::drivers::bcm4334::{self, Activity, Bcm4334, Error};
@@ -45,7 +53,7 @@ use exynos_4412_rs::drivers::power::BootMode;
 use exynos_4412_rs::drivers::sdhci::Sdhci;
 use exynos_4412_rs::drivers::timer::Mct;
 use exynos_4412_rs::embassy::{self, wifi};
-use exynos_4412_rs::smp;
+use exynos_4412_rs::smp::{self, SpinLock};
 use exynos_4412_rs::wpa::{self, Supplicant};
 use exynos_4412_rs::{cpu, soc};
 
@@ -59,9 +67,12 @@ const NVRAM_FILE: &str = "wifinv.txt";
 const DEFAULT_HOSTNAME: &str = "exynos";
 const SCAN_TIMEOUT_MS: u64 = 20_000;
 const JOIN_TIMEOUT_MS: u64 = 30_000;
-/// Joins tried before WiFi is given up, and the pause between them.
+/// Chip errors in a row before a join waits [`RETRY_AFTER`], and the pause
+/// before the chip is powered again.
 const JOIN_TRIES: u32 = 3;
 const RETRY_MS: u64 = 1000;
+/// A failed join is tried again after this (or at once for a new network).
+const RETRY_AFTER: Duration = Duration::from_secs(30);
 const COUNTS_PER_MS: u64 = soc::MCT_CLOCK_HZ as u64 / 1000;
 
 const RX_FRAMES: usize = 16;
@@ -102,7 +113,8 @@ impl Settings {
     }
 }
 
-/// Set once by CPU0 before CPU3 starts (leaked), only read after.
+/// Set once by CPU0 before CPU3 starts (leaked), only read after. Its
+/// network is the one at boot: [`NETWORK`] is the one now.
 static SETTINGS: AtomicPtr<Settings> = AtomicPtr::new(core::ptr::null_mut());
 
 fn settings() -> &'static Settings {
@@ -110,6 +122,20 @@ fn settings() -> &'static Settings {
     assert!(!p.is_null(), "set before CPU3 starts");
     // SAFETY: a leaked Box, never written after it was set.
     unsafe { &*p }
+}
+
+fn settings_if_set() -> Option<&'static Settings> {
+    let p = SETTINGS.load(Ordering::Acquire);
+    // SAFETY: as `settings`.
+    (!p.is_null()).then(|| unsafe { &*p })
+}
+
+/// Whether `key` (a line's, before `=`) is one of the network's: the ones
+/// a new network replaces in the file.
+fn network_key(key: &[u8]) -> bool {
+    key.eq_ignore_ascii_case(b"ssid")
+        || key.eq_ignore_ascii_case(b"password")
+        || key.eq_ignore_ascii_case(b"psk")
 }
 
 /// `key=value` lines (uart_boot's `settings.rs` rules): `#` lines are
@@ -156,33 +182,106 @@ fn parse(text: &[u8]) -> Settings {
     s
 }
 
-// --- state shared with CPU0 -------------------------------------------------------------------
+/// `system/wifi.txt` with `network` in it (None: none): its other lines
+/// (band, hostname, comments) kept, the network's replaced. The file is
+/// uart_boot's and ferrite-ui-xl's too.
+fn save_network(network: Option<(&str, &str)>) -> Result<(), String> {
+    let old = storage::read(storage::SYSTEM_DIR, WIFI_FILE, 4096).unwrap_or_default();
+    let mut text = String::new();
+    for line in String::from_utf8_lossy(&old).lines() {
+        let key = line.split('=').next().unwrap_or("").trim();
+        if line.contains('=') && !line.trim_start().starts_with('#') && network_key(key.as_bytes())
+        {
+            continue;
+        }
+        if !line.trim().is_empty() {
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    if let Some((ssid, password)) = network {
+        text.push_str(&format!("ssid={ssid}\npassword={password}\n"));
+    }
+    storage::write(storage::SYSTEM_DIR, WIFI_FILE, text.as_bytes())
+}
+
+// --- state shared with the other cores ---------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum State {
+    /// no network to be on (or no chip)
     Off = 0,
+    /// joining, or joined and waiting for an address
     Joining = 1,
     Up = 2,
+    /// the last join failed: tried again a while later
     Failed = 3,
 }
 
 static STATE: AtomicU8 = AtomicU8::new(State::Off as u8);
+/// CPU3 runs the chip: networks can be scanned and joined.
+static CHIP: AtomicBool = AtomicBool::new(false);
 
 /// What the join found (CPU3 writes, any core reads; `Device.Info`): the
-/// signal (dBm) and channel of the access point, the chip's address (6
-/// bytes, 0: not yet), the address DHCP gave (0: none).
+/// signal (dBm) and channel of the access point (0: not joined), the
+/// chip's address (6 bytes, 0: not yet), the address DHCP gave (0: none).
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
 static CHANNEL: AtomicU8 = AtomicU8::new(0);
 static MAC: AtomicU64 = AtomicU64::new(0);
 static IP: AtomicU32 = AtomicU32::new(0);
 
+/// The network to be on (ssid, password; None: none), the file's.
+static NETWORK: SpinLock<Option<(String, String)>> = SpinLock::new(None);
+/// Why the last join failed ("" when it didn't).
+static ERROR: SpinLock<String> = SpinLock::new(String::new());
+/// What the last scan found, the strongest first.
+static FOUND: SpinLock<Vec<Found>> = SpinLock::new(Vec::new());
+/// A scan asked for; one running; scans done.
+static SCAN_WANTED: AtomicBool = AtomicBool::new(false);
+static SCANNING: AtomicBool = AtomicBool::new(false);
+static SCANS: AtomicU32 = AtomicU32::new(0);
+/// The network changed: leave the one joined.
+static REJOIN: AtomicBool = AtomicBool::new(false);
+/// Wakes the WiFi task (CPU3) for one of those.
+static WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// A network a scan found.
+#[derive(Clone)]
+struct Found {
+    ssid: String,
+    rssi: i16,
+    channel: u8,
+    /// it asks for a key
+    secure: bool,
+    /// it is one this can join (WPA2-Personal)
+    supported: bool,
+}
+
+/// What a scan's result says, kept in `found` (one per name, the
+/// strongest).
+fn note(found: &mut Vec<Found>, bss: &bcm4334::Bss, rsn: &[u8]) {
+    let ssid = String::from_utf8_lossy(&bss.ssid[..usize::from(bss.ssid_length)]).into_owned();
+    if ssid.is_empty() || ssid.contains(['\t', '\n']) {
+        return;
+    }
+    let f = Found {
+        secure: !rsn.is_empty(),
+        supported: wpa::rsn_supported(rsn) && rsn.len() <= wpa::RSN_MAX,
+        ssid,
+        rssi: bss.rssi,
+        channel: bss.channel,
+    };
+    match found.iter_mut().find(|k| k.ssid == f.ssid) {
+        Some(k) if k.rssi < f.rssi => *k = f,
+        Some(_) => {}
+        None => found.push(f),
+    }
+}
+
 /// A fact about the WiFi (`Ferrite.Device.Info`'s `wifi...` and
 /// `hostname` keys).
 pub fn info(key: &str) -> Option<String> {
-    let p = SETTINGS.load(Ordering::Acquire);
-    // SAFETY: as `settings`: a leaked Box, never written after it was set.
-    let s = (!p.is_null()).then(|| unsafe { &*p });
     let joined = CHANNEL.load(Ordering::Acquire) != 0;
     match key {
         "wifi" => Some(String::from(match STATE.load(Ordering::Acquire) {
@@ -191,8 +290,34 @@ pub fn info(key: &str) -> Option<String> {
             3 => "failed",
             _ => "off",
         })),
-        "wifi.ssid" => s.map(|s| s.ssid.clone()),
-        "hostname" => Some(s.map_or(String::from(DEFAULT_HOSTNAME), |s| s.hostname.clone())),
+        "wifi.available" => Some(String::from(if CHIP.load(Ordering::Acquire) {
+            "yes"
+        } else {
+            "no"
+        })),
+        "wifi.ssid" => NETWORK.lock().as_ref().map(|n| n.0.clone()),
+        "wifi.error" => Some(ERROR.lock().clone()).filter(|e| !e.is_empty()),
+        "wifi.scanning" => Some(String::from(if SCANNING.load(Ordering::Acquire) {
+            "yes"
+        } else {
+            "no"
+        })),
+        "wifi.scans" => Some(SCANS.load(Ordering::Acquire).to_string()),
+        // a line a network: name, dBm, channel, secure (1/0), supported (1/0)
+        "wifi.networks" => {
+            let found = FOUND.lock().clone();
+            let mut out = String::new();
+            for f in found {
+                out.push_str(&format!(
+                    "{}\t{}\t{}\t{}\t{}\n",
+                    f.ssid, f.rssi, f.channel, f.secure as u8, f.supported as u8
+                ));
+            }
+            Some(out)
+        }
+        "hostname" => {
+            Some(settings_if_set().map_or(String::from(DEFAULT_HOSTNAME), |s| s.hostname.clone()))
+        }
         "wifi.signal" if joined => Some(SIGNAL.load(Ordering::Relaxed).to_string()),
         "wifi.channel" if joined => Some(CHANNEL.load(Ordering::Relaxed).to_string()),
         "wifi.mac" => match MAC.load(Ordering::Relaxed).to_be_bytes() {
@@ -212,6 +337,59 @@ pub fn info(key: &str) -> Option<String> {
     }
 }
 
+/// Asks for a scan (any core; `Settings.Set("wifi.scan")`): whether there
+/// is a chip to scan with. A joined network's traffic stops while it
+/// runs (some seconds).
+pub fn scan() -> bool {
+    if !CHIP.load(Ordering::Acquire) {
+        return false;
+    }
+    SCAN_WANTED.store(true, Ordering::Release);
+    WAKE.signal(());
+    true
+}
+
+/// Makes `ssid` (WPA2-Personal, `password` 8 to 63 characters) the network
+/// to be on, saved in `system/wifi.txt` (any core): whether it took it.
+pub fn connect(ssid: &str, password: &str) -> bool {
+    let fits = |t: &str| !t.contains(['\n', '\r']) && t.trim() == t;
+    if !CHIP.load(Ordering::Acquire)
+        || ssid.is_empty()
+        || ssid.len() > 32
+        || !(8..=63).contains(&password.len())
+        || !fits(ssid)
+        || !fits(password)
+    {
+        return false;
+    }
+    if let Err(e) = save_network(Some((ssid, password))) {
+        say!("net: {WIFI_FILE} not saved: {e}");
+        return false;
+    }
+    *NETWORK.lock() = Some((String::from(ssid), String::from(password)));
+    ERROR.lock().clear();
+    REJOIN.store(true, Ordering::Release);
+    WAKE.signal(());
+    true
+}
+
+/// Leaves the network and takes it out of `system/wifi.txt` (any core):
+/// whether there was one.
+pub fn forget() -> bool {
+    if NETWORK.lock().is_none() {
+        return false;
+    }
+    if let Err(e) = save_network(None) {
+        say!("net: {WIFI_FILE} not saved: {e}");
+        return false;
+    }
+    *NETWORK.lock() = None;
+    ERROR.lock().clear();
+    REJOIN.store(true, Ordering::Release);
+    WAKE.signal(());
+    true
+}
+
 /// Whether CPU3 serves (or is joining): CPU0 then stays up after a run.
 pub fn active() -> bool {
     matches!(STATE.load(Ordering::Acquire), 1 | 2)
@@ -220,20 +398,11 @@ pub fn active() -> bool {
 // --- bring-up -----------------------------------------------------------------------------------
 
 /// CPU0 at boot, after storage, the GIC and `embassy::init`: reads the
-/// settings, powers the chip, starts CPU3. Not fatal on any error.
+/// settings, powers the chip, starts CPU3 (with the chip's files, a
+/// network or not: one can be joined later). Not fatal on any error.
 pub fn start(pmic: Max77686, mct: Mct) {
-    let Some(text) = storage::read(storage::SYSTEM_DIR, WIFI_FILE, 4096) else {
-        say!("net: off (no {}/{WIFI_FILE})", storage::SYSTEM_DIR);
-        return;
-    };
+    let text = storage::read(storage::SYSTEM_DIR, WIFI_FILE, 4096).unwrap_or_default();
     let mut s = parse(&text);
-    if s.ssid.is_empty() {
-        say!(
-            "net: off ({}/{WIFI_FILE} names no network)",
-            storage::SYSTEM_DIR
-        );
-        return;
-    }
     let fw = storage::read(storage::SYSTEM_DIR, FW_FILE, 2 << 20);
     let nv = storage::read(storage::SYSTEM_DIR, NVRAM_FILE, 64 << 10);
     let (Some(fw), Some(nv)) = (fw, nv) else {
@@ -243,18 +412,24 @@ pub fn start(pmic: Max77686, mct: Mct) {
         );
         return;
     };
+    if s.ssid.is_empty() {
+        say!("net: no network in {}/{WIFI_FILE}", storage::SYSTEM_DIR);
+    } else {
+        *NETWORK.lock() = Some((s.ssid.clone(), s.password.clone()));
+        STATE.store(State::Joining as u8, Ordering::Release);
+    }
     s.firmware = Box::leak(fw.into_boxed_slice());
     s.nvram = Box::leak(nv.into_boxed_slice());
     s.pmic = Some(pmic);
     SETTINGS.store(Box::leak(Box::new(s)), Ordering::Release);
     if let Err(e) = bcm4334::power_on(pmic, mct) {
         say!("net: chip power ERROR {e:?}");
+        STATE.store(State::Off as u8, Ordering::Release);
         return;
     }
-    STATE.store(State::Joining as u8, Ordering::Release);
     if let Err(e) = smp::start_cpu(CORE, cpu3) {
         say!("net: CPU{CORE} ERROR {e:?}");
-        STATE.store(State::Failed as u8, Ordering::Release);
+        STATE.store(State::Off as u8, Ordering::Release);
     }
 }
 
@@ -271,16 +446,9 @@ fn report(activity: Activity) {
     }
 }
 
-struct Joined {
-    chip: Bcm4334,
-    supplicant: Supplicant,
-    seed: u64,
-}
-
-/// The chip (powered) started, the named network joined, as uart_boot.
-fn join(mct: Mct) -> Result<Option<Joined>, Error> {
+/// The chip (powered) started, its firmware loaded, its radio ready.
+fn bring_up(mct: Mct) -> Result<Bcm4334, Error> {
     let s = settings();
-    let begin = mct.count();
     let (mut chip, _rate) = Bcm4334::start(Sdhci::new()?, mct, bcm4334::HIGH_SPEED_MAX_HZ)?;
     chip.attach()?;
     chip.load_firmware(s.firmware, s.nvram)?;
@@ -289,13 +457,57 @@ fn join(mct: Mct) -> Result<Option<Joined>, Error> {
     chip.disable_glomming()?;
     let mut address = [0; 32];
     chip.get_variable("cur_etheraddr", &mut address)?;
-    let mut own = [0; 6];
-    own.copy_from_slice(&address[..6]);
     let mut mac = [0; 8];
-    mac[2..].copy_from_slice(&own);
+    mac[2..].copy_from_slice(&address[..6]);
     MAC.store(u64::from_be_bytes(mac), Ordering::Relaxed);
     chip.prepare_radio()?;
+    Ok(chip)
+}
 
+/// The chip's address (after `bring_up`).
+fn own() -> [u8; 6] {
+    let b = MAC.load(Ordering::Relaxed).to_be_bytes();
+    [b[2], b[3], b[4], b[5], b[6], b[7]]
+}
+
+/// Power off, a pause, power on, `bring_up` (the chip from reset, as a
+/// join some access points refused needs).
+fn restart_chip(mct: Mct) -> Result<Bcm4334, Error> {
+    bcm4334::power_off();
+    let at = mct.count();
+    while mct.count() - at < RETRY_MS * COUNTS_PER_MS {
+        core::hint::spin_loop();
+    }
+    let pmic = settings().pmic.expect("set with the settings");
+    bcm4334::power_on(pmic, mct)?;
+    bring_up(mct)
+}
+
+/// Scans (the chip up, joined or not), into [`FOUND`].
+fn scan_now(chip: &mut Bcm4334) {
+    SCANNING.store(true, Ordering::Release);
+    let mut found = Vec::new();
+    let r = chip.scan(SCAN_TIMEOUT_MS, |bss, rsn| note(&mut found, bss, rsn));
+    if let Err(e) = r {
+        say!("net: scan ERROR {e:?}");
+    }
+    found.sort_by_key(|f| core::cmp::Reverse(f.rssi));
+    *FOUND.lock() = found;
+    SCANS.fetch_add(1, Ordering::AcqRel);
+    SCANNING.store(false, Ordering::Release);
+}
+
+/// Joins `ssid` with `password`, as uart_boot (the scan's results kept
+/// too). `Ok(Err(why))`: not joined, for a reason a person can act on.
+fn join(
+    chip: &mut Bcm4334,
+    ssid: &str,
+    password: &str,
+    mct: Mct,
+) -> Result<Result<Supplicant, &'static str>, Error> {
+    let s = settings();
+    let begin = mct.count();
+    let own = own();
     struct Target {
         bssid: [u8; 6],
         rssi: i16,
@@ -304,14 +516,17 @@ fn join(mct: Mct) -> Result<Option<Joined>, Error> {
         rsn_length: usize,
     }
     let mut target: Option<Target> = None;
+    let mut found = Vec::new();
     let mut pool = Hmac::new(&own).sign(&[&mct.count().to_le_bytes()[..]]);
-    chip.scan(SCAN_TIMEOUT_MS, |bss, rsn| {
+    SCANNING.store(true, Ordering::Release);
+    let scanned = chip.scan(SCAN_TIMEOUT_MS, |bss, rsn| {
+        note(&mut found, bss, rsn);
         pool = Hmac::new(&pool).sign(&[
             &mct.count().to_le_bytes()[..],
             &bss.bssid,
             &bss.rssi.to_le_bytes(),
         ]);
-        let named = s.ssid.as_bytes() == &bss.ssid[..usize::from(bss.ssid_length)];
+        let named = ssid.as_bytes() == &bss.ssid[..usize::from(bss.ssid_length)];
         if named
             && s.band_allows(bss.channel)
             && wpa::rsn_supported(rsn)
@@ -328,12 +543,17 @@ fn join(mct: Mct) -> Result<Option<Joined>, Error> {
                 rsn_length: rsn.len(),
             });
         }
-    })?;
+    });
+    found.sort_by_key(|f| core::cmp::Reverse(f.rssi));
+    *FOUND.lock() = found;
+    SCANS.fetch_add(1, Ordering::AcqRel);
+    SCANNING.store(false, Ordering::Release);
+    scanned?;
     let Some(target) = target else {
-        say!("net: network {} not found (or not in its band)", s.ssid);
-        return Ok(None);
+        say!("net: network {ssid} not found (or not in its band)");
+        return Ok(Err("Network not found"));
     };
-    let key = crypto::wpa_key(s.password.as_bytes(), s.ssid.as_bytes());
+    let key = crypto::wpa_key(password.as_bytes(), ssid.as_bytes());
     let mut nonce = [0; 32];
     crypto::prf(
         &pool,
@@ -341,8 +561,6 @@ fn join(mct: Mct) -> Result<Option<Joined>, Error> {
         &mct.count().to_le_bytes(),
         &mut nonce,
     );
-    let mut seed = [0; 8];
-    crypto::prf(&pool, b"Stack seed", &mct.count().to_le_bytes(), &mut seed);
     let Some(mut supplicant) = Supplicant::new(
         key,
         own,
@@ -351,62 +569,57 @@ fn join(mct: Mct) -> Result<Option<Joined>, Error> {
         nonce,
     ) else {
         say!("net: the access point asks for what this cannot do");
-        return Ok(None);
+        return Ok(Err("Its security isn't supported (WPA2-Personal only)"));
     };
-    chip.connect(s.ssid.as_bytes(), &mut supplicant, JOIN_TIMEOUT_MS, report)?;
+    match chip.connect(ssid.as_bytes(), &mut supplicant, JOIN_TIMEOUT_MS, report) {
+        Ok(()) => {}
+        // the handshake never ended: the key is the likely cause
+        Err(Error::JoinTimeout) => {
+            say!("net: {ssid}: no handshake (the password?)");
+            return Ok(Err("Couldn't connect: check the password"));
+        }
+        Err(e) => return Err(e),
+    }
     SIGNAL.store(i32::from(target.rssi), Ordering::Relaxed);
     CHANNEL.store(target.channel, Ordering::Release);
     say!(
         "net: joined {} in {} ms, channel {}, {} dBm",
-        s.ssid,
+        ssid,
         (mct.count() - begin) / COUNTS_PER_MS,
         target.channel,
         target.rssi
     );
-    Ok(Some(Joined {
-        chip,
-        supplicant,
-        seed: u64::from_le_bytes(seed),
-    }))
+    Ok(Ok(supplicant))
 }
 
 fn cpu3(_core: usize) -> ! {
     Gic::new().init_this_cpu();
     cpu::enable_irq();
     let mct = Mct::new();
-    let mut tries = 1;
-    let joined = loop {
-        match join(mct) {
-            Ok(Some(j)) => break j,
-            Ok(None) => {
-                STATE.store(State::Failed as u8, Ordering::Release);
-                cpu::halt()
+    let mut chip = None;
+    for tries in 1..=JOIN_TRIES {
+        let r = if tries == 1 {
+            bring_up(mct)
+        } else {
+            restart_chip(mct)
+        };
+        match r {
+            Ok(c) => {
+                chip = Some(c);
+                break;
             }
-            // Started by uart_boot's POST /boot, the first join is refused
-            // (JoinFailed, status 1): the access point still holds uart_boot's
-            // association. The chip from reset again, a little later, joins.
-            Err(e) if tries < JOIN_TRIES => {
-                say!("net: WiFi ERROR {e:?}, trying again");
-                tries += 1;
-                bcm4334::power_off();
-                let at = mct.count();
-                while mct.count() - at < RETRY_MS * COUNTS_PER_MS {
-                    core::hint::spin_loop();
-                }
-                let pmic = settings().pmic.expect("set with the settings");
-                if let Err(e) = bcm4334::power_on(pmic, mct) {
-                    say!("net: chip power ERROR {e:?}");
-                    STATE.store(State::Failed as u8, Ordering::Release);
-                    cpu::halt()
-                }
-            }
-            Err(e) => {
-                say!("net: WiFi ERROR {e:?}");
-                STATE.store(State::Failed as u8, Ordering::Release);
-                cpu::halt()
-            }
+            Err(e) => say!("net: WiFi chip ERROR {e:?}"),
         }
+    }
+    let Some(chip) = chip else {
+        STATE.store(State::Off as u8, Ordering::Release);
+        cpu::halt()
     };
+    CHIP.store(true, Ordering::Release);
+    let own = own();
+    let pool = Hmac::new(&own).sign(&[&mct.count().to_le_bytes()[..]]);
+    let mut seed = [0; 8];
+    crypto::prf(&pool, b"Stack seed", &mct.count().to_le_bytes(), &mut seed);
     let mut dhcp = DhcpConfig::default();
     dhcp.hostname = settings().hostname.as_str().try_into().ok();
     // SAFETY: the only references to these, taken once, before any task runs.
@@ -416,15 +629,19 @@ fn cpu3(_core: usize) -> ! {
             &mut *addr_of_mut!(RESOURCES),
         )
     };
-    let (device, runner) = wifi::new(state, joined.chip, joined.supplicant, report);
-    // `wifi::new` routes the host wake interrupt to CPU0: its task runs here.
+    let (device, port) = wifi::port(state, own);
+    // `wifi::port` routes the host wake interrupt to CPU0: its task runs here.
     if let Some(eint) = bcm4334::HOST_WAKE.eint() {
         Gic::new().set_target(eint.irq(), CORE);
     }
-    let (stack, net_runner) =
-        embassy_net::new(device, Config::dhcpv4(dhcp), resources, joined.seed);
+    let (stack, net_runner) = embassy_net::new(
+        device,
+        Config::dhcpv4(dhcp),
+        resources,
+        u64::from_le_bytes(seed),
+    );
     embassy::run(|spawner| {
-        spawner.spawn(wifi_task(runner).unwrap());
+        spawner.spawn(wifi_task(chip, port).unwrap());
         spawner.spawn(net_task(net_runner).unwrap());
         spawner.spawn(dhcp_task(stack).unwrap());
         for _ in 0..SERVERS {
@@ -433,11 +650,75 @@ fn cpu3(_core: usize) -> ! {
     })
 }
 
+/// The network wanted, joined and served; scans and changes of network as
+/// they are asked for; a lost or failed one tried again a while later.
 #[embassy_executor::task]
-async fn wifi_task(runner: wifi::Runner<'static>) {
-    let error = runner.run().await;
-    STATE.store(State::Failed as u8, Ordering::Release);
-    say!("net: WiFi stopped: {error:?}");
+async fn wifi_task(chip: Bcm4334, mut port: wifi::Port<'static>) {
+    let mct = Mct::new();
+    let mut chip = chip;
+    let mut joined: Option<Supplicant> = None;
+    let mut errors = 0;
+    loop {
+        if SCAN_WANTED.swap(false, Ordering::AcqRel) {
+            scan_now(&mut chip);
+        }
+        if REJOIN.swap(false, Ordering::AcqRel) && joined.take().is_some() {
+            let _ = chip.disassociate();
+            CHANNEL.store(0, Ordering::Release);
+            say!("net: left the network");
+        }
+        if let Some(supplicant) = joined.as_mut() {
+            if STATE.load(Ordering::Acquire) != State::Up as u8 {
+                STATE.store(State::Joining as u8, Ordering::Release);
+            }
+            match port.serve(&mut chip, supplicant, report, WAKE.wait()).await {
+                wifi::Served::Stopped => {}
+                wifi::Served::Lost(e) => {
+                    say!("net: WiFi lost: {e:?}, joining again");
+                    joined = None;
+                    CHANNEL.store(0, Ordering::Release);
+                    STATE.store(State::Joining as u8, Ordering::Release);
+                }
+            }
+            continue;
+        }
+        let Some((ssid, password)) = NETWORK.lock().clone() else {
+            STATE.store(State::Off as u8, Ordering::Release);
+            WAKE.wait().await;
+            continue;
+        };
+        STATE.store(State::Joining as u8, Ordering::Release);
+        match join(&mut chip, &ssid, &password, mct) {
+            Ok(Ok(supplicant)) => {
+                joined = Some(supplicant);
+                errors = 0;
+                ERROR.lock().clear();
+            }
+            Ok(Err(why)) => {
+                *ERROR.lock() = String::from(why);
+                STATE.store(State::Failed as u8, Ordering::Release);
+                // again a while later, or at once for a new network
+                let _ = with_timeout(RETRY_AFTER, WAKE.wait()).await;
+            }
+            // Started by uart_boot's POST /boot, the first join is refused
+            // (JoinFailed, status 1): the access point still holds uart_boot's
+            // association. The chip from reset again, a little later, joins.
+            Err(e) => {
+                say!("net: WiFi ERROR {e:?}");
+                errors += 1;
+                match restart_chip(mct) {
+                    Ok(c) => chip = c,
+                    Err(e) => say!("net: WiFi chip ERROR {e:?}"),
+                }
+                if errors >= JOIN_TRIES {
+                    *ERROR.lock() = format!("Couldn't connect ({e:?})");
+                    STATE.store(State::Failed as u8, Ordering::Release);
+                    let _ = with_timeout(RETRY_AFTER, WAKE.wait()).await;
+                    errors = 0;
+                }
+            }
+        }
+    }
 }
 
 #[embassy_executor::task]
@@ -450,7 +731,10 @@ async fn dhcp_task(stack: Stack<'static>) {
     loop {
         stack.wait_config_up().await;
         if let Some(c) = stack.config_v4() {
-            IP.store(u32::from_be_bytes(c.address.address().octets()), Ordering::Relaxed);
+            IP.store(
+                u32::from_be_bytes(c.address.address().octets()),
+                Ordering::Relaxed,
+            );
             STATE.store(State::Up as u8, Ordering::Release);
             say!(
                 "net: http://{}/ ({})",
@@ -460,6 +744,9 @@ async fn dhcp_task(stack: Stack<'static>) {
         }
         stack.wait_config_down().await;
         IP.store(0, Ordering::Relaxed);
+        if STATE.load(Ordering::Acquire) == State::Up as u8 {
+            STATE.store(State::Joining as u8, Ordering::Release);
+        }
     }
 }
 
@@ -705,7 +992,9 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
             let pid = num("pid").map(|p| p as u32);
             let sent = match pid {
                 // a touch: to the window under it
-                None if (-4..=-2).contains(&msg.what) => crate::touch::send(msg.what, msg.arg, msg.at),
+                None if (-4..=-2).contains(&msg.what) => {
+                    crate::touch::send(msg.what, msg.arg, msg.at)
+                }
                 _ => procs::send(pid, msg),
             };
             match sent {

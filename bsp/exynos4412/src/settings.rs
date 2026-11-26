@@ -3,7 +3,7 @@
 //! `storage::DIR` (`xxl/settings.txt`, `key=value` lines) and applied at
 //! boot. An app's change takes effect at once (the backlight by CPU0, in
 //! [`service`], the PWM being CPU0's) and is saved a second after the last
-//! one (a slider sets many).
+//! one (a slider sets many). The WiFi's commands go to `net`.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -107,6 +107,14 @@ pub fn set(key: &str, value: &str) -> bool {
             }
             true
         }
+        // the WiFi's commands (`Ferrite.Wifi`): a scan; the network to be
+        // on, the name and the password on two lines; none
+        "wifi.scan" => crate::net::scan(),
+        "wifi.connect" => match value.split_once('\n') {
+            Some((ssid, password)) => crate::net::connect(ssid, password),
+            None => false,
+        },
+        "wifi.forget" => crate::net::forget(),
         _ => false,
     }
 }

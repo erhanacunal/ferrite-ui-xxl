@@ -9,6 +9,7 @@ public delegate void TextHandler(string text);
 // Left / Right / Home / End move it; Enter submits (OnSubmit) and lets
 // the focus go (the keyboard hides). A text longer than the box scrolls
 // to keep the caret in sight; the caret blinks while it has the focus.
+// `Password`: each character shown as a dot (Android's textPassword).
 public class TextField : View {
     private string text = "";
     private string hint = "";
@@ -61,6 +62,26 @@ public class TextField : View {
 
     public int TextSize => size;
 
+    // the characters shown as dots
+    private bool password;
+    public bool Password {
+        get { return password; }
+        set {
+            if (password != value) {
+                password = value;
+                Edited(false);
+            }
+        }
+    }
+
+    // the text as drawn
+    private string Shown(string t) {
+        if (!password) { return t; }
+        char[] dots = new char[t.Length];
+        for (int i = 0; i < dots.Length; i++) { dots[i] = '•'; }
+        return string.FromChars(dots);
+    }
+
     public override bool WantsKeyboard => true;
 
     public TextField(string text = "", string hint = "", int size = 28, TextHandler onChanged = null,
@@ -96,10 +117,10 @@ public class TextField : View {
         if (text.Length == 0) {
             canvas.DrawText(Pad, baseline, hint, size, hintColor);
         } else {
-            canvas.DrawText(Pad - scroll, baseline, text, size, color);
+            canvas.DrawText(Pad - scroll, baseline, Shown(text), size, color);
         }
         if (Focused && caretOn) {
-            int x = Pad - scroll + Screen.TextWidth(text.Substring(0, caret), size);
+            int x = Pad - scroll + Screen.TextWidth(Shown(text.Substring(0, caret)), size);
             canvas.FillRect(x, top, 2, line, accent);
         }
         canvas.Restore();
@@ -121,7 +142,7 @@ public class TextField : View {
         int best = 0;
         int far = int.Abs(x);
         for (int i = 1; i <= text.Length; i++) {
-            int d = int.Abs(Screen.TextWidth(text.Substring(0, i), size) - x);
+            int d = int.Abs(Screen.TextWidth(Shown(text.Substring(0, i)), size) - x);
             if (d < far) {
                 far = d;
                 best = i;
@@ -193,10 +214,10 @@ public class TextField : View {
             scroll = 0;
             return;
         }
-        int x = Screen.TextWidth(text.Substring(0, caret), size);
+        int x = Screen.TextWidth(Shown(text.Substring(0, caret)), size);
         if (x - scroll > room) { scroll = x - room; }
         if (x < scroll) { scroll = x; }
-        int most = int.Max(0, Screen.TextWidth(text, size) - room);
+        int most = int.Max(0, Screen.TextWidth(Shown(text), size) - room);
         if (scroll > most) { scroll = most; }
         if (scroll < 0) { scroll = 0; }
     }

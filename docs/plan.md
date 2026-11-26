@@ -1055,6 +1055,29 @@ opaque.
   by their translation) and `Insert`. The frame clock was the panel's
   vsync already (`Vm::vsync`). Left: a faded group as one layer, a clip
   that turns (both in gfx and the GPU player).
+- 2026-11-26: Settings: joining and forgetting networks, live (the
+  user's choice: as Android, no restart; the network saved in
+  `system/wifi.txt` itself, uart_boot's and xl's too, so forgetting
+  asks first and says the boot loader loses it). The HAL's
+  `wifi::port` / `Port::serve`: the stack made once with its link down,
+  a chip served while joined until it is lost or told to stop, so
+  `embassy_net` (sockets, DHCP) outlives the networks. `net.rs`: CPU3
+  runs the chip whenever its firmware is there (a network or none),
+  `wifi_task` scans, joins, serves, leaves and joins again as asked
+  (`net::scan` / `connect` / `forget` from any core: a flag and a
+  `Signal`); a failed join says why ("not found", "check the
+  password") and is tried again 30 s later; a lost one at once.
+  `wifi.txt` rewritten keeping its other lines. The commands are
+  settings (`wifi.scan`, `wifi.connect`, `wifi.forget`: the permission
+  `settings`), the results facts (`wifi.networks`, `wifi.scanning`,
+  `wifi.scans`, `wifi.error`, `wifi.available`); `lib/Wifi.fr`
+  (`Ferrite.Wifi`, `WifiNetwork`: Android's WifiManager) on them. The
+  page: the saved network (Forget; a tap when it failed asks the
+  password again), Available networks (Refresh; a lock on secured ones,
+  the ones it can't join dimmed), the details below; Android's
+  password dialog (`TextField.Password`, Show password). The sim's
+  WiFi: four networks, `ferrite123` the password; golden `settings`
+  forgets, fails with a wrong password, joins.
 - 2026-11-26: Settings, section 2: Network & internet. `Ferrite.Device`
   (`lib/Device.fr`: facts by key, any app reads them; `System::info`):
   the WiFi's state, network, address, signal and channel when it joined,

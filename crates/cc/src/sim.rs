@@ -152,7 +152,12 @@ impl Sim {
     pub fn new(packages: Box<dyn Packages>) -> Sim {
         // the apps' files: in memory, none yet (`fr sim --data` changes it)
         crate::files::use_memory();
-        system_view(|s| s.brightness = SIM_BRIGHTNESS);
+        system_view(|s| {
+            s.brightness = SIM_BRIGHTNESS;
+            s.wifi = Some(SIM_NETWORKS[0].0.into());
+            s.wifi_failed = false;
+            s.scans = 1;
+        });
         Sim {
             now: 0,
             wm: Manager::new(WIDTH, HEIGHT, BAR_HEIGHT),
@@ -173,6 +178,11 @@ impl Sim {
     /// Setting `key` as an app reads it (`Settings.Get`).
     pub fn setting(&self, key: &str) -> Option<String> {
         ferrite_vm::System::setting(&SIM_SYSTEM, key)
+    }
+
+    /// A fact as an app reads it (`Device.Info`).
+    pub fn setting_info(&self, key: &str) -> Option<String> {
+        ferrite_vm::System::info(&SIM_SYSTEM, key)
     }
 
     /// As the board boots: the status bar, the launcher, then `apps`.
@@ -510,6 +520,16 @@ enum Ask {
     Send(u32, i32, i32, Option<String>),
 }
 
+/// The networks the sim's WiFi finds: name, dBm, channel, secure,
+/// supported. Each one's password is [`SIM_PASSWORD`].
+const SIM_NETWORKS: [(&str, i32, u8, bool, bool); 4] = [
+    ("Ferrite Sim", -52, 6, true, true),
+    ("Workshop", -63, 1, true, true),
+    ("Guest", -71, 11, false, false),
+    ("Office 5G", -80, 36, true, true),
+];
+const SIM_PASSWORD: &str = "ferrite123";
+
 /// `Settings.Brightness` when a sim starts.
 const SIM_BRIGHTNESS: u8 = 50;
 
@@ -519,6 +539,11 @@ struct SystemView {
     apps: Vec<(String, String)>,
     /// `Settings.Brightness`, 0..=100 (the sim has no GPU: "gpu" is off)
     brightness: u8,
+    /// the WiFi: the saved network (None: none), whether the last join
+    /// failed, scans done
+    wifi: Option<String>,
+    wifi_failed: bool,
+    scans: u32,
     running: Vec<(u32, String)>,
     next_pid: u32,
     asks: Vec<Ask>,
@@ -577,21 +602,36 @@ impl ferrite_vm::System for SimSystem {
         system_view(|s| s.asks.push(Ask::Recents));
     }
 
-    /// The sim's device: a WiFi joined, always the same.
+    /// The sim's device: a WiFi that finds [`SIM_NETWORKS`] and joins
+    /// one at once (with [`SIM_PASSWORD`]).
     fn info(&self, key: &str) -> Option<String> {
-        Some(
-            match key {
-                "wifi" => "connected",
-                "wifi.ssid" => "Ferrite Sim",
-                "wifi.ip" => "10.0.2.15",
-                "wifi.signal" => "-52",
-                "wifi.channel" => "6",
-                "wifi.mac" => "02:00:00:00:00:01",
-                "hostname" => "sim",
+        system_view(|s| {
+            let on = s.wifi.as_deref();
+            let found = on.and_then(|n| SIM_NETWORKS.iter().find(|k| k.0 == n));
+            let joined = found.filter(|_| !s.wifi_failed);
+            Some(match key {
+                "wifi" => match (on, joined) {
+                    (None, _) => "off".into(),
+                    (Some(_), None) => "failed".into(),
+                    _ => "connected".into(),
+                },
+                "wifi.available" => "yes".into(),
+                "wifi.ssid" => on?.into(),
+                "wifi.error" if s.wifi_failed => "Couldn't connect: check the password".into(),
+                "wifi.scanning" => "no".into(),
+                "wifi.scans" => s.scans.to_string(),
+                "wifi.networks" => SIM_NETWORKS
+                    .iter()
+                    .map(|n| format!("{}\t{}\t{}\t{}\t{}\n", n.0, n.1, n.2, n.3 as u8, n.4 as u8))
+                    .collect(),
+                "wifi.ip" => joined.map(|_| "10.0.2.15".to_string())?,
+                "wifi.signal" => joined.map(|n| n.1.to_string())?,
+                "wifi.channel" => joined.map(|n| n.2.to_string())?,
+                "wifi.mac" => "02:00:00:00:00:01".into(),
+                "hostname" => "sim".into(),
                 _ => return None,
-            }
-            .into(),
-        )
+            })
+        })
     }
 
     fn setting(&self, key: &str) -> Option<String> {
@@ -613,6 +653,25 @@ impl ferrite_vm::System for SimSystem {
                 _ => false,
             },
             ("gpu", "off") => true,
+            ("wifi.scan", _) => {
+                system_view(|s| s.scans += 1);
+                true
+            }
+            ("wifi.connect", v) => match v.split_once('\n') {
+                Some((ssid, password)) if (8..=63).contains(&password.len()) => {
+                    system_view(|s| {
+                        let known = SIM_NETWORKS.iter().any(|n| n.0 == ssid && n.4);
+                        s.wifi = Some(ssid.into());
+                        s.wifi_failed = !known || password != SIM_PASSWORD;
+                    });
+                    true
+                }
+                _ => false,
+            },
+            ("wifi.forget", _) => system_view(|s| {
+                s.wifi_failed = false;
+                s.wifi.take().is_some()
+            }),
             _ => false,
         }
     }

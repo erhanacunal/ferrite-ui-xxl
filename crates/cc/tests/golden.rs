@@ -452,16 +452,54 @@ fn settings() {
     assert!(s.pid(SETTINGS).is_some(), "{:?}", s.log);
     assert_eq!(s.setting("brightness").as_deref(), Some("50"));
     g.step(&s, "1-network", &[SETTINGS]);
+    // Forget: asked first, then the network is gone
+    s.tap(1176, 217);
+    s.run_for(SECOND);
+    g.step(&s, "2-forget-asked", &[SETTINGS]);
+    s.tap(852, 541);
+    s.run_for(SECOND);
+    assert_eq!(s.setting_info("wifi").as_deref(), Some("off"));
+    g.step(&s, "3-forgotten", &[SETTINGS]);
+    // Workshop: its password asked for, typed (console keys)
+    s.tap(600, 425);
+    s.run_for(SECOND);
+    let pid = s.pid(SETTINGS);
+    for k in "wrongpass".chars() {
+        s.send(pid, -1, k as i32, None);
+        s.run_for(sim::FRAME_US);
+    }
+    s.run_for(SECOND);
+    g.step(&s, "4-password", &[SETTINGS]);
+    // Connect: the wrong one, it says so
+    s.tap(843, 365);
+    s.run_for(SECOND);
+    assert_eq!(s.setting_info("wifi").as_deref(), Some("failed"));
+    g.step(&s, "5-wrong-password", &[SETTINGS]);
+    // the failed network tapped: asked again, the password shown this time
+    s.tap(700, 217);
+    s.run_for(SECOND);
+    s.tap(404, 305);
+    for k in "ferrite123".chars() {
+        s.send(pid, -1, k as i32, None);
+        s.run_for(sim::FRAME_US);
+    }
+    s.run_for(SECOND);
+    g.step(&s, "6-password-shown", &[SETTINGS]);
+    s.tap(843, 365);
+    s.run_for(SECOND);
+    assert_eq!(s.setting_info("wifi").as_deref(), Some("connected"));
+    assert_eq!(s.setting_info("wifi.ssid").as_deref(), Some("Workshop"));
+    g.step(&s, "7-connected", &[SETTINGS]);
     // the second section, Display
     s.tap(220, 287);
     s.run_for(SECOND);
-    g.step(&s, "1-display", &[SETTINGS]);
+    g.step(&s, "8-display", &[SETTINGS]);
     // the thumb dragged to the right: the backlight follows
     s.drag((846, 275), (1030, 275), 10);
     s.run_for(SECOND);
     let b: u32 = s.setting("brightness").unwrap().parse().unwrap();
     assert!((75..=85).contains(&b), "brightness {b}");
-    g.step(&s, "2-brighter", &[SETTINGS]);
+    g.step(&s, "9-brighter", &[SETTINGS]);
     // the GPU's row: nothing (there is none)
     s.tap(800, 405);
     s.run_for(SECOND);

@@ -1,0 +1,99 @@
+namespace Ferrite;
+
+// A network a scan found (Wifi.Networks()).
+public class WifiNetwork {
+    public string Ssid;
+    // dBm
+    public int Signal;
+    public int Channel;
+    // it asks for a password
+    public bool Secure;
+    // one the device can join (WPA2-Personal)
+    public bool Supported;
+
+    public WifiNetwork(string ssid, int signal, int channel, bool secure, bool supported) {
+        Ssid = ssid;
+        Signal = signal;
+        Channel = channel;
+        Secure = secure;
+        Supported = supported;
+    }
+
+    // 0..4 bars, by Android's thresholds
+    public int Bars => Wifi.BarsOf(Signal);
+}
+
+// The WiFi (Android's WifiManager, the little of it there is): its state,
+// the saved network, scanning, joining another, forgetting it. Reading
+// needs nothing; Scan, Connect and Forget need the permission `settings`.
+// The network is saved for the next boot (on the board: system/wifi.txt,
+// which uart_boot uses too: forgetting it leaves the board without WiFi
+// until one is joined again). One network at a time.
+public class Wifi {
+    // whether there is a WiFi chip that works
+    public static bool Available => Device.Info("wifi.available") == "yes";
+    // "off" (no network), "connecting", "connected" (with an address),
+    // "failed" (tried again a while later)
+    public static string State {
+        get {
+            string s = Device.Info(Device.Wifi);
+            return s == null ? "off" : s;
+        }
+    }
+    public static bool Connected => State == "connected";
+    // the saved network's name (null: none)
+    public static string Ssid => Device.Info(Device.WifiSsid);
+    // why the last join failed (null: it didn't)
+    public static string Error => Device.Info("wifi.error");
+    public static bool Scanning => Device.Info("wifi.scanning") == "yes";
+    // scans done so far: it grows when one ends
+    public static int Scans => Device.InfoInt("wifi.scans", 0);
+
+    // asks for a scan (a joined network's traffic stops for some seconds):
+    // whether it will run
+    public static bool Scan() {
+        return Settings.Set("wifi.scan", "");
+    }
+
+    // what the last scan found, the strongest first
+    public static WifiNetwork[] Networks() {
+        string text = Device.Info("wifi.networks");
+        if (text == null || text.Length == 0) { return new WifiNetwork[0]; }
+        string[] lines = text.Split('\n');
+        int n = 0;
+        WifiNetwork[] all = new WifiNetwork[lines.Length];
+        foreach (string line in lines) {
+            string[] f = line.Split('\t');
+            if (f.Length < 5) { continue; }
+            try {
+                all[n] = new WifiNetwork(f[0], int.Parse(f[1]), int.Parse(f[2]), f[3] == "1", f[4] == "1");
+                n++;
+            } catch (FormatException e) { }
+        }
+        WifiNetwork[] found = new WifiNetwork[n];
+        for (int i = 0; i < n; i++) { found[i] = all[i]; }
+        return found;
+    }
+
+    // makes `ssid` the network (saved), leaving the one joined: whether
+    // it took it (a WPA2 password is 8 to 63 characters)
+    public static bool Connect(string ssid, string password) {
+        if (ssid == null) { throw new ArgumentNullException("ssid"); }
+        if (password == null) { throw new ArgumentNullException("password"); }
+        return Settings.Set("wifi.connect", ssid + "\n" + password);
+    }
+
+    // leaves the network and forgets it: whether there was one
+    public static bool Forget() {
+        return Settings.Set("wifi.forget", "");
+    }
+
+    // 0..4 bars of a signal in dBm (Android's thresholds)
+    public static int BarsOf(int dbm) {
+        if (dbm >= -55) { return 4; }
+        if (dbm >= -66) { return 3; }
+        if (dbm >= -77) { return 2; }
+        if (dbm >= -88) { return 1; }
+        return 0;
+    }
+}

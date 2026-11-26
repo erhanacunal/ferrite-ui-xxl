@@ -129,7 +129,10 @@ Working branch: `main`.
   `storage.rs` (USERDATA ext4: `xxl/packages/<id>.frx`, `xxl/boot.txt`,
   the apps' own files in `xxl/data/<id>/` (`main.rs`'s `BoardFiles`);
   `system/` WiFi files shared with uart_boot and ferrite-ui-xl), `net.rs`
-  (CPU3: WiFi + the HTTP API, table in its header), `apps.rs` (package
+  (CPU3: WiFi + the HTTP API, table in its header; `wifi_task` scans,
+  joins, leaves as Settings asks: `net::scan` / `connect` / `forget`,
+  the network in `system/wifi.txt`; the stack outlives the networks:
+  the HAL's `wifi::port`), `apps.rs` (package
   resolution: installed, else the image's), `out.rs` (console + log ring).
   Code on both cores shares state only through `smp::SpinLock` / atomics;
   nothing may take a `SpinLock` or allocate before `mmu::enable` and
@@ -149,7 +152,9 @@ Working branch: `main`.
   `Preferences.fr` (SharedPreferences on a `NAME.prefs`), `Settings.fr`
   (the system's settings by key: `System::setting` / `set_setting`, the
   permission `settings` to change one), `Device.fr` (facts by key:
-  `System::info`, the WiFi's from `net::info`), `Exception.fr`
+  `System::info`, the WiFi's from `net::info`), `Wifi.fr` (Android's
+  WifiManager on those keys: scan, networks, connect, forget),
+  `Exception.fr`
   (exceptions: a method's `handlers` and `throw`; `Vm::catch` unwinds, the
   VM's faults thrown as these classes; the compiler's `try_stmt`, `leave`
   copies a `finally` onto `return` / `break` / `continue`); `$"..."` is the compiler's (lexer:
