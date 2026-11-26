@@ -1,0 +1,71 @@
+namespace Ferrite;
+
+// The app's own files (Android's internal storage: Context.openFileInput
+// and the rest, whole files only). Each app has a place of its own, under
+// its package id (on the board USERDATA's `xxl/data/<id>/`); no other app
+// sees it. A file is read and written whole; a write replaces the file at
+// once (a power cut leaves the old one or the new one), at most 1 MiB.
+// Names: 1 to 64 of a-z, 0-9, '.', '_', '-', not starting with a dot nor
+// ending in ".new" (anything else is an ArgumentException). Without a
+// place for files (a run on the host without one) nothing is there and
+// nothing is written.
+public class Files {
+    private static extern byte[] ReadFile(string name);
+    private static extern bool WriteFile(string name, byte[] data);
+    private static extern bool DeleteFile(string name);
+    private static extern string[] ListFiles();
+
+    // file `name`'s bytes, or null if there is none
+    public static byte[] Read(string name) {
+        Check(name);
+        return ReadFile(name);
+    }
+
+    // file `name` as UTF-8 text, or null if there is none
+    public static string ReadText(string name) {
+        byte[] b = Read(name);
+        return b == null ? null : string.FromUtf8(b);
+    }
+
+    // file `name` made `data`: whether it was written
+    public static bool Write(string name, byte[] data) {
+        Check(name);
+        if (data == null) { throw new ArgumentNullException("data"); }
+        return WriteFile(name, data);
+    }
+
+    public static bool WriteText(string name, string text) {
+        if (text == null) { throw new ArgumentNullException("text"); }
+        return Write(name, text.ToUtf8());
+    }
+
+    // removes file `name`: whether it was there
+    public static bool Delete(string name) {
+        Check(name);
+        return DeleteFile(name);
+    }
+
+    public static bool Exists(string name) {
+        return Read(name) != null;
+    }
+
+    // the names of the app's files, in order
+    public static string[] List() {
+        return ListFiles();
+    }
+
+    // whether `name` can name a file
+    public static bool IsValidName(string name) {
+        if (name == null || name.Length < 1 || name.Length > 64 || name[0] == '.' || name.EndsWith(".new")) { return false; }
+        foreach (char c in name) {
+            bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+            if (!ok) { return false; }
+        }
+        return true;
+    }
+
+    private static void Check(string name) {
+        if (name == null) { throw new ArgumentNullException("name"); }
+        if (!IsValidName(name)) { throw new ArgumentException($"Not a file name: '{name}'"); }
+    }
+}

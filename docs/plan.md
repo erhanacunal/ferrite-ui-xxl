@@ -1055,6 +1055,24 @@ opaque.
   by their translation) and `Insert`. The frame clock was the panel's
   vsync already (`Vm::vsync`). Left: a faded group as one layer, a clip
   that turns (both in gfx and the GPU player).
+- 2026-11-26: phase 6 begun: the apps' own files (the user's choice).
+  `Vm::files` (`ferrite_vm::Files`: read, write, delete, list, by the
+  app's package id, the last module loaded): `Ferrite.Files`
+  (`lib/Files.fr`, Android's internal storage, whole files only, at most
+  1 MiB; names 1-64 of `a-z 0-9 . _ -`, not `.x` nor `x.new`, checked in
+  the language (an `ArgumentException`) and again by the VM; no
+  permission: an app reaches only its own) and `Ferrite.Preferences` on
+  it (`lib/Preferences.fr`, SharedPreferences without the editor: a
+  `NAME.prefs` of `key=value` lines, `\` as `\\`, a line break as `\n`
+  and a key's `=` as `\=`; `Save()` writes it whole if anything changed). On the board
+  USERDATA's `xxl/data/<id>/` (`BoardFiles`, `storage::write`: written
+  as `NAME.new`, renamed, committed, on the app's core under the file
+  system's lock); on the host `ferrite_cc::files`: in memory for the
+  run (the sim's: the same inputs, the same pixels), or `--data DIR`
+  (`fr run`, `fr sim`). FreeCell keeps its games played and won in
+  `stats.prefs`; the golden test ends it and starts it again. Lang
+  test `app_files`. Not yet: an app's files removed with the app, a
+  look at them over HTTP.
 - 2026-11-25: FreeCell from ferrite-ui-xl (the user's choice,
   `examples/freecell`): the same rules, numbered deals, taps, drags, runs,
   cards that go home by themselves and undo; here each card is a view
@@ -1063,7 +1081,7 @@ opaque.
   shows to its place (in front, in the piles' order); the win, a new
   game and a restart through dialogs. Statistics only for the session
   (xl kept them in the EEPROM; apps here have no storage of their own
-  yet). Found: text under a rotation (xl's cards' turned-round index) is
+  yet: kept since 2026-11-26, `stats.prefs`). Found: text under a rotation (xl's cards' turned-round index) is
   drawn glyph by glyph as coverage: 52 cards of it ran the GPU's frame
   memory out (`Gpu(OutOfMemory)`, the frame in software, 56 ms) - left
   out of the cards; turned text on the GPU is to be made cheap (a

@@ -20,6 +20,9 @@ using Ferrite;
 // Each card is a view (CardView: drawn once, here, not from images); a
 // move changes the game's piles, then Table.Sync slides every card from
 // where it shows to its place.
+//
+// The games played and won are kept from run to run (Preferences
+// "stats": the app's file `stats.prefs`).
 
 // The table's measures.
 class G {
@@ -204,6 +207,7 @@ class Table : ViewGroup {
     public bool Won;
     public int Played;
     public int WonGames;
+    Preferences stats = new Preferences("stats");
     // the game's numbers changed (Moves, ...); it was won
     public Action Changed;
     public Action OnWon;
@@ -219,6 +223,8 @@ class Table : ViewGroup {
     int pressY;
 
     public Table() {
+        Played = stats.GetInt("played");
+        WonGames = stats.GetInt("won");
         line.Style = Paint.Stroke;
         line.StrokeWidth = 2;
         line.Color = G.FeltLine;
@@ -414,7 +420,12 @@ class Table : ViewGroup {
         int num = (Looper.Millis() + Played * 7919) % 32000 + 1;
         if (num == GameNo) { num = num % 32000 + 1; }
         Played++;
+        SaveStats();
         Deal(num);
+    }
+
+    void SaveStats() {
+        stats.PutInt("played", Played).PutInt("won", WonGames).Save();
     }
 
     public bool Busy => busy || dragging;
@@ -532,6 +543,7 @@ class Table : ViewGroup {
         if (Won) { return; }
         Won = true;
         WonGames++;
+        SaveStats();
         Changed();
         OnWon();
     }

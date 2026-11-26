@@ -150,6 +150,8 @@ pub struct Sim {
 
 impl Sim {
     pub fn new(packages: Box<dyn Packages>) -> Sim {
+        // the apps' files: in memory, none yet (`fr sim --data` changes it)
+        crate::files::use_memory();
         Sim {
             now: 0,
             wm: Manager::new(WIDTH, HEIGHT, BAR_HEIGHT),
@@ -194,6 +196,7 @@ impl Sim {
         vm.pid = pid;
         vm.send = Some(send_message);
         vm.system = Some(&SIM_SYSTEM);
+        vm.files = Some(&crate::files::HOST_FILES);
         vm.now = self.now;
         let kind = vm.prog.window;
         let (w, h) = self.wm.size(kind);

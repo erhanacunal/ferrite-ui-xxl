@@ -5,10 +5,12 @@
 //!   libraries (`net` saves them, `main` loads them);
 //! - [`BOOT_FILE`] in [`DIR`] (`xxl/boot.txt`): the package id of the app to
 //!   run at boot;
+//! - [`DATA`] (`xxl/data/<id>/`): each app's own files (`Ferrite.Files`,
+//!   `BoardFiles` in `main`);
 //! - [`SYSTEM_DIR`] (`system/`): the board's WiFi settings and chip firmware,
 //!   shared with uart_boot and ferrite-ui-xl (read only here).
 //!
-//! CPU0 and CPU3 both use it: the mounted file system is behind a spin lock
+//! CPU0, CPU3 and the apps' cores (their files) use it: the mounted file system is behind a spin lock
 //! (interrupts are masked on the core that holds it, for the length of one
 //! call). Files are replaced whole: written as `NAME.new`, renamed over
 //! `NAME`, committed, so a power loss leaves the old file or the new one.
@@ -31,6 +33,7 @@ use exynos_4412_rs::soc;
 
 pub const DIR: &str = "xxl";
 pub const PACKAGES: &str = "xxl/packages";
+pub const DATA: &str = "xxl/data";
 pub const BOOT_FILE: &str = "boot.txt";
 pub const SYSTEM_DIR: &str = "system";
 

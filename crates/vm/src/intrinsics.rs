@@ -1,9 +1,9 @@
 //! Natives the VM implements itself: the methods of `string`, `char`, the
 //! parsers (`int.Parse`), the looper's queue and messages between
 //! processes, the system's services (`Vm::system`, with the permission
-//! `apps`) and the screen's display list, declared `extern` in the
+//! `apps`), the app's own files (`Vm::files`) and the screen's display list, declared `extern` in the
 //! framework (`lib/String.fr`, `Char.fr`, `Int.fr`, `Float.fr`, `Looper.fr`,
-//! `Process.fr`, `System.fr`, `Screen.fr`) and resolved before the host's
+//! `Process.fr`, `System.fr`, `Files.fr`, `Screen.fr`) and resolved before the host's
 //! natives.
 //! Each has a fixed signature the loader checks, since the code trusts it
 //! (a returned handle must be a reference to the collector).
@@ -66,6 +66,10 @@ enum Op {
     SystemFront,
     SystemHome,
     SystemRecents,
+    FileRead,
+    FileWrite,
+    FileDelete,
+    FileList,
     ScreenWidth,
     ScreenHeight,
     ScreenInset,
@@ -129,6 +133,7 @@ const LOOPER: &str = "Ferrite.Looper";
 const PROCESS: &str = "Ferrite.Process";
 const SYSTEM: &str = "Ferrite.System";
 const SCREEN: &str = "Ferrite.Screen";
+const FILES: &str = "Ferrite.Files";
 const IMAGE: &str = "Ferrite.Image";
 const VIEW: &str = "Ferrite.View";
 
@@ -181,6 +186,10 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (SYSTEM, "Front", Op::SystemFront, &[I], B),
     (SYSTEM, "Home", Op::SystemHome, &[], V),
     (SYSTEM, "Recents", Op::SystemRecents, &[], V),
+    (FILES, "ReadFile", Op::FileRead, &[S], BS),
+    (FILES, "WriteFile", Op::FileWrite, &[S, BS], B),
+    (FILES, "DeleteFile", Op::FileDelete, &[S], B),
+    (FILES, "ListFiles", Op::FileList, &[], SS),
     (SCREEN, "Width", Op::ScreenWidth, &[], I),
     (SCREEN, "Height", Op::ScreenHeight, &[], I),
     (SCREEN, "Inset", Op::ScreenInset, &[I], I),
@@ -758,6 +767,48 @@ impl Vm {
                 }
                 0
             }
+            Op::FileRead => {
+                let name = self.text(a(0))?;
+                let data = match (self.files, self.app_id()) {
+                    (Some(f), Some(app)) if crate::file_name_ok(&name) => f.read(&app, &name),
+                    _ => None,
+                };
+                match data {
+                    Some(d) if d.len() <= crate::FILE_MAX => self.new_bytes(&d)?,
+                    _ => 0,
+                }
+            }
+            Op::FileWrite => {
+                let name = self.text(a(0))?;
+                let data = self.bytes_of(a(1))?;
+                match (self.files, self.app_id()) {
+                    (Some(f), Some(app))
+                        if crate::file_name_ok(&name) && data.len() <= crate::FILE_MAX =>
+                    {
+                        f.write(&app, &name, &data) as u32
+                    }
+                    _ => 0,
+                }
+            }
+            Op::FileDelete => {
+                let name = self.text(a(0))?;
+                match (self.files, self.app_id()) {
+                    (Some(f), Some(app)) if crate::file_name_ok(&name) => {
+                        f.delete(&app, &name) as u32
+                    }
+                    _ => 0,
+                }
+            }
+            Op::FileList => {
+                let mut names = match (self.files, self.app_id()) {
+                    (Some(f), Some(app)) => f.list(&app),
+                    _ => Vec::new(),
+                };
+                names.retain(|n| crate::file_name_ok(n));
+                names.sort();
+                let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                self.new_strings(&refs)?
+            }
             Op::Send => {
                 let text = match a(3) {
                     0 => None,
@@ -766,6 +817,12 @@ impl Vm {
                 self.send_to(a(0), a(1) as i32, a(2) as i32, text.as_deref()) as u32
             }
         })
+    }
+
+    /// The package id of the app (the last module loaded; None before one
+    /// is): whose files `Ferrite.Files` reaches.
+    fn app_id(&self) -> Option<String> {
+        self.prog.packages.last().map(|p| p.id.clone())
     }
 
     /// A new `string[]` of `parts`.

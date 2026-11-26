@@ -28,7 +28,9 @@
 //! stdin to the app's `MessageHandler` (`Looper.SetHandler`) as a message
 //! (what 0, arg 0, the line); an app waiting only for messages ends at the
 //! end of stdin. `run --screen shot.bmp` writes the last frame it showed
-//! (`Ferrite.Screen`, 1280x800) as an image.
+//! (`Ferrite.Screen`, 1280x800) as an image. The apps' own files
+//! (`Ferrite.Files`) are kept in memory for the run, or with `--data DIR`
+//! (`run`, `sim`) in `DIR/<app id>/`.
 //!
 //! `fr sim` runs the board's system on the host (`ferrite_cc::sim`): the
 //! status bar, the launcher and the example apps (views, animation) plus
@@ -73,6 +75,9 @@ struct Args {
     screen: Option<PathBuf>,
     /// `front --anim`: how the app comes
     anim: Option<String>,
+    /// `run` / `sim --data`: where the apps' files are kept (else in
+    /// memory, for the run)
+    data: Option<PathBuf>,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -96,6 +101,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         msg: vec![],
         screen: None,
         anim: None,
+        data: None,
     };
     let mut it = args[1..].iter();
     while let Some(x) = it.next() {
@@ -109,6 +115,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--framework" => a.framework = true,
             "--prof" => a.prof = true,
             "--screen" => a.screen = Some(it.next().ok_or("--screen needs a file")?.into()),
+            "--data" => a.data = Some(it.next().ok_or("--data needs a directory")?.into()),
             "--host" => a.host = Some(it.next().ok_or("--host needs a board")?.clone()),
             "--anim" => a.anim = Some(it.next().ok_or("--anim needs slide, fade, scale or none")?.clone()),
             "--pid" | "--what" | "--arg" => {
@@ -244,6 +251,10 @@ fn run(args: &[String]) -> Result<(), String> {
             prog.load(app, &mut host)
                 .map_err(|e| format!("load: {e:?}"))?;
             let mut vm = Vm::new(prog, Limits::default());
+            vm.files = Some(&ferrite_cc::files::HOST_FILES);
+            if let Some(d) = &a.data {
+                ferrite_cc::files::use_dir(d.clone());
+            }
             if a.prof {
                 vm.prof.clock = Some(nanos);
             }
@@ -332,6 +343,9 @@ fn sim(a: &Args) -> Result<(), String> {
         .collect();
     dirs.extend(a.inputs.iter().cloned());
     let mut s = sim::Sim::new(Box::new(sim::Dirs::new(&a.lib, &dirs)?));
+    if let Some(d) = &a.data {
+        ferrite_cc::files::use_dir(d.clone());
+    }
     s.echo = true;
     s.boot(&[])?;
     let (w, h) = (WIDTH as usize, HEIGHT as usize);

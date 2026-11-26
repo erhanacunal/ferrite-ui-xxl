@@ -10,3 +10,5 @@
 5-new-asked.screen 40c3dbcd1bf9d8cc
 6-new-deal.freecell e97db9f9db754e9d
 6-new-deal.screen 0870b75c7bfbb079
+7-started-again.freecell 78d6327d716c25f3
+7-started-again.screen 2dfeeca062b5cae7

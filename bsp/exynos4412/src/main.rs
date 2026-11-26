@@ -344,6 +344,39 @@ impl ferrite_vm::System for BoardSystem {
 
 static SYSTEM: BoardSystem = BoardSystem;
 
+/// `Ferrite.Files` on the board: `storage::DATA/<app id>/` on USERDATA
+/// (none without it). A call holds the file system's lock on the app's
+/// core for its length (a write commits: some ms).
+struct BoardFiles;
+
+impl BoardFiles {
+    fn dir(app: &str) -> String {
+        alloc::format!("{}/{app}", storage::DATA)
+    }
+}
+
+impl ferrite_vm::Files for BoardFiles {
+    fn read(&self, app: &str, name: &str) -> Option<alloc::vec::Vec<u8>> {
+        storage::read(&Self::dir(app), name, ferrite_vm::FILE_MAX)
+    }
+
+    fn write(&self, app: &str, name: &str, data: &[u8]) -> bool {
+        storage::write(&Self::dir(app), name, data).is_ok()
+    }
+
+    fn delete(&self, app: &str, name: &str) -> bool {
+        storage::remove(&Self::dir(app), name).unwrap_or(false)
+    }
+
+    fn list(&self, app: &str) -> alloc::vec::Vec<String> {
+        let files = storage::list(&Self::dir(app)).unwrap_or_default();
+        // (a write cut short leaves `NAME.new`)
+        files.into_iter().map(|f| f.0).filter(|n| !n.ends_with(".new")).collect()
+    }
+}
+
+static FILES: BoardFiles = BoardFiles;
+
 /// Wakes itself once: the task goes to the end of the run queue.
 async fn yield_now() {
     let mut yielded = false;
@@ -394,6 +427,7 @@ fn spawn(pid: u32, app: &str, mct: Mct) -> Result<Proc, String> {
     vm.pid = pid;
     vm.send = Some(send_message);
     vm.system = Some(&SYSTEM);
+    vm.files = Some(&FILES);
     // its window: of its kind's size
     let kind = vm.prog.window;
     let (w, h) = display::window_size(kind);

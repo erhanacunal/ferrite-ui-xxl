@@ -122,7 +122,8 @@ Working branch: `main`.
   touches as messages to the window under the finger, in its coordinates:
   `display::touch`, the manager's hit test; `procs` keeps the windows'
   state for the VMs: kind, shown, insets),
-  `storage.rs` (USERDATA ext4: `xxl/packages/<id>.frx`, `xxl/boot.txt`;
+  `storage.rs` (USERDATA ext4: `xxl/packages/<id>.frx`, `xxl/boot.txt`,
+  the apps' own files in `xxl/data/<id>/` (`main.rs`'s `BoardFiles`);
   `system/` WiFi files shared with uart_boot and ferrite-ui-xl), `net.rs`
   (CPU3: WiFi + the HTTP API, table in its header), `apps.rs` (package
   resolution: installed, else the image's), `out.rs` (console + log ring).
@@ -138,7 +139,10 @@ Working branch: `main`.
   (`ferrite.framework`); apps import from it and the loader links them.
   `String.fr`, `Numbers.fr` (`ToString(format)`: the VM's `Format`
   intrinsics; `Byte`), `StringBuilder.fr`, `Resource.fr` (`res/` files as
-  `byte[]`: packed, `ARRAY_BYTE`, `bget` / `bput`), `Exception.fr`
+  `byte[]`: packed, `ARRAY_BYTE`, `bget` / `bput`), `Files.fr` (the
+  app's own files, whole, by `Vm::files`: `ferrite_vm::Files`, the board's
+  USERDATA, the host's `ferrite_cc::files` in memory or `--data DIR`),
+  `Preferences.fr` (SharedPreferences on a `NAME.prefs`), `Exception.fr`
   (exceptions: a method's `handlers` and `throw`; `Vm::catch` unwinds, the
   VM's faults thrown as these classes; the compiler's `try_stmt`, `leave`
   copies a `finally` onto `return` / `break` / `continue`); `$"..."` is the compiler's (lexer:
@@ -184,7 +188,8 @@ Working branch: `main`.
 - VM for the board's target: `cargo build -p ferrite-vm --release --target armv7a-none-eabihf`
 - Run a program: `cargo run -p ferrite-cc --bin fr -- run examples/hello`
   (a package directory; loose `.fr` files work too; `-L DIR` for libraries;
-  `--screen shot.bmp` writes the last frame it showed); `fr sim
+  `--screen shot.bmp` writes the last frame it showed; `--data DIR` keeps
+  the apps' files there, else in memory for the run); `fr sim
   [<package>...]` the system on the host in a window
   (`dis` disassembles, `dis --framework` the framework; `build -o x.frx` and
   `lib -o framework.frx` write modules)

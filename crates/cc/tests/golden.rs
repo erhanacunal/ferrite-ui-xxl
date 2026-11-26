@@ -418,5 +418,20 @@ fn freecell() {
     s.tap(830, 502);
     s.run_for(2 * SECOND);
     g.step(&s, "6-new-deal", &[FREECELL]);
+    // the games played and won are the app's file: kept when it ends, read
+    // when it starts again (a third game then)
+    let stats = || {
+        let f = ferrite_cc::files::read(FREECELL, "stats.prefs").unwrap_or_default();
+        String::from_utf8(f).unwrap()
+    };
+    assert_eq!(stats(), "played=2\nwon=0\n");
+    let pid = s.pid(FREECELL).unwrap();
+    assert!(s.send(Some(pid), 0, 0, None));
+    s.settle(2 * SECOND);
+    assert!(s.pid(FREECELL).is_none(), "{:?}", s.log);
+    s.tap(tile(0).0, tile(0).1);
+    s.settle(2 * SECOND);
+    assert_eq!(stats(), "played=3\nwon=0\n");
+    g.step(&s, "7-started-again", &[FREECELL]);
     g.finish();
 }

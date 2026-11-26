@@ -1761,6 +1761,105 @@ fn system_services() {
     assert_eq!(run_with(0, true).2, Err(Fault::PermissionDenied));
 }
 
+/// `app_files`' store: (app, name) -> bytes.
+static FILES: std::sync::Mutex<Vec<(String, String, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
+
+struct FakeFiles;
+
+impl ferrite_vm::Files for FakeFiles {
+    fn read(&self, app: &str, name: &str) -> Option<Vec<u8>> {
+        let f = FILES.lock().unwrap();
+        f.iter().find(|e| e.0 == app && e.1 == name).map(|e| e.2.clone())
+    }
+    fn write(&self, app: &str, name: &str, data: &[u8]) -> bool {
+        let mut f = FILES.lock().unwrap();
+        f.retain(|e| !(e.0 == app && e.1 == name));
+        f.push((app.into(), name.into(), data.to_vec()));
+        true
+    }
+    fn delete(&self, app: &str, name: &str) -> bool {
+        let mut f = FILES.lock().unwrap();
+        let n = f.len();
+        f.retain(|e| !(e.0 == app && e.1 == name));
+        f.len() != n
+    }
+    fn list(&self, app: &str) -> Vec<String> {
+        let f = FILES.lock().unwrap();
+        f.iter().filter(|e| e.0 == app).map(|e| e.1.clone()).collect()
+    }
+}
+
+static FAKE_FILES: FakeFiles = FakeFiles;
+
+#[test]
+fn app_files() {
+    let fw = framework();
+    let run = |id: &str, src: &str, files: bool| {
+        let app = build_pkg(id, src, std::slice::from_ref(&fw), 0, &[]).unwrap();
+        let mut vm = Vm::new(load(vec![fw.clone(), app]).unwrap(), Limits::default());
+        if files {
+            vm.files = Some(&FAKE_FILES);
+        }
+        let mut host = Rec::default();
+        let r = vm.run_main(&mut host).map_err(|f| f.fault);
+        r.unwrap();
+        host.log
+    };
+    let first = r#"class Program { void Main() {
+        Debug.Log("" + (Files.Read("a.txt") == null));
+        Debug.Log("" + Files.WriteText("a.txt", "héllo"));
+        Debug.Log(Files.ReadText("a.txt") + " " + Files.Read("a.txt").Length);
+        byte[] b = new byte[3];
+        b[0] = 1; b[2] = 255;
+        Files.Write("b.bin", b);
+        Debug.Log(string.Join(",", Files.List()));
+        try { Files.Read("../x"); } catch (ArgumentException e) { Debug.Log(e.Message); }
+        try { Files.Read("A.txt"); } catch (ArgumentException e) { Debug.Log(e.Message); }
+        try { Files.Write("a.new", b); } catch (ArgumentException e) { Debug.Log(e.Message); }
+        Preferences p = new Preferences("settings");
+        Debug.Log("" + p.Count + " " + p.GetInt("n", 7) + " " + p.GetString("s", "-"));
+        p.PutInt("n", 42).PutString("s", "a=b\\c\nd").PutString("k=\\\n", "v").PutBool("on", true)
+            .PutFloat("f", 1.5f).PutString("gone", "x").Remove("gone");
+        Debug.Log("" + p.Save() + " " + p.Count);
+        Debug.Log(Files.ReadText("settings.prefs").Replace("\n", "|"));
+    } }"#;
+    let log = run("com.one", first, true);
+    assert_eq!(
+        log,
+        [
+            "true",
+            "true",
+            "héllo 6",
+            "a.txt,b.bin",
+            "Not a file name: '../x'",
+            "Not a file name: 'A.txt'",
+            "Not a file name: 'a.new'",
+            "0 7 -",
+            "true 5",
+            r"n=42|s=a=b\\c\nd|k\=\\\n=v|on=true|f=1.5|",
+        ]
+    );
+    // another run of the same app: as it left them
+    let second = r#"class Program { void Main() {
+        Preferences p = new Preferences("settings");
+        Debug.Log(string.Join(",", p.Keys));
+        Debug.Log("" + p.GetInt("n") + " " + p.GetBool("on") + " " + p.GetFloat("f") + " "
+            + (p.GetString("s") == "a=b\\c\nd") + " " + p.GetString("k=\\\n") + " " + p.GetInt("s", -1));
+        p.Clear().Save();
+        Debug.Log("" + Files.Delete("b.bin") + Files.Delete("b.bin") + " " + string.Join(",", Files.List()));
+    } }"#;
+    assert_eq!(
+        run("com.one", second, true),
+        ["n,s,k=\\\n,on,f", "42 true 1.5 true v -1", "truefalse a.txt"]
+    );
+    // another app doesn't see them; without a place nothing is kept
+    let other = r#"class Program { void Main() {
+        Debug.Log(string.Join(",", Files.List()) + "|" + Files.WriteText("x", "y") + "|" + (Files.ReadText("x") == null));
+    } }"#;
+    assert_eq!(run("com.two", other, true), ["|true|false"]);
+    assert_eq!(run("com.three", other, false), ["|false|true"]);
+}
+
 #[test]
 fn chars() {
     let out = logs(

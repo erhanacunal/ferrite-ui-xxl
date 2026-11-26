@@ -267,6 +267,36 @@ pub trait System {
     fn recents(&self);
 }
 
+/// `Vm::files`: where an app's own files are kept (Android's internal
+/// storage: `Ferrite.Files`, under the app's package id; no other app sees
+/// them). Names are checked by [`file_name_ok`] before they get here.
+pub trait Files {
+    /// File `name` of app `app` whole, if there is one.
+    fn read(&self, app: &str, name: &str) -> Option<Vec<u8>>;
+    /// Replaces (or makes) file `name` of app `app` with `data`, whole:
+    /// whether it was written.
+    fn write(&self, app: &str, name: &str, data: &[u8]) -> bool;
+    /// Removes file `name` of app `app`: whether it was there.
+    fn delete(&self, app: &str, name: &str) -> bool;
+    /// The names of app `app`'s files.
+    fn list(&self, app: &str) -> Vec<String>;
+}
+
+/// Largest file `Ferrite.Files` reads or writes, in bytes.
+pub const FILE_MAX: usize = 1 << 20;
+
+/// Whether `name` may name an app's file: 1 to 64 of `a-z 0-9 . _ -`, not
+/// starting with a dot nor ending in `.new` (the board writes a file as
+/// `NAME.new` first; its file system keeps names in lower case, so upper
+/// case is not taken, rather than two names meeting).
+pub fn file_name_ok(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && !name.starts_with('.')
+        && !name.ends_with(".new")
+        && (name.bytes())
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+}
+
 /// A queued message (`Vm::messages`).
 struct Message {
     /// `Vm::now` it runs at, at the earliest
@@ -436,6 +466,9 @@ pub struct Vm {
     pub send: Option<SendFn>,
     /// what `Ferrite.System` asks (None: no apps, nothing started)
     pub system: Option<&'static dyn System>,
+    /// where `Ferrite.Files` keeps the app's files (None: there are none
+    /// and nothing is written)
+    pub files: Option<&'static dyn Files>,
     /// the screen's size in pixels (`Screen.Width()`, `Height()`; the host
     /// sets it)
     pub screen: (u32, u32),
@@ -555,6 +588,7 @@ impl Vm {
             pid: 1,
             send: None,
             system: None,
+            files: None,
             screen: (1280, 800),
             drawing: ferrite_gfx::List::new(),
             shown: None,

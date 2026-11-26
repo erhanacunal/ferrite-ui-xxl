@@ -1,0 +1,217 @@
+namespace Ferrite;
+
+// Values kept by key in one of the app's files (Android's
+// SharedPreferences, without the editor): `new Preferences("stats")` reads
+// `stats.prefs` (none: empty), `Get...` gives a default for a key that
+// isn't there (or holds what isn't of that type), `Put...` changes it
+// here, `Save()` writes the file (whole, and only if something changed).
+// Any string can be a key or a value (a null value removes the key).
+//
+//     Preferences prefs = new Preferences("stats");
+//     int played = prefs.GetInt("played", 0);
+//     prefs.PutInt("played", played + 1).Save();
+public class Preferences {
+    private string file;
+    private string[] keys = new string[8];
+    private string[] values = new string[8];
+    private int count;
+    private bool changed;
+
+    // `name`: the file's name without ".prefs" (see Files for the names)
+    public Preferences(string name) {
+        file = name + ".prefs";
+        if (!Files.IsValidName(file)) { throw new ArgumentException($"Not a preferences name: '{name}'"); }
+        Parse(Files.ReadText(file));
+    }
+
+    public int Count => count;
+
+    // the keys, in the order they were first put
+    public string[] Keys {
+        get {
+            string[] k = new string[count];
+            for (int i = 0; i < count; i++) { k[i] = keys[i]; }
+            return k;
+        }
+    }
+
+    public bool Contains(string key) {
+        return Find(key) >= 0;
+    }
+
+    public string GetString(string key, string def = null) {
+        int i = Find(key);
+        return i >= 0 ? values[i] : def;
+    }
+
+    public int GetInt(string key, int def = 0) {
+        string v = GetString(key);
+        if (v == null) { return def; }
+        try {
+            return int.Parse(v);
+        } catch (FormatException e) {
+            return def;
+        }
+    }
+
+    public float GetFloat(string key, float def = 0) {
+        string v = GetString(key);
+        if (v == null) { return def; }
+        try {
+            return float.Parse(v);
+        } catch (FormatException e) {
+            return def;
+        }
+    }
+
+    public bool GetBool(string key, bool def = false) {
+        string v = GetString(key);
+        if (v == "true") { return true; }
+        if (v == "false") { return false; }
+        return def;
+    }
+
+    public Preferences PutString(string key, string value) {
+        if (key == null) { throw new ArgumentNullException("key"); }
+        if (value == null) { return Remove(key); }
+        int i = Find(key);
+        if (i >= 0) {
+            if (values[i] != value) {
+                values[i] = value;
+                changed = true;
+            }
+            return this;
+        }
+        if (count == keys.Length) {
+            string[] k = new string[count * 2];
+            string[] v = new string[count * 2];
+            for (int j = 0; j < count; j++) {
+                k[j] = keys[j];
+                v[j] = values[j];
+            }
+            keys = k;
+            values = v;
+        }
+        keys[count] = key;
+        values[count] = value;
+        count++;
+        changed = true;
+        return this;
+    }
+
+    public Preferences PutInt(string key, int value) {
+        return PutString(key, value.ToString());
+    }
+
+    public Preferences PutFloat(string key, float value) {
+        return PutString(key, value.ToString());
+    }
+
+    public Preferences PutBool(string key, bool value) {
+        return PutString(key, value ? "true" : "false");
+    }
+
+    public Preferences Remove(string key) {
+        int i = Find(key);
+        if (i < 0) { return this; }
+        for (int j = i; j + 1 < count; j++) {
+            keys[j] = keys[j + 1];
+            values[j] = values[j + 1];
+        }
+        count--;
+        keys[count] = null;
+        values[count] = null;
+        changed = true;
+        return this;
+    }
+
+    public Preferences Clear() {
+        if (count == 0) { return this; }
+        for (int i = 0; i < count; i++) {
+            keys[i] = null;
+            values[i] = null;
+        }
+        count = 0;
+        changed = true;
+        return this;
+    }
+
+    // writes the file if anything changed since it was read or saved
+    // (nothing left: the file is removed): whether it now holds what is here
+    public bool Save() {
+        if (!changed) { return true; }
+        bool ok = true;
+        if (count == 0) {
+            Files.Delete(file);
+        } else {
+            StringBuilder b = new StringBuilder();
+            for (int i = 0; i < count; i++) {
+                b.Append(Escape(keys[i], true)).Append("=").Append(Escape(values[i], false)).Append("\n");
+            }
+            ok = Files.WriteText(file, b.ToString());
+        }
+        if (ok) { changed = false; }
+        return ok;
+    }
+
+    private int Find(string key) {
+        for (int i = 0; i < count; i++) {
+            if (keys[i] == key) { return i; }
+        }
+        return -1;
+    }
+
+    // as it goes in a line: '\' as "\\", a line break as "\n", and in a
+    // key '=' as "\="
+    private static string Escape(string s, bool key) {
+        if (!s.Contains("\\") && !s.Contains("\n") && !(key && s.Contains("="))) { return s; }
+        StringBuilder b = new StringBuilder();
+        foreach (char c in s) {
+            if (c == '\\') {
+                b.Append("\\\\");
+            } else if (c == '\n') {
+                b.Append("\\n");
+            } else if (c == '=' && key) {
+                b.Append("\\=");
+            } else {
+                b.AppendChar(c);
+            }
+        }
+        return b.ToString();
+    }
+
+    // the file's lines, key=value (a line without '=' is left out)
+    private void Parse(string text) {
+        if (text == null) { return; }
+        char[] cs = text.ToChars();
+        StringBuilder key = new StringBuilder();
+        StringBuilder value = new StringBuilder();
+        bool inKey = true;
+        int i = 0;
+        while (i <= cs.Length) {
+            if (i == cs.Length || cs[i] == '\n') {
+                if (!inKey) { PutString(key.ToString(), value.ToString()); }
+                key = new StringBuilder();
+                value = new StringBuilder();
+                inKey = true;
+                i++;
+                continue;
+            }
+            char c = cs[i];
+            StringBuilder to = inKey ? key : value;
+            if (c == '\\' && i + 1 < cs.Length) {
+                char n = cs[i + 1];
+                to.AppendChar(n == 'n' ? '\n' : n);
+                i += 2;
+                continue;
+            }
+            if (c == '=' && inKey) {
+                inKey = false;
+            } else {
+                to.AppendChar(c);
+            }
+            i++;
+        }
+        changed = false;
+    }
+}

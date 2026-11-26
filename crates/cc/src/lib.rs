@@ -6,6 +6,7 @@
 pub mod ast;
 pub mod codegen;
 pub mod dis;
+pub mod files;
 pub mod lexer;
 pub mod manifest;
 pub mod package;
