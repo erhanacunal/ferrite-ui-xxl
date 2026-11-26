@@ -338,6 +338,49 @@ fn input_fields_and_the_soft_keyboard() {
     s.touch(-4, 700, 335);
     s.run_for(SECOND / 2);
     g.step(&s, "11-long-press", &[INPUT]);
+    // the end's handle dragged along its line: the selection to "line"
+    let drag = |s: &mut Sim, from: (i32, i32), to: (i32, i32)| {
+        s.touch(-2, from.0, from.1);
+        s.run_for(sim::FRAME_US);
+        for i in 1..=8 {
+            let x = from.0 + (to.0 - from.0) * i / 8;
+            let y = from.1 + (to.1 - from.1) * i / 8;
+            s.touch(-3, x, y);
+            s.run_for(sim::FRAME_US);
+        }
+        s.touch(-4, to.0, to.1);
+        s.run_for(SECOND / 2);
+    };
+    drag(&mut s, (716, 366), (1110, 366));
+    g.step(&s, "12-end-dragged", &[INPUT]);
+    // the start's handle up a line, onto "fifth"
+    drag(&mut s, (88, 333), (40, 300));
+    g.step(&s, "13-start-dragged", &[INPUT]);
+    // a tap in the text: the caret there, its handle under it
+    s.tap(200, 368);
+    s.run_for(SECOND / 2);
+    g.step(&s, "14-caret", &[INPUT]);
+    // its handle dragged down a line (past "third"'s end: there), then
+    // tapped: Paste, Select all over it
+    drag(&mut s, (208, 400), (400, 432));
+    s.tap(92, 440);
+    s.run_for(SECOND / 2);
+    g.step(&s, "15-caret-tapped", &[INPUT]);
+    // Select all: the handles at the text's ends (the first in sight)
+    s.tap(203, 352);
+    s.run_for(SECOND / 2);
+    g.step(&s, "16-all", &[INPUT]);
+    // typing takes them away
+    typed(&mut s, &text("x"));
+    s.run_for(SECOND / 2);
+    g.step(&s, "17-typed-over", &[INPUT]);
+    // a long press past the line's end: no word, the caret at the end,
+    // Paste / Select all over it
+    s.touch(-2, 600, 240);
+    s.run_for(600_000);
+    s.touch(-4, 600, 240);
+    s.run_for(SECOND / 2);
+    g.step(&s, "18-long-press-past", &[INPUT]);
     g.finish();
 }
 

@@ -11,8 +11,12 @@ public delegate void TextHandler(string text);
 // them selects; Ctrl+A selects all, Ctrl+X / C / V cut, copy and paste
 // (Clipboard). A double tap selects a word, a long press too (the finger
 // then moves the selection's end); then Cut / Copy / Paste / Select all
-// show over it (TextToolbar, a Window popup). Enter submits (OnSubmit) and
-// lets the focus go (the keyboard hides).
+// show over it (TextToolbar, a Window popup), and a handle under each of
+// its ends (TextHandle, popups too) drags that end. A tap puts the caret
+// there with a handle under it (for four seconds, while nothing is done)
+// that drags it; a tap on that handle shows Paste / Select all. Typing or
+// the keys' moves take the handles away (Android's). Enter submits
+// (OnSubmit) and lets the focus go (the keyboard hides).
 //
 // One line (MaxLines 1, the default) scrolls sideways to keep the caret
 // in sight. More (MaxLines > 1, or 0: no limit): lines broken between
@@ -56,11 +60,32 @@ public class TextField : View {
     private int downY;
     private int press;
     private bool selecting;
+    // the long press is the caret's (not on a word)
+    private bool caretOnly;
     private bool moved;
     private int lastTap = -100000;
     private int lastTapX;
     private int lastTapY;
     private TextToolbar toolbar;
+    // the handles (Android's): under the selection's ends, under the
+    // caret; shown (a touch put the selection or the caret there); the
+    // one dragged (-1: none), the other end then, how far from its tip
+    // the finger took it, whether it moved; the caret's handle's timer;
+    // where the box was in its window when they were placed (followed
+    // each frame while they show: a ScrollView moves it)
+    private TextHandle startHandle;
+    private TextHandle endHandle;
+    private TextHandle caretHandle;
+    private bool handles;
+    private int dragging = -1;
+    private int fixedEnd;
+    private int grabX;
+    private int grabY;
+    private bool dragMoved;
+    private int handleTimer;
+    private bool tracking;
+    private int placedLeft;
+    private int placedTop;
 
     public int Pad => 12;
 
@@ -366,6 +391,7 @@ public class TextField : View {
         } else if (Input.IsMove(action)) {
             if (selecting) {
                 caret = IndexAt(x, y);
+                if (caretOnly) { anchor = caret; }
                 goalX = -1;
                 Edited(false);
             } else if (int.Abs(x - downX) > Gesture.TouchSlop || int.Abs(y - downY) > Gesture.TouchSlop) {
@@ -380,6 +406,7 @@ public class TextField : View {
             if (selecting) {
                 selecting = false;
                 ShowToolbar();
+                if (caretOnly) { HideCaretHandleLater(); }
                 return true;
             }
             if (moved) { return true; }
@@ -391,27 +418,61 @@ public class TextField : View {
             lastTapY = y;
             int at = IndexAt(x, y);
             if (second) {
+                handles = true;
                 SelectWord(at);
                 ShowToolbar();
             } else {
                 caret = at;
                 anchor = at;
                 goalX = -1;
+                handles = true;
                 Edited(false);
+                HideCaretHandleLater();
             }
         }
         return true;
     }
 
     // held still: the word there selected, the finger moves its end
+    // (on a word: it selected, the finger moves the selection's end; not
+    // on one, past a line's end or under the text: the caret there, the
+    // finger moves it, Paste / Select all when it lifts: Android's)
     private void LongPress(int mine) {
         if (mine != press || !Focused) { return; }
         int at = IndexAt(downX, downY);
-        SelectWord(at);
+        handles = true;
+        int on = CharAt(downX, downY);
+        caretOnly = on < 0 || !IsWord(text[on]);
+        if (caretOnly) {
+            caret = at;
+            anchor = at;
+            goalX = -1;
+            Edited(false);
+        } else {
+            SelectWord(on);
+        }
         selecting = true;
         // the finger is the selection's now (a ScrollView around doesn't
-        // take it); it moves the caret, the anchor stays at the word's start
+        // take it); it moves the caret (and the anchor with it, or the
+        // anchor stays at the word's start)
         Claim();
+    }
+
+    // the character under the box's point (x, y): -1 if none (past its
+    // line's end, before its start, under the last line)
+    private int CharAt(int x, int y) {
+        int l = 0;
+        if (Multiline) {
+            int row = (y - Pad + scrollY) / LineHeight;
+            if (y - Pad + scrollY < 0 || row >= lineCount) { return -1; }
+            l = row;
+        }
+        int px = x - Pad + scrollX;
+        if (px < 0) { return -1; }
+        for (int i = starts[l]; i < ends[l]; i++) {
+            if (Wide(starts[l], i + 1) > px) { return i; }
+        }
+        return -1;
     }
 
     private bool IsWord(char c) {
@@ -442,9 +503,11 @@ public class TextField : View {
         if (!cut && !paste && !all) { return; }
         if (toolbar == null) { toolbar = new TextToolbar(this); }
         toolbar.Set(cut, cut, paste, all);
-        // over the selection's start, else under its end
-        int x = WindowLeft + XOf(SelectionStart) - 16;
-        int y = WindowTop + TopOf(SelectionStart) - toolbar.Tall - 8;
+        // over the selection's start (scrolled out of the box: over the
+        // box), else under its end
+        bool seen = TopOf(SelectionStart) >= 0;
+        int x = WindowLeft + (seen ? XOf(SelectionStart) : Pad) - 16;
+        int y = WindowTop + (seen ? TopOf(SelectionStart) : 0) - toolbar.Tall - 8;
         if (y < 0) { y = WindowTop + TopOf(SelectionEnd) + LineHeight + 8; }
         w.ShowPopup(toolbar, x, y);
     }
@@ -481,6 +544,7 @@ public class TextField : View {
         if (what == 1) { Copy(); }
         if (what == 2) { Paste(); }
         if (what == 3) {
+            handles = true;
             SelectAll();
             ShowToolbar();
         }
@@ -496,6 +560,8 @@ public class TextField : View {
             caretOn = false;
             HideToolbar();
             anchor = caret;
+            handles = false;
+            UpdateHandles();
             Invalidate();
         }
     }
@@ -530,6 +596,7 @@ public class TextField : View {
         caret = View.Clamp(to, 0, text.Length);
         if (!shift) { anchor = caret; }
         HideToolbar();
+        handles = false;
         Edited(false);
     }
 
@@ -635,6 +702,8 @@ public class TextField : View {
         if (Multiline && lineCount != laidFor) { RequestLayout(); }
         Reveal();
         Invalidate();
+        if (changed) { handles = false; }
+        UpdateHandles();
         if (Focused) {
             Blink();
             RequestVisible();
@@ -672,6 +741,130 @@ public class TextField : View {
         if (x < scrollX) { scrollX = x; }
         int far = int.Max(0, Wide(0, text.Length) - r);
         scrollX = View.Clamp(scrollX, 0, far);
+    }
+
+    // --- the handles ---
+
+    // index `i`'s handle's tip in the window: under the place, at its
+    // line's bottom
+    private int TipX(int i) { return WindowLeft + XOf(i); }
+    private int TipY(int i) { return WindowTop + TopOf(i) + LineHeight; }
+
+    // index `i` is in the box's sight (a handle shows there)
+    private bool InSight(int i) {
+        int x = XOf(i);
+        int top = TopOf(i);
+        return x >= Pad - 1 && x <= Width - Pad + 1 && top >= 0 && top + LineHeight <= Height + 1;
+    }
+
+    // `h` under index `i` (`on`), else away; moved only when its place changed
+    private void PlaceHandle(TextHandle h, bool on, int i) {
+        Window w = Window;
+        if (w == null) { return; }
+        if (on && InSight(i)) {
+            int x = TipX(i) - h.TipX;
+            int y = TipY(i) - h.TipY;
+            if (!h.Shown || x != h.AtX || y != h.AtY) {
+                h.AtX = x;
+                h.AtY = y;
+                h.Shown = true;
+                w.ShowPopup(h, x, y);
+            }
+        } else if (h.Shown) {
+            h.Shown = false;
+            w.HidePopup(h);
+        }
+    }
+
+    // The handles as the selection and the caret are now.
+    private void UpdateHandles() {
+        bool on = handles && Focused && Window != null;
+        bool some = SelectionEnd > SelectionStart;
+        if (on && startHandle == null) {
+            startHandle = new TextHandle(this, TextHandle.Start, accent);
+            endHandle = new TextHandle(this, TextHandle.End, accent);
+            caretHandle = new TextHandle(this, TextHandle.Caret, accent);
+        }
+        if (startHandle == null) { return; }
+        PlaceHandle(startHandle, on && some, SelectionStart);
+        PlaceHandle(endHandle, on && some, SelectionEnd);
+        PlaceHandle(caretHandle, on && !some && text.Length > 0, caret);
+        placedLeft = WindowLeft;
+        placedTop = WindowTop;
+        if (on && !tracking) {
+            tracking = true;
+            Looper.PostFrame(Track);
+        }
+    }
+
+    // each frame while they show: the box moved (scrolled), they follow
+    private void Track() {
+        if (!handles || !Focused) {
+            tracking = false;
+            return;
+        }
+        if (WindowLeft != placedLeft || WindowTop != placedTop) { UpdateHandles(); }
+        Looper.PostFrame(Track);
+    }
+
+    // the caret's handle goes in four seconds if nothing is done
+    private void HideCaretHandleLater() {
+        handleTimer++;
+        int mine = handleTimer;
+        Looper.PostDelayed(4000, () => {
+            if (mine == handleTimer && dragging < 0 && SelectionEnd == SelectionStart && handles) {
+                handles = false;
+                UpdateHandles();
+            }
+        });
+    }
+
+    // A handle's touch, at (x, y) in the window: it drags its end (the
+    // other stays, a character away at least), or the caret.
+    public void HandleTouch(int kind, int action, int x, int y) {
+        if (Input.IsDown(action)) {
+            dragging = kind;
+            dragMoved = false;
+            handleTimer++;
+            int i = kind == TextHandle.Start ? SelectionStart : kind == TextHandle.End ? SelectionEnd : caret;
+            fixedEnd = kind == TextHandle.Start ? SelectionEnd : SelectionStart;
+            grabX = x - TipX(i);
+            grabY = y - TipY(i);
+            HideToolbar();
+            return;
+        }
+        if (dragging < 0) { return; }
+        if (Input.IsMove(action)) {
+            // the place over the tip's line (the tip at its bottom)
+            int lx = x - grabX - WindowLeft;
+            int ly = y - grabY - WindowTop - LineHeight / 2;
+            int at = IndexAt(lx, ly);
+            if (dragging == TextHandle.Start) {
+                at = int.Min(at, fixedEnd - 1);
+            } else if (dragging == TextHandle.End) {
+                at = int.Max(at, fixedEnd + 1);
+            }
+            at = View.Clamp(at, 0, text.Length);
+            dragMoved = true;
+            // the dragged end is the caret: the box scrolls after it
+            caret = at;
+            anchor = dragging == TextHandle.Caret ? at : fixedEnd;
+            goalX = -1;
+            Edited(false);
+            return;
+        }
+        if (Input.IsUp(action) || Input.IsCancel(action)) {
+            bool ofCaret = dragging == TextHandle.Caret;
+            dragging = -1;
+            if (!ofCaret) {
+                ShowToolbar();
+            } else if (!dragMoved && Input.IsUp(action)) {
+                // a tap on it: Paste / Select all
+                ShowToolbar();
+            } else {
+                HideCaretHandleLater();
+            }
+        }
     }
 
     // the caret on, off in 500 ms, on again ... while it has the focus
@@ -720,5 +913,74 @@ public class TextToolbar : Container {
         for (int i = 0; i < 4; i++) {
             if (on[i]) { row.Add(buttons[i]); }
         }
+    }
+}
+
+// A handle of a TextField's selection (Android's): a teardrop of the
+// field's accent under one of its ends (Start: hanging to the left of it,
+// End: to the right) or under its caret (Caret: below it), a Window popup;
+// dragging it moves that end (TextField.HandleTouch). Its box is the drop
+// and a margin around it to take the finger.
+public class TextHandle : View {
+    public static int Start => 0;
+    public static int End => 1;
+    public static int Caret => 2;
+
+    private TextField field;
+    private int kind;
+    private int color;
+    private Paint paint = new Paint();
+    // (the field's: shown as a popup, where)
+    public bool Shown;
+    public int AtX;
+    public int AtY;
+
+    public int R => 12;
+    public int Margin => 10;
+
+    // the drop's tip in its box
+    public int TipX => kind == Start ? Margin + 2 * R : kind == End ? Margin : Margin + R;
+    public int TipY => Margin;
+
+    public TextHandle(TextField field, int kind, int color) {
+        this.field = field;
+        this.kind = kind;
+        this.color = color;
+    }
+
+    private float Diagonal => R * 1.4142;
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        int h = kind == Caret ? (int)(Diagonal + R + 1) : 2 * R;
+        SetSize(2 * R + 2 * Margin, h + 2 * Margin);
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        paint.Style = Paint.Fill;
+        paint.Color = color;
+        float m = Margin;
+        if (kind == Caret) {
+            // a square on its corner, its top the tip, a disc at its bottom
+            float cx = m + R;
+            float d = Diagonal;
+            Path p = new Path();
+            p.MoveTo(cx, m);
+            p.LineTo(cx + d / 2, m + d / 2);
+            p.LineTo(cx, m + d);
+            p.LineTo(cx - d / 2, m + d / 2);
+            p.Close();
+            canvas.DrawPath(p, paint);
+            canvas.DrawCircle(cx, m + d, R, paint);
+            return;
+        }
+        // a disc, the quarter toward the tip square
+        canvas.DrawCircle(m + R, m + R, R, paint);
+        float x = kind == Start ? m + R : m;
+        canvas.DrawRect(x, m, x + R, m + R, paint);
+    }
+
+    public override bool OnTouch(int action, int x, int y) {
+        field.HandleTouch(kind, action, WindowLeft + x, WindowTop + y);
+        return true;
     }
 }

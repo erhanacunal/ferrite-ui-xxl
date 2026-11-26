@@ -218,7 +218,8 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   long press, scale; fingers past the first reach views through
   `View.DispatchPointer`; `TextField.fr`, `Keyboard.fr`: text to edit
   (one line or several, the selection, Cut / Copy / Paste through
-  `Clipboard.fr`: `System::clipboard`, the toolbar a `Window` popup) and
+  `Clipboard.fr`: `System::clipboard`, the toolbar a `Window` popup, the selection's and the caret's handles
+  `TextHandle` popups too) and
   the soft keyboard the `Window` shows under the tree while a view that
   wants it has the focus (the focused view kept in sight above it:
   `View.RequestRectangle`, a ScrollView scrolls); keys with modifiers

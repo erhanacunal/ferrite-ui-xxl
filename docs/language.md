@@ -424,7 +424,13 @@ carry no state).
   with Left / Right / Backspace / Delete: by words; Ctrl+X / C / V and
   the toolbar over a selection (`TextToolbar`, a `Window.ShowPopup`: Cut,
   Copy, Paste, Select all) through the `Clipboard` (`Clipboard.Text`,
-  `HasText`: every app's, 64 KiB). `MaxLines` 1 (the default): one line,
+  `HasText`: every app's, 64 KiB). Android's handles (`TextHandle`,
+  popups too): one under each end of a selection made by a touch, each
+  dragged moves its end; a tap puts one under the caret (gone after
+  4 s idle) that drags it, a tap on it shows Paste / Select all; a long
+  press not on a word (past a line's end, under the text) puts the
+  caret there with Paste / Select all; typing or the keys' moves take
+  them away. `MaxLines` 1 (the default): one line,
   scrolled sideways; more (0: no limit): lines broken between words,
   Enter a new line, Up / Down / Page Up / Down, the box from `MinLines`
   to `MaxLines` lines, then scrolled. A view's `RequestRectangle` asks a

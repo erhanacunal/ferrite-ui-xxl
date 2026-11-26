@@ -1459,9 +1459,9 @@ opaque.
 ## Next steps
 
 1. Views next: a scroll frame's rest (the GPU's 1.8 ms of 4: the tiles
-   with text or edges in them still change); text input's rest (the
-   selection's handles; an IME's composing text); (done: sound, the
-   volume keys). The display side:
+   with text or edges in them still change); text input's rest (an
+   IME's composing text); (done: sound, the volume keys; the
+   selection's handles). The display side:
    the triangle count (~1.3 us each, CPU + GP + PP: small round shapes
    as cached coverage, like glyphs); (done: layers and `ClipPath`s on the GPU,
    inside one another too). Later
