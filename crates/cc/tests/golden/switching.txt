@@ -7,8 +7,8 @@
 4-views-50.screen a592a05ef20e70a0
 4-views-50.views a60b7ade076a8ac3
 5-home-going.screen defff5c4db6de96f
-6-animation.screen 41fae4984b4e42b3
-7-recents.screen 63e6e17dd48b3285
+6-animation.screen 84c600e6996a0da8
+7-recents.screen db33e3121cc62dd4
 8-closed.screen 5196ea01d5d9f010
 9-views-again.screen bea450417a9096fa
 9-views-again.statusbar e3a0a44fad9a8c22

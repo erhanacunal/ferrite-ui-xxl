@@ -1113,6 +1113,13 @@ opaque.
   atlas now leaves an empty texel all round each glyph), cut to the
   clip with its texels, kept and moved as upright text is. Board,
   `examples/matrix`: 8.3 -> 6.7 ms a frame (turned text 4.0 -> 0.4 ms).
+- 2026-11-26: an upright scaled image filtered in the software player
+  too: drawn at another size than its own, its rectangle's triangles
+  with the image under a matrix (bilinear, as the GPU samples it; at its
+  own size still the exact copy). Board, `examples/gallery` (a photo
+  scaled down, icons up): GPU against a whole software redraw within 4
+  (182 channel values over 2), where they differed all over the photo.
+  Golden `switching` takes the animation card's smoother star.
 - 2026-11-26: Settings: Battery (Android's). `battery.rs` (CPU0's
   `keys_task`): the MAX17040 gauge on I2C3 and the MAX8903's pins read
   every 2 s into atomics, the level sampled every 5 minutes (a day kept,
@@ -1336,13 +1343,10 @@ opaque.
 1. Views next: a scroll frame's rest (the GPU's 1.8 ms of 4: the tiles
    with text or edges in them still change); text input's rest (the
    board's buttons as keys: the HAL has no driver for them yet; the
-   selection's handles; an IME's composing text),
-   The display side: the triangle count (~1.3 us each,
-   CPU + GP + PP: small round shapes as cached coverage, like glyphs);
-   an upright scaled image filtered in the software
-   player too (the GPU's is); `ClipPath` (a clip that isn't a
-   rectangle, turned or not: done);
-   layers on the GPU (a layer is played in software now, when it
+   selection's handles; an IME's composing text). The display side:
+   the triangle count (~1.3 us each, CPU + GP + PP: small round shapes
+   as cached coverage, like glyphs); `ClipPath` (a clip that isn't a
+   rectangle; a turned one is done); layers on the GPU (a layer is played in software now, when it
    changes). Later
    for speed: inlining small methods (constructors and accessors that only
    move fields), a generational collector.

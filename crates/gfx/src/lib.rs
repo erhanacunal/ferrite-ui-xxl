@@ -2424,7 +2424,26 @@ fn draw_soft<'p>(s: &mut impl Target, d: Draw<'_>, pictures: &dyn Fn(u32) -> Opt
             h,
             alpha,
             clip,
-        } => image(s, clip, img, x, y, w, h, alpha),
+        } => {
+            if (w as u32, h as u32) == (img.width, img.height) {
+                image(s, clip, img, x, y, w, h, alpha);
+            } else {
+                // scaled: filtered as the GPU does (bilinear), its
+                // rectangle's triangles with the image under a matrix
+                let r = IRect::of(x as i64, y as i64, x as i64 + w as i64, y as i64 + h as i64)
+                    .meet(clip)
+                    .meet(screen(s));
+                if r.is_empty() || alpha == 0 {
+                    return;
+                }
+                let to = Matrix::scale(img.width as f32 / w as f32, img.height as f32 / h as f32)
+                    .concat(&Matrix::translate(-x as f32, -y as f32));
+                let (x0, y0, x1, y1) = (r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32);
+                let v = |x, y| Vtx { x, y, c: 1.0 };
+                let tris = [v(x0, y0), v(x1, y0), v(x1, y1), v(x0, y0), v(x1, y1), v(x0, y1)];
+                raster::tris(s, &tris, &Fill::Image(img, to, alpha), 0, 0);
+            }
+        }
         Draw::Surface {
             id,
             x,
@@ -2467,7 +2486,8 @@ fn draw_soft<'p>(s: &mut impl Target, d: Draw<'_>, pictures: &dyn Fn(u32) -> Opt
 
 /// `img` scaled to `w` x `h` at (x, y), clipped: each target pixel takes
 /// the source pixel its position falls in (16.16 fixed point, stepped: no
-/// division per pixel, which the A9 does in software for 64 bits).
+/// division per pixel, which the A9 does in software for 64 bits). (Drawn
+/// at its own size: a scaled one is filtered, `draw_soft`.)
 #[allow(clippy::too_many_arguments)]
 fn image(s: &mut impl Target, c: IRect, img: &Image, x: i32, y: i32, w: i32, h: i32, fade: u8) {
     if w <= 0 || h <= 0 || fade == 0 {
@@ -2822,9 +2842,14 @@ mod tests {
         l.play(&mut s);
         // one entry per image
         assert_eq!(l.images().len(), 2);
-        assert_eq!(s.get(0, 1), 0xff0000);
-        // blue at alpha 128 over white
-        assert_eq!(s.get(1, 1), 0x7f7fff);
+        // filtered (bilinear, as the GPU): column 0 is the image's 0.75,
+        // mostly red; 1 is 1.25, mostly the blue; 2 is past the last
+        // pixel's centre: blue at alpha 128 over white
+        // (0.75 red + 0.25 half blue over white; 0.25 + 0.75: within 1)
+        let near = |p: u32, q: u32| (0..3).all(|k| ((p >> (8 * k) & 255) as i32 - (q >> (8 * k) & 255) as i32).abs() <= 1);
+        assert!(near(s.get(0, 1), 0xdf2040), "{:06x}", s.get(0, 1));
+        assert!(near(s.get(1, 1), 0x9f60bf), "{:06x}", s.get(1, 1));
+        assert_eq!(s.get(1, 1), s.get(1, 2));
         assert_eq!((s.get(2, 2), s.get(3, 2)), (0x7f7fff, 0xffffff));
         assert_eq!((s.get(0, 0), s.get(0, 3)), (0xffffff, 0xffffff));
         assert_eq!(
