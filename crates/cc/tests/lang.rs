@@ -1974,6 +1974,26 @@ fn battery() {
     assert_eq!(log, ["-1 -1 false false"]);
 }
 
+#[test]
+fn clipboard_and_keys() {
+    let fw = framework();
+    let src = r#"class Program { void Main() {
+        Debug.Log("" + (Clipboard.Text == null) + " " + Clipboard.HasText);
+        Clipboard.Text = "héllo";
+        Debug.Log(Clipboard.Text + " " + Clipboard.HasText);
+        int k = 'c' | Input.Ctrl;
+        Debug.Log($"{Input.Code(k) == 'c'} {Input.HasCtrl(k)} {Input.HasShift(k)} {Input.IsChar(k)} "
+            + $"{Input.HasShift(Input.KeyLeft | Input.Shift)} {Input.IsChar('c')}");
+    } }"#;
+    let app = build_pkg("com.app", src, std::slice::from_ref(&fw), 0, &[]).unwrap();
+    // no system: the process's own clipboard
+    let mut vm = Vm::new(load(vec![fw.clone(), app]).unwrap(), Limits::default());
+    let mut host = Rec::default();
+    vm.run_main(&mut host).map_err(|f| f.fault).unwrap();
+    assert_eq!(host.log, ["true false", "héllo true", "true true false false true true"]);
+    assert_eq!(vm.clip.as_deref(), Some("héllo"));
+}
+
 /// `app_files`' store: (app, name) -> bytes.
 static FILES: std::sync::Mutex<Vec<(String, String, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
 

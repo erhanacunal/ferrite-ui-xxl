@@ -14,6 +14,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use ferrite_wm::keys;
 use ferrite_cc::sim::{self, Dirs, HEIGHT, LAUNCHER, STATUS_BAR, Sim, WIDTH};
 
 const VIEWS: &str = "com.example.views";
@@ -278,6 +279,65 @@ fn input_fields_and_the_soft_keyboard() {
     }
     s.run_for(SECOND);
     g.step(&s, "3-sent", &[INPUT]);
+    // Tab to the notes (name, city, notes); two lines, the second
+    // broken between words
+    let typed = |s: &mut Sim, keys: &[i32]| {
+        for &k in keys {
+            s.send(pid, -1, k, None);
+            s.run_for(sim::FRAME_US);
+        }
+    };
+    let text = |t: &str| t.chars().map(|c| c as i32).collect::<Vec<_>>();
+    typed(&mut s, &[keys::TAB, keys::TAB, keys::TAB]);
+    typed(&mut s, &text("First line"));
+    typed(&mut s, &[keys::ENTER]);
+    typed(&mut s, &text("then a second one, long enough to be broken between its words in the box, on the next line of it, and then some more"));
+    for line in ["third", "fourth", "fifth"] {
+        typed(&mut s, &[keys::ENTER]);
+        typed(&mut s, &text(line));
+    }
+    s.run_for(SECOND);
+    // five lines and one more: four show, the box scrolled to the caret
+    g.step(&s, "4-notes", &[INPUT]);
+    // a word selected (Ctrl+Shift+Left), copied; at the start, pasted
+    typed(&mut s, &[keys::LEFT | keys::SHIFT | keys::CTRL]);
+    s.run_for(SECOND / 2);
+    g.step(&s, "5-selected", &[INPUT]);
+    typed(&mut s, &['c' as i32 | keys::CTRL, keys::HOME | keys::CTRL, 'v' as i32 | keys::CTRL, ' ' as i32]);
+    s.run_for(SECOND);
+    g.step(&s, "6-pasted", &[INPUT]);
+    // a double tap on "First": selected, the toolbar over it
+    s.tap(150, 302);
+    s.tap(150, 302);
+    s.run_for(SECOND / 2);
+    g.step(&s, "7-toolbar", &[INPUT]);
+    // Cut: the word gone (on the clipboard), the toolbar too
+    s.tap(107, 252);
+    s.run_for(SECOND / 2);
+    g.step(&s, "8-cut", &[INPUT]);
+    // Shift+Tab: the focus back to the city, the clipboard pasted there
+    typed(&mut s, &[keys::TAB | keys::SHIFT, keys::END, 'v' as i32 | keys::CTRL]);
+    s.run_for(SECOND / 2);
+    g.step(&s, "9-back", &[INPUT]);
+    // the soft keyboard's Del held 520 ms: once, then at 400, 450, 500
+    let (x, y) = (1180, rows(2));
+    s.touch(-2, x, y);
+    s.run_for(520_000);
+    s.touch(-4, x, y);
+    s.run_for(SECOND / 2);
+    g.step(&s, "10-del-held", &[INPUT]);
+    // a long press on the notes' "line" (the focus there), the finger on
+    // into the next line: the selection from the word's start to it, the
+    // toolbar when it lifts
+    s.touch(-2, 120, 302);
+    s.run_for(600_000);
+    for x in [300, 500, 700] {
+        s.touch(-3, x, 335);
+        s.run_for(sim::FRAME_US);
+    }
+    s.touch(-4, 700, 335);
+    s.run_for(SECOND / 2);
+    g.step(&s, "11-long-press", &[INPUT]);
     g.finish();
 }
 

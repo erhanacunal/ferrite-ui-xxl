@@ -38,6 +38,7 @@ use alloc::vec::Vec;
 use ferrite_format::window;
 
 mod compose;
+pub mod keys;
 
 pub use compose::compose;
 

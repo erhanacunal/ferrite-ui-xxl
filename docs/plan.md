@@ -1055,6 +1055,25 @@ opaque.
   by their translation) and `Insert`. The frame clock was the panel's
   vsync already (`Vm::vsync`). Left: a faded group as one layer, a clip
   that turns (both in gfx and the GPU player).
+- 2026-11-26: text input's rest. Keys: `Input.KeyUp` / `KeyDown` /
+  `KeyPageUp` / `KeyPageDown`, modifiers as bits above the key (`Shift`,
+  `Ctrl`, `Alt`); Shift+Tab focuses back. `ferrite_wm::keys::Decoder`: a
+  terminal's bytes into keys (UTF-8, Ctrl+letter, VT100 / xterm arrows,
+  Home, End, Delete, pages, modifiers): the board's console uses it;
+  `fr sim`'s window types into the app in front (F1 / F2 for home and
+  the recent apps). `Clipboard` (Android's ClipboardManager:
+  `System::clipboard` / `set_clipboard`, the board's a spin-locked
+  string, the sim's; without a system the VM's own). `TextField`: the
+  selection (Shift + moves, Ctrl+A, a double tap, a long press and the
+  finger: it `Claim`s the touch from a ScrollView), Ctrl by words, Cut /
+  Copy / Paste by keys and by a floating toolbar (`Window.ShowPopup`),
+  several lines (`MaxLines`, `MinLines`: broken between words, Up /
+  Down, the box grows then scrolls). `View.RequestRectangle` (a
+  ScrollView scrolls it in sight) and `RequestVisible`: the window keeps
+  the focused view (a field's caret line) in sight after each layout,
+  above the soft keyboard. The soft keyboard's Del repeats when held
+  (400 ms, then every 50 ms). `examples/input`: notes on several lines in
+  a ScrollView; golden steps 4 .. 11.
 - 2026-11-26: Settings: Battery (Android's). `battery.rs` (CPU0's
   `keys_task`): the MAX17040 gauge on I2C3 and the MAX8903's pins read
   every 2 s into atomics, the level sampled every 5 minutes (a day kept,
@@ -1276,10 +1295,9 @@ opaque.
 ## Next steps
 
 1. Views next: a scroll frame's rest (the GPU's 2.4 ms of 4.35: every
-   tile changes; the rows' damage adds); text input's rest (several
-   lines, selection, copy and paste, a field kept in sight above the
-   keyboard in a ScrollView, key repeat, Shift+Tab, the board's own
-   keys),
+   tile changes; the rows' damage adds); text input's rest (the
+   board's buttons as keys: the HAL has no driver for them yet; the
+   selection's handles; an IME's composing text),
    animation's rest (a clip that turns with its view). The display side: the triangle count (~1.3 us each,
    CPU + GP + PP: small round shapes as cached coverage, like glyphs);
    turned text as glyph quads on the GPU (no mask: 4 ms of the matrix

@@ -325,6 +325,45 @@ public class View {
         return motion.Back(x - Left, y - Top, Width, Height, false);
     }
 
+    // Asks the views around it to bring a rectangle of it (in its own
+    // coordinates) in sight (Android's requestRectangleOnScreen): a
+    // ScrollView scrolls to it.
+    public void RequestRectangle(int left, int top, int width, int height) {
+        if (Parent != null) { Parent.ChildRectangle(this, left, top, width, height); }
+    }
+
+    // What must be in sight when it has the focus and the window changed
+    // (the soft keyboard came): the whole box; a TextField's caret line.
+    public virtual void RequestVisible() {
+        RequestRectangle(0, 0, Width, Height);
+    }
+
+    // Where its box is in its window (its parents' places and translations
+    // added up; not scaled or turned).
+    public int WindowLeft {
+        get {
+            int x = 0;
+            View v = this;
+            while (v != null) {
+                x += v.Left + (int)v.TranslationX;
+                v = v.Parent;
+            }
+            return x;
+        }
+    }
+
+    public int WindowTop {
+        get {
+            int y = 0;
+            View v = this;
+            while (v != null) {
+                y += v.Top + (int)v.TranslationY;
+                v = v.Parent;
+            }
+            return y;
+        }
+    }
+
     // What the view shows changed: OnDraw runs again before the next frame.
     public void Invalidate() {
         dirty = true;

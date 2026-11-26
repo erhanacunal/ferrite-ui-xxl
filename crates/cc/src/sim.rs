@@ -214,6 +214,7 @@ impl Sim {
             s.hour24 = true;
             s.dns = "auto".into();
             s.battery_percent = true;
+            s.clip = None;
         });
         Sim {
             now: 0,
@@ -644,6 +645,8 @@ struct SystemView {
     dns: String,
     /// `Settings.BatteryPercent`
     battery_percent: bool,
+    /// `Ferrite.Clipboard` (every app's)
+    clip: Option<String>,
     running: Vec<(u32, String)>,
     next_pid: u32,
     asks: Vec<Ask>,
@@ -816,6 +819,15 @@ impl ferrite_vm::System for SimSystem {
 
     fn wall_offset_us(&self) -> i64 {
         system_view(|s| s.wall_offset)
+    }
+
+    fn clipboard(&self) -> Option<String> {
+        system_view(|s| s.clip.clone())
+    }
+
+    fn set_clipboard(&self, text: &str) -> bool {
+        system_view(|s| s.clip = Some(text.into()));
+        true
     }
 
     fn set_setting(&self, key: &str, value: &str) -> bool {

@@ -395,14 +395,31 @@ carry no state).
   `Input.KeyBackspace` / `KeyTab` / `KeyEnter` / `KeyEscape` / `KeyLeft` /
   `KeyRight` / `KeyHome` / `KeyEnd` / `KeyDelete`; a console's CR and DEL
   as Enter and Backspace) goes to its `OnKey(key)` first; not taken, Tab
-  moves the focus to the next focusable view in the tree's order, Enter
-  or a space clicks the view with it, the rest go to `Window.Handler`.
-  `TextField(text, hint, size, onChanged, onSubmit)`: one line to edit
-  (a tap focuses it and puts the caret there; `Text`, `Caret`, `Hint`; a
-  blinking caret; scrolls to keep it in sight; Enter submits and lets the
-  focus go). While a view that `WantsKeyboard` has the focus the window
+  moves the focus to the next focusable view in the tree's order
+  (Shift+Tab back), Enter or a space clicks the view with it, the rest go
+  to `Window.Handler`. More keys: `KeyUp` / `KeyDown` / `KeyPageUp` /
+  `KeyPageDown`; modifiers in the bits above the key: `Input.Shift`,
+  `Ctrl`, `Alt` (`Code(key)`, `HasShift`, `HasCtrl`, `HasAlt`; a
+  character comes shifted already, Ctrl+C as `'c' | Input.Ctrl`).
+  `TextField(text, hint, size, onChanged, onSubmit, maxLines, minLines)`:
+  text to edit (a tap focuses it and puts the caret there; `Text`,
+  `Caret`, `Hint`; a blinking caret; Enter submits and lets the focus
+  go). The selection (`SelectionStart` / `End`, `SelectedText`,
+  `Select`, `SelectAll`): Shift with the moving keys, Ctrl+A, a double
+  tap or a long press on a word (the finger then moves its end); Ctrl
+  with Left / Right / Backspace / Delete: by words; Ctrl+X / C / V and
+  the toolbar over a selection (`TextToolbar`, a `Window.ShowPopup`: Cut,
+  Copy, Paste, Select all) through the `Clipboard` (`Clipboard.Text`,
+  `HasText`: every app's, 64 KiB). `MaxLines` 1 (the default): one line,
+  scrolled sideways; more (0: no limit): lines broken between words,
+  Enter a new line, Up / Down / Page Up / Down, the box from `MinLines`
+  to `MaxLines` lines, then scrolled. A view's `RequestRectangle` asks a
+  ScrollView around it to scroll the rectangle in sight; the window does
+  it for the focused view (`RequestVisible`: a TextField's caret line)
+  after each layout, so it stays above the soft keyboard. While a view that `WantsKeyboard` has the focus the window
   shows its `Keyboard` at the bottom (letters with Shift, a page of
-  digits and signs, Del, Enter; it slides in) and lays the tree out above
+  digits and signs, Del (held: it repeats, `RepeatKey`), Enter; it
+  slides in) and lays the tree out above
   it (`Window.SoftKeyboard` false: none, `KeyboardShown`). `Enabled`
   false: a view takes no taps or keys and shows at `View.DisabledAlpha`
   (0.38) of its alpha (its node's).

@@ -6,6 +6,12 @@ namespace Ferrite;
 // top) and passes touches to the one under the finger. The layouts are
 // Flutter's: Layout.fr.
 public class ViewGroup : View {
+    // RequestRectangle's way up: a child's rectangle, in the child's
+    // coordinates (a ScrollView scrolls it in sight first).
+    public virtual void ChildRectangle(View child, int left, int top, int width, int height) {
+        RequestRectangle(child.Left + left, child.Top + top, width, height);
+    }
+
     private View[] children = new View[4];
     private int count;
     // the child that took the touch being followed

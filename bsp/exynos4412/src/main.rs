@@ -171,6 +171,9 @@ struct Proc {
     busy: u64,
 }
 
+/// The clipboard (`Ferrite.Clipboard`): every app's, any core's.
+static CLIPBOARD: smp::SpinLock<String> = smp::SpinLock::new(String::new());
+
 /// The packages run at boot besides the app: the status bar, the launcher.
 const STATUS_BAR: &str = "ferrite.statusbar";
 const LAUNCHER: &str = "ferrite.launcher";
@@ -389,6 +392,16 @@ impl ferrite_vm::System for BoardSystem {
         apps::stop(id)
     }
 
+    fn clipboard(&self) -> Option<String> {
+        let c = CLIPBOARD.lock();
+        (!c.is_empty()).then(|| c.clone())
+    }
+
+    fn set_clipboard(&self, text: &str) -> bool {
+        *CLIPBOARD.lock() = String::from(text);
+        true
+    }
+
     fn wall_offset_us(&self) -> i64 {
         clock::offset_us()
     }
@@ -467,8 +480,9 @@ async fn yield_now() {
 #[embassy_executor::task]
 async fn keys_task() {
     let mut idle_since: Option<Instant> = None;
+    let mut decoder = ferrite_wm::keys::Decoder::new();
     loop {
-        keys();
+        keys(&mut decoder);
         settings::service();
         clock::service();
         battery::service();
@@ -560,19 +574,23 @@ fn report(p: &Proc, result: &str) {
 /// The console's keys: to the newest process (what -1, arg the byte);
 /// uartboot's restart byte (0x18, `--reset`) restarts the board, and so do
 /// `r` (`f`: into fastboot) while no process runs.
-fn keys() {
+/// The console's keys (a terminal's bytes: `ferrite_wm::keys::Decoder`)
+/// to the newest process; Ctrl+X restarts, and with no app running `r`
+/// restarts, `f` into fastboot.
+fn keys(decoder: &mut ferrite_wm::keys::Decoder) {
+    let send = |k: i32| {
+        let _ = procs::send(None, procs::Msg::new(-1, k, None));
+    };
     while let Some(b) = console::uart().try_read_byte() {
         let idle = procs::running() == 0;
         match b {
             0x18 => restart(BootMode::Normal),
             b'r' if idle => restart(BootMode::Normal),
             b'f' if idle => restart(BootMode::Fastboot),
-            _ => {
-                let key = procs::Msg::new(-1, b as i32, None);
-                let _ = procs::send(None, key);
-            }
+            _ => decoder.feed(b, send),
         }
     }
+    decoder.flush(send);
 }
 
 fn set_clock(i2c: I2c, mct: Mct, mhz: u32) {

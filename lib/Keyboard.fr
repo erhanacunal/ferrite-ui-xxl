@@ -4,7 +4,7 @@ namespace Ferrite;
 // Window shows it at the bottom while a view that WantsKeyboard has the
 // focus, and gives its keys to Window.Key as a hardware key's. Letters
 // (Shift: the next one a capital), a page of digits and signs (?123 /
-// ABC), Del (Backspace), Enter, space.
+// ABC), Del (Backspace: held, it repeats), Enter, space.
 public class Keyboard : Container {
     private Window window;
     private Column letters;
@@ -71,7 +71,7 @@ public class Keyboard : Container {
     }
 
     private Button Del() {
-        return Key("Del", v => { window.Key(Input.KeyBackspace); }, 0xff37474f);
+        return new RepeatKey("Del", () => { window.Key(Input.KeyBackspace); }, KeySize, 0xff37474f);
     }
 
     // a row of `chars`, `before` and `after` them (1.5 keys wide),
@@ -130,5 +130,40 @@ public class Keyboard : Container {
             b.Text = shift ? b.Text.ToUpper() : b.Text.ToLower();
         }
         if (shiftKey != null) { shiftKey.Color = shift ? 0xff00897b : 0xff37474f; }
+    }
+}
+
+// A key that repeats while held (Android's repeatable keys: Del): once as
+// the finger goes down, again after 400 ms, then every 50 ms until it
+// lifts.
+public class RepeatKey : Button {
+    private Action press;
+    // the repeat's timer: which it is
+    private int held;
+
+    public RepeatKey(string label, Action press, int size, int color)
+        : base(label, null, size: size, padding: 14, color: color, pressedColor: 0xff78909c) {
+        this.press = press;
+        Clickable = true;
+    }
+
+    public override bool OnTouch(int action, int x, int y) {
+        bool took = base.OnTouch(action, x, y);
+        if (!Enabled) { return took; }
+        if (Input.IsDown(action)) {
+            held++;
+            press();
+            int mine = held;
+            Looper.PostDelayed(400, () => Repeat(mine));
+        } else if (Input.IsUp(action) || Input.IsCancel(action)) {
+            held++;
+        }
+        return true;
+    }
+
+    private void Repeat(int mine) {
+        if (mine != held) { return; }
+        press();
+        Looper.PostDelayed(50, () => Repeat(mine));
     }
 }

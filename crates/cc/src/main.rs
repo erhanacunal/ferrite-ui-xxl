@@ -35,7 +35,8 @@
 //! `fr sim` runs the board's system on the host (`ferrite_cc::sim`): the
 //! status bar, the launcher, Settings and the example apps (views,
 //! animation) plus the packages given, in a window: the mouse is a finger,
-//! H the home screen, R the recent apps, Esc ends it (`--screen`: the last
+//! keys to the app in front, F1 the home screen, F2 the recent apps, the
+//! window's close button ends it (`--screen`: the last
 //! screen into an image).
 
 mod board;
@@ -334,6 +335,7 @@ fn write_bmp(path: &Path, f: &ferrite_gfx::List, size: (u32, u32)) -> Result<(),
 /// `fr sim`: the board's system on the host in a window, by the real
 /// clock.
 fn sim(a: &Args) -> Result<(), String> {
+    use ferrite_wm::keys;
     use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
     use sim::{HEIGHT, WIDTH};
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
@@ -354,7 +356,10 @@ fn sim(a: &Args) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let mut down = false;
     let mut last = (0, 0);
-    while win.is_open() && !win.is_key_down(Key::Escape) {
+    // the characters typed (the window's input callback)
+    let typed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
+    win.set_input_callback(Box::new(Typed(typed.clone())));
+    while win.is_open() {
         // the mouse as a finger
         let at = win.get_mouse_pos(MouseMode::Clamp).map(|(x, y)| (x as i32, y as i32));
         let pressed = win.get_mouse_down(MouseButton::Left);
@@ -368,11 +373,46 @@ fn sim(a: &Args) -> Result<(), String> {
             last = (x, y);
         }
         down = pressed;
-        for k in win.get_keys_pressed(KeyRepeat::No) {
-            match k {
-                Key::H => s.home(),
-                Key::R => s.recents(),
-                _ => {}
+        // keys to the app in front: characters as typed, the others
+        // with their modifiers; F1 home, F2 the recent apps
+        let held = |a: Key, b: Key| win.is_key_down(a) || win.is_key_down(b);
+        let mods = if held(Key::LeftShift, Key::RightShift) { keys::SHIFT } else { 0 }
+            | if held(Key::LeftCtrl, Key::RightCtrl) { keys::CTRL } else { 0 }
+            | if held(Key::LeftAlt, Key::RightAlt) { keys::ALT } else { 0 };
+        for k in win.get_keys_pressed(KeyRepeat::Yes) {
+            let key = match k {
+                Key::F1 => {
+                    s.home();
+                    continue;
+                }
+                Key::F2 => {
+                    s.recents();
+                    continue;
+                }
+                Key::Left => keys::LEFT,
+                Key::Right => keys::RIGHT,
+                Key::Up => keys::UP,
+                Key::Down => keys::DOWN,
+                Key::Home => keys::HOME,
+                Key::End => keys::END,
+                Key::PageUp => keys::PAGE_UP,
+                Key::PageDown => keys::PAGE_DOWN,
+                Key::Delete => keys::DELETE,
+                Key::Backspace => keys::BACKSPACE,
+                Key::Enter | Key::NumPadEnter => keys::ENTER,
+                Key::Tab => keys::TAB,
+                Key::Escape => keys::ESCAPE,
+                // Ctrl+letter (the callback gets no character for it)
+                k if mods & keys::CTRL != 0 && (k as u32) >= Key::A as u32 && (k as u32) <= Key::Z as u32 => {
+                    ('a' as u32 + (k as u32 - Key::A as u32)) as i32
+                }
+                _ => continue,
+            };
+            s.send(None, -1, key | mods, None);
+        }
+        for c in typed.lock().unwrap().drain(..) {
+            if c >= 32 && c != 127 && mods & keys::CTRL == 0 {
+                s.send(None, -1, c as i32, None);
             }
         }
         // the sim's clock follows the real one (at most 100 ms a turn)
@@ -384,6 +424,15 @@ fn sim(a: &Args) -> Result<(), String> {
         std::fs::write(path, sim::bmp(s.screen(), w, h)).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(())
+}
+
+/// `fr sim`'s window's characters typed, for its loop.
+struct Typed(std::sync::Arc<std::sync::Mutex<Vec<u32>>>);
+
+impl minifb::InputCallback for Typed {
+    fn add_char(&mut self, c: u32) {
+        self.0.lock().unwrap().push(c);
+    }
 }
 
 /// A nanosecond clock for the profile (wraps).

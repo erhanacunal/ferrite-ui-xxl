@@ -83,8 +83,8 @@ Working branch: `main`.
   `errors`, `dialogs`, `freecell`, `settings`, `apps`); a
   difference writes the pictures into `target/golden/<test>/`,
   `FERRITE_BLESS=1` takes new ones (look first).
-  `fr sim` shows it in a window (`minifb`; mouse = finger, H home, R the
-  recent apps; `--release` for the real pace).
+  `fr sim` shows it in a window (`minifb`; mouse = finger, keys to the
+  app in front (`ferrite_wm::keys`), F1 home, F2 the recent apps; `--release` for the real pace).
 - `bsp/exynos4412` — the firmware (its own cargo workspace, custom target
   `armv7a-ferrite-eabihf.json`: no frame pointers, build-std, `divide.rs`): `build.rs` compiles `lib/`, the image's app
   and the system's packages (`SYSTEM`: status bar, launcher, Settings,
@@ -185,9 +185,14 @@ Working branch: `main`.
   `Gesture.fr`: Flutter's constants and velocity tracker, from
   ferrite-ui-xl's `gesture.rs`, and `GestureDetector`: tap, double tap,
   long press, scale; fingers past the first reach views through
-  `View.DispatchPointer`; `TextField.fr`, `Keyboard.fr`: a line to edit
-  and the soft keyboard the `Window` shows under the tree while a view
-  that wants it has the focus; `Snackbar.fr`: Material's snackbar;
+  `View.DispatchPointer`; `TextField.fr`, `Keyboard.fr`: text to edit
+  (one line or several, the selection, Cut / Copy / Paste through
+  `Clipboard.fr`: `System::clipboard`, the toolbar a `Window` popup) and
+  the soft keyboard the `Window` shows under the tree while a view that
+  wants it has the focus (the focused view kept in sight above it:
+  `View.RequestRectangle`, a ScrollView scrolls); keys with modifiers
+  (`Input.Shift` / `Ctrl` / `Alt`), a terminal's bytes into keys:
+  `ferrite_wm::keys::Decoder` (the board's console); `Snackbar.fr`: Material's snackbar;
   `Dialog.fr`: modal dialogs over a scrim (`Cancelable`,
   `CanceledOnTouchOutside`, `ShouldCancel`), the standard ones with an
   icon (`Dialog.Error` / `Info` / ..., `DialogIcon`); the system's

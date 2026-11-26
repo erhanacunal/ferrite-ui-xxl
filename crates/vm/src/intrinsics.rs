@@ -74,6 +74,8 @@ enum Op {
     ClockFraction,
     SettingGet,
     SettingSet,
+    ClipGet,
+    ClipSet,
     FileRead,
     FileWrite,
     FileDelete,
@@ -204,6 +206,8 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     ("Ferrite.Clock", "Fraction", Op::ClockFraction, &[], I),
     (SETTINGS, "Get", Op::SettingGet, &[S], S),
     (SETTINGS, "SetValue", Op::SettingSet, &[S, S], B),
+    ("Ferrite.Clipboard", "GetText", Op::ClipGet, &[], S),
+    ("Ferrite.Clipboard", "SetText", Op::ClipSet, &[S], V),
     (FILES, "ReadFile", Op::FileRead, &[S], BS),
     (FILES, "WriteFile", Op::FileWrite, &[S, BS], B),
     (FILES, "DeleteFile", Op::FileDelete, &[S], B),
@@ -843,6 +847,30 @@ impl Vm {
                     Some(v) => self.new_string(v.as_bytes())?,
                     None => 0,
                 }
+            }
+            // the system's clipboard, else the process's own
+            Op::ClipGet => {
+                let clip = match self.system.and_then(|s| s.clipboard()) {
+                    Some(t) => Some(t),
+                    None => self.clip.clone(),
+                };
+                match clip {
+                    Some(t) => self.new_string(t.as_bytes())?,
+                    None => 0,
+                }
+            }
+            Op::ClipSet => {
+                let text = self.text(a(0))?;
+                // too long: cut where a character starts
+                let mut end = text.len().min(crate::CLIP_MAX);
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let text = &text[..end];
+                if !self.system.is_some_and(|s| s.set_clipboard(text)) {
+                    self.clip = Some(text.into());
+                }
+                0
             }
             Op::SettingSet => {
                 let (key, value) = (self.text(a(0))?, self.text(a(1))?);

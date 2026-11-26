@@ -52,7 +52,21 @@ public class Input {
     public static int KeyHome => 0x110003;
     public static int KeyEnd => 0x110004;
     public static int KeyDelete => 0x110005;
-    // a key that makes a character
+    public static int KeyUp => 0x110006;
+    public static int KeyDown => 0x110007;
+    public static int KeyPageUp => 0x110008;
+    public static int KeyPageDown => 0x110009;
+    // Modifiers held with a key, in its arg's bits above the key: Shift with
+    // the keys that aren't characters (a character comes shifted already),
+    // Ctrl (Ctrl+C: 'c' | Ctrl), Alt. Code: the key without them.
+    public static int Shift => 0x400000;
+    public static int Ctrl => 0x800000;
+    public static int Alt => 0x1000000;
+    public static int Code(int key) { return key & 0x3fffff; }
+    public static bool HasShift(int key) { return (key & 0x400000) != 0; }
+    public static bool HasCtrl(int key) { return (key & 0x800000) != 0; }
+    public static bool HasAlt(int key) { return (key & 0x1000000) != 0; }
+    // a key that makes a character (no Ctrl, no Alt)
     public static bool IsChar(int key) { return key >= 32 && key < 0x110000 && key != 127; }
     // a touch's arg (the system makes them; for tests)
     public static int Touch(int x, int y, int finger) { return (x & 4095) | ((y & 4095) << 12) | ((finger & 15) << 24); }

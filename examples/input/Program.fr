@@ -3,20 +3,25 @@ namespace InputDemo;
 using Ferrite;
 
 // A form: two text fields (a tap gives one the soft keyboard; Enter goes
-// to the next, then sends), a switch that turns the Send button on and
-// off, what was sent under it. Keys from the console go to the field with
-// the focus too; Tab moves it. Key Escape (or a message 0) quits.
+// to the next, then sends), notes on several lines (Enter: a new line;
+// select, cut, copy, paste), a switch that turns the Send button on and
+// off, what was sent under it; in a ScrollView, so the field with the
+// focus is scrolled above the keyboard. Keys from the console go to the
+// field with the focus too; Tab / Shift+Tab move it. Key Escape (or a
+// message 0) quits.
 class Program {
     Window window;
     TextField name;
     TextField city;
+    TextField notes;
     Button send;
     TextView sent;
     int count;
 
     void Send() {
         count++;
-        sent.Text = count + ": " + name.Text + ", " + city.Text;
+        sent.Text = count + ": " + name.Text + ", " + city.Text
+            + (notes.Text.Length > 0 ? " (" + notes.LineCount + " lines of notes)" : "");
     }
 
     void On(int what, int arg, string text) {
@@ -30,23 +35,24 @@ class Program {
         city = new TextField(hint: "City", onSubmit: t => {
             if (send.Enabled) { Send(); }
         });
+        notes = new TextField(hint: "Notes", maxLines: 4, minLines: 2);
         send = new Button("Send", v => { Send(); });
         send.Focusable = true;
         sent = new TextView("Nothing sent yet", color: 0xffb0bec5);
         Switch on = new Switch("Sending on", value: true, onChanged: v => { send.Enabled = v; });
         window = new Window(new Container(
             color: 0xff11171a,
-            padding: 24,
-            child: new Column(
+            child: new ScrollView(new Padding(new Column(
                 crossAxis: CrossAxis.Stretch,
                 spacing: 16,
                 children: new View[] {
                     new TextView("Input", size: 48),
                     name,
                     city,
+                    notes,
                     new Row(spacing: 24, children: new View[] { send, on }),
                     sent
-                })));
+                }), all: 24))));
         window.Handler = On;
         name.RequestFocus();
     }

@@ -263,6 +263,23 @@ public class ScrollView : Wrapper {
         fade = thumb.FadeTo(0, 250);
     }
 
+    // the rectangle in sight: scrolled the least that shows it (its start,
+    // when it is longer than the view)
+    public override void ChildRectangle(View child, int left, int top, int width, int height) {
+        if (child != thumb) {
+            int at = horizontal ? child.Left + left : child.Top + top;
+            int len = horizontal ? width : height;
+            int d = 0;
+            if (at + len > Room) { d = at + len - Room; }
+            if (at - d < 0) { d = at; }
+            if (d != 0) {
+                flinging = false;
+                MoveBy(d);
+            }
+        }
+        base.ChildRectangle(child, left, top, width, height);
+    }
+
     public override void OnClaimed(View by) {
         lost = true;
     }

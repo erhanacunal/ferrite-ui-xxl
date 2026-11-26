@@ -3,13 +3,23 @@ namespace Ferrite;
 // Called with a TextField's text: when it changed, or was submitted.
 public delegate void TextHandler(string text);
 
-// A line of text to edit (Android's EditText, Flutter's TextField): a tap
-// gives it the focus (and the soft keyboard) and puts the caret where it
-// was; characters go in at the caret, Backspace / Delete take one out,
-// Left / Right / Home / End move it; Enter submits (OnSubmit) and lets
-// the focus go (the keyboard hides). A text longer than the box scrolls
-// to keep the caret in sight; the caret blinks while it has the focus.
-// `Password`: each character shown as a dot (Android's textPassword).
+// Text to edit (Android's EditText, Flutter's TextField): a tap gives it
+// the focus (and the soft keyboard) and puts the caret where it was;
+// characters go in at the caret (in place of the selection), Backspace /
+// Delete take one out (Ctrl: a word), Left / Right / Home / End move it
+// (Ctrl: by words, to the text's ends), Up / Down by lines; Shift with
+// them selects; Ctrl+A selects all, Ctrl+X / C / V cut, copy and paste
+// (Clipboard). A double tap selects a word, a long press too (the finger
+// then moves the selection's end); then Cut / Copy / Paste / Select all
+// show over it (TextToolbar, a Window popup). Enter submits (OnSubmit) and
+// lets the focus go (the keyboard hides).
+//
+// One line (MaxLines 1, the default) scrolls sideways to keep the caret
+// in sight. More (MaxLines > 1, or 0: no limit): lines broken between
+// words, Enter a new line; the box grows from MinLines to MaxLines and
+// then scrolls; the caret's line is kept in sight (RequestVisible: in a
+// ScrollView above the keyboard too). The caret blinks while it has the
+// focus. `Password`: each character shown as a dot, one line, no copy.
 public class TextField : View {
     private string text = "";
     private string hint = "";
@@ -17,13 +27,40 @@ public class TextField : View {
     private int color = 0xffffffff;
     private int hintColor = 0xff78909c;
     private int accent = 0xff26a69a;
+    private int selectionColor = 0x6626a69a;
+    // the selection: from anchor to caret (the same: none)
     private int caret;
-    // pixels of the text scrolled off at the left
-    private int scroll;
+    private int anchor;
+    // pixels scrolled off: at the left (one line), at the top (more)
+    private int scrollX;
+    private int scrollY;
     private bool caretOn;
     // the blink's timer: which it is
     private int blink;
     private Paint paint = new Paint();
+    private int maxLines = 1;
+    private int minLines = 1;
+    // the lines as broken for the box: where each starts and ends in text
+    // (a line's end before its '\n')
+    private int[] starts = new int[] { 0 };
+    private int[] ends = new int[] { 0 };
+    private int lineCount = 1;
+    private int brokenFor = -1;
+    // the lines the box was laid out for
+    private int laidFor = -1;
+    // Up / Down keep to this x (-1: the caret's)
+    private int goalX = -1;
+    // the touch: where it went down, when; a long press's timer; the
+    // finger moves the selection's end; the last tap's time and place
+    private int downX;
+    private int downY;
+    private int press;
+    private bool selecting;
+    private bool moved;
+    private int lastTap = -100000;
+    private int lastTapX;
+    private int lastTapY;
+    private TextToolbar toolbar;
 
     public int Pad => 12;
 
@@ -36,7 +73,9 @@ public class TextField : View {
             string t = value == null ? "" : value;
             if (t != text) {
                 text = t;
-                if (caret > text.Length) { caret = text.Length; }
+                caret = int.Min(caret, text.Length);
+                anchor = caret;
+                Broken(true);
                 Edited(false);
             }
         }
@@ -51,16 +90,55 @@ public class TextField : View {
         }
     }
 
-    // where characters go in: 0 .. Text.Length
+    // where characters go in: 0 .. Text.Length (the selection goes)
     public int Caret {
         get { return caret; }
         set {
             caret = View.Clamp(value, 0, text.Length);
+            anchor = caret;
             Edited(false);
         }
     }
 
+    // the selection: its start and end (the same: none)
+    public int SelectionStart => int.Min(anchor, caret);
+    public int SelectionEnd => int.Max(anchor, caret);
+    public string SelectedText => text.Substring(SelectionStart, SelectionEnd - SelectionStart);
+
+    public void Select(int start, int end) {
+        anchor = View.Clamp(start, 0, text.Length);
+        caret = View.Clamp(end, 0, text.Length);
+        Edited(false);
+    }
+
+    public void SelectAll() {
+        Select(0, text.Length);
+    }
+
     public int TextSize => size;
+
+    // the most lines shown (1: one line; 0: no limit)
+    public int MaxLines {
+        get { return maxLines; }
+        set {
+            maxLines = value < 0 ? 0 : value;
+            Broken(true);
+            RequestLayout();
+        }
+    }
+
+    // the fewest lines the box has room for
+    public int MinLines {
+        get { return minLines; }
+        set {
+            minLines = value < 1 ? 1 : value;
+            RequestLayout();
+        }
+    }
+
+    public bool Multiline => maxLines != 1 && !password;
+
+    public int LineCount => lineCount;
 
     // the characters shown as dots
     private bool password;
@@ -69,6 +147,7 @@ public class TextField : View {
         set {
             if (password != value) {
                 password = value;
+                Broken(true);
                 Edited(false);
             }
         }
@@ -85,64 +164,108 @@ public class TextField : View {
     public override bool WantsKeyboard => true;
 
     public TextField(string text = "", string hint = "", int size = 28, TextHandler onChanged = null,
-        TextHandler onSubmit = null) {
+        TextHandler onSubmit = null, int maxLines = 1, int minLines = 1) {
         this.text = text == null ? "" : text;
         this.hint = hint == null ? "" : hint;
         this.size = size;
+        this.maxLines = maxLines < 0 ? 0 : maxLines;
+        this.minLines = minLines < 1 ? 1 : minLines;
         caret = this.text.Length;
+        anchor = caret;
         OnChanged = onChanged;
         OnSubmit = onSubmit;
         Focusable = true;
         Clickable = true;
     }
 
-    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
-        int w = maxWidth < View.Unbounded ? maxWidth : 10 * size;
-        SetSize(w, Screen.LineHeight(size) + 2 * Pad);
-        Reveal();
+    // --- lines ---
+
+    private int Room => int.Max(1, Width - 2 * Pad - 2);
+
+    private int Wide(int from, int to) {
+        if (to <= from) { return 0; }
+        return Screen.TextWidth(Shown(text.Substring(from, to - from)), size);
     }
 
-    public override void OnDraw(Canvas canvas) {
-        paint.Color = 0x14ffffff;
-        canvas.DrawRoundRect(0, 0, Width, Height, 8, 8, paint);
-        // the line under it: the accent's while it has the focus
-        paint.Color = Focused ? accent : 0xff546e7a;
-        int thick = Focused ? 3 : 1;
-        canvas.FillRect(0, Height - thick, Width, thick, paint.Color);
-        int line = Screen.LineHeight(size);
-        int top = (Height - line) / 2;
-        int baseline = top + Screen.TextAscent(size);
-        canvas.Save();
-        canvas.ClipRect(Pad, 0, Width - Pad, Height);
-        if (text.Length == 0) {
-            canvas.DrawText(Pad, baseline, hint, size, hintColor);
-        } else {
-            canvas.DrawText(Pad - scroll, baseline, Shown(text), size, color);
+    // The lines again (for the box's width now; `now`: even if the width
+    // is the same, the text changed).
+    private void Broken(bool now) {
+        if (!now && brokenFor == Width) { return; }
+        brokenFor = Width;
+        lineCount = 0;
+        if (!Multiline) {
+            Line(0, text.Length);
+            return;
         }
-        if (Focused && caretOn) {
-            int x = Pad - scroll + Screen.TextWidth(Shown(text.Substring(0, caret)), size);
-            canvas.FillRect(x, top, 2, line, accent);
+        int room = Room;
+        int from = 0;
+        for (int i = 0; i <= text.Length; i++) {
+            if (i == text.Length || text[i] == '\n') {
+                Paragraph(from, i, room);
+                from = i + 1;
+            }
         }
-        canvas.Restore();
     }
 
-    public override bool OnTouch(int action, int x, int y) {
-        if (!Enabled) { return true; }
-        if (Input.IsDown(action)) {
-            RequestFocus();
-        } else if (Input.IsUp(action)) {
-            caret = IndexAt(x - Pad + scroll);
-            Edited(false);
+    // a paragraph's lines: as many words on each as fit (a word wider than
+    // a line: as many characters)
+    private void Paragraph(int from, int to, int room) {
+        int start = from;
+        while (true) {
+            if (Wide(start, to) <= room) {
+                Line(start, to);
+                return;
+            }
+            // the most characters that fit, one at least
+            int fit = start + 1;
+            while (fit < to && Wide(start, fit + 1) <= room) { fit++; }
+            // broken after the last space in them, if there is one
+            int end = fit;
+            for (int k = fit; k > start; k--) {
+                if (text[k - 1] == ' ') {
+                    end = k;
+                    break;
+                }
+            }
+            Line(start, end);
+            start = end;
         }
-        return true;
     }
 
-    // the place between characters nearest `x` pixels into the text
-    private int IndexAt(int x) {
-        int best = 0;
+    private void Line(int start, int end) {
+        if (lineCount == starts.Length) {
+            int[] s = new int[lineCount * 2];
+            int[] e = new int[lineCount * 2];
+            for (int i = 0; i < lineCount; i++) {
+                s[i] = starts[i];
+                e[i] = ends[i];
+            }
+            starts = s;
+            ends = e;
+        }
+        starts[lineCount] = start;
+        ends[lineCount] = end;
+        lineCount++;
+    }
+
+    // the line index `i` is on (at a soft break: the next line's start)
+    private int LineOf(int i) {
+        int l = 0;
+        for (int k = 1; k < lineCount; k++) {
+            if (starts[k] <= i) { l = k; }
+        }
+        return l;
+    }
+
+    // the place on line `l` nearest `x` pixels into it
+    private int IndexOn(int l, int x) {
+        int best = starts[l];
         int far = int.Abs(x);
-        for (int i = 1; i <= text.Length; i++) {
-            int d = int.Abs(Screen.TextWidth(Shown(text.Substring(0, i)), size) - x);
+        // a soft-broken line's end is the next one's start: not on it
+        int last = ends[l];
+        if (l + 1 < lineCount && starts[l + 1] == ends[l] && last > starts[l]) { last--; }
+        for (int i = starts[l] + 1; i <= last; i++) {
+            int d = int.Abs(Wide(starts[l], i) - x);
             if (d < far) {
                 far = d;
                 best = i;
@@ -151,75 +274,404 @@ public class TextField : View {
         return best;
     }
 
+    private int LineHeight => Screen.LineHeight(size);
+
+    // the place nearest the box's point (x, y)
+    private int IndexAt(int x, int y) {
+        int l = Multiline ? View.Clamp((y - Pad + scrollY) / LineHeight, 0, lineCount - 1) : 0;
+        return IndexOn(l, x - Pad + scrollX);
+    }
+
+    // where index `i` is drawn: x in the box, and its line's top
+    private int XOf(int i) {
+        int l = LineOf(i);
+        return Pad - scrollX + Wide(starts[l], i);
+    }
+
+    private int TopOf(int i) {
+        return Pad - scrollY + LineOf(i) * LineHeight;
+    }
+
+    // --- layout, drawing ---
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        int w = maxWidth < View.Unbounded ? maxWidth : 10 * size;
+        int was = Width;
+        SetSize(w, 0);
+        if (Width != was || brokenFor < 0) { Broken(true); }
+        int shown = int.Max(minLines, lineCount);
+        if (maxLines > 0) { shown = int.Min(shown, maxLines); }
+        if (!Multiline) { shown = 1; }
+        laidFor = lineCount;
+        SetSize(w, shown * LineHeight + 2 * Pad);
+        Reveal();
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        paint.Style = Paint.Fill;
+        paint.Color = 0x14ffffff;
+        canvas.DrawRoundRect(0, 0, Width, Height, 8, 8, paint);
+        // the line under it: the accent's while it has the focus
+        paint.Color = Focused ? accent : 0xff546e7a;
+        int thick = Focused ? 3 : 1;
+        canvas.FillRect(0, Height - thick, Width, thick, paint.Color);
+        int line = LineHeight;
+        int ascent = Screen.TextAscent(size);
+        canvas.Save();
+        // (several lines: those scrolled past the padding cut there)
+        int cut = Multiline ? Pad : 0;
+        canvas.ClipRect(Pad, cut, Width - Pad, Height - cut);
+        if (text.Length == 0) {
+            canvas.DrawText(Pad, Pad + ascent, hint, size, hintColor);
+        }
+        int from = SelectionStart;
+        int to = SelectionEnd;
+        for (int l = 0; l < lineCount; l++) {
+            int top = Pad - scrollY + l * line;
+            if (top + line < 0 || top > Height) { continue; }
+            int s = starts[l];
+            int e = ends[l];
+            // the selection on this line (past its end: a little more, the
+            // line break is in it)
+            if (from < to && from <= e && to > s) {
+                int a = Pad - scrollX + Wide(s, int.Max(from, s));
+                int b = Pad - scrollX + Wide(s, int.Min(to, e));
+                if (to > e && (l + 1 == lineCount || starts[l + 1] > e)) { b += size / 3; }
+                if (b > a) { canvas.FillRect(a, top, b - a, line, selectionColor); }
+            }
+            if (e > s) {
+                canvas.DrawText(Pad - scrollX, top + ascent, Shown(text.Substring(s, e - s)), size, color);
+            }
+        }
+        if (Focused && caretOn && from == to) {
+            canvas.FillRect(XOf(caret), TopOf(caret), 2, line, accent);
+        }
+        canvas.Restore();
+    }
+
+    // --- touches ---
+
+    public override bool OnTouch(int action, int x, int y) {
+        if (!Enabled) { return true; }
+        if (Input.IsDown(action)) {
+            RequestFocus();
+            downX = x;
+            downY = y;
+            moved = false;
+            selecting = false;
+            press++;
+            int mine = press;
+            Looper.PostDelayed(Gesture.LongPressTimeout, () => LongPress(mine));
+            HideToolbar();
+        } else if (Input.IsMove(action)) {
+            if (selecting) {
+                caret = IndexAt(x, y);
+                goalX = -1;
+                Edited(false);
+            } else if (int.Abs(x - downX) > Gesture.TouchSlop || int.Abs(y - downY) > Gesture.TouchSlop) {
+                moved = true;
+                press++;
+            }
+        } else if (Input.IsCancel(action)) {
+            press++;
+            selecting = false;
+        } else if (Input.IsUp(action)) {
+            press++;
+            if (selecting) {
+                selecting = false;
+                ShowToolbar();
+                return true;
+            }
+            if (moved) { return true; }
+            int now = Looper.Millis();
+            bool second = now - lastTap <= Gesture.DoubleTapTimeout
+                && int.Abs(x - lastTapX) < Gesture.DoubleTapSlop && int.Abs(y - lastTapY) < Gesture.DoubleTapSlop;
+            lastTap = second ? -100000 : now;
+            lastTapX = x;
+            lastTapY = y;
+            int at = IndexAt(x, y);
+            if (second) {
+                SelectWord(at);
+                ShowToolbar();
+            } else {
+                caret = at;
+                anchor = at;
+                goalX = -1;
+                Edited(false);
+            }
+        }
+        return true;
+    }
+
+    // held still: the word there selected, the finger moves its end
+    private void LongPress(int mine) {
+        if (mine != press || !Focused) { return; }
+        int at = IndexAt(downX, downY);
+        SelectWord(at);
+        selecting = true;
+        // the finger is the selection's now (a ScrollView around doesn't
+        // take it); it moves the caret, the anchor stays at the word's start
+        Claim();
+    }
+
+    private bool IsWord(char c) {
+        return Char.IsLetter(c) || Char.IsDigit(c) || c == '_';
+    }
+
+    // the word around index `i` selected (none there: the caret at `i`)
+    private void SelectWord(int i) {
+        int s = i;
+        int e = i;
+        while (s > 0 && IsWord(text[s - 1])) { s--; }
+        while (e < text.Length && IsWord(text[e])) { e++; }
+        anchor = s;
+        caret = e;
+        goalX = -1;
+        Edited(false);
+    }
+
+    // --- the toolbar ---
+
+    private void ShowToolbar() {
+        Window w = Window;
+        if (w == null || !Focused) { return; }
+        bool some = SelectionEnd > SelectionStart;
+        bool cut = some && !password;
+        bool paste = Clipboard.HasText;
+        bool all = text.Length > 0 && SelectionEnd - SelectionStart < text.Length;
+        if (!cut && !paste && !all) { return; }
+        if (toolbar == null) { toolbar = new TextToolbar(this); }
+        toolbar.Set(cut, cut, paste, all);
+        // over the selection's start, else under its end
+        int x = WindowLeft + XOf(SelectionStart) - 16;
+        int y = WindowTop + TopOf(SelectionStart) - toolbar.Tall - 8;
+        if (y < 0) { y = WindowTop + TopOf(SelectionEnd) + LineHeight + 8; }
+        w.ShowPopup(toolbar, x, y);
+    }
+
+    private void HideToolbar() {
+        Window w = Window;
+        if (toolbar != null && w != null) { w.HidePopup(toolbar); }
+    }
+
+    public void Cut() {
+        if (password || SelectionEnd == SelectionStart) { return; }
+        Clipboard.Text = SelectedText;
+        Replace("");
+    }
+
+    public void Copy() {
+        if (password || SelectionEnd == SelectionStart) { return; }
+        Clipboard.Text = SelectedText;
+        int end = SelectionEnd;
+        Select(end, end);
+    }
+
+    public void Paste() {
+        string t = Clipboard.Text;
+        if (t == null || t.Length == 0) { return; }
+        if (!Multiline) { t = t.Replace("\n", " "); }
+        Replace(t);
+    }
+
+    // the toolbar's buttons
+    public void ToolbarAction(int what) {
+        HideToolbar();
+        if (what == 0) { Cut(); }
+        if (what == 1) { Copy(); }
+        if (what == 2) { Paste(); }
+        if (what == 3) {
+            SelectAll();
+            ShowToolbar();
+        }
+    }
+
+    // --- keys ---
+
     public override void OnFocusChanged(bool focused) {
         if (focused) {
             Blink();
         } else {
             blink++;
             caretOn = false;
+            HideToolbar();
+            anchor = caret;
+            Invalidate();
         }
     }
 
+    // `t` in place of the selection, the caret after it
+    private void Replace(string t) {
+        int s = SelectionStart;
+        int e = SelectionEnd;
+        text = text.Substring(0, s) + t + text.Substring(e, text.Length - e);
+        caret = s + t.Length;
+        anchor = caret;
+        goalX = -1;
+        Broken(true);
+        Edited(true);
+    }
+
+    // the place a word before / after `i` (Ctrl+Left / Right)
+    private int WordBefore(int i) {
+        while (i > 0 && !IsWord(text[i - 1])) { i--; }
+        while (i > 0 && IsWord(text[i - 1])) { i--; }
+        return i;
+    }
+
+    private int WordAfter(int i) {
+        while (i < text.Length && !IsWord(text[i])) { i++; }
+        while (i < text.Length && IsWord(text[i])) { i++; }
+        return i;
+    }
+
+    // the caret to `to`; Shift: the selection grows to it
+    private void MoveCaret(int to, bool shift) {
+        caret = View.Clamp(to, 0, text.Length);
+        if (!shift) { anchor = caret; }
+        HideToolbar();
+        Edited(false);
+    }
+
     public override bool OnKey(int key) {
-        if (key == Input.KeyEnter) {
+        int code = Input.Code(key);
+        bool shift = Input.HasShift(key);
+        bool ctrl = Input.HasCtrl(key);
+        bool some = SelectionEnd > SelectionStart;
+        if (ctrl && !Input.HasAlt(key)) {
+            if (code == 'a') {
+                HideToolbar();
+                SelectAll();
+                return true;
+            }
+            if (code == 'c') {
+                Copy();
+                return true;
+            }
+            if (code == 'x') {
+                Cut();
+                return true;
+            }
+            if (code == 'v') {
+                HideToolbar();
+                Paste();
+                return true;
+            }
+        }
+        if (code == Input.KeyEnter) {
+            HideToolbar();
+            if (Multiline && !ctrl) {
+                Replace("\n");
+                return true;
+            }
             if (OnSubmit != null) { OnSubmit(text); }
             ClearFocus();
             return true;
         }
-        if (key == Input.KeyBackspace) {
-            if (caret > 0) {
-                text = text.Substring(0, caret - 1) + text.Substring(caret, text.Length - caret);
-                caret--;
-                Edited(true);
+        if (code == Input.KeyBackspace || code == Input.KeyDelete) {
+            HideToolbar();
+            if (!some) {
+                bool back = code == Input.KeyBackspace;
+                if (back && caret == 0 || !back && caret == text.Length) { return true; }
+                int to = back ? (ctrl ? WordBefore(caret) : caret - 1) : (ctrl ? WordAfter(caret) : caret + 1);
+                anchor = to;
+            }
+            Replace("");
+            return true;
+        }
+        if (code == Input.KeyLeft || code == Input.KeyRight) {
+            bool left = code == Input.KeyLeft;
+            goalX = -1;
+            if (some && !shift) {
+                MoveCaret(left ? SelectionStart : SelectionEnd, false);
+            } else if (ctrl) {
+                MoveCaret(left ? WordBefore(caret) : WordAfter(caret), shift);
+            } else {
+                MoveCaret(caret + (left ? -1 : 1), shift);
             }
             return true;
         }
-        if (key == Input.KeyDelete) {
-            if (caret < text.Length) {
-                text = text.Substring(0, caret) + text.Substring(caret + 1, text.Length - caret - 1);
-                Edited(true);
-            }
+        if (code == Input.KeyHome || code == Input.KeyEnd) {
+            goalX = -1;
+            int l = LineOf(caret);
+            bool home = code == Input.KeyHome;
+            int to = ctrl ? (home ? 0 : text.Length) : (home ? starts[l] : ends[l]);
+            MoveCaret(to, shift);
             return true;
         }
-        if (key == Input.KeyLeft || key == Input.KeyRight || key == Input.KeyHome || key == Input.KeyEnd) {
-            if (key == Input.KeyLeft && caret > 0) { caret--; }
-            if (key == Input.KeyRight && caret < text.Length) { caret++; }
-            if (key == Input.KeyHome) { caret = 0; }
-            if (key == Input.KeyEnd) { caret = text.Length; }
-            Edited(false);
+        if (code == Input.KeyUp || code == Input.KeyDown || code == Input.KeyPageUp || code == Input.KeyPageDown) {
+            if (!Multiline) { return false; }
+            int by = code == Input.KeyUp ? -1 : code == Input.KeyDown ? 1 : 0;
+            if (by == 0) {
+                int page = int.Max(1, (Height - 2 * Pad) / LineHeight - 1);
+                by = code == Input.KeyPageUp ? -page : page;
+            }
+            if (goalX < 0) { goalX = Wide(starts[LineOf(caret)], caret); }
+            int l = LineOf(caret) + by;
+            int keep = goalX;
+            if (l < 0) {
+                MoveCaret(0, shift);
+            } else if (l >= lineCount) {
+                MoveCaret(text.Length, shift);
+            } else {
+                MoveCaret(IndexOn(l, keep), shift);
+            }
+            goalX = keep;
             return true;
         }
         if (Input.IsChar(key)) {
-            text = text.Substring(0, caret) + Char.ToString((char)key) + text.Substring(caret, text.Length - caret);
-            caret++;
-            Edited(true);
+            HideToolbar();
+            Replace(Char.ToString((char)key));
             return true;
         }
         return false;
     }
 
-    // The text or the caret changed: drawn again, the caret in sight and
-    // on (it blinks from now).
+    // The text or the caret changed: the lines again (a line more or less:
+    // the box again), drawn again, the caret in sight and on (it blinks
+    // from now).
     private void Edited(bool changed) {
+        Broken(false);
+        if (Multiline && lineCount != laidFor) { RequestLayout(); }
         Reveal();
         Invalidate();
-        if (Focused) { Blink(); }
+        if (Focused) {
+            Blink();
+            RequestVisible();
+        }
         if (changed && OnChanged != null) { OnChanged(text); }
+    }
+
+    // the caret's line, in sight
+    public override void RequestVisible() {
+        if (Width <= 0) { return; }
+        if (!Multiline) {
+            RequestRectangle(0, 0, Width, Height);
+            return;
+        }
+        RequestRectangle(0, int.Max(0, TopOf(caret) - Pad), Width, LineHeight + 2 * Pad);
     }
 
     // the scroll that keeps the caret in the box
     private void Reveal() {
-        int room = Width - 2 * Pad - 2;
-        if (room <= 0) {
-            scroll = 0;
+        if (Width <= 0) { return; }
+        if (Multiline) {
+            scrollX = 0;
+            int room = Height - 2 * Pad;
+            int top = LineOf(caret) * LineHeight;
+            if (top + LineHeight - scrollY > room) { scrollY = top + LineHeight - room; }
+            if (top < scrollY) { scrollY = top; }
+            int most = int.Max(0, lineCount * LineHeight - room);
+            scrollY = View.Clamp(scrollY, 0, most);
             return;
         }
-        int x = Screen.TextWidth(Shown(text.Substring(0, caret)), size);
-        if (x - scroll > room) { scroll = x - room; }
-        if (x < scroll) { scroll = x; }
-        int most = int.Max(0, Screen.TextWidth(Shown(text), size) - room);
-        if (scroll > most) { scroll = most; }
-        if (scroll < 0) { scroll = 0; }
+        scrollY = 0;
+        int r = Room;
+        int x = Wide(0, caret);
+        if (x - scrollX > r) { scrollX = x - r; }
+        if (x < scrollX) { scrollX = x; }
+        int far = int.Max(0, Wide(0, text.Length) - r);
+        scrollX = View.Clamp(scrollX, 0, far);
     }
 
     // the caret on, off in 500 ms, on again ... while it has the focus
@@ -236,5 +688,37 @@ public class TextField : View {
         caretOn = !caretOn;
         Invalidate();
         Looper.PostDelayed(500, () => Toggle(mine));
+    }
+}
+
+// A TextField's Cut / Copy / Paste / Select all (Android's floating text
+// toolbar): a dark rounded bar of the ones that can be done, over the
+// selection.
+public class TextToolbar : Container {
+    private TextField field;
+    private Row row;
+    private Button[] buttons = new Button[4];
+
+    public int Tall => Screen.LineHeight(20) + 2 * 10 + 2 * 4;
+
+    public TextToolbar(TextField field) : base(color: 0xff37474f, padding: 4, radius: 12) {
+        this.field = field;
+        string[] names = new string[] { "Cut", "Copy", "Paste", "Select all" };
+        row = new Row(spacing: 0);
+        for (int i = 0; i < 4; i++) {
+            int what = i;
+            buttons[i] = new Button(names[i], v => { field.ToolbarAction(what); }, size: 20, padding: 10,
+                color: 0xff37474f, pressedColor: 0xff546e7a);
+        }
+        Add(row);
+    }
+
+    // the buttons that show
+    public void Set(bool cut, bool copy, bool paste, bool all) {
+        row.RemoveAll();
+        bool[] on = new bool[] { cut, copy, paste, all };
+        for (int i = 0; i < 4; i++) {
+            if (on[i]) { row.Add(buttons[i]); }
+        }
     }
 }

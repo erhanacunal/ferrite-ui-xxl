@@ -1,0 +1,22 @@
+namespace Ferrite;
+
+// The clipboard (Android's ClipboardManager): one text every app shares,
+// a TextField's Cut / Copy / Paste. Up to 64 KiB (a longer text is cut).
+// Without a system (a run on the host) the process has its own.
+public class Clipboard {
+    private static extern string GetText();
+    private static extern void SetText(string text);
+
+    // the text on it (null: none)
+    public static string Text {
+        get { return GetText(); }
+        set { SetText(value == null ? "" : value); }
+    }
+
+    public static bool HasText {
+        get {
+            string t = GetText();
+            return t != null && t.Length > 0;
+        }
+    }
+}

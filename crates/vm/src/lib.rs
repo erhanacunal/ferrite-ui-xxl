@@ -361,7 +361,21 @@ pub trait System {
     fn wall_offset_us(&self) -> i64 {
         0
     }
+    /// The clipboard's text (`Ferrite.Clipboard`, every app's: Android's
+    /// ClipboardManager); None: empty, or this system has none (then the
+    /// VM keeps its own, [`Vm::clip`]).
+    fn clipboard(&self) -> Option<String> {
+        None
+    }
+    /// Puts `text` on the clipboard: whether this system has one.
+    fn set_clipboard(&self, text: &str) -> bool {
+        let _ = text;
+        false
+    }
 }
+
+/// The most a clipboard holds (bytes of UTF-8).
+pub const CLIP_MAX: usize = 64 * 1024;
 
 /// `Vm::files`: where an app's own files are kept (Android's internal
 /// storage: `Ferrite.Files`, under the app's package id; no other app sees
@@ -569,6 +583,9 @@ pub struct Vm {
     /// where `Ferrite.Files` keeps the app's files (None: there are none
     /// and nothing is written)
     pub files: Option<&'static dyn Files>,
+    /// the clipboard when the system has none (`System::set_clipboard`
+    /// false): this process's alone
+    pub clip: Option<String>,
     /// the screen's size in pixels (`Screen.Width()`, `Height()`; the host
     /// sets it)
     pub screen: (u32, u32),
@@ -689,6 +706,7 @@ impl Vm {
             send: None,
             system: None,
             files: None,
+            clip: None,
             screen: (1280, 800),
             drawing: ferrite_gfx::List::new(),
             shown: None,
