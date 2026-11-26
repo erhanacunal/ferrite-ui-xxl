@@ -375,6 +375,41 @@ class Program {
             }).Show();
     }
 
+    // "Automatic (192.168.1.1)" or the servers chosen
+    string DnsSummary() {
+        string chosen = Settings.Get(Settings.Dns);
+        if (chosen != null && chosen != "auto") { return chosen; }
+        string used = Device.Info(Device.WifiDns);
+        return used == null ? "Automatic: the network's" : $"Automatic: the network's ({used})";
+    }
+
+    // the DNS servers: the network's, or ones typed
+    void AskDns() {
+        string chosen = Or(Settings.Get(Settings.Dns), "auto");
+        RadioGroup group = new RadioGroup(chosen == "auto" ? 0 : 1);
+        TextField field = new TextField(hint: "4.2.2.5, 8.8.8.8", size: 24);
+        if (chosen != "auto") { field.Text = chosen; }
+        field.Enabled = chosen != "auto";
+        group.OnChanged = v => {
+            field.Enabled = v == 1;
+            if (v == 1) { field.RequestFocus(); }
+        };
+        View content = new Column(spacing: 8, crossAxis: CrossAxis.Stretch, children: new View[] {
+            new RadioButton("Automatic (the network's)", group, 0, size: 22, color: C.Accent),
+            new RadioButton("These servers", group, 1, size: 22, color: C.Accent),
+            field
+        });
+        new Dialog(page, "DNS servers", "Up to three IPv4 addresses, between commas.", content)
+            .SetNegativeButton("Cancel")
+            .SetPositiveButton("Save", d => {
+                if (!Settings.Set(Settings.Dns, group.Value == 0 ? "auto" : field.Text)) {
+                    new Snackbar(page, "Not saved: up to three IPv4 addresses, between commas").Show();
+                }
+                network.Refresh();
+            })
+            .Show();
+    }
+
     View Network() {
         Icon icon = new Icon(Glyph.Wifi, C.Title, size: 40, bare: true);
         TextView name = new TextView("", size: 24, color: C.Title);
@@ -388,6 +423,9 @@ class Program {
         TextView host = Summary("");
         TextView api = Summary("");
         TextView scanning = Summary("");
+        TextView dns = Summary("");
+        Tile dnsRow = new Tile(Texts("DNS servers", dns));
+        dnsRow.OnClick = v => AskDns();
         Column details = new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
             Category("Network details"),
             InfoPref("Signal strength", signal),
@@ -440,6 +478,7 @@ class Program {
                     if (n.Ssid != ssid) { list.Add(NetworkRow(n)); }
                 }
             }
+            dns.Text = DnsSummary();
             network.SummaryView.Text = NetworkSummary();
         };
         // the saved network; a tap when it failed asks for the password again
@@ -455,6 +494,7 @@ class Program {
         return new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
             Category("Wi-Fi"),
             current,
+            dnsRow,
             new Row(children: new View[] {
                 new Expanded(Category("Available networks")),
                 new Padding(scanning, top: 16),

@@ -30,7 +30,7 @@ embassy-executor = "0.10"
 embassy-futures = "0.1"
 embassy-time = "0.5"
 embassy-sync = "0.8"
-embassy-net = { version = "0.9", features = ["medium-ethernet", "proto-ipv4", "dhcpv4", "dhcpv4-hostname", "tcp", "udp", "dns"] }
+embassy-net = { version = "0.9", features = ["medium-ethernet", "proto-ipv4", "dhcpv4", "dhcpv4-hostname", "tcp", "udp"] }
 
 # The app and the framework are compiled on the host by the build script.
 [build-dependencies]

@@ -452,6 +452,23 @@ fn settings() {
     assert!(s.pid(SETTINGS).is_some(), "{:?}", s.log);
     assert_eq!(s.setting("brightness").as_deref(), Some("50"));
     g.step(&s, "1-network", &[SETTINGS]);
+    let pid = s.pid(SETTINGS);
+    // DNS servers: the user's
+    s.tap(600, 302);
+    s.run_for(SECOND);
+    g.step(&s, "1a-dns", &[SETTINGS]);
+    s.tap(497, 424);
+    s.run_for(SECOND / 2);
+    for k in "4.2.2.5, 8.8.8.8".chars() {
+        s.send(pid, -1, k as i32, None);
+        s.run_for(sim::FRAME_US);
+    }
+    s.run_for(SECOND);
+    g.step(&s, "1b-dns-typed", &[SETTINGS]);
+    s.tap(859, 410);
+    s.run_for(SECOND);
+    assert_eq!(s.setting("net.dns").as_deref(), Some("4.2.2.5, 8.8.8.8"));
+    g.step(&s, "1c-dns-set", &[SETTINGS]);
     // Forget: asked first, then the network is gone
     s.tap(1176, 217);
     s.run_for(SECOND);
@@ -461,9 +478,8 @@ fn settings() {
     assert_eq!(s.setting_info("wifi").as_deref(), Some("off"));
     g.step(&s, "3-forgotten", &[SETTINGS]);
     // Workshop: its password asked for, typed (console keys)
-    s.tap(600, 425);
+    s.tap(600, 508);
     s.run_for(SECOND);
-    let pid = s.pid(SETTINGS);
     for k in "wrongpass".chars() {
         s.send(pid, -1, k as i32, None);
         s.run_for(sim::FRAME_US);

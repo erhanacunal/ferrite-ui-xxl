@@ -5,9 +5,11 @@
 //! [`service`], the PWM being CPU0's) and is saved a second after the last
 //! one (a slider sets many). The WiFi's commands go to `net`. The time:
 //! from the network or not, the zone, 12 / 24 hours; setting it (`clock`).
+//! The DNS servers: the network's, or ones of the user's (`net.dns`).
 
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
 
 use exynos_4412_rs::drivers::display as panel;
@@ -16,6 +18,7 @@ use crate::display;
 use crate::out::say;
 use crate::procs;
 use crate::storage;
+use exynos_4412_rs::smp::SpinLock;
 
 pub const FILE: &str = "settings.txt";
 
@@ -33,6 +36,11 @@ const NONE: u8 = u8::MAX;
 pub static TIME_AUTO: AtomicBool = AtomicBool::new(true);
 static ZONE: AtomicI32 = AtomicI32::new(0);
 static HOUR_24: AtomicBool = AtomicBool::new(true);
+
+/// The DNS servers chosen (`net.dns`: none, the network's).
+static DNS: SpinLock<Vec<[u8; 4]>> = SpinLock::new(Vec::new());
+/// At most this many.
+const DNS_MAX: usize = 3;
 
 /// Changed since saved; when last (`Instant` µs).
 static DIRTY: AtomicBool = AtomicBool::new(false);
@@ -64,6 +72,11 @@ pub fn load() {
                     ZONE.store(z, Ordering::Relaxed);
                 }
             }
+            "net.dns" => {
+                if let Some(list) = dns_list(v.trim()) {
+                    *DNS.lock() = list;
+                }
+            }
             _ => {}
         }
     }
@@ -81,6 +94,47 @@ fn percent_to_level(p: u8) -> u8 {
 /// UTC-12:00 to UTC+14:00, in quarter hours.
 fn zone_ok(minutes: i32) -> bool {
     (-720..=840).contains(&minutes) && minutes % 15 == 0
+}
+
+/// "auto" (or nothing): none; else 1 to [`DNS_MAX`] IPv4 addresses
+/// between commas or spaces.
+fn dns_list(text: &str) -> Option<Vec<[u8; 4]>> {
+    if text.is_empty() || text == "auto" {
+        return Some(Vec::new());
+    }
+    let mut list = Vec::new();
+    for part in text.split([',', ' ']).filter(|p| !p.is_empty()) {
+        let mut ip = [0u8; 4];
+        let mut n = 0;
+        for byte in part.split('.') {
+            if n == 4 || byte.is_empty() || byte.len() > 3 {
+                return None;
+            }
+            ip[n] = byte.parse().ok()?;
+            n += 1;
+        }
+        if n != 4 || ip == [0; 4] || list.len() == DNS_MAX {
+            return None;
+        }
+        list.push(ip);
+    }
+    Some(list)
+}
+
+fn dns_text(list: &[[u8; 4]]) -> String {
+    if list.is_empty() {
+        return String::from("auto");
+    }
+    let all: Vec<String> = list
+        .iter()
+        .map(|[a, b, c, d]| format!("{a}.{b}.{c}.{d}"))
+        .collect();
+    all.join(", ")
+}
+
+/// The DNS servers chosen (none: the network's).
+pub fn dns_servers() -> Vec<[u8; 4]> {
+    DNS.lock().clone()
 }
 
 fn on_off(b: bool) -> String {
@@ -109,6 +163,7 @@ pub fn get(key: &str) -> Option<String> {
         "time.auto" => on_off(TIME_AUTO.load(Ordering::Relaxed)),
         "time.24h" => on_off(HOUR_24.load(Ordering::Relaxed)),
         "time.zone" => ZONE.load(Ordering::Relaxed).to_string(),
+        "net.dns" => dns_text(&DNS.lock()),
         _ => return None,
     })
 }
@@ -169,6 +224,18 @@ pub fn set(key: &str, value: &str) -> bool {
             }
             true
         }
+        // "auto", or the servers' addresses
+        "net.dns" => match dns_list(value.trim()) {
+            Some(list) => {
+                let changed_now = *DNS.lock() != list;
+                if changed_now {
+                    *DNS.lock() = list;
+                    changed();
+                }
+                true
+            }
+            None => false,
+        },
         // the time (UTC seconds since 2000, 2020 to 2099: the RTC's)
         "time" => match value.parse::<i64>() {
             Ok(t) if (631_152_000..3_155_760_000).contains(&t) => {
@@ -207,12 +274,13 @@ pub fn service() {
     {
         DIRTY.store(false, Ordering::Release);
         let text = format!(
-            "brightness={}\ngpu={}\ntime.auto={}\ntime.zone={}\ntime.24h={}\n",
+            "brightness={}\ngpu={}\ntime.auto={}\ntime.zone={}\ntime.24h={}\nnet.dns={}\n",
             BRIGHTNESS.load(Ordering::Relaxed),
             on_off(display::GPU.load(Ordering::Relaxed)),
             on_off(TIME_AUTO.load(Ordering::Relaxed)),
             ZONE.load(Ordering::Relaxed),
             on_off(HOUR_24.load(Ordering::Relaxed)),
+            dns_text(&DNS.lock()),
         );
         if let Err(e) = storage::write(storage::DIR, FILE, text.as_bytes()) {
             say!("settings: not saved: {e}");

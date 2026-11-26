@@ -163,6 +163,7 @@ impl Sim {
             s.time_auto = true;
             s.zone = SIM_ZONE;
             s.hour24 = true;
+            s.dns = "auto".into();
         });
         Sim {
             now: 0,
@@ -564,6 +565,8 @@ struct SystemView {
     time_auto: bool,
     zone: i32,
     hour24: bool,
+    /// `Settings.Dns` ("auto" or addresses)
+    dns: String,
     running: Vec<(u32, String)>,
     next_pid: u32,
     asks: Vec<Ask>,
@@ -649,6 +652,8 @@ impl ferrite_vm::System for SimSystem {
                 "wifi.channel" => joined.map(|n| n.2.to_string())?,
                 "wifi.mac" => "02:00:00:00:00:01".into(),
                 "hostname" => "sim".into(),
+                "wifi.dns" if s.dns == "auto" => joined.map(|_| "10.0.2.3".to_string())?,
+                "wifi.dns" => s.dns.clone(),
                 "time.source" => if s.time_manual { "manual" } else { "network" }.into(),
                 _ => return None,
             })
@@ -663,6 +668,7 @@ impl ferrite_vm::System for SimSystem {
             "time.auto" => Some(on_off(system_view(|s| s.time_auto))),
             "time.24h" => Some(on_off(system_view(|s| s.hour24))),
             "time.zone" => Some(system_view(|s| s.zone).to_string()),
+            "net.dns" => Some(system_view(|s| s.dns.clone())),
             _ => None,
         }
     }
@@ -691,6 +697,19 @@ impl ferrite_vm::System for SimSystem {
                     }
                 });
                 true
+            }
+            // (as the board: "auto", or 1 to 3 IPv4 addresses)
+            ("net.dns", v) => {
+                let v = v.trim();
+                let ok = v == "auto"
+                    || v.split([',', ' ']).filter(|p| !p.is_empty()).count() <= 3
+                        && v.split([',', ' '])
+                            .filter(|p| !p.is_empty())
+                            .all(|p| p.parse::<std::net::Ipv4Addr>().is_ok());
+                if ok && !v.is_empty() {
+                    system_view(|s| s.dns = v.into());
+                }
+                ok && !v.is_empty()
             }
             ("time.24h", v @ ("on" | "off")) => {
                 system_view(|s| s.hour24 = v == "on");

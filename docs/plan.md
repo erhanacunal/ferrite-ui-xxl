@@ -1055,6 +1055,15 @@ opaque.
   by their translation) and `Insert`. The frame clock was the panel's
   vsync already (`Vm::vsync`). Left: a faded group as one layer, a clip
   that turns (both in gfx and the GPU player).
+- 2026-11-26: DNS servers chosen (the user's ask: the network's may be
+  blocked or wrong; here DHCP gave 8.2.2.4, which never answers).
+  `net.dns`: "auto" or up to three IPv4 addresses (`settings.rs`, kept);
+  `net.rs` asks them with its own DNS client (an A query over UDP, RFC
+  1035: embassy-net's can't be given other servers than DHCP's, so its
+  `dns` feature is off), the chosen ones else DHCP's, one after another.
+  `Device.WifiDns` the ones asked. Settings: a DNS servers row under
+  the network (Automatic / These servers). `GET|POST /api/setting` reads
+  and changes a setting from the host (curl).
 - 2026-11-26: Settings, section 3: Date & time. The wall clock: UTC as
   µs since 2000, an offset from the MCT's count (`Vm::now`, every core's)
   in `clock.rs` (an atomic: any core reads it); read from the MAX77686's

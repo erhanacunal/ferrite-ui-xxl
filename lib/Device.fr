@@ -18,6 +18,9 @@ public class Device {
     public static string WifiChannel => "wifi.channel";
     // the WiFi chip's address ("aa:bb:cc:dd:ee:ff")
     public static string WifiMac => "wifi.mac";
+    // the DNS servers asked ("4.2.2.5, 8.8.8.8": the chosen ones, else the
+    // network's; null: none known)
+    public static string WifiDns => "wifi.dns";
     // the name the device gives itself on the network
     public static string HostName => "hostname";
 

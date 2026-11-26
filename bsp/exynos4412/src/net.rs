@@ -24,6 +24,7 @@
 //! | `POST /api/recents` | the recent apps (the apps as cards: a drag scrolls, a tap puts one in front); while they show, back to the app in front |
 //! | `POST /api/boot?app=<id>` | the app to run at boot (`xxl/boot.txt`); empty: the image's |
 //! | `GET /api/log?from=<position>` | the output since then (`out`); headers `X-Next` (the position after it), `X-Running` (the running pids) |
+//! | `GET /api/setting?key=<key>`, `POST /api/setting?key=<key>&value=<v>` | a setting (`Ferrite.Settings`: `brightness`, `net.dns`, `time.zone`, ...), changed by a POST; `key=value` |
 //! | `POST /api/restart[?fastboot=1]` | restarts the board |
 //! | `PUT /api/firmware` | a firmware `.bin` saved as `ferrite/ferrite.bin`, which uart_boot boots (the one there before kept as `ferrite/ferrite.old`); optional `X-CRC32` |
 //!
@@ -77,7 +78,7 @@ const COUNTS_PER_MS: u64 = soc::MCT_CLOCK_HZ as u64 / 1000;
 
 const RX_FRAMES: usize = 16;
 const TX_FRAMES: usize = 16;
-/// HTTP servers, DHCP, DNS, SNTP and a spare.
+/// HTTP servers, DHCP, the DNS and SNTP clients' sockets and a spare.
 const SOCKETS: usize = 7;
 const HTTP_PORT: u16 = 80;
 const SERVERS: usize = 2;
@@ -97,6 +98,8 @@ const NTP_PORT: u16 = 123;
 const NTP_EVERY: Duration = Duration::from_secs(6 * 3600);
 const NTP_RETRY: Duration = Duration::from_secs(60);
 const NTP_WAIT: Duration = Duration::from_secs(5);
+/// How long a DNS server's answer is waited for.
+const DNS_WAIT: Duration = Duration::from_secs(3);
 /// Another server, by its address (time.google.com's), when the name
 /// can't be looked up.
 const NTP_FALLBACK: [u8; 4] = [216, 239, 35, 0];
@@ -247,6 +250,9 @@ static CHANNEL: AtomicU8 = AtomicU8::new(0);
 static MAC: AtomicU64 = AtomicU64::new(0);
 static IP: AtomicU32 = AtomicU32::new(0);
 
+/// The DNS servers DHCP gave.
+static DHCP_DNS: SpinLock<Vec<[u8; 4]>> = SpinLock::new(Vec::new());
+
 /// The network to be on (ssid, password; None: none), the file's.
 static NETWORK: SpinLock<Option<(String, String)>> = SpinLock::new(None);
 /// Why the last join failed ("" when it didn't).
@@ -330,6 +336,18 @@ pub fn info(key: &str) -> Option<String> {
                 ));
             }
             Some(out)
+        }
+        // the DNS servers asked: the user's, else the network's
+        "wifi.dns" => {
+            let mut list = crate::settings::dns_servers();
+            if list.is_empty() {
+                list = DHCP_DNS.lock().clone();
+            }
+            let all: Vec<String> = list
+                .iter()
+                .map(|[a, b, c, d]| format!("{a}.{b}.{c}.{d}"))
+                .collect();
+            Some(all.join(", ")).filter(|l| !l.is_empty())
         }
         "hostname" => {
             Some(settings_if_set().map_or(String::from(DEFAULT_HOSTNAME), |s| s.hostname.clone()))
@@ -769,26 +787,124 @@ async fn sntp_task(stack: Stack<'static>) {
     }
 }
 
+/// The DNS servers asked: the user's (`net.dns`), else the network's
+/// (DHCP's).
+fn dns_servers(stack: Stack<'static>) -> Vec<embassy_net::Ipv4Address> {
+    let chosen = crate::settings::dns_servers();
+    if !chosen.is_empty() {
+        return chosen
+            .iter()
+            .map(|[a, b, c, d]| embassy_net::Ipv4Address::new(*a, *b, *c, *d))
+            .collect();
+    }
+    stack
+        .config_v4()
+        .map(|c| c.dns_servers.iter().copied().collect())
+        .unwrap_or_default()
+}
+
+/// `name`'s IPv4 address (an A record), asking [`dns_servers`] one after
+/// another (RFC 1035; our own client, so the servers can be chosen).
+async fn resolve(
+    stack: Stack<'static>,
+    name: &str,
+) -> Result<embassy_net::Ipv4Address, &'static str> {
+    use embassy_net::udp::{PacketMetadata, UdpSocket};
+    let servers = dns_servers(stack);
+    if servers.is_empty() {
+        return Err("no DNS servers");
+    }
+    let mut ask = Vec::with_capacity(name.len() + 18);
+    let id = (Mct::new().count() as u16) | 1;
+    ask.extend_from_slice(&id.to_be_bytes());
+    // a recursive query, one question
+    ask.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err("a wrong name");
+        }
+        ask.push(label.len() as u8);
+        ask.extend_from_slice(label.as_bytes());
+    }
+    // the root, type A, class IN
+    ask.extend_from_slice(&[0, 0, 1, 0, 1]);
+    let mut rx_meta = [PacketMetadata::EMPTY; 2];
+    let mut tx_meta = [PacketMetadata::EMPTY; 2];
+    let mut rx = [0; 512];
+    let mut tx = [0; 300];
+    let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
+    socket.bind(0).map_err(|_| "no port")?;
+    let mut why = "no answer";
+    for server in servers {
+        let to = (embassy_net::IpAddress::Ipv4(server), 53);
+        if socket.send_to(&ask, to).await.is_err() {
+            continue;
+        }
+        let mut answer = [0u8; 512];
+        let Ok(Ok((n, _))) = with_timeout(DNS_WAIT, socket.recv_from(&mut answer)).await else {
+            say!("net: DNS {server}: no answer");
+            continue;
+        };
+        match dns_answer(&answer[..n], id) {
+            Some(Ok(ip)) => return Ok(ip),
+            Some(Err(e)) => why = e,
+            None => {}
+        }
+    }
+    Err(why)
+}
+
+/// An answer's first A record (None: not the answer to `id`).
+fn dns_answer(a: &[u8], id: u16) -> Option<Result<embassy_net::Ipv4Address, &'static str>> {
+    let word = |at: usize| a.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
+    if word(0)? != id || a[2] & 0x80 == 0 {
+        return None;
+    }
+    if a[3] & 0x0f != 0 {
+        return Some(Err("the name isn't known"));
+    }
+    let (questions, answers) = (word(4)?, word(6)?);
+    // a name: labels to a zero, or ending in a pointer (two bytes)
+    let skip = |mut at: usize| -> Option<usize> {
+        loop {
+            let len = *a.get(at)?;
+            if len & 0xc0 == 0xc0 {
+                return Some(at + 2);
+            }
+            if len == 0 {
+                return Some(at + 1);
+            }
+            at += 1 + usize::from(len);
+        }
+    };
+    let mut at = 12;
+    for _ in 0..questions {
+        at = skip(at)? + 4;
+    }
+    for _ in 0..answers {
+        at = skip(at)?;
+        let (kind, length) = (word(at)?, usize::from(word(at + 8)?));
+        let data = a.get(at + 10..at + 10 + length)?;
+        if kind == 1 && length == 4 {
+            return Some(Ok(embassy_net::Ipv4Address::new(
+                data[0], data[1], data[2], data[3],
+            )));
+        }
+        at += 10 + length;
+    }
+    Some(Err("no address in the answer"))
+}
+
 /// One SNTP exchange: µs since 2000 UTC, the answer's transmit time plus
 /// half the round trip.
 async fn sntp(stack: Stack<'static>) -> Result<i64, &'static str> {
     use embassy_net::udp::{PacketMetadata, UdpSocket};
-    let dns_servers = stack.config_v4().map_or(0, |c| c.dns_servers.len());
-    let looked = with_timeout(
-        NTP_WAIT,
-        stack.dns_query(NTP_SERVER, embassy_net::dns::DnsQueryType::A),
-    )
-    .await;
-    let server = match looked {
-        Ok(Ok(addrs)) if !addrs.is_empty() => addrs[0],
-        other => {
-            say!(
-                "net: {NTP_SERVER} not looked up ({:?}, {dns_servers} DNS servers): {:?}",
-                other.as_ref().err(),
-                other.as_ref().ok().and_then(|r| r.as_ref().err())
-            );
+    let server = match resolve(stack, NTP_SERVER).await {
+        Ok(ip) => ip,
+        Err(why) => {
+            say!("net: {NTP_SERVER} not looked up: {why}");
             let [a, b, c, d] = NTP_FALLBACK;
-            embassy_net::IpAddress::v4(a, b, c, d)
+            embassy_net::Ipv4Address::new(a, b, c, d)
         }
     };
     let mut rx_meta = [PacketMetadata::EMPTY; 2];
@@ -802,7 +918,7 @@ async fn sntp(stack: Stack<'static>) -> Result<i64, &'static str> {
     ask[0] = 0x23;
     let sent = embassy_time::Instant::now();
     socket
-        .send_to(&ask, (server, NTP_PORT))
+        .send_to(&ask, (embassy_net::IpAddress::Ipv4(server), NTP_PORT))
         .await
         .map_err(|_| "not sent")?;
     let mut answer = [0u8; 48];
@@ -846,6 +962,7 @@ async fn dhcp_task(stack: Stack<'static>) {
                 Ordering::Relaxed,
             );
             STATE.store(State::Up as u8, Ordering::Release);
+            *DHCP_DNS.lock() = c.dns_servers.iter().map(|d| d.octets()).collect();
             say!(
                 "net: http://{}/ ({})",
                 c.address.address(),
@@ -854,6 +971,7 @@ async fn dhcp_task(stack: Stack<'static>) {
         }
         stack.wait_config_down().await;
         IP.store(0, Ordering::Relaxed);
+        DHCP_DNS.lock().clear();
         if STATE.load(Ordering::Acquire) == State::Up as u8 {
             STATE.store(State::Joining as u8, Ordering::Release);
         }
@@ -1049,6 +1167,20 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
                 Ok(true) => text(socket, "200 OK", "removed\n").await,
                 Ok(false) => text(socket, "404 Not Found", "not installed\n").await,
                 Err(e) => text(socket, "500 Internal Server Error", &format!("{e}\n")).await,
+            }
+        }
+        // a setting, as `Ferrite.Settings` (POST: `value` changes it)
+        ("GET" | "POST", "/api/setting") => {
+            let key = query(q, "key").unwrap_or("");
+            if method == "POST" {
+                let value = query(q, "value").unwrap_or("");
+                if !crate::settings::set(key, value) {
+                    return text(socket, "400 Bad Request", "not taken\n").await;
+                }
+            }
+            match crate::settings::get(key) {
+                Some(v) => text(socket, "200 OK", &format!("{key}={v}\n")).await,
+                None => text(socket, "404 Not Found", "no such setting\n").await,
             }
         }
         ("POST", "/api/gpu") => {
