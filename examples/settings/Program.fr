@@ -17,7 +17,8 @@ using Ferrite;
 // the apps and the system's packages, an app's info: open, force stop,
 // uninstall, its storage, permissions, what it requires), Storage (what
 // is used, by what: the PackageManager's apps and their data, Device's
-// numbers).
+// numbers), About (the device, its software, hardware, network, the
+// licenses).
 
 // The colors (Material 3's dark scheme).
 class C {
@@ -35,6 +36,7 @@ class C {
     public static int Time => 0xff81c995;
     public static int Apps => 0xff78d9ec;
     public static int Storage => 0xffc58af9;
+    public static int About => 0xff938f99;
     // the storage's parts
     public static int AppsPart => 0xff8ab4f8;
     public static int DataPart => 0xff81c995;
@@ -49,6 +51,7 @@ class Glyph {
     public static int Clock => 2;
     public static int Apps => 3;
     public static int Storage => 4;
+    public static int About => 5;
 }
 
 // A section's icon: a disc of its color, a glyph on it (`size`: the
@@ -113,6 +116,7 @@ class Icon : View {
         if (glyph == Glyph.Clock) { Dial(canvas, cx, cy, r, ink); }
         if (glyph == Glyph.Apps) { Grid(canvas, cx, cy, r, ink); }
         if (glyph == Glyph.Storage) { Shelves(canvas, cx, cy, r, ink); }
+        if (glyph == Glyph.About) { Info(canvas, cx, cy, r, ink); }
         if (locked) { Lock(canvas, cx + r * 0.55, cy + r * 0.45, r * 0.42, ink); }
     }
 
@@ -153,6 +157,14 @@ class Icon : View {
         canvas.DrawCircle(cx, cy, r * 0.85, paint);
         canvas.DrawLine(cx, cy, cx, cy - r * 0.55, paint);
         canvas.DrawLine(cx, cy, cx + r * 0.4, cy + r * 0.2, paint);
+    }
+
+    // an "i": a dot over a bar
+    void Info(Canvas canvas, float cx, float cy, float r, int ink) {
+        paint.Color = ink;
+        float w = r * 0.3;
+        canvas.DrawCircle(cx, cy - r * 0.62, w * 0.62, paint);
+        canvas.DrawRoundRect(cx - w / 2, cy - r * 0.25, cx + w / 2, cy + r * 0.8, w / 2, w / 2, paint);
     }
 
     // three bars, a hole at each one's start (Android's storage)
@@ -832,6 +844,74 @@ class Program {
         return appsPage;
     }
 
+    // --- About ---
+
+    Section about;
+
+    // `s` seconds as a while: "2 h 5 min", "3 days 4 h"
+    string While(int s) {
+        int m = s / 60;
+        int h = m / 60;
+        int d = h / 24;
+        if (d > 0) { return $"{d} day{(d == 1 ? "" : "s")} {h % 24} h"; }
+        if (h > 0) { return $"{h} h {m % 60} min"; }
+        if (m > 0) { return $"{m} min"; }
+        return $"{s} s";
+    }
+
+    string Known(string key) {
+        string v = Device.Info(key);
+        return v == null ? "Unknown" : v;
+    }
+
+    View AboutPage() {
+        TextView uptime = Summary("");
+        TextView memory = Summary("");
+        TextView ip = Summary("");
+        TextView clock = Summary("");
+        about.Refresh = () => {
+            uptime.Text = While(Device.InfoInt(Device.Uptime));
+            int heap = Device.InfoInt(Device.MemoryHeap);
+            int used = Device.InfoInt(Device.MemoryUsed);
+            memory.Text = heap <= 0 ? "Unknown" : $"{KbText(used)} used of {KbText(heap)}";
+            string addr = Device.Info(Device.WifiIp);
+            ip.Text = addr == null ? "Unavailable" : addr;
+            clock.Text = $"{Known(Device.CpuMhz)} MHz";
+        };
+        about.Refresh();
+        PackageInfo fw = PackageManager.GetPackageInfo("ferrite.framework");
+        int ram = Device.InfoInt(Device.MemoryTotal);
+        string name = Device.Info(Device.HostName);
+        return new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
+            new Padding(new Row(spacing: 20, children: new View[] {
+                new Icon(Glyph.About, C.About, size: 64),
+                new Expanded(new Column(spacing: 2, crossAxis: CrossAxis.Start, children: new View[] {
+                    new TextView(Known(Device.Model), size: 30, color: C.Title),
+                    Summary(name == null ? "Ferrite" : $"Ferrite, \"{name}\" on the network")
+                }))
+            }), left: 16, top: 8, bottom: 8),
+            Category("Software"),
+            InfoPref("Firmware version", Summary(Known(Device.Firmware))),
+            InfoPref("Framework", Summary(fw == null ? "Unknown" : $"ferrite.framework, version {fw.Version}")),
+            InfoPref("Up time", uptime),
+            Category("Hardware"),
+            InfoPref("Processor", Summary(Known(Device.Cpu))),
+            InfoPref("CPU clock", clock),
+            InfoPref("Graphics", Summary(Known(Device.Gpu))),
+            InfoPref("Memory", Summary(ram <= 0 ? "Unknown" : $"{KbText(ram)} RAM")),
+            InfoPref("System memory", memory),
+            Category("Network"),
+            InfoPref("IP address", ip),
+            InfoPref("Wi-Fi MAC address", Summary(Known(Device.WifiMac))),
+            Category("Open source licenses"),
+            InfoPref("FreeType 2.13.3", Summary("The FreeType License (FTL): portions of this software are "
+                + "copyright © The FreeType Project (www.freetype.org)")),
+            InfoPref("Roboto", Summary("SIL Open Font License 1.1")),
+            InfoPref("zune-png, zune-jpeg", Summary("MIT, Apache 2.0, Zlib")),
+            InfoPref("Embassy", Summary("MIT or Apache 2.0"))
+        });
+    }
+
     // --- Storage ---
 
     Section storage;
@@ -1218,12 +1298,14 @@ class Program {
         time = new Section("Date & time", TimeSummary(), Glyph.Clock, C.Time, DateTimePage);
         apps = new Section("Apps", "Installed apps, their storage", Glyph.Apps, C.Apps, AppsSection);
         storage = new Section("Storage", StorageSummary(), Glyph.Storage, C.Storage, StorageSection);
+        about = new Section("About tablet", Known(Device.Model), Glyph.About, C.About, AboutPage);
         sections = new Section[] {
             network,
             new Section("Display", "Brightness, rendering", Glyph.Display, C.Display, Display),
             time,
             apps,
-            storage
+            storage,
+            about
         };
         Column list = new Column(spacing: 4, crossAxis: CrossAxis.Stretch);
         foreach (Section s in sections) {

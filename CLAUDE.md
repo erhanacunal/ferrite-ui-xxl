@@ -202,7 +202,8 @@ Working branch: `main`.
   installs the new one.
 - `examples/` — programs. `examples/settings`: the system's Settings app
   (Android's tablet layout: sections on the left, a section's preferences
-  on the right; built section by section, golden test `settings`).
+  on the right: Network & internet, Display, Date & time, Apps, Storage,
+  About tablet; golden tests `settings`, `apps`).
 
 ## Commands
 

@@ -1055,6 +1055,14 @@ opaque.
   by their translation) and `Insert`. The frame clock was the panel's
   vsync already (`Vm::vsync`). Left: a faded group as one layer, a clip
   that turns (both in gfx and the GPU player).
+- 2026-11-26: Settings, section 6: About tablet (Android's). `Device`
+  keys `device.model` / `cpu` / `mhz` (`cpufreq::arm_hz`) / `gpu` /
+  `firmware` (`version::get`) / `uptime`, `memory.total` (the DRAM) /
+  `heap` / `used` (`heap::stats`: the apps' VMs live in it); the
+  framework's version from the PackageManager, the IP and MAC as the
+  network page has them, the licenses (FreeType's FTL credit, Roboto's
+  OFL, zune's, Embassy's). On the board: 27.1 MB used of the 960 MB heap.
+  The Settings app has its six sections.
 - 2026-11-26: Settings, section 5: Storage (Android's). `Device` keys
   `storage.total` / `storage.free` (KiB: the ext4's own counts,
   `storage::usage`) and `storage.system` (`system/` and `ferrite/`,

@@ -347,6 +347,18 @@ impl ferrite_vm::System for BoardSystem {
         match key {
             "time.source" => Some(String::from(clock::source())),
             "time.synced" => clock::synced().map(|s| s.to_string()),
+            // the device (Settings' About)
+            "device.model" => Some(String::from("Exynos 4412 tablet")),
+            "device.cpu" => Some(String::from("Samsung Exynos 4412, 4 × Cortex-A9")),
+            "device.mhz" => Some((cpufreq::arm_hz() / 1_000_000).to_string()),
+            "device.gpu" => Some(String::from("ARM Mali-400 MP4")),
+            "device.firmware" => Some(String::from(version::get())),
+            "device.uptime" => Some(Instant::now().as_secs().to_string()),
+            // KiB: the RAM, the system's heap (the apps' VMs live in it)
+            // and what is used of it
+            "memory.total" => Some((soc::DRAM_SIZE / 1024).to_string()),
+            "memory.heap" => Some((heap::stats().size / 1024).to_string()),
+            "memory.used" => Some((heap::stats().used / 1024).to_string()),
             // KiB: USERDATA's size, free, the system's files (WiFi's,
             // the saved firmware)
             "storage.total" => storage::usage().map(|u| (u.0 / 1024).to_string()),

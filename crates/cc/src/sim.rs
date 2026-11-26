@@ -758,6 +758,15 @@ impl ferrite_vm::System for SimSystem {
                     (SIM_STORAGE_KB - SIM_USED_KB - apps / 1024).to_string()
                 }
                 "storage.system" => SIM_SYSTEM_KB.to_string(),
+                "device.model" => "Ferrite sim".into(),
+                "device.cpu" => "The host's".into(),
+                "device.mhz" => "1000".into(),
+                "device.gpu" => "None (the software player)".into(),
+                "device.firmware" => "sim".into(),
+                "device.uptime" => (s.now / 1_000_000).to_string(),
+                "memory.total" => (1024 * 1024).to_string(),
+                "memory.heap" => (900 * 1024).to_string(),
+                "memory.used" => (24 * 1024).to_string(),
                 _ => return None,
             })
         })

@@ -551,6 +551,10 @@ fn settings() {
     s.tap(800, 170);
     s.run_for(2 * SECOND);
     g.step(&s, "15-automatic", &[SETTINGS]);
+    // About: the device, its software and hardware
+    s.tap(220, 667);
+    s.run_for(SECOND);
+    g.step(&s, "16-about", &[SETTINGS]);
     g.finish();
 }
 

@@ -23,6 +23,20 @@ public class Device {
     public static string WifiDns => "wifi.dns";
     // the name the device gives itself on the network
     public static string HostName => "hostname";
+    // the device (Android's Build): "Exynos 4412 tablet", its processor,
+    // the CPU's clock in MHz ("1000"), its GPU, the firmware's version
+    // ("2026.11.26.1"), the seconds since it started
+    public static string Model => "device.model";
+    public static string Cpu => "device.cpu";
+    public static string CpuMhz => "device.mhz";
+    public static string Gpu => "device.gpu";
+    public static string Firmware => "device.firmware";
+    public static string Uptime => "device.uptime";
+    // the memory, in KiB: the RAM, the system's heap (the apps live in
+    // it), what is used of the heap
+    public static string MemoryTotal => "memory.total";
+    public static string MemoryHeap => "memory.heap";
+    public static string MemoryUsed => "memory.used";
     // the storage (Android's StorageStatsManager), in KiB: its size, what
     // is free, the system's own files (the apps' are the PackageManager's:
     // PackageInfo.Size, DataSize)
