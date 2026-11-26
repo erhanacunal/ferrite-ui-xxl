@@ -2,7 +2,8 @@ namespace Ferrite;
 
 // The soft keyboard (Android's input method, in the app's window): the
 // Window shows it at the bottom while a view that WantsKeyboard has the
-// focus. Letters (Shift: the next one a capital), a page of digits and
+// focus. Letters (Shift: the next one a capital; held, or tapped twice
+// quickly: caps lock, all capitals until it is tapped again), a page of digits and
 // signs (?123 / ABC), Del (Backspace: held, it repeats), Enter, space.
 // To a view with an InputConnection (a TextField) a word is composed as
 // it is typed (letters, digits, ' and _): Del takes from it, a space, a
@@ -25,6 +26,9 @@ public class Keyboard : Container {
     private Button[] letterKeys = new Button[26];
     private int letterCount;
     private bool shift;
+    // caps lock (shift stays on)
+    private bool caps;
+    private int lastShift = -100000;
     private Button shiftKey;
 
     public int KeySize => 26;
@@ -76,8 +80,12 @@ public class Keyboard : Container {
             for (int i = learnedCount - 1; i >= 0 && n < 3; i--) {
                 string c = learned[i];
                 if (c.Length > w.Length && c.ToLower().StartsWith(low)) {
-                    // a capital typed: a capital shown
-                    if (Char.IsUpper(w[0])) { c = Char.ToString(Char.ToUpper(c[0])) + c.Substring(1, c.Length - 1); }
+                    // capitals typed: capitals shown (all, or the first)
+                    if (w.Length > 1 && w == w.ToUpper() && w != low) {
+                        c = c.ToUpper();
+                    } else if (Char.IsUpper(w[0])) {
+                        c = Char.ToString(Char.ToUpper(c[0])) + c.Substring(1, c.Length - 1);
+                    }
                     shown[n] = c;
                     n++;
                 }
@@ -164,6 +172,7 @@ public class Keyboard : Container {
     // back to the letters, small
     public void Reset() {
         shift = false;
+        caps = false;
         Page(letters);
         Shifted();
     }
@@ -183,18 +192,34 @@ public class Keyboard : Container {
         return Key(c, v => {
             Button b = v as Button;
             Type(b.Text[0]);
-            if (shift) {
+            if (shift && !caps) {
                 shift = false;
                 Shifted();
             }
         });
     }
 
+    // a tap: Shift on or off (caps lock off); a second within the double
+    // tap's time, or held: caps lock
     private Button ShiftKey() {
-        shiftKey = Key("Shift", v => {
-            shift = !shift;
+        shiftKey = new HoldKey("Shift", () => {
+            int now = Looper.Millis();
+            if (caps) {
+                caps = false;
+                shift = false;
+            } else if (shift && now - lastShift <= Gesture.DoubleTapTimeout) {
+                caps = true;
+            } else {
+                shift = !shift;
+            }
+            lastShift = caps ? -100000 : now;
             Shifted();
-        }, 0xff37474f);
+        }, () => {
+            caps = true;
+            shift = true;
+            lastShift = -100000;
+            Shifted();
+        }, KeySize, 0xff37474f);
         return shiftKey;
     }
 
@@ -242,7 +267,7 @@ public class Keyboard : Container {
         Column to = other == "ABC" ? letters : signs;
         return new Row(spacing: 8, children: new View[] {
             new Expanded(Key(other, v => {
-                if (page.ChildAt(0) == letters) { Page(signs); } else { Reset(); }
+                if (page.ChildAt(0) == letters) { Page(signs); } else { Page(letters); }
             }, 0xff37474f), 3),
             new Expanded(Letter(","), 2),
             new Expanded(Key(" ", v => { Finish(' '); }), 10),
@@ -257,7 +282,46 @@ public class Keyboard : Container {
             Button b = letterKeys[i];
             b.Text = shift ? b.Text.ToUpper() : b.Text.ToLower();
         }
-        if (shiftKey != null) { shiftKey.Color = shift ? 0xff00897b : 0xff37474f; }
+        if (shiftKey != null) {
+            shiftKey.Color = caps ? 0xff26a69a : shift ? 0xff00897b : 0xff37474f;
+            shiftKey.Text = caps ? "CAPS" : "Shift";
+        }
+    }
+}
+
+// A key with an action for a tap and another for a hold (Gesture.
+// LongPressTimeout; the lift then does nothing): the keyboard's Shift.
+public class HoldKey : Button {
+    private Action hold;
+    // the hold's timer: which it is; it went off
+    private int press;
+    private bool held;
+
+    public HoldKey(string label, Action tap, Action hold, int size, int color)
+        : base(label, null, size: size, padding: 14, color: color, pressedColor: 0xff78909c) {
+        this.hold = hold;
+        OnClick = v => {
+            if (!held) { tap(); }
+        };
+    }
+
+    public override bool OnTouch(int action, int x, int y) {
+        if (Enabled && Input.IsDown(action)) {
+            held = false;
+            press++;
+            int mine = press;
+            Looper.PostDelayed(Gesture.LongPressTimeout, () => {
+                if (mine == press) {
+                    held = true;
+                    hold();
+                }
+            });
+        } else if (Input.IsCancel(action)) {
+            press++;
+        }
+        bool took = base.OnTouch(action, x, y);
+        if (Input.IsUp(action)) { press++; }
+        return took;
     }
 }
 

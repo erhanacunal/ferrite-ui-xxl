@@ -437,7 +437,9 @@ carry no state).
   ScrollView around it to scroll the rectangle in sight; the window does
   it for the focused view (`RequestVisible`: a TextField's caret line)
   after each layout, so it stays above the soft keyboard. While a view that `WantsKeyboard` has the focus the window
-  shows its `Keyboard` at the bottom (letters with Shift, a page of
+  shows its `Keyboard` at the bottom (letters with Shift (held, or
+  tapped twice quickly: caps lock, "CAPS", until tapped again;
+  `HoldKey`), a page of
   digits and signs, Del (held: it repeats, `RepeatKey`), Enter; it
   slides in) and lays the tree out above
   it (`Window.SoftKeyboard` false: none, `KeyboardShown`). The keyboard
@@ -453,7 +455,7 @@ carry no state).
   over the keys shows the word and up to two words that begin with it
   among those the keyboard learned (words it finished, the field's text
   before the caret as it gets the keyboard; for the window's life, the
-  newest first, a capital typed a capital shown): a tap commits it
+  newest first, capitals typed capitals shown): a tap commits it
   (`CommitText`) with a space after. `Enabled`
   false: a view takes no taps or keys and shows at `View.DisabledAlpha`
   (0.38) of its alpha (its node's).

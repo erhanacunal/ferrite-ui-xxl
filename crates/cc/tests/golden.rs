@@ -400,6 +400,24 @@ fn input_fields_and_the_soft_keyboard() {
     s.tap(640, 510);
     s.run_for(SECOND / 2);
     g.step(&s, "20-picked", &[INPUT]);
+    // Shift held: caps lock ("CAPS"), two capitals
+    let shift = (8 + 30, rows(2));
+    s.touch(-2, shift.0, shift.1);
+    s.run_for(600_000);
+    s.touch(-4, shift.0, shift.1);
+    s.run_for(sim::FRAME_US);
+    for k in [0, 1] {
+        let (x, y) = key(1, k, 1);
+        s.tap(x, y);
+    }
+    s.run_for(SECOND / 2);
+    g.step(&s, "21-caps", &[INPUT]);
+    // Shift tapped: off, a small letter
+    s.tap(shift.0, shift.1);
+    let (x, y) = key(1, 2, 1);
+    s.tap(x, y);
+    s.run_for(SECOND / 2);
+    g.step(&s, "22-caps-off", &[INPUT]);
     g.finish();
 }
 

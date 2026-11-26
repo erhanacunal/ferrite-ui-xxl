@@ -1470,7 +1470,9 @@ opaque.
   learned words that begin with it (words finished on the keyboard, the
   field's text before the caret when it gets the keyboard; 256, the
   newest first); a tap commits one with a space. Golden `input`:
-  `19-composing`, `20-picked`.
+  `19-composing`, `20-picked`. Caps lock (the user's ask): Shift held
+  (`HoldKey`) or tapped twice quickly locks it ("CAPS") until a tap;
+  ?123 and back keeps it (`21-caps`, `22-caps-off`).
 
 ## Next steps
 
