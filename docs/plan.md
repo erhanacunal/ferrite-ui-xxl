@@ -1055,6 +1055,24 @@ opaque.
   by their translation) and `Insert`. The frame clock was the panel's
   vsync already (`Vm::vsync`). Left: a faded group as one layer, a clip
   that turns (both in gfx and the GPU player).
+- 2026-11-26: the PackageManager (Android's), and Settings' section 4:
+  Apps. `System` (Rust) has `packages()` / `package(id)` (a
+  `ferrite_vm::PackageInfo`, `PackageInfo::of` a module) / `uninstall` /
+  `stop` instead of `apps()`; `Files::size`. Intrinsics
+  `Ferrite.PackageManager` (`Ids`, `Describe`: a package as lines,
+  `UninstallPackage`, `ClearPackageData`, `StopPackage`; the last three
+  under the permission `packages`, not on the caller).
+  `lib/PackageManager.fr` parses them into `PackageInfo`; `System.Apps`
+  / `Label` are built on it. The board: `apps.rs`'s `ids` / `info` /
+  `stop` / `uninstall` (installed only; one in the image goes back to
+  it, one only installed takes its `xxl/data/<id>/` along and isn't
+  removed while another requires it; `DELETE /api/packages/<id>` the
+  same). A package installed or removed is told to every process
+  (`procs::packages_changed`, `Input.PackagesChanged` -8): the launcher
+  fills again. Settings: the apps (launchable first, then the system's,
+  by label; letter icons), an app's info (Open, Force stop, Uninstall /
+  Uninstall updates, version, source, processes, sizes, Clear storage,
+  permissions, requires; dialogs first). Golden test `apps`.
 - 2026-11-26: DNS servers chosen (the user's ask: the network's may be
   blocked or wrong; here DHCP gave 8.2.2.4, which never answers).
   `net.dns`: "auto" or up to three IPv4 addresses (`settings.rs`, kept);

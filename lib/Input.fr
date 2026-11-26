@@ -25,6 +25,13 @@ public class Input {
     public static bool IsNotice(int what) { return what == -7; }
     public static int NoticeText => 0;
     public static int NoticeError => 1;
+    // a package was installed, updated or removed (Android's
+    // PACKAGE_ADDED / REMOVED broadcasts), to every process: text its id,
+    // arg PackageAdded or PackageRemoved (a launcher lists its apps again)
+    public static int PackagesChanged => -8;
+    public static bool IsPackagesChanged(int what) { return what == -8; }
+    public static int PackageAdded => 0;
+    public static int PackageRemoved => 1;
     public static int X(int arg) { return arg & 4095; }
     public static int Y(int arg) { return (arg >> 12) & 4095; }
     // which finger, from 0 (several may touch at once)

@@ -14,9 +14,9 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
-use ferrite_format::{Module, module::NONE, window};
+use ferrite_format::{Module, window};
 use ferrite_gfx::{List, Picture, Scratch, Surface};
-use ferrite_vm::{Fault, FaultAt, Heap, Host, Limits, Native, Natives, Program, Slice, Vm};
+use ferrite_vm::{Fault, FaultAt, Heap, Host, Limits, Native, Natives, PackageInfo, Program, Slice, Vm};
 use ferrite_wm::{Anim, Manager, Scene};
 
 use crate::package::{Libraries, build_package, requires_ids};
@@ -39,22 +39,28 @@ const SLICE: u64 = 1 << 20;
 const INSETS: i32 = -6;
 /// `Ferrite.Input.Notice`: for the user, the text; arg its kind.
 const NOTICE: i32 = -7;
+/// `Ferrite.Input.PackagesChanged`: to every process, a package's id.
+const PACKAGES_CHANGED: i32 = -8;
 /// `Ferrite.Input.NoticeError`: a title and the reason (an error dialog).
 const NOTICE_ERROR: i32 = 1;
 
-/// Where the apps come from.
+/// Where the apps come from (`Ferrite.PackageManager`'s packages).
 pub trait Packages {
     /// Package `id` and what it requires, dependencies first.
     fn modules(&self, id: &str) -> Result<Vec<Module>, String>;
-    /// The apps there are to start: (id, label), in order.
-    fn apps(&self) -> Vec<(String, String)>;
+    /// Every package, in order (its pids not filled in).
+    fn infos(&self) -> Vec<PackageInfo>;
+    /// Removes package `id` (the checks done: installed, not required).
+    fn remove(&mut self, id: &str);
 }
 
-/// Packages compiled from their directories (the framework from `lib`).
+/// Packages compiled from their directories (the framework from `lib`):
+/// the system image's, but those named [`Dirs::installed`].
 pub struct Dirs {
     framework: Module,
     /// (id, module, label), in order
     built: Vec<(String, Module, Option<String>)>,
+    installed: Vec<String>,
 }
 
 impl Dirs {
@@ -70,7 +76,17 @@ impl Dirs {
             let (m, man) = build_package(d, Some(&libs))?;
             built.push((man.id, m, man.label));
         }
-        Ok(Dirs { framework, built })
+        Ok(Dirs {
+            framework,
+            built,
+            installed: Vec::new(),
+        })
+    }
+
+    /// Packages `ids` as installed ones (removable), not the image's.
+    pub fn installed(mut self, ids: &[&str]) -> Dirs {
+        self.installed = ids.iter().map(|s| s.to_string()).collect();
+        self
     }
 
     /// The framework and the example packages of this repository.
@@ -96,11 +112,20 @@ impl Packages for Dirs {
         Ok(out)
     }
 
-    fn apps(&self) -> Vec<(String, String)> {
-        (self.built.iter())
-            .filter(|(_, m, _)| m.entry != NONE && m.window == window::APP)
-            .map(|(id, _, l)| (id.clone(), l.clone().unwrap_or_else(|| id.clone())))
-            .collect()
+    fn infos(&self) -> Vec<PackageInfo> {
+        let all = std::iter::once(&self.framework).chain(self.built.iter().map(|b| &b.1));
+        all.map(|m| {
+            let mut p = PackageInfo::of(m, m.write().len() as u64);
+            p.installed = self.installed.contains(&p.id);
+            p.system = !p.installed;
+            p
+        })
+        .collect()
+    }
+
+    fn remove(&mut self, id: &str) {
+        self.built.retain(|b| b.0 != id);
+        self.installed.retain(|x| x != id);
     }
 }
 
@@ -364,7 +389,7 @@ impl Sim {
     /// Process `i`'s turn: its mail, then a slice.
     fn run_one(&mut self, i: usize) {
         system_view(|s| {
-            s.apps = self.packages.apps();
+            s.packages = self.packages.infos();
             s.running = self.procs.iter().map(|p| (p.pid, p.app.clone())).collect();
             s.next_pid = self.last_pid + 1;
             s.now = self.now;
@@ -417,6 +442,13 @@ impl Sim {
         self.ended.push((p.pid, p.app, result));
     }
 
+    /// Ends package `id`'s processes.
+    fn stop_package(&mut self, id: &str) {
+        while let Some(i) = self.procs.iter().position(|p| p.app == id) {
+            self.end(i, "killed".into());
+        }
+    }
+
     fn say(&mut self, line: String) {
         if self.echo {
             println!("{line}");
@@ -439,6 +471,19 @@ impl Sim {
                 Ask::Recents => self.recents(),
                 Ask::Send(pid, what, arg, text) => {
                     self.send(Some(pid), what, arg, text.as_deref());
+                }
+                Ask::Stop(id) => self.stop_package(&id),
+                Ask::Uninstall(id) => {
+                    self.stop_package(&id);
+                    self.packages.remove(&id);
+                    for name in crate::files::list(&id) {
+                        crate::files::delete(&id, &name);
+                    }
+                    self.say(format!("{id}: uninstalled"));
+                    let pids: Vec<u32> = self.procs.iter().map(|p| p.pid).collect();
+                    for pid in pids {
+                        self.send(Some(pid), PACKAGES_CHANGED, 1, Some(&id));
+                    }
                 }
             }
         }
@@ -526,6 +571,10 @@ enum Ask {
     Home,
     Recents,
     Send(u32, i32, i32, Option<String>),
+    /// a package's processes ended
+    Stop(String),
+    /// those, and the package removed (its own files too)
+    Uninstall(String),
 }
 
 /// The networks the sim's WiFi finds: name, dBm, channel, secure,
@@ -549,7 +598,8 @@ const SIM_BRIGHTNESS: u8 = 50;
 /// What `Ferrite.System` sees of the sim running on this thread.
 #[derive(Default)]
 struct SystemView {
-    apps: Vec<(String, String)>,
+    /// the packages (`Packages::infos`)
+    packages: Vec<PackageInfo>,
     /// `Settings.Brightness`, 0..=100 (the sim has no GPU: "gpu" is off)
     brightness: u8,
     /// the WiFi: the saved network (None: none), whether the last join
@@ -586,8 +636,44 @@ struct SimSystem;
 static SIM_SYSTEM: SimSystem = SimSystem;
 
 impl ferrite_vm::System for SimSystem {
-    fn apps(&self) -> Vec<(String, String)> {
-        system_view(|s| s.apps.clone())
+    fn packages(&self) -> Vec<String> {
+        system_view(|s| s.packages.iter().map(|p| p.id.clone()).collect())
+    }
+
+    fn package(&self, id: &str) -> Option<PackageInfo> {
+        system_view(|s| {
+            let mut p = s.packages.iter().find(|p| p.id == id)?.clone();
+            p.pids = (s.running.iter()).filter(|r| r.1 == id).map(|r| r.0).collect();
+            Some(p)
+        })
+    }
+
+    /// As the board's (`apps::uninstall`): done after the slice.
+    fn uninstall(&self, id: &str) -> Result<(), String> {
+        system_view(|s| {
+            let p = (s.packages.iter().find(|p| p.id == id)).ok_or(format!("{id} is not installed"))?;
+            if !p.installed {
+                return Err(format!("{id} is part of the system"));
+            }
+            if let Some(user) = (s.packages.iter()).find(|q| q.requires.iter().any(|r| r.0 == id)) {
+                return Err(format!("{} requires it", user.id));
+            }
+            s.packages.retain(|p| p.id != id);
+            s.running.retain(|r| r.1 != id);
+            s.asks.push(Ask::Uninstall(id.into()));
+            Ok(())
+        })
+    }
+
+    fn stop(&self, id: &str) -> u32 {
+        system_view(|s| {
+            let n = s.running.iter().filter(|r| r.1 == id).count();
+            if n > 0 {
+                s.running.retain(|r| r.1 != id);
+                s.asks.push(Ask::Stop(id.into()));
+            }
+            n as u32
+        })
     }
 
     fn start(&self, id: &str) -> Option<u32> {
@@ -596,7 +682,7 @@ impl ferrite_vm::System for SimSystem {
                 s.asks.push(Ask::Front(pid));
                 return Some(pid);
             }
-            if !s.apps.iter().any(|a| a.0 == id) {
+            if !s.packages.iter().any(|p| p.id == id && p.launchable()) {
                 return None;
             }
             let pid = s.next_pid;

@@ -109,6 +109,22 @@ const TOUCH_MOVE: i32 = -3;
 pub const NOTICE: i32 = -7;
 /// `Ferrite.Input.NoticeError`: a title and the reason (an error dialog).
 pub const NOTICE_ERROR: i32 = 1;
+/// `Ferrite.Input.PackagesChanged`: a package installed (arg 0) or removed
+/// (arg 1), its id the text; to every process.
+pub const PACKAGES_CHANGED: i32 = -8;
+
+/// Tells every running process that package `id` was installed
+/// (`removed`: removed).
+pub fn packages_changed(id: &str, removed: bool) {
+    let pids: Vec<u32> = (list().into_iter())
+        .filter(|p| p.running)
+        .map(|p| p.pid)
+        .collect();
+    for pid in pids {
+        let msg = Msg::new(PACKAGES_CHANGED, removed as i32, Some(String::from(id)));
+        let _ = send(Some(pid), msg);
+    }
+}
 
 /// Messages dropped: a full queue (`/api/status`).
 pub static DROPPED: AtomicU32 = AtomicU32::new(0);

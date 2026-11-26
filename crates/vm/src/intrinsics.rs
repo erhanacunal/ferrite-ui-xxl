@@ -60,13 +60,16 @@ enum Op {
     ProcessId,
     Send,
     InputTime,
-    SystemApps,
-    SystemLabel,
     SystemStart,
     SystemFront,
     SystemHome,
     SystemRecents,
     DeviceInfo,
+    PackageIds,
+    PackageDescribe,
+    PackageUninstall,
+    PackageClear,
+    PackageStop,
     ClockSeconds,
     ClockFraction,
     SettingGet,
@@ -140,6 +143,7 @@ const SYSTEM: &str = "Ferrite.System";
 const SCREEN: &str = "Ferrite.Screen";
 const FILES: &str = "Ferrite.Files";
 const SETTINGS: &str = "Ferrite.Settings";
+const PACKAGES: &str = "Ferrite.PackageManager";
 const IMAGE: &str = "Ferrite.Image";
 const VIEW: &str = "Ferrite.View";
 
@@ -186,13 +190,16 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (PROCESS, "Id", Op::ProcessId, &[], I),
     (PROCESS, "Send", Op::Send, &[I, I, I, S], B),
     ("Ferrite.Input", "Time", Op::InputTime, &[], I),
-    (SYSTEM, "Apps", Op::SystemApps, &[], SS),
-    (SYSTEM, "Label", Op::SystemLabel, &[S], S),
     (SYSTEM, "Start", Op::SystemStart, &[S], I),
     (SYSTEM, "Front", Op::SystemFront, &[I], B),
     (SYSTEM, "Home", Op::SystemHome, &[], V),
     (SYSTEM, "Recents", Op::SystemRecents, &[], V),
     ("Ferrite.Device", "Info", Op::DeviceInfo, &[S], S),
+    (PACKAGES, "Ids", Op::PackageIds, &[], SS),
+    (PACKAGES, "Describe", Op::PackageDescribe, &[S], S),
+    (PACKAGES, "UninstallPackage", Op::PackageUninstall, &[S], S),
+    (PACKAGES, "ClearPackageData", Op::PackageClear, &[S], B),
+    (PACKAGES, "StopPackage", Op::PackageStop, &[S], I),
     ("Ferrite.Clock", "Seconds", Op::ClockSeconds, &[], I),
     ("Ferrite.Clock", "Fraction", Op::ClockFraction, &[], I),
     (SETTINGS, "Get", Op::SettingGet, &[S], S),
@@ -272,6 +279,9 @@ pub fn permission(id: u32) -> u32 {
     match TABLE.get((id & !BIT) as usize) {
         Some((SYSTEM, ..)) => ferrite_format::permissions::APPS,
         Some((SETTINGS, _, Op::SettingSet, ..)) => ferrite_format::permissions::SETTINGS,
+        Some((PACKAGES, _, Op::PackageUninstall | Op::PackageClear | Op::PackageStop, ..)) => {
+            ferrite_format::permissions::PACKAGES
+        }
         _ => 0,
     }
 }
@@ -750,16 +760,53 @@ impl Vm {
                 }
                 0
             }
-            Op::SystemApps => {
-                let apps = self.system.map(|s| s.apps()).unwrap_or_default();
-                let ids: Vec<&str> = apps.iter().map(|a| a.0.as_str()).collect();
+            Op::PackageIds => {
+                let ids = self.system.map(|s| s.packages()).unwrap_or_default();
+                let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
                 self.new_strings(&ids)?
             }
-            Op::SystemLabel => {
+            Op::PackageDescribe => {
                 let id = self.text(a(0))?;
-                let apps = self.system.map(|s| s.apps()).unwrap_or_default();
-                let label = apps.iter().find(|a| a.0 == id).map_or("", |a| a.1.as_str());
-                self.new_string(label.as_bytes())?
+                match self.system.and_then(|s| s.package(&id)) {
+                    Some(p) => {
+                        let text = self.describe(&p);
+                        self.new_string(text.as_bytes())?
+                    }
+                    None => 0,
+                }
+            }
+            // (not its own: an app doesn't remove or stop itself)
+            Op::PackageUninstall => {
+                let id = self.text(a(0))?;
+                let r = match self.system {
+                    _ if self.app_id().as_deref() == Some(id.as_str()) => {
+                        Err(String::from("an app can't remove itself"))
+                    }
+                    Some(s) => s.uninstall(&id),
+                    None => Err(String::from("no system")),
+                };
+                match r {
+                    Ok(()) => 0,
+                    Err(why) => self.new_string(why.as_bytes())?,
+                }
+            }
+            Op::PackageClear => {
+                let id = self.text(a(0))?;
+                let known = self.system.and_then(|s| s.package(&id)).is_some();
+                match self.files {
+                    Some(f) if known && self.app_id().as_deref() != Some(id.as_str()) => {
+                        let names = f.list(&id);
+                        names.iter().all(|n| f.delete(&id, n)) as u32
+                    }
+                    _ => 0,
+                }
+            }
+            Op::PackageStop => {
+                let id = self.text(a(0))?;
+                match self.system {
+                    Some(s) if self.app_id().as_deref() != Some(id.as_str()) => s.stop(&id),
+                    _ => 0,
+                }
             }
             Op::SystemStart => {
                 let id = self.text(a(0))?;
@@ -855,6 +902,45 @@ impl Vm {
 
     /// The package id of the app (the last module loaded; None before one
     /// is): whose files `Ferrite.Files` reaches.
+    /// Package `p` as `Ferrite.PackageManager.Describe` gives it:
+    /// `key=value` lines (its files' from `Vm::files`).
+    fn describe(&self, p: &crate::PackageInfo) -> String {
+        use alloc::format;
+        use ferrite_format::{permissions, window};
+        let one_line = |t: &str| t.replace(['\n', '\r'], " ");
+        let yes = |b: bool| if b { "yes" } else { "no" };
+        let perms: Vec<&str> = (permissions::NAMES.iter())
+            .filter(|(_, b)| p.permissions & b != 0)
+            .map(|(n, _)| *n)
+            .collect();
+        let requires: Vec<String> = (p.requires.iter())
+            .map(|(id, v)| format!("{id}@{v}"))
+            .collect();
+        let pids: Vec<String> = p.pids.iter().map(|x| format!("{x}")).collect();
+        let (mut data, mut files) = (0u64, 0usize);
+        if let Some(f) = self.files {
+            for n in f.list(&p.id) {
+                data += f.size(&p.id, &n).unwrap_or(0);
+                files += 1;
+            }
+        }
+        format!(
+            "id={}\nlabel={}\nversion={}\nkind={}\nwindow={}\npermissions={}\nrequires={}\n\
+             system={}\ninstalled={}\nsize={}\ndata={data}\nfiles={files}\npids={}\n",
+            p.id,
+            one_line(&p.label),
+            p.version,
+            if p.app { "app" } else { "library" },
+            window::name(p.window).unwrap_or("app"),
+            perms.join(","),
+            requires.join(","),
+            yes(p.system),
+            yes(p.installed),
+            p.size,
+            pids.join(","),
+        )
+    }
+
     /// µs since 2000-01-01 UTC, by the system's wall clock.
     fn wall_us(&self) -> i64 {
         self.now as i64 + self.system.map_or(0, |s| s.wall_offset_us())

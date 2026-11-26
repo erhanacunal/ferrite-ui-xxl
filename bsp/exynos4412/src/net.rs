@@ -16,7 +16,7 @@
 //! | `GET /api/screen[?scale=<n>]` | what the panel shows, a BMP (every `n`th pixel each way) |
 //! | `GET /api/packages` | JSON: installed packages (id, bytes) and the image's |
 //! | `PUT /api/packages/<id>` | installs a module (`.frx`): read, linked with what it requires (as a run would), saved |
-//! | `DELETE /api/packages/<id>` | removes an installed one |
+//! | `DELETE /api/packages/<id>` | removes an installed one (`apps::uninstall`: its processes stopped; refused while another requires it) |
 //! | `POST /api/run?app=<id>` | starts it as a new process (the others keep running); JSON `{"pid": n, "log": position}` |
 //! | `POST /api/stop[?pid=<n>]` | ends that process (or every one) |
 //! | `POST /api/send[?pid=<n>&what=<n>&arg=<n>]` | a message for that process's looper (default: the app in front, a touch the window under it; `what`, `arg` 0), the body its text (none if empty) |
@@ -1163,10 +1163,9 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
         }
         ("DELETE", _) if path.starts_with(PKG) => {
             let id = &path[PKG.len()..];
-            match storage::remove(storage::PACKAGES, &apps::file_name(id)) {
-                Ok(true) => text(socket, "200 OK", "removed\n").await,
-                Ok(false) => text(socket, "404 Not Found", "not installed\n").await,
-                Err(e) => text(socket, "500 Internal Server Error", &format!("{e}\n")).await,
+            match apps::uninstall(id) {
+                Ok(()) => text(socket, "200 OK", "removed\n").await,
+                Err(e) => text(socket, "409 Conflict", &format!("{e}\n")).await,
             }
         }
         // a setting, as `Ferrite.Settings` (POST: `value` changes it)
@@ -1359,6 +1358,7 @@ async fn install(
     match storage::write(storage::PACKAGES, &apps::file_name(id), &body) {
         Ok(()) => {
             say!("net: installed {id} ({length} bytes)");
+            procs::packages_changed(id, false);
             text(socket, "200 OK", "installed\n").await
         }
         Err(e) => text(socket, "500 Internal Server Error", &format!("{e}\n")).await,

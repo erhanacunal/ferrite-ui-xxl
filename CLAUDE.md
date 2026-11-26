@@ -80,7 +80,7 @@ Working branch: `main`.
   inputs give the same pixels. `tests/golden.rs` drives it (launcher, two
   apps, switching, the recent apps, a close) against hashes of the screen
   and the windows in `tests/golden/<test>.txt` (`switching`, `scroll`,
-  `errors`, `dialogs`, `freecell`); a
+  `errors`, `dialogs`, `freecell`, `settings`, `apps`); a
   difference writes the pictures into `target/golden/<test>/`,
   `FERRITE_BLESS=1` takes new ones (look first).
   `fr sim` shows it in a window (`minifb`; mouse = finger, H home, R the
@@ -156,7 +156,10 @@ Working branch: `main`.
   (the system's settings by key: `System::setting` / `set_setting`, the
   permission `settings` to change one), `Device.fr` (facts by key:
   `System::info`, the WiFi's from `net::info`), `Wifi.fr` (Android's
-  WifiManager on those keys: scan, networks, connect, forget), `Clock.fr`
+  WifiManager on those keys: scan, networks, connect, forget),
+  `PackageManager.fr` (Android's: `System::packages` / `package` /
+  `uninstall` / `stop`, the board's `apps.rs`; `System.Apps` is built on
+  it; `Input.PackagesChanged` to every process), `Clock.fr`
   (`Clock`: the wall clock, `System::wall_offset_us`, the zone, 24-hour;
   `DateTime`: dates in the language),
   `Exception.fr`

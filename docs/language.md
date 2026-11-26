@@ -208,7 +208,20 @@ carry no state).
   -1 none), `System.Front(pid)` a window in front, `System.Home()` the
   launcher in front, `System.Recents()` the recent apps (again: back).
   Without a system (a local `fr run`) there are no apps.
-  `examples/launcher`, `examples/statusbar`.
+  `examples/launcher`, `examples/statusbar`. `System.Apps()` and
+  `Label` are the PackageManager's:
+- **Packages** (`PackageManager`, Android's; `lib/PackageManager.fr`):
+  `GetPackageIds()`, `GetPackageInfo(id)` (a `PackageInfo`: label,
+  version, app or library, window, permissions, requires, system /
+  installed (`IsUpdate`: both), its size, its data's size and files, the
+  pids it runs as; null: no such package), `GetInstalledPackages()`,
+  `GetLaunchableApps()`. With the permission `packages`:
+  `Uninstall(id)` (null, or why not: a system package, one another
+  requires; an update goes back to the image's), `ClearData(id)`,
+  `ForceStop(id)` (how many processes), never on the caller itself.
+  Every process hears of a package installed or removed:
+  `Input.IsPackagesChanged(what)`, its id the text (the launcher lists
+  its apps again).
 - **The screen (before views):** `Screen.Clear(color)`,
   `Screen.FillRect(x, y, w, h, color)` (0xAARRGGBB as on Android: 0xFF.. opaque, a lower alpha blended;
   clipped) record a frame,

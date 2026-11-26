@@ -5,7 +5,7 @@ use ferrite_cc::{Options, Source, compile};
 use ferrite_format::Module;
 use ferrite_format::permissions;
 use ferrite_vm::{
-    Fault, FaultAt, Heap, Host, Limits, LoadError, Native, Natives, Program, Slice, Vm,
+    Fault, FaultAt, Heap, Host, Limits, LoadError, Native, Natives, PackageInfo, Program, Slice, Vm,
 };
 
 /// The framework the tests compile against: the real one (`lib/`), plus a
@@ -1703,8 +1703,44 @@ static SYSTEM_CALLS: std::sync::Mutex<(u32, u32)> = std::sync::Mutex::new((0, 0)
 struct FakeSystem;
 
 impl ferrite_vm::System for FakeSystem {
-    fn apps(&self) -> Vec<(String, String)> {
-        vec![("com.a".into(), "App A".into()), ("com.b".into(), "".into())]
+    /// two apps (com.b installed over the image's, running as 3 and 4),
+    /// a library they require, a status bar
+    fn packages(&self) -> Vec<String> {
+        ["com.a", "com.lib", "com.bar", "com.b"].map(String::from).to_vec()
+    }
+    fn package(&self, id: &str) -> Option<PackageInfo> {
+        let mut p = PackageInfo {
+            id: id.into(),
+            label: id.into(),
+            version: 1,
+            app: true,
+            system: true,
+            size: 1500,
+            ..PackageInfo::default()
+        };
+        match id {
+            "com.a" => {
+                p.label = "App A".into();
+                p.permissions = permissions::INTERNET | permissions::SETTINGS;
+                p.requires = vec![("com.lib".into(), 2)];
+            }
+            "com.b" => {
+                p.installed = true;
+                p.version = 3;
+                p.size = 2_500_000;
+                p.pids = vec![3, 4];
+            }
+            "com.lib" => p.app = false,
+            "com.bar" => p.window = ferrite_format::window::STATUS_BAR,
+            _ => return None,
+        }
+        Some(p)
+    }
+    fn uninstall(&self, id: &str) -> Result<(), String> {
+        if id == "com.b" { Ok(()) } else { Err(format!("{id} is part of the system")) }
+    }
+    fn stop(&self, id: &str) -> u32 {
+        if id == "com.b" { 2 } else { 0 }
     }
     fn start(&self, id: &str) -> Option<u32> {
         (id == "com.a").then_some(7)
@@ -1836,7 +1872,7 @@ fn system_services() {
     let (out, log, r) = run_with(permissions::APPS, true);
     r.unwrap();
     assert_eq!(out, [2, 7, -1, 1, 0]);
-    assert_eq!(log, ["com.a=App A", "com.b=", "[]"]);
+    assert_eq!(log, ["com.a=App A", "com.b=com.b", "[]"]);
     assert_eq!(*SYSTEM_CALLS.lock().unwrap(), (1, 2));
     // without a system: no apps, nothing starts
     let (out, _, r) = run_with(permissions::APPS, false);
@@ -1844,6 +1880,61 @@ fn system_services() {
     assert_eq!(out, [0, -1, -1, 0, 0]);
     // without the permission: none of it
     assert_eq!(run_with(0, true).2, Err(Fault::PermissionDenied));
+}
+
+#[test]
+fn package_manager() {
+    let fw = framework();
+    let run = |id: &str, perms: u32, src: &str| {
+        let app = build_pkg(id, src, std::slice::from_ref(&fw), perms, &[]).unwrap();
+        let mut vm = Vm::new(load(vec![fw.clone(), app]).unwrap(), Limits::default());
+        vm.system = Some(&FAKE_SYSTEM);
+        vm.files = Some(&FAKE_FILES);
+        let mut host = Rec::default();
+        let r = vm.run_main(&mut host).map_err(|f| f.fault);
+        (host.log, r)
+    };
+    FILES.lock().unwrap().push(("com.b".into(), "x.prefs".into(), vec![0; 700]));
+    // reading needs nothing
+    let read = r#"class Program { void Main() {
+        Debug.Log(string.Join(",", PackageManager.GetPackageIds()));
+        foreach (PackageInfo p in PackageManager.GetInstalledPackages()) {
+            Debug.Log($"{p.Id} {p.Label} v{p.Version} {p.IsApp} {p.Window} [{string.Join(",", p.Permissions)}] "
+                + $"[{string.Join(",", p.Requires)}] {p.IsSystem} {p.IsInstalled} {p.IsUpdate} {p.CanUninstall} "
+                + $"{PackageInfo.SizeText(p.Size)} {p.DataSize}/{p.DataFiles} {p.Pids.Length} {p.IsLaunchable}");
+        }
+        Debug.Log(string.Join(",", System.Apps()) + " " + (PackageManager.GetPackageInfo("none") == null));
+        Debug.Log("" + PackageManager.GetPackageInfo("com.a").HasPermission("settings"));
+    } }"#;
+    let (log, r) = run("com.app", 0, read);
+    r.unwrap();
+    assert_eq!(
+        log,
+        [
+            "com.a,com.lib,com.bar,com.b",
+            "com.a App A v1 true app [internet,settings] [com.lib@2] true false false false 1 KB 0/0 0 true",
+            "com.lib com.lib v1 false app [] [] true false false false 1 KB 0/0 0 false",
+            "com.bar com.bar v1 true statusbar [] [] true false false false 1 KB 0/0 0 false",
+            "com.b com.b v3 true app [] [] true true true true 2.4 MB 700/1 2 true",
+            "com.a,com.b true",
+            "true",
+        ]
+    );
+    // changing needs the permission `packages`; not to itself
+    let change = r#"class Program { void Main() {
+        Debug.Log(PackageManager.Uninstall("com.a") + " " + (PackageManager.Uninstall("com.b") == null) + " "
+            + PackageManager.Uninstall("com.app"));
+        Debug.Log($"{PackageManager.ForceStop("com.b")} {PackageManager.ForceStop("com.a")} "
+            + $"{PackageManager.ClearData("com.b")} {PackageManager.GetPackageInfo("com.b").DataFiles} "
+            + $"{PackageManager.ClearData("none")}");
+    } }"#;
+    let (log, r) = run("com.app", permissions::PACKAGES, change);
+    r.unwrap();
+    assert_eq!(
+        log,
+        ["com.a is part of the system true an app can't remove itself", "2 0 true 0 false"]
+    );
+    assert_eq!(run("com.app", 0, change).1, Err(Fault::PermissionDenied));
 }
 
 /// `app_files`' store: (app, name) -> bytes.

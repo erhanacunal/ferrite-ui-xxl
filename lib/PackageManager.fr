@@ -1,0 +1,175 @@
+namespace Ferrite;
+
+// A package (Android's PackageInfo / ApplicationInfo): what its manifest
+// says, where it comes from, how big it is, whether it runs.
+public class PackageInfo {
+    public string Id;
+    public string Label;
+    public int Version;
+    // an app (it has a Program), else a library
+    public bool IsApp;
+    // its window: "app", "statusbar", "launcher"
+    public string Window;
+    // the permissions it asks for ("internet", "settings", ...)
+    public string[] Permissions;
+    // the packages it requires, "id@version"
+    public string[] Requires;
+    // in the system image; installed (both: an update of the image's)
+    public bool IsSystem;
+    public bool IsInstalled;
+    // the module's bytes; its own files' (Ferrite.Files), and how many
+    public int Size;
+    public int DataSize;
+    public int DataFiles;
+    // its running processes
+    public int[] Pids;
+
+    public bool IsRunning => Pids.Length > 0;
+    // an update of a package of the image's (removing it goes back to
+    // that one)
+    public bool IsUpdate => IsSystem && IsInstalled;
+    // removable: installed (a package only in the image isn't)
+    public bool CanUninstall => IsInstalled;
+    // one a launcher shows: an app with an app's window
+    public bool IsLaunchable => IsApp && Window == "app";
+
+    // from PackageManager.Describe's lines
+    public PackageInfo(string text) {
+        foreach (string line in text.Split('\n')) {
+            int eq = line.IndexOf("=");
+            if (eq < 0) { continue; }
+            string key = line.Substring(0, eq);
+            string value = line.Substring(eq + 1, line.Length - eq - 1);
+            if (key == "id") { Id = value; }
+            if (key == "label") { Label = value; }
+            if (key == "version") { Version = Int(value); }
+            if (key == "kind") { IsApp = value == "app"; }
+            if (key == "window") { Window = value; }
+            if (key == "permissions") { Permissions = List(value); }
+            if (key == "requires") { Requires = List(value); }
+            if (key == "system") { IsSystem = value == "yes"; }
+            if (key == "installed") { IsInstalled = value == "yes"; }
+            if (key == "size") { Size = Int(value); }
+            if (key == "data") { DataSize = Int(value); }
+            if (key == "files") { DataFiles = Int(value); }
+            if (key == "pids") {
+                string[] p = List(value);
+                Pids = new int[p.Length];
+                for (int i = 0; i < p.Length; i++) { Pids[i] = Int(p[i]); }
+            }
+        }
+        if (Permissions == null) { Permissions = new string[0]; }
+        if (Requires == null) { Requires = new string[0]; }
+        if (Pids == null) { Pids = new int[0]; }
+    }
+
+    static int Int(string v) {
+        try {
+            return int.Parse(v);
+        } catch (FormatException e) {
+            return 0;
+        }
+    }
+
+    static string[] List(string v) {
+        if (v.Length == 0) { return new string[0]; }
+        return v.Split(',');
+    }
+
+    public bool HasPermission(string name) {
+        foreach (string p in Permissions) {
+            if (p == name) { return true; }
+        }
+        return false;
+    }
+
+    // "12 KB", "1.4 MB"
+    public static string SizeText(int bytes) {
+        if (bytes < 1024) { return bytes + " B"; }
+        if (bytes < 1024 * 1024) { return (bytes + 512) / 1024 + " KB"; }
+        int tenths = (bytes / 1024 * 10 + 512) / 1024;
+        return tenths / 10 + "." + tenths % 10 + " MB";
+    }
+}
+
+// The packages (Android's PackageManager): the system image's and the
+// installed ones, apps and libraries. Reading needs nothing; Uninstall,
+// ClearData and ForceStop need the permission `packages`, and an app
+// can't do them to itself. Without a system (a run on the host without
+// one) there are none.
+//
+//     foreach (PackageInfo p in PackageManager.GetLaunchableApps()) { ... p.Label ... }
+public class PackageManager {
+    static extern string[] Ids();
+    static extern string Describe(string id);
+    static extern string UninstallPackage(string id);
+    static extern bool ClearPackageData(string id);
+    static extern int StopPackage(string id);
+
+    // the package ids, the system image's first
+    public static string[] GetPackageIds() {
+        return Ids();
+    }
+
+    // package `id` (null: there is none)
+    public static PackageInfo GetPackageInfo(string id) {
+        if (id == null) { throw new ArgumentNullException("id"); }
+        string text = Describe(id);
+        return text == null ? null : new PackageInfo(text);
+    }
+
+    // every package, the system image's first
+    public static PackageInfo[] GetInstalledPackages() {
+        string[] ids = Ids();
+        PackageInfo[] all = new PackageInfo[ids.Length];
+        int n = 0;
+        foreach (string id in ids) {
+            PackageInfo p = GetPackageInfo(id);
+            if (p != null) {
+                all[n] = p;
+                n++;
+            }
+        }
+        return Take(all, n);
+    }
+
+    // the apps a launcher shows, in order
+    public static PackageInfo[] GetLaunchableApps() {
+        PackageInfo[] all = GetInstalledPackages();
+        PackageInfo[] apps = new PackageInfo[all.Length];
+        int n = 0;
+        foreach (PackageInfo p in all) {
+            if (p.IsLaunchable) {
+                apps[n] = p;
+                n++;
+            }
+        }
+        return Take(apps, n);
+    }
+
+    static PackageInfo[] Take(PackageInfo[] a, int n) {
+        PackageInfo[] out = new PackageInfo[n];
+        for (int i = 0; i < n; i++) { out[i] = a[i]; }
+        return out;
+    }
+
+    // removes installed package `id` (its processes stopped; an update of
+    // the image's goes back to the image's, and keeps its files; else its
+    // files go too): null, or why not
+    public static string Uninstall(string id) {
+        if (id == null) { throw new ArgumentNullException("id"); }
+        return UninstallPackage(id);
+    }
+
+    // removes package `id`'s own files: whether all went
+    public static bool ClearData(string id) {
+        if (id == null) { throw new ArgumentNullException("id"); }
+        return ClearPackageData(id);
+    }
+
+    // stops package `id`'s processes: how many
+    public static int ForceStop(string id) {
+        if (id == null) { throw new ArgumentNullException("id"); }
+        return StopPackage(id);
+    }
+}

@@ -89,7 +89,8 @@ class Program {
     }
 
     void On(int what, int arg, string text) {
-        if (what == 1) { Fill(); }
+        // (1: asked by hand, `fr send --what 1`)
+        if (what == 1 || Input.IsPackagesChanged(what)) { Fill(); }
     }
 
     void Main() {

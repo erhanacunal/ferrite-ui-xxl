@@ -1,0 +1,15 @@
+1-list.screen 4892171c36c00250
+1-list.settings 1be0bc55039ad94b
+2-info.screen 4dbf66be56cb044e
+2-info.settings 06de4f836520afe9
+3-stop-asked.screen 1928a9b9057ba7a0
+3-stop-asked.settings 7854c00901b856d3
+4-stopped-clear-asked.screen e29d67d68f45851b
+4-stopped-clear-asked.settings 252d0d12253a6c88
+5-cleared.screen c3845aed2fbba644
+5-cleared.settings f90ebc5278282833
+6-uninstall-asked.screen a0c12c79fc3d0a81
+6-uninstall-asked.settings 910e0cdd2828282e
+7-uninstalled.screen a972146322969721
+7-uninstalled.settings 1aa266007320de12
+8-home.screen 0e795d974fa6f471

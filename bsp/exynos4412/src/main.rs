@@ -318,10 +318,6 @@ fn send_message(pid: u32, what: i32, arg: i32, text: Option<&str>) -> bool {
 struct BoardSystem;
 
 impl ferrite_vm::System for BoardSystem {
-    fn apps(&self) -> alloc::vec::Vec<(String, String)> {
-        apps::apps()
-    }
-
     fn start(&self, id: &str) -> Option<u32> {
         if let Some(pid) = procs::running_app(id) {
             display::raise(pid, ferrite_wm::Anim::Scale);
@@ -353,6 +349,22 @@ impl ferrite_vm::System for BoardSystem {
             "time.synced" => clock::synced().map(|s| s.to_string()),
             _ => net::info(key),
         }
+    }
+
+    fn packages(&self) -> alloc::vec::Vec<String> {
+        apps::ids()
+    }
+
+    fn package(&self, id: &str) -> Option<ferrite_vm::PackageInfo> {
+        apps::info(id)
+    }
+
+    fn uninstall(&self, id: &str) -> Result<(), String> {
+        apps::uninstall(id)
+    }
+
+    fn stop(&self, id: &str) -> u32 {
+        apps::stop(id)
     }
 
     fn wall_offset_us(&self) -> i64 {
@@ -392,6 +404,11 @@ impl ferrite_vm::Files for BoardFiles {
 
     fn delete(&self, app: &str, name: &str) -> bool {
         storage::remove(&Self::dir(app), name).unwrap_or(false)
+    }
+
+    fn size(&self, app: &str, name: &str) -> Option<u64> {
+        let files = storage::list(&Self::dir(app)).unwrap_or_default();
+        files.into_iter().find(|f| f.0 == name).map(|f| f.1)
     }
 
     fn list(&self, app: &str) -> alloc::vec::Vec<String> {

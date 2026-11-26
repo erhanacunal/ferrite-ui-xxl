@@ -553,3 +553,57 @@ fn settings() {
     g.step(&s, "15-automatic", &[SETTINGS]);
     g.finish();
 }
+
+/// Settings' Apps, on the PackageManager: the list, FreeCell's info (an
+/// installed app, running, with a file), force stop, clear storage,
+/// uninstall.
+#[test]
+fn apps() {
+    let packages = Dirs::examples(&["statusbar", "launcher", "settings", "freecell"])
+        .unwrap()
+        .installed(&[FREECELL]);
+    let mut s = Sim::new(Box::new(packages));
+    let mut g = Golden::new_in("apps");
+    s.boot(&[FREECELL]).unwrap();
+    s.run_for(SECOND);
+    assert!(s.pid(FREECELL).is_some(), "{:?}", s.log);
+    s.start(SETTINGS).unwrap();
+    s.settle(2 * SECOND);
+    s.tap(220, 477);
+    s.run_for(SECOND);
+    g.step(&s, "1-list", &[SETTINGS]);
+    // FreeCell's info
+    s.tap(600, 219);
+    s.run_for(SECOND);
+    g.step(&s, "2-info", &[SETTINGS]);
+    // force stop: asked first
+    s.tap(630, 266);
+    s.run_for(SECOND);
+    g.step(&s, "3-stop-asked", &[SETTINGS]);
+    s.tap(831, 502);
+    s.run_for(SECOND);
+    assert!(s.pid(FREECELL).is_none(), "{:?}", s.log);
+    assert!(s.log.iter().any(|l| l.contains("freecell ended: killed")), "{:?}", s.log);
+    // its storage: asked, then gone
+    s.tap(1143, 761);
+    s.run_for(SECOND);
+    g.step(&s, "4-stopped-clear-asked", &[SETTINGS]);
+    assert!(!ferrite_cc::files::list(FREECELL).is_empty());
+    s.tap(852, 502);
+    s.run_for(SECOND);
+    assert!(ferrite_cc::files::list(FREECELL).is_empty());
+    g.step(&s, "5-cleared", &[SETTINGS]);
+    // uninstalled: back to the list, without it
+    s.tap(752, 266);
+    s.run_for(SECOND);
+    g.step(&s, "6-uninstall-asked", &[SETTINGS]);
+    s.tap(869, 502);
+    s.run_for(SECOND);
+    assert!(s.log.iter().any(|l| l.contains("freecell: uninstalled")), "{:?}", s.log);
+    g.step(&s, "7-uninstalled", &[SETTINGS]);
+    // the launcher (the PackageManager's apps) without it
+    s.tap(113, 16);
+    s.settle(2 * SECOND);
+    g.step(&s, "8-home", &[]);
+    g.finish();
+}

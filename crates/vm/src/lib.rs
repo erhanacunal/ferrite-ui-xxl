@@ -251,11 +251,63 @@ const HANDLER: &str = "Ferrite.MessageHandler";
 /// it was taken.
 pub type SendFn = fn(pid: u32, what: i32, arg: i32, text: Option<&str>) -> bool;
 
+/// A package as `Ferrite.PackageManager` tells of it ([`System::package`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PackageInfo {
+    pub id: String,
+    /// the manifest's label, else the id
+    pub label: String,
+    pub version: u32,
+    /// it has a `Program` (else a library)
+    pub app: bool,
+    /// its window's kind (`ferrite_format::window`)
+    pub window: u16,
+    /// the permissions it asks for (`ferrite_format::permissions`)
+    pub permissions: u32,
+    /// the packages it requires: (id, version)
+    pub requires: Vec<(String, u32)>,
+    /// in the system image; installed (both: an update of the image's)
+    pub system: bool,
+    pub installed: bool,
+    /// the module's bytes (the one in use)
+    pub size: u64,
+    /// its running processes
+    pub pids: Vec<u32>,
+}
+
+impl PackageInfo {
+    /// What module `m` (`size` bytes) says of itself.
+    pub fn of(m: &ferrite_format::Module, size: u64) -> PackageInfo {
+        let id = String::from(m.str(m.name));
+        PackageInfo {
+            label: match m.label {
+                NONE => id.clone(),
+                l => String::from(m.str(l)),
+            },
+            id,
+            version: m.package_version,
+            app: m.entry != NONE,
+            window: m.window,
+            permissions: m.permissions,
+            requires: m
+                .requires
+                .iter()
+                .map(|r| (String::from(m.str(r.name)), r.version))
+                .collect(),
+            size,
+            ..PackageInfo::default()
+        }
+    }
+
+    /// One to start from a launcher: an app with an app's window.
+    pub fn launchable(&self) -> bool {
+        self.app && self.window == ferrite_format::window::APP
+    }
+}
+
 /// `Vm::system`: the system's services `Ferrite.System` asks for (the
 /// board's packages, processes and window manager).
 pub trait System {
-    /// The apps there are to start: (package id, label), in order.
-    fn apps(&self) -> Vec<(String, String)>;
     /// Starts app `id`, or puts its process in front if it runs: its pid
     /// (None: no such app, or no room for a process).
     fn start(&self, id: &str) -> Option<u32>;
@@ -283,6 +335,27 @@ pub trait System {
         let _ = (key, value);
         false
     }
+    /// The packages there are (`Ferrite.PackageManager`): their ids, the
+    /// system image's first.
+    fn packages(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Package `id` (None: there is no such package).
+    fn package(&self, id: &str) -> Option<PackageInfo> {
+        let _ = id;
+        None
+    }
+    /// Removes installed package `id` (its processes stopped first; one
+    /// the image has too goes back to the image's), or why not.
+    fn uninstall(&self, id: &str) -> Result<(), String> {
+        let _ = id;
+        Err(String::from("packages can't be removed here"))
+    }
+    /// Stops package `id`'s processes: how many.
+    fn stop(&self, id: &str) -> u32 {
+        let _ = id;
+        0
+    }
     /// The wall clock (`Ferrite.Clock`): what to add to [`Vm::now`] for
     /// µs since 2000-01-01 00:00 UTC. 0: the clock starts at 2000.
     fn wall_offset_us(&self) -> i64 {
@@ -303,6 +376,10 @@ pub trait Files {
     fn delete(&self, app: &str, name: &str) -> bool;
     /// The names of app `app`'s files.
     fn list(&self, app: &str) -> Vec<String>;
+    /// The bytes of file `name` of app `app`.
+    fn size(&self, app: &str, name: &str) -> Option<u64> {
+        self.read(app, name).map(|d| d.len() as u64)
+    }
 }
 
 /// Largest file `Ferrite.Files` reads or writes, in bytes.

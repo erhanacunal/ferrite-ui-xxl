@@ -1,16 +1,27 @@
 namespace Ferrite;
 
 // The system's services for a launcher and the status bar's buttons
-// (Android's ActivityManager / PackageManager, the little of them there
-// is): the apps there are, starting one, which one is in front. Each needs
-// the permission `apps` (package.toml: permissions = ["apps"]); without a
-// system (a run on the host) there are no apps and nothing starts.
+// (Android's ActivityManager, the little of it there is): starting an
+// app, which one is in front. Those need the permission `apps`
+// (package.toml: permissions = ["apps"]); the apps there are come from
+// the PackageManager. Without a system (a run on the host) there are no
+// apps and nothing starts.
 public class System {
     // the package ids of the apps there are to start, in order (not
-    // libraries, nor the system's own windows)
-    public static extern string[] Apps();
-    // the label of app `id` (its manifest's; "" when it has none)
-    public static extern string Label(string id);
+    // libraries, nor the system's own windows: PackageManager's launchable)
+    public static string[] Apps() {
+        PackageInfo[] apps = PackageManager.GetLaunchableApps();
+        string[] ids = new string[apps.Length];
+        for (int i = 0; i < apps.Length; i++) { ids[i] = apps[i].Id; }
+        return ids;
+    }
+
+    // the label of app `id` (its manifest's, else its id; "" when there is
+    // no such package)
+    public static string Label(string id) {
+        PackageInfo p = PackageManager.GetPackageInfo(id);
+        return p == null ? "" : p.Label;
+    }
     // starts app `id`, or puts it in front if it runs: its process id
     // (-1: no such app, or no room for another process)
     public static extern int Start(string id);

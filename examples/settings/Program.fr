@@ -13,7 +13,9 @@ using Ferrite;
 // details, the networks found, joining one with its password, forgetting
 // it; read every two seconds while shown), Display (the backlight; who
 // draws the frames), Date & time (Ferrite.Clock: from the network or set
-// by hand, the time zone, 24-hour time).
+// by hand, the time zone, 24-hour time), Apps (Ferrite.PackageManager:
+// the apps and the system's packages, an app's info: open, force stop,
+// uninstall, its storage, permissions, what it requires).
 
 // The colors (Material 3's dark scheme).
 class C {
@@ -29,6 +31,7 @@ class C {
     public static int Display => 0xfffdd663;
     public static int Network => 0xff8ab4f8;
     public static int Time => 0xff81c995;
+    public static int Apps => 0xff78d9ec;
 }
 
 // What a section's icon shows.
@@ -36,6 +39,7 @@ class Glyph {
     public static int Display => 0;
     public static int Wifi => 1;
     public static int Clock => 2;
+    public static int Apps => 3;
 }
 
 // A section's icon: a disc of its color, a glyph on it (`size`: the
@@ -98,6 +102,7 @@ class Icon : View {
         if (glyph == Glyph.Display) { Sun(canvas, cx, cy, r, ink); }
         if (glyph == Glyph.Wifi) { Wifi(canvas, cx, cy, r, ink); }
         if (glyph == Glyph.Clock) { Dial(canvas, cx, cy, r, ink); }
+        if (glyph == Glyph.Apps) { Grid(canvas, cx, cy, r, ink); }
         if (locked) { Lock(canvas, cx + r * 0.55, cy + r * 0.45, r * 0.42, ink); }
     }
 
@@ -138,6 +143,19 @@ class Icon : View {
         canvas.DrawCircle(cx, cy, r * 0.85, paint);
         canvas.DrawLine(cx, cy, cx, cy - r * 0.55, paint);
         canvas.DrawLine(cx, cy, cx + r * 0.4, cy + r * 0.2, paint);
+    }
+
+    // four rounded squares (Android's apps)
+    void Grid(Canvas canvas, float cx, float cy, float r, int ink) {
+        paint.Color = ink;
+        paint.Style = Paint.Fill;
+        float s = r * 0.62;
+        float g = r * 0.16;
+        for (int i = 0; i < 4; i++) {
+            float x = i % 2 == 0 ? cx - g / 2 - s : cx + g / 2;
+            float y = i / 2 == 0 ? cy - g / 2 - s : cy + g / 2;
+            canvas.DrawRoundRect(x, y, x + s, y + s, s * 0.3, s * 0.3, paint);
+        }
     }
 
     // a sun: a disc and eight rays
@@ -195,6 +213,38 @@ class Section {
         Glyph = glyph;
         Color = color;
         Make = make;
+    }
+}
+
+// An app's icon, as there are none: its label's first letter on a disc of
+// a color its id picks.
+class LetterIcon : View {
+    Paint paint = new Paint();
+    string letter;
+    int color;
+    int size;
+
+    public LetterIcon(string label, string id, int size = 40) {
+        letter = label.Length > 0 ? label.Substring(0, 1).ToUpper() : "?";
+        int[] colors = new int[] { 0xff8ab4f8, 0xff81c995, 0xfffdd663, 0xfff28b82, 0xffc58af9, 0xff78d9ec,
+            0xfffcad70, 0xffff8bcb };
+        int h = 0;
+        for (int i = 0; i < id.Length; i++) { h = h * 31 + id[i]; }
+        color = colors[(h % colors.Length + colors.Length) % colors.Length];
+        this.size = size;
+    }
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(int.Max(minWidth, size), int.Max(minHeight, size));
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        paint.Style = Paint.Fill;
+        paint.Color = color;
+        canvas.DrawCircle(Width / 2.0, Height / 2.0, size / 2.0, paint);
+        int t = size * 11 / 20;
+        int w = Screen.TextWidth(letter, t);
+        canvas.DrawText((Width - w) / 2, Height / 2 + t * 36 / 100, letter, t, C.OnIcon);
     }
 }
 
@@ -505,6 +555,194 @@ class Program {
         });
     }
 
+    // --- Apps ---
+
+    Section apps;
+    // the section's page: the list, or an app's info
+    Wrapper appsPage;
+    // the app whose info shows (null: the list)
+    string infoId;
+    // its info's numbers read again
+    Action infoRefresh;
+
+    string AppSummary(PackageInfo p) {
+        string where = p.IsUpdate ? "Updated" : p.IsInstalled ? "Installed" : "System";
+        string running = p.IsRunning ? ", running" : "";
+        return $"{where}, {PackageInfo.SizeText(p.Size + p.DataSize)}{running}";
+    }
+
+    View AppRow(PackageInfo p) {
+        Tile row = new Tile(new Row(spacing: 20, children: new View[] {
+            new LetterIcon(p.Label, p.Id),
+            new Expanded(Texts(p.Label, Summary(AppSummary(p))))
+        }));
+        row.OnClick = v => ShowApp(p.Id);
+        return row;
+    }
+
+    View AppsList() {
+        PackageInfo[] all = PackageManager.GetInstalledPackages();
+        // by label (insertion: a few)
+        for (int i = 1; i < all.Length; i++) {
+            PackageInfo p = all[i];
+            int j = i;
+            while (j > 0 && all[j - 1].Label.CompareTo(p.Label) > 0) {
+                all[j] = all[j - 1];
+                j--;
+            }
+            all[j] = p;
+        }
+        Column launchable = new Column(crossAxis: CrossAxis.Stretch);
+        Column system = new Column(crossAxis: CrossAxis.Stretch);
+        int n = 0;
+        foreach (PackageInfo p in all) {
+            if (p.IsLaunchable) {
+                launchable.Add(AppRow(p));
+                n++;
+            } else {
+                system.Add(AppRow(p));
+            }
+        }
+        apps.SummaryView.Text = n == 1 ? "1 app" : $"{n} apps";
+        return new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
+            Category($"Apps ({n})"),
+            launchable,
+            Category("System"),
+            system
+        });
+    }
+
+    void ShowList() {
+        infoId = null;
+        infoRefresh = null;
+        appsPage.RemoveAll();
+        appsPage.Add(AppsList());
+    }
+
+    void ShowApp(string id) {
+        PackageInfo p = PackageManager.GetPackageInfo(id);
+        if (p == null) {
+            ShowList();
+            return;
+        }
+        infoId = id;
+        appsPage.RemoveAll();
+        appsPage.Add(AppInfo(p));
+    }
+
+    // an action under the app's name: dimmed when it can't be done
+    Button ActionButton(string text, ClickHandler onClick) {
+        return new Button(text, onClick, size: 20, padding: 12, color: C.Chosen, pressedColor: 0xff5b5369);
+    }
+
+    void Able(Button b, bool on) {
+        b.Enabled = on;
+        b.Alpha = on ? 1.0 : 0.38;
+    }
+
+    string Joined(string[] list, string none) {
+        return list.Length == 0 ? none : string.Join(", ", list);
+    }
+
+    // Android's App info
+    View AppInfo(PackageInfo first) {
+        string id = first.Id;
+        bool self = id == "ferrite.settings";
+        TextView where = Summary("");
+        TextView version = Summary("");
+        TextView size = Summary("");
+        TextView data = Summary("");
+        TextView running = Summary("");
+        Button open = ActionButton("Open", v => { System.Start(id); });
+        Button stop = ActionButton("Force stop", v => {
+            Dialog.Ask(page, "Force stop?", "If you force stop an app, it may misbehave.", "Force stop", d => {
+                PackageManager.ForceStop(id);
+                infoRefresh();
+            }).Show();
+        });
+        Button remove = ActionButton("Uninstall", v => {
+            PackageInfo p = PackageManager.GetPackageInfo(id);
+            if (p == null) { return; }
+            string title = p.IsUpdate ? "Uninstall updates?" : $"Uninstall {p.Label}?";
+            string text = p.IsUpdate ? "The system's version of this app comes back; its data stays."
+                : "The app and its data are removed.";
+            Dialog.Ask(page, title, text, "OK", d => {
+                string why = PackageManager.Uninstall(id);
+                if (why != null) {
+                    new Snackbar(page, why).Show();
+                    return;
+                }
+                if (p.IsUpdate) { infoRefresh(); } else { ShowList(); }
+            }).Show();
+        });
+        Button clear = ActionButton("Clear storage", v => {
+            Dialog.Ask(page, "Clear app data?", "The app's files and settings are deleted for good.", "Delete",
+                d => {
+                    PackageManager.ClearData(id);
+                    infoRefresh();
+                }).Show();
+        });
+        infoRefresh = () => {
+            PackageInfo p = PackageManager.GetPackageInfo(id);
+            if (p == null) {
+                ShowList();
+                return;
+            }
+            where.Text = p.IsUpdate ? "An update of the system's app" : p.IsInstalled ? "Installed"
+                : "Part of the system image";
+            version.Text = p.Version.ToString();
+            size.Text = PackageInfo.SizeText(p.Size);
+            data.Text = p.DataFiles == 0 ? "None" : $"{PackageInfo.SizeText(p.DataSize)} in {p.DataFiles} file{(p.DataFiles == 1 ? "" : "s")}";
+            string[] pids = new string[p.Pids.Length];
+            for (int i = 0; i < pids.Length; i++) { pids[i] = p.Pids[i].ToString(); }
+            running.Text = p.IsRunning ? "Process " + string.Join(", ", pids) : "Not running";
+            remove.Text = p.IsUpdate ? "Uninstall updates" : "Uninstall";
+            Able(open, p.IsLaunchable);
+            Able(stop, p.IsRunning && !self);
+            Able(remove, p.CanUninstall && !self);
+            Able(clear, p.DataFiles > 0 && !self);
+        };
+        infoRefresh();
+        TextView back = new TextView("‹  All apps", size: 20, color: C.Accent);
+        back.OnClick = v => ShowList();
+        string kind = !first.IsApp ? "Library" : first.Window == "app" ? "App"
+            : first.Window == "statusbar" ? "Status bar" : "Home screen";
+        return new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
+            new Padding(back, left: 16, bottom: 12),
+            new Padding(new Row(spacing: 20, children: new View[] {
+                new LetterIcon(first.Label, id, size: 64),
+                new Expanded(new Column(spacing: 2, crossAxis: CrossAxis.Start, children: new View[] {
+                    new TextView(first.Label, size: 30, color: C.Title),
+                    Summary($"{kind}, {id}")
+                }))
+            }), left: 16, bottom: 16),
+            new Padding(new Row(spacing: 12, children: new View[] { open, stop, remove }), left: 16),
+            Category("About"),
+            InfoPref("Version", version),
+            InfoPref("Source", where),
+            InfoPref("Running", running),
+            Category("Storage"),
+            InfoPref("App size", size),
+            new Tile(new Row(spacing: 16, children: new View[] {
+                new Expanded(Texts("User data", data)),
+                clear
+            })),
+            Category("Permissions"),
+            InfoPref("Asked for", Summary(Joined(first.Permissions, "None"))),
+            Category("Requires"),
+            InfoPref("Packages", Summary(Joined(first.Requires, "Nothing")))
+        });
+    }
+
+    View AppsSection() {
+        appsPage = new Wrapper();
+        apps.Refresh = () => {
+            if (infoRefresh != null) { infoRefresh(); }
+        };
+        ShowList();
+        return appsPage;
+    }
+
     // --- Date & time ---
 
     Section time;
@@ -741,15 +979,19 @@ class Program {
         if (what == 0 || (Input.IsKey(what) && arg == 'q')) {
             Looper.Quit();
         }
+        // the apps' list again (one shows the app's info: refreshed anyway)
+        if (Input.IsPackagesChanged(what) && appsPage != null && infoId == null) { ShowList(); }
     }
 
     void Main() {
         network = new Section("Network & internet", NetworkSummary(), Glyph.Wifi, C.Network, Network);
         time = new Section("Date & time", TimeSummary(), Glyph.Clock, C.Time, DateTimePage);
+        apps = new Section("Apps", "Installed apps, their storage", Glyph.Apps, C.Apps, AppsSection);
         sections = new Section[] {
             network,
             new Section("Display", "Brightness, rendering", Glyph.Display, C.Display, Display),
-            time
+            time,
+            apps
         };
         Column list = new Column(spacing: 4, crossAxis: CrossAxis.Stretch);
         foreach (Section s in sections) {

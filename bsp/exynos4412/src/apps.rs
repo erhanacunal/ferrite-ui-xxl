@@ -12,7 +12,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use ferrite_format::Module;
-use ferrite_vm::{Native, Natives, Program};
+use ferrite_vm::{Native, Natives, PackageInfo, Program};
 
 use crate::storage;
 
@@ -117,6 +117,96 @@ pub fn apps() -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// The installed packages' ids (`storage::PACKAGES`).
+fn installed_ids() -> Vec<String> {
+    let files = storage::list(storage::PACKAGES).unwrap_or_default();
+    (files.into_iter())
+        .filter_map(|(name, _)| name.strip_suffix(".frx").map(String::from))
+        .filter(|id| valid_id(id))
+        .collect()
+}
+
+/// Every package's id (`Ferrite.PackageManager`): the image's, then the
+/// installed ones not in it.
+pub fn ids() -> Vec<String> {
+    let mut out: Vec<String> = bundled().into_iter().map(|(id, _)| id).collect();
+    for id in installed_ids() {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// Package `id` as `Ferrite.PackageManager` tells of it (its module: the
+/// installed one if it reads, else the image's).
+pub fn info(id: &str) -> Option<PackageInfo> {
+    if !valid_id(id) {
+        return None;
+    }
+    let image = bundled().into_iter().find(|(x, _)| x == id).map(|(_, b)| b);
+    let installed = storage::read(storage::PACKAGES, &file_name(id), MODULE_MAX);
+    let (m, size) = match (&installed, image) {
+        (Some(b), _) if Module::read(b).is_ok() => (Module::read(b).ok()?, b.len()),
+        (_, Some(b)) => (Module::read(b).ok()?, b.len()),
+        _ => return None,
+    };
+    let mut p = PackageInfo::of(&m, size as u64);
+    p.system = image.is_some();
+    p.installed = installed.is_some();
+    p.pids = (crate::procs::list().into_iter())
+        .filter(|x| x.running && x.app == id)
+        .map(|x| x.pid)
+        .collect();
+    Some(p)
+}
+
+/// Stops package `id`'s processes: how many.
+pub fn stop(id: &str) -> u32 {
+    let pids: Vec<u32> = (crate::procs::list().into_iter())
+        .filter(|x| x.running && x.app == id)
+        .map(|x| x.pid)
+        .collect();
+    for &pid in &pids {
+        crate::procs::kill(Some(pid));
+    }
+    pids.len() as u32
+}
+
+/// Removes installed package `id` (`PackageManager.Uninstall`, `DELETE
+/// /api/packages/<id>`): its processes stopped; one only installed takes
+/// its files along, and isn't removed while another package requires it;
+/// one the image has too goes back to the image's.
+pub fn uninstall(id: &str) -> Result<(), String> {
+    if !valid_id(id) || !installed_ids().iter().any(|x| x == id) {
+        return Err(if bundled().iter().any(|(x, _)| x == id) {
+            format!("{id} is part of the system")
+        } else {
+            format!("{id} is not installed")
+        });
+    }
+    let in_image = bundled().iter().any(|(x, _)| x == id);
+    if !in_image
+        && let Some(user) = ids()
+            .into_iter()
+            .filter(|x| x != id)
+            .find(|x| info(x).is_some_and(|p| p.requires.iter().any(|r| r.0 == id)))
+    {
+        return Err(format!("{user} requires it"));
+    }
+    stop(id);
+    storage::remove(storage::PACKAGES, &file_name(id))?;
+    if !in_image {
+        let dir = format!("{}/{id}", storage::DATA);
+        for (name, _) in storage::list(&dir).unwrap_or_default() {
+            let _ = storage::remove(&dir, &name);
+        }
+    }
+    crate::out::say!("{id}: uninstalled");
+    crate::procs::packages_changed(id, !in_image);
+    Ok(())
 }
 
 /// `id` and everything it requires, dependencies first.
