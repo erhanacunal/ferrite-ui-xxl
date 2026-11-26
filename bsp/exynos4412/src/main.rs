@@ -27,6 +27,7 @@
 extern crate alloc;
 
 mod apps;
+mod clock;
 mod display;
 mod divide;
 mod gpu;
@@ -104,6 +105,7 @@ fn main(_args: BootArgs) -> ! {
     say!("CPU0 at {} MHz", cpufreq::arm_hz() / 1_000_000);
     cpu::start_cycle_counter();
 
+    clock::init(pmic_bus, mct);
     let stored = storage::init();
     if stored {
         settings::load();
@@ -346,7 +348,15 @@ impl ferrite_vm::System for BoardSystem {
     }
 
     fn info(&self, key: &str) -> Option<String> {
-        net::info(key)
+        match key {
+            "time.source" => Some(String::from(clock::source())),
+            "time.synced" => clock::synced().map(|s| s.to_string()),
+            _ => net::info(key),
+        }
+    }
+
+    fn wall_offset_us(&self) -> i64 {
+        clock::offset_us()
     }
 
     fn setting(&self, key: &str) -> Option<String> {
@@ -421,6 +431,7 @@ async fn keys_task() {
     loop {
         keys();
         settings::service();
+        clock::service();
         if let Some(mode) = procs::restart_requested() {
             restart(mode);
         }

@@ -157,6 +157,12 @@ impl Sim {
             s.wifi = Some(SIM_NETWORKS[0].0.into());
             s.wifi_failed = false;
             s.scans = 1;
+            s.now = 0;
+            s.wall_offset = SIM_TIME * 1_000_000;
+            s.time_manual = false;
+            s.time_auto = true;
+            s.zone = SIM_ZONE;
+            s.hour24 = true;
         });
         Sim {
             now: 0,
@@ -360,6 +366,7 @@ impl Sim {
             s.apps = self.packages.apps();
             s.running = self.procs.iter().map(|p| (p.pid, p.app.clone())).collect();
             s.next_pid = self.last_pid + 1;
+            s.now = self.now;
         });
         let now = self.now;
         let p = &mut self.procs[i];
@@ -530,6 +537,11 @@ const SIM_NETWORKS: [(&str, i32, u8, bool, bool); 4] = [
 ];
 const SIM_PASSWORD: &str = "ferrite123";
 
+/// The wall clock when a sim starts: 2026-11-26 09:41:00 UTC (seconds
+/// since 2000), and its zone (UTC+03:00).
+const SIM_TIME: i64 = 849_001_260;
+const SIM_ZONE: i32 = 180;
+
 /// `Settings.Brightness` when a sim starts.
 const SIM_BRIGHTNESS: u8 = 50;
 
@@ -544,6 +556,14 @@ struct SystemView {
     wifi: Option<String>,
     wifi_failed: bool,
     scans: u32,
+    /// the sim's clock (µs) as the process running now has it; the wall
+    /// clock's offset from it (µs since 2000 UTC); the time's settings
+    now: u64,
+    wall_offset: i64,
+    time_manual: bool,
+    time_auto: bool,
+    zone: i32,
+    hour24: bool,
     running: Vec<(u32, String)>,
     next_pid: u32,
     asks: Vec<Ask>,
@@ -629,6 +649,7 @@ impl ferrite_vm::System for SimSystem {
                 "wifi.channel" => joined.map(|n| n.2.to_string())?,
                 "wifi.mac" => "02:00:00:00:00:01".into(),
                 "hostname" => "sim".into(),
+                "time.source" => if s.time_manual { "manual" } else { "network" }.into(),
                 _ => return None,
             })
         })
@@ -639,8 +660,15 @@ impl ferrite_vm::System for SimSystem {
             "brightness" => Some(system_view(|s| s.brightness).to_string()),
             "gpu" => Some("off".into()),
             "gpu.available" => Some("no".into()),
+            "time.auto" => Some(on_off(system_view(|s| s.time_auto))),
+            "time.24h" => Some(on_off(system_view(|s| s.hour24))),
+            "time.zone" => Some(system_view(|s| s.zone).to_string()),
             _ => None,
         }
+    }
+
+    fn wall_offset_us(&self) -> i64 {
+        system_view(|s| s.wall_offset)
     }
 
     fn set_setting(&self, key: &str, value: &str) -> bool {
@@ -653,6 +681,38 @@ impl ferrite_vm::System for SimSystem {
                 _ => false,
             },
             ("gpu", "off") => true,
+            ("time.auto", v @ ("on" | "off")) => {
+                system_view(|s| {
+                    s.time_auto = v == "on";
+                    // the network's time: the sim's own again
+                    if s.time_auto {
+                        s.wall_offset = SIM_TIME * 1_000_000;
+                        s.time_manual = false;
+                    }
+                });
+                true
+            }
+            ("time.24h", v @ ("on" | "off")) => {
+                system_view(|s| s.hour24 = v == "on");
+                true
+            }
+            ("time.zone", v) => match v.parse::<i32>() {
+                Ok(z) if (-720..=840).contains(&z) && z % 15 == 0 => {
+                    system_view(|s| s.zone = z);
+                    true
+                }
+                _ => false,
+            },
+            ("time", v) => match v.parse::<i64>() {
+                Ok(t) if (631_152_000..3_155_760_000).contains(&t) => {
+                    system_view(|s| {
+                        s.wall_offset = t * 1_000_000 - s.now as i64;
+                        s.time_manual = true;
+                    });
+                    true
+                }
+                _ => false,
+            },
             ("wifi.scan", _) => {
                 system_view(|s| s.scans += 1);
                 true
@@ -766,4 +826,8 @@ pub fn hash(pixels: &[u32]) -> u64 {
         }
     }
     h
+}
+
+fn on_off(b: bool) -> String {
+    String::from(if b { "on" } else { "off" })
 }

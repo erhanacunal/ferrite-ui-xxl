@@ -3,11 +3,12 @@
 //! `storage::DIR` (`xxl/settings.txt`, `key=value` lines) and applied at
 //! boot. An app's change takes effect at once (the backlight by CPU0, in
 //! [`service`], the PWM being CPU0's) and is saved a second after the last
-//! one (a slider sets many). The WiFi's commands go to `net`.
+//! one (a slider sets many). The WiFi's commands go to `net`. The time:
+//! from the network or not, the zone, 12 / 24 hours; setting it (`clock`).
 
 use alloc::format;
 use alloc::string::{String, ToString};
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
 
 use exynos_4412_rs::drivers::display as panel;
 
@@ -27,6 +28,12 @@ static BRIGHTNESS: AtomicU8 = AtomicU8::new(DEFAULT_BRIGHTNESS);
 /// A backlight to apply (CPU0's `service`), `NONE`: none.
 static WANT: AtomicU8 = AtomicU8::new(NONE);
 const NONE: u8 = u8::MAX;
+/// The time from the network (`time.auto`), the zone in minutes east of
+/// UTC (`time.zone`), 24-hour time (`time.24h`).
+pub static TIME_AUTO: AtomicBool = AtomicBool::new(true);
+static ZONE: AtomicI32 = AtomicI32::new(0);
+static HOUR_24: AtomicBool = AtomicBool::new(true);
+
 /// Changed since saved; when last (`Instant` µs).
 static DIRTY: AtomicBool = AtomicBool::new(false);
 static CHANGED_US: AtomicU64 = AtomicU64::new(0);
@@ -50,6 +57,13 @@ pub fn load() {
                 }
             }
             "gpu" => display::GPU.store(v.trim() != "off", Ordering::Relaxed),
+            "time.auto" => TIME_AUTO.store(v.trim() != "off", Ordering::Relaxed),
+            "time.24h" => HOUR_24.store(v.trim() != "off", Ordering::Relaxed),
+            "time.zone" => {
+                if let Some(z) = v.trim().parse::<i32>().ok().filter(|z| zone_ok(*z)) {
+                    ZONE.store(z, Ordering::Relaxed);
+                }
+            }
             _ => {}
         }
     }
@@ -64,6 +78,24 @@ fn percent_to_level(p: u8) -> u8 {
     ((u16::from(p.min(100)) * 255 + 50) / 100) as u8
 }
 
+/// UTC-12:00 to UTC+14:00, in quarter hours.
+fn zone_ok(minutes: i32) -> bool {
+    (-720..=840).contains(&minutes) && minutes % 15 == 0
+}
+
+fn on_off(b: bool) -> String {
+    String::from(if b { "on" } else { "off" })
+}
+
+/// A switch's value ("on" / "off").
+fn switch(value: &str) -> Option<bool> {
+    match value {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
 fn gpu_available() -> bool {
     display::GPU_OK.load(Ordering::Relaxed)
 }
@@ -72,11 +104,11 @@ fn gpu_available() -> bool {
 pub fn get(key: &str) -> Option<String> {
     Some(match key {
         "brightness" => BRIGHTNESS.load(Ordering::Relaxed).to_string(),
-        "gpu" => {
-            let on = gpu_available() && display::GPU.load(Ordering::Relaxed);
-            String::from(if on { "on" } else { "off" })
-        }
+        "gpu" => on_off(gpu_available() && display::GPU.load(Ordering::Relaxed)),
         "gpu.available" => String::from(if gpu_available() { "yes" } else { "no" }),
+        "time.auto" => on_off(TIME_AUTO.load(Ordering::Relaxed)),
+        "time.24h" => on_off(HOUR_24.load(Ordering::Relaxed)),
+        "time.zone" => ZONE.load(Ordering::Relaxed).to_string(),
         _ => return None,
     })
 }
@@ -107,6 +139,44 @@ pub fn set(key: &str, value: &str) -> bool {
             }
             true
         }
+        "time.auto" => {
+            let Some(on) = switch(value) else {
+                return false;
+            };
+            if TIME_AUTO.swap(on, Ordering::Relaxed) != on {
+                if on {
+                    crate::net::sync_time();
+                }
+                changed();
+            }
+            true
+        }
+        "time.24h" => {
+            let Some(on) = switch(value) else {
+                return false;
+            };
+            if HOUR_24.swap(on, Ordering::Relaxed) != on {
+                changed();
+            }
+            true
+        }
+        "time.zone" => {
+            let Some(z) = value.parse::<i32>().ok().filter(|z| zone_ok(*z)) else {
+                return false;
+            };
+            if ZONE.swap(z, Ordering::Relaxed) != z {
+                changed();
+            }
+            true
+        }
+        // the time (UTC seconds since 2000, 2020 to 2099: the RTC's)
+        "time" => match value.parse::<i64>() {
+            Ok(t) if (631_152_000..3_155_760_000).contains(&t) => {
+                crate::clock::set_us(t * 1_000_000, crate::clock::Source::Manual);
+                true
+            }
+            _ => false,
+        },
         // the WiFi's commands (`Ferrite.Wifi`): a scan; the network to be
         // on, the name and the password on two lines; none
         "wifi.scan" => crate::net::scan(),
@@ -137,13 +207,12 @@ pub fn service() {
     {
         DIRTY.store(false, Ordering::Release);
         let text = format!(
-            "brightness={}\ngpu={}\n",
+            "brightness={}\ngpu={}\ntime.auto={}\ntime.zone={}\ntime.24h={}\n",
             BRIGHTNESS.load(Ordering::Relaxed),
-            if display::GPU.load(Ordering::Relaxed) {
-                "on"
-            } else {
-                "off"
-            }
+            on_off(display::GPU.load(Ordering::Relaxed)),
+            on_off(TIME_AUTO.load(Ordering::Relaxed)),
+            ZONE.load(Ordering::Relaxed),
+            on_off(HOUR_24.load(Ordering::Relaxed)),
         );
         if let Err(e) = storage::write(storage::DIR, FILE, text.as_bytes()) {
             say!("settings: not saved: {e}");

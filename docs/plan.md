@@ -1055,6 +1055,22 @@ opaque.
   by their translation) and `Insert`. The frame clock was the panel's
   vsync already (`Vm::vsync`). Left: a faded group as one layer, a clip
   that turns (both in gfx and the GPU player).
+- 2026-11-26: Settings, section 3: Date & time. The wall clock: UTC as
+  µs since 2000, an offset from the MCT's count (`Vm::now`, every core's)
+  in `clock.rs` (an atomic: any core reads it); read from the MAX77686's
+  RTC at boot (from 2020 on, else 2000-01-01 at boot, source "none"),
+  set by hand (`time`) or from the network (`net`'s `sntp_task`: SNTP to
+  pool.ntp.org, time.google.com's address when the name isn't found,
+  every 6 h, a minute after a failure, at once when `time.auto` is
+  turned on) and written back to the RTC by CPU0. `System::wall_offset_us`;
+  `Ferrite.Clock.Seconds` / `Fraction` (seconds since 2000 in an int:
+  till 2068). `lib/Clock.fr`: `Clock` (the zone, `time.zone` minutes
+  east of UTC; `time.auto`; `time.24h`; `Set`) and `DateTime` (civil
+  dates by Howard Hinnant's algorithms, in the language). The status bar
+  shows the time (the zone, 12 / 24 hours) instead of the time since
+  boot. The page: Set time automatically, Date and Time (pickers; dimmed
+  while automatic), Time zone (a list with a place in each), 24-hour
+  format. The sim's clock: 2026-11-26 09:41 UTC at start, UTC+03:00.
 - 2026-11-26: Settings: joining and forgetting networks, live (the
   user's choice: as Android, no restart; the network saved in
   `system/wifi.txt` itself, uart_boot's and xl's too, so forgetting

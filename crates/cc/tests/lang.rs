@@ -1724,6 +1724,10 @@ impl ferrite_vm::System for FakeSystem {
     fn setting(&self, key: &str) -> Option<String> {
         (key == "brightness").then(|| SETTING.lock().unwrap().clone())
     }
+    /// 2026-11-26 14:05:09.250 UTC when `Vm::now` is 0
+    fn wall_offset_us(&self) -> i64 {
+        849_017_109_250_000
+    }
     fn set_setting(&self, key: &str, value: &str) -> bool {
         let ok = key == "brightness" && value.parse::<u8>().is_ok_and(|b| b <= 100);
         if ok {
@@ -1769,6 +1773,39 @@ fn settings_service() {
 }
 
 static FAKE_SYSTEM: FakeSystem = FakeSystem;
+
+#[test]
+fn wall_clock_and_dates() {
+    let fw = framework();
+    let run = |system: bool| {
+        let src = r#"class Program { void Main() {
+            DateTime t = DateTime.UtcNow;
+            Debug.Log($"{Clock.Seconds()} {Clock.Fraction()} {t.Text()} {DateTime.DayName(t.DayOfWeek)}");
+            Debug.Log($"{DateTime.Now.TimeText(false)} {Clock.ZoneText(Clock.Zone)} {Clock.UntilNextMinute()}");
+            Debug.Log($"{DateTime.Of(2024, 2, 29, 23, 59, 59).AddSeconds(1).Text()} {new DateTime(-1).Text()}");
+            Debug.Log($"{DateTime.Of(2068, 1, 19).DateText()} {DateTime.ToSeconds(2000, 1, 32, 0, 0, 0)}");
+        } }"#;
+        let app = build_pkg("com.app", src, std::slice::from_ref(&fw), 0, &[]).unwrap();
+        let mut vm = Vm::new(load(vec![fw.clone(), app]).unwrap(), Limits::default());
+        if system {
+            vm.system = Some(&FAKE_SYSTEM);
+        }
+        let mut host = Rec::default();
+        vm.run_main(&mut host).unwrap();
+        host.log
+    };
+    assert_eq!(
+        run(true),
+        [
+            "849017109 250 2026-11-26 14:05:09 Thursday",
+            "2:05 PM UTC+00:00 50750",
+            "2024-03-01 00:00:00 1999-12-31 23:59:59",
+            "January 19, 2068 2678400",
+        ]
+    );
+    // without a system the clock starts at 2000
+    assert_eq!(run(false)[0], "0 0 2000-01-01 00:00:00 Saturday");
+}
 
 #[test]
 fn system_services() {

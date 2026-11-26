@@ -67,6 +67,8 @@ enum Op {
     SystemHome,
     SystemRecents,
     DeviceInfo,
+    ClockSeconds,
+    ClockFraction,
     SettingGet,
     SettingSet,
     FileRead,
@@ -191,6 +193,8 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (SYSTEM, "Home", Op::SystemHome, &[], V),
     (SYSTEM, "Recents", Op::SystemRecents, &[], V),
     ("Ferrite.Device", "Info", Op::DeviceInfo, &[S], S),
+    ("Ferrite.Clock", "Seconds", Op::ClockSeconds, &[], I),
+    ("Ferrite.Clock", "Fraction", Op::ClockFraction, &[], I),
     (SETTINGS, "Get", Op::SettingGet, &[S], S),
     (SETTINGS, "SetValue", Op::SettingSet, &[S, S], B),
     (FILES, "ReadFile", Op::FileRead, &[S], BS),
@@ -775,6 +779,10 @@ impl Vm {
                 }
                 0
             }
+            // the wall clock: seconds since 2000 UTC (an int lasts till
+            // 2068), the ms into the second
+            Op::ClockSeconds => self.wall_us().div_euclid(1_000_000).clamp(0, i32::MAX as i64) as u32,
+            Op::ClockFraction => self.wall_us().div_euclid(1000).rem_euclid(1000) as u32,
             Op::DeviceInfo => {
                 let key = self.text(a(0))?;
                 match self.system.and_then(|s| s.info(&key)) {
@@ -847,6 +855,11 @@ impl Vm {
 
     /// The package id of the app (the last module loaded; None before one
     /// is): whose files `Ferrite.Files` reaches.
+    /// µs since 2000-01-01 UTC, by the system's wall clock.
+    fn wall_us(&self) -> i64 {
+        self.now as i64 + self.system.map_or(0, |s| s.wall_offset_us())
+    }
+
     fn app_id(&self) -> Option<String> {
         self.prog.packages.last().map(|p| p.id.clone())
     }

@@ -504,5 +504,36 @@ fn settings() {
     s.tap(800, 405);
     s.run_for(SECOND);
     assert_eq!(s.setting("gpu").as_deref(), Some("off"));
+    // the third, Date & time: the network's time, the zone
+    s.tap(220, 382);
+    s.run_for(SECOND);
+    g.step(&s, "10-time", &[SETTINGS]);
+    // by hand: the time picked, an hour on
+    s.tap(800, 170);
+    s.run_for(SECOND);
+    assert_eq!(s.setting("time.auto").as_deref(), Some("off"));
+    s.tap(600, 336);
+    s.run_for(SECOND);
+    g.step(&s, "11-time-picker", &[SETTINGS]);
+    s.tap(578, 360);
+    s.run_for(SECOND / 2);
+    s.tap(869, 523);
+    s.run_for(SECOND);
+    // 12-hour time: the bar says so too
+    s.tap(800, 598);
+    s.run_for(2 * SECOND);
+    assert_eq!(s.setting("time.24h").as_deref(), Some("off"));
+    g.step(&s, "12-an-hour-on", &[SETTINGS]);
+    s.tap(600, 468);
+    s.run_for(SECOND);
+    g.step(&s, "13-zones", &[SETTINGS]);
+    // Berlin: two hours back; the network's time again
+    s.tap(530, 315);
+    s.run_for(SECOND);
+    assert_eq!(s.setting("time.zone").as_deref(), Some("60"));
+    g.step(&s, "14-berlin", &[SETTINGS]);
+    s.tap(800, 170);
+    s.run_for(2 * SECOND);
+    g.step(&s, "15-automatic", &[SETTINGS]);
     g.finish();
 }

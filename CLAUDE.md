@@ -123,8 +123,11 @@ Working branch: `main`.
   touches as messages to the window under the finger, in its coordinates:
   `display::touch`, the manager's hit test; `procs` keeps the windows'
   state for the VMs: kind, shown, insets),
-  `settings.rs` (`Ferrite.Settings`: the backlight and the GPU switch,
-  `xxl/settings.txt`, applied at boot, the backlight by CPU0's
+  `clock.rs` (the wall clock: the RTC's at boot, an offset from the
+  MCT any core reads, set by hand or by `net`'s SNTP, written back to
+  the RTC by CPU0),
+  `settings.rs` (`Ferrite.Settings`: the backlight, the GPU switch, the
+  time's settings, `xxl/settings.txt`, applied at boot, the backlight by CPU0's
   `keys_task`, saved a second after the last change),
   `storage.rs` (USERDATA ext4: `xxl/packages/<id>.frx`, `xxl/boot.txt`,
   the apps' own files in `xxl/data/<id>/` (`main.rs`'s `BoardFiles`);
@@ -153,7 +156,9 @@ Working branch: `main`.
   (the system's settings by key: `System::setting` / `set_setting`, the
   permission `settings` to change one), `Device.fr` (facts by key:
   `System::info`, the WiFi's from `net::info`), `Wifi.fr` (Android's
-  WifiManager on those keys: scan, networks, connect, forget),
+  WifiManager on those keys: scan, networks, connect, forget), `Clock.fr`
+  (`Clock`: the wall clock, `System::wall_offset_us`, the zone, 24-hour;
+  `DateTime`: dates in the language),
   `Exception.fr`
   (exceptions: a method's `handlers` and `throw`; `Vm::catch` unwinds, the
   VM's faults thrown as these classes; the compiler's `try_stmt`, `leave`

@@ -77,7 +77,8 @@ const COUNTS_PER_MS: u64 = soc::MCT_CLOCK_HZ as u64 / 1000;
 
 const RX_FRAMES: usize = 16;
 const TX_FRAMES: usize = 16;
-const SOCKETS: usize = 6;
+/// HTTP servers, DHCP, DNS, SNTP and a spare.
+const SOCKETS: usize = 7;
 const HTTP_PORT: u16 = 80;
 const SERVERS: usize = 2;
 const SERVER_RX: usize = 32 * 1024;
@@ -88,6 +89,21 @@ const LINGER: Duration = Duration::from_secs(1);
 
 static mut WIFI_STATE: wifi::State<RX_FRAMES, TX_FRAMES> = wifi::State::new();
 static mut RESOURCES: StackResources<SOCKETS> = StackResources::new();
+
+/// The time server (SNTP, RFC 4330), how often it is asked, and how long
+/// an answer is waited for; a failed try is tried again sooner.
+const NTP_SERVER: &str = "pool.ntp.org";
+const NTP_PORT: u16 = 123;
+const NTP_EVERY: Duration = Duration::from_secs(6 * 3600);
+const NTP_RETRY: Duration = Duration::from_secs(60);
+const NTP_WAIT: Duration = Duration::from_secs(5);
+/// Another server, by its address (time.google.com's), when the name
+/// can't be looked up.
+const NTP_FALLBACK: [u8; 4] = [216, 239, 35, 0];
+/// Seconds from 1900-01-01 (NTP's era 0) to 2000-01-01.
+const NTP_2000: u64 = 3_155_673_600;
+/// Asks the SNTP task for the time now (the setting turned on).
+static SYNC: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 // --- settings (CPU0, boot) --------------------------------------------------------------------
 
@@ -647,6 +663,7 @@ fn cpu3(_core: usize) -> ! {
         for _ in 0..SERVERS {
             spawner.spawn(http_task(stack).unwrap());
         }
+        spawner.spawn(sntp_task(stack).unwrap());
     })
 }
 
@@ -719,6 +736,99 @@ async fn wifi_task(chip: Bcm4334, mut port: wifi::Port<'static>) {
             }
         }
     }
+}
+
+/// Asks for the network's time now (any core; `time.auto` turned on).
+pub fn sync_time() {
+    SYNC.signal(());
+}
+
+/// The time from [`NTP_SERVER`] while `time.auto` is on and there is an
+/// address: at once, then every [`NTP_EVERY`] (or when asked).
+#[embassy_executor::task]
+async fn sntp_task(stack: Stack<'static>) {
+    loop {
+        stack.wait_config_up().await;
+        let next = if crate::settings::TIME_AUTO.load(Ordering::Relaxed) {
+            match sntp(stack).await {
+                Ok(us) => {
+                    let was = crate::clock::now_us();
+                    crate::clock::set_us(us, crate::clock::Source::Network);
+                    say!("net: time from the network, {} ms off", (us - was) / 1000);
+                    NTP_EVERY
+                }
+                Err(why) => {
+                    say!("net: no time from {NTP_SERVER}: {why}");
+                    NTP_RETRY
+                }
+            }
+        } else {
+            NTP_EVERY
+        };
+        let _ = with_timeout(next, SYNC.wait()).await;
+    }
+}
+
+/// One SNTP exchange: µs since 2000 UTC, the answer's transmit time plus
+/// half the round trip.
+async fn sntp(stack: Stack<'static>) -> Result<i64, &'static str> {
+    use embassy_net::udp::{PacketMetadata, UdpSocket};
+    let dns_servers = stack.config_v4().map_or(0, |c| c.dns_servers.len());
+    let looked = with_timeout(
+        NTP_WAIT,
+        stack.dns_query(NTP_SERVER, embassy_net::dns::DnsQueryType::A),
+    )
+    .await;
+    let server = match looked {
+        Ok(Ok(addrs)) if !addrs.is_empty() => addrs[0],
+        other => {
+            say!(
+                "net: {NTP_SERVER} not looked up ({:?}, {dns_servers} DNS servers): {:?}",
+                other.as_ref().err(),
+                other.as_ref().ok().and_then(|r| r.as_ref().err())
+            );
+            let [a, b, c, d] = NTP_FALLBACK;
+            embassy_net::IpAddress::v4(a, b, c, d)
+        }
+    };
+    let mut rx_meta = [PacketMetadata::EMPTY; 2];
+    let mut tx_meta = [PacketMetadata::EMPTY; 2];
+    let mut rx = [0; 128];
+    let mut tx = [0; 128];
+    let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
+    socket.bind(0).map_err(|_| "no port")?;
+    // LI 0, version 4, mode 3 (client)
+    let mut ask = [0u8; 48];
+    ask[0] = 0x23;
+    let sent = embassy_time::Instant::now();
+    socket
+        .send_to(&ask, (server, NTP_PORT))
+        .await
+        .map_err(|_| "not sent")?;
+    let mut answer = [0u8; 48];
+    let (n, _) = with_timeout(NTP_WAIT, socket.recv_from(&mut answer))
+        .await
+        .map_err(|_| "no answer")?
+        .map_err(|_| "no answer")?;
+    let trip = embassy_time::Instant::now() - sent;
+    // mode 4 (server), a stratum, a transmit time
+    let seconds = u64::from(u32::from_be_bytes([
+        answer[40], answer[41], answer[42], answer[43],
+    ]));
+    // NTP's era 1 begins in 2036: a small count is past it
+    let seconds = if seconds < NTP_2000 {
+        seconds + (1 << 32)
+    } else {
+        seconds
+    };
+    let fraction = u64::from(u32::from_be_bytes([
+        answer[44], answer[45], answer[46], answer[47],
+    ]));
+    if n < 48 || answer[0] & 7 != 4 || answer[1] == 0 {
+        return Err("a wrong answer");
+    }
+    let us = (seconds - NTP_2000) * 1_000_000 + ((fraction * 1_000_000) >> 32);
+    Ok(us as i64 + (trip.as_micros() / 2) as i64)
 }
 
 #[embassy_executor::task]

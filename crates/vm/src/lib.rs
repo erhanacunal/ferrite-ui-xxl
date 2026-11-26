@@ -283,6 +283,11 @@ pub trait System {
         let _ = (key, value);
         false
     }
+    /// The wall clock (`Ferrite.Clock`): what to add to [`Vm::now`] for
+    /// µs since 2000-01-01 00:00 UTC. 0: the clock starts at 2000.
+    fn wall_offset_us(&self) -> i64 {
+        0
+    }
 }
 
 /// `Vm::files`: where an app's own files are kept (Android's internal

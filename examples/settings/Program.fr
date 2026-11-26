@@ -12,7 +12,8 @@ using Ferrite;
 // Sections so far: Network & internet (Ferrite.Wifi: the network, its
 // details, the networks found, joining one with its password, forgetting
 // it; read every two seconds while shown), Display (the backlight; who
-// draws the frames).
+// draws the frames), Date & time (Ferrite.Clock: from the network or set
+// by hand, the time zone, 24-hour time).
 
 // The colors (Material 3's dark scheme).
 class C {
@@ -27,12 +28,14 @@ class C {
     public static int OnIcon => 0xff1d1b20;
     public static int Display => 0xfffdd663;
     public static int Network => 0xff8ab4f8;
+    public static int Time => 0xff81c995;
 }
 
 // What a section's icon shows.
 class Glyph {
     public static int Display => 0;
     public static int Wifi => 1;
+    public static int Clock => 2;
 }
 
 // A section's icon: a disc of its color, a glyph on it (`size`: the
@@ -94,6 +97,7 @@ class Icon : View {
         }
         if (glyph == Glyph.Display) { Sun(canvas, cx, cy, r, ink); }
         if (glyph == Glyph.Wifi) { Wifi(canvas, cx, cy, r, ink); }
+        if (glyph == Glyph.Clock) { Dial(canvas, cx, cy, r, ink); }
         if (locked) { Lock(canvas, cx + r * 0.55, cy + r * 0.45, r * 0.42, ink); }
     }
 
@@ -123,6 +127,17 @@ class Icon : View {
             paint.Color = ink;
             canvas.DrawArc(cx - lit, py - lit, cx + lit, py + lit, 225, 90, true, paint);
         }
+    }
+
+    // a clock: a ring, its hands at ten past ten... at two
+    void Dial(Canvas canvas, float cx, float cy, float r, int ink) {
+        paint.Color = ink;
+        paint.Style = Paint.Stroke;
+        paint.StrokeWidth = int.Max(2, size / 14);
+        paint.StrokeCap = Paint.CapRound;
+        canvas.DrawCircle(cx, cy, r * 0.85, paint);
+        canvas.DrawLine(cx, cy, cx, cy - r * 0.55, paint);
+        canvas.DrawLine(cx, cy, cx + r * 0.4, cy + r * 0.2, paint);
     }
 
     // a sun: a disc and eight rays
@@ -184,6 +199,61 @@ class Section {
 }
 
 delegate View Func();
+delegate string Formatter(int value);
+
+// A number to pick (Android's NumberPicker, with buttons): + over it,
+// − under it, from `min` to `max`, going round.
+class Spinner {
+    public View View;
+    public SelectHandler OnChanged;
+    int value;
+    int min;
+    int max;
+    Formatter format;
+    TextView text;
+
+    public Spinner(int value, int min, int max, Formatter format) {
+        this.value = value;
+        this.min = min;
+        this.max = max;
+        this.format = format;
+        text = new TextView("", size: 30, color: C.Title);
+        View = new Column(spacing: 6, crossAxis: CrossAxis.Center, children: new View[] {
+            Step("+", 1),
+            text,
+            Step("−", -1)
+        });
+        Show();
+    }
+
+    View Step(string sign, int by) {
+        return new SizedBox(width: 72, child: new Button(sign, v => { Value = value + by; }, size: 26, padding: 10,
+            color: C.Chosen, pressedColor: 0xff5b5369));
+    }
+
+    public int Value {
+        get { return value; }
+        set {
+            int v = value > max ? min : value < min ? max : value;
+            if (v != this.value) {
+                this.value = v;
+                Show();
+                if (OnChanged != null) { OnChanged(v); }
+            }
+        }
+    }
+
+    // a new top (a month's days): the value kept in it
+    public int Max {
+        get { return max; }
+        set {
+            max = value;
+            if (this.value > max) { Value = max; }
+        }
+    }
+
+    void Show() { text.Text = format(value); }
+}
 
 class Program {
     Window window;
@@ -395,6 +465,161 @@ class Program {
         });
     }
 
+    // --- Date & time ---
+
+    Section time;
+
+    string TimeSummary() {
+        return Clock.ZoneText(Clock.Zone) + (Clock.Is24Hour ? ", 24-hour" : ", 12-hour");
+    }
+
+    // the time zones offered (minutes east of UTC), with a place in each
+    int[] zones = new int[] { -720, -660, -600, -570, -540, -480, -420, -360, -300, -240, -210, -180, -120, -60,
+        0, 60, 120, 180, 210, 240, 270, 300, 330, 345, 360, 390, 420, 480, 525, 540, 570, 600, 630, 660, 720,
+        765, 780, 840 };
+    string[] places = new string[] { "Baker Island", "Pago Pago", "Honolulu", "Marquesas Islands", "Anchorage",
+        "Los Angeles", "Denver", "Chicago", "New York", "Halifax", "St. John's", "São Paulo",
+        "South Georgia", "Azores", "London, Reykjavik", "Berlin, Paris", "Athens, Cairo", "Istanbul, Moscow",
+        "Tehran", "Dubai", "Kabul", "Karachi", "New Delhi", "Kathmandu", "Dhaka", "Yangon", "Bangkok",
+        "Beijing, Singapore", "Eucla", "Tokyo, Seoul", "Adelaide", "Sydney", "Lord Howe Island", "Nouméa",
+        "Auckland", "Chatham Islands", "Tonga", "Kiritimati" };
+
+    // "UTC+03:00 Istanbul, Moscow"
+    string ZoneName(int minutes) {
+        for (int i = 0; i < zones.Length; i++) {
+            if (zones[i] == minutes) { return Clock.ZoneText(minutes) + "  " + places[i]; }
+        }
+        return Clock.ZoneText(minutes);
+    }
+
+    void AskZone(Action changed) {
+        RadioGroup group = new RadioGroup(Clock.Zone);
+        Column list = new Column(crossAxis: CrossAxis.Stretch);
+        for (int i = 0; i < zones.Length; i++) {
+            list.Add(new RadioButton(ZoneName(zones[i]), group, zones[i], size: 22,
+                color: C.Accent));
+        }
+        ScrollView scroll = new ScrollView(list);
+        Dialog d = new Dialog(page, "Time zone", "", new SizedBox(height: 380, child: scroll))
+            .SetNegativeButton("Cancel");
+        group.OnChanged = z => {
+            Clock.Zone = z;
+            changed();
+            d.Dismiss();
+        };
+        d.Show();
+        // the zone chosen in the middle, once the list has its size
+        int at = 0;
+        for (int i = 0; i < zones.Length; i++) {
+            if (zones[i] == Clock.Zone) { at = i; }
+        }
+        Looper.PostFrame(() => { scroll.Offset = int.Max(0, at * list.Height / zones.Length - 160); });
+    }
+
+    // the date picked (Android's: day, month, year), set as the time
+    // with it, that day
+    void AskDate(Action changed) {
+        DateTime now = DateTime.Now;
+        Spinner year = new Spinner(now.Year, 2020, 2099, v => v.ToString());
+        Spinner month = new Spinner(now.Month, 1, 12, v => DateTime.MonthName(v).Substring(0, 3));
+        Spinner day = new Spinner(now.Day, 1, DateTime.DaysInMonth(now.Year, now.Month), v => v.ToString());
+        year.OnChanged = v => { day.Max = DateTime.DaysInMonth(v, month.Value); };
+        month.OnChanged = v => { day.Max = DateTime.DaysInMonth(year.Value, v); };
+        View pickers = new Row(spacing: 40, mainAxis: MainAxis.Center, children: new View[] {
+            day.View, month.View, year.View
+        });
+        new Dialog(page, "Date", "", pickers)
+            .SetNegativeButton("Cancel")
+            .SetPositiveButton("OK", d => {
+                DateTime t = DateTime.Now;
+                SetLocal(DateTime.ToSeconds(year.Value, month.Value, day.Value, t.Hour, t.Minute, t.Second));
+                changed();
+            })
+            .Show();
+    }
+
+    void AskTime(Action changed) {
+        DateTime now = DateTime.Now;
+        bool h24 = Clock.Is24Hour;
+        Spinner hour = new Spinner(now.Hour, 0, 23, v => h24 ? DateTime.Two(v)
+            : (v % 12 == 0 ? 12 : v % 12) + (v < 12 ? " AM" : " PM"));
+        Spinner minute = new Spinner(now.Minute, 0, 59, v => DateTime.Two(v));
+        View pickers = new Row(spacing: 40, mainAxis: MainAxis.Center, children: new View[] {
+            hour.View, new TextView(":", size: 30, color: C.Title), minute.View
+        });
+        new Dialog(page, "Time", "", pickers)
+            .SetNegativeButton("Cancel")
+            .SetPositiveButton("OK", d => {
+                DateTime t = DateTime.Now;
+                SetLocal(DateTime.ToSeconds(t.Year, t.Month, t.Day, hour.Value, minute.Value, 0));
+                changed();
+            })
+            .Show();
+    }
+
+    // the device's time set to `local` (seconds since 2000 in its zone)
+    void SetLocal(int local) {
+        if (!Clock.Set(local - Clock.Zone * 60)) {
+            new Snackbar(page, "The time wasn't set (2020 to 2099)").Show();
+        }
+    }
+
+    View DateTimePage() {
+        bool auto = Clock.Automatic;
+        Switch autoSwitch = new Switch(value: auto, color: C.Accent);
+        TextView source = Summary("");
+        TextView date = Summary("");
+        TextView clock = Summary("");
+        TextView zone = Summary("");
+        TextView format = Summary("");
+        View autoRow = SwitchPref("Set time automatically", source, autoSwitch);
+        Tile dateRow = new Tile(Texts("Date", date));
+        Tile timeRow = new Tile(Texts("Time", clock));
+        Tile zoneRow = new Tile(Texts("Time zone", zone));
+        Switch h24 = new Switch(value: Clock.Is24Hour, color: C.Accent);
+        View formatRow = SwitchPref("Use 24-hour format", format, h24);
+        time.Refresh = () => {
+            bool a = Clock.Automatic;
+            string from = Clock.Source;
+            source.Text = !a ? "Set by hand"
+                : from == "network" ? "From the network's time"
+                : "From the network's time, when it has one";
+            DateTime now = DateTime.Now;
+            date.Text = now.DateText();
+            clock.Text = now.TimeText(Clock.Is24Hour);
+            zone.Text = ZoneName(Clock.Zone);
+            format.Text = DateTime.Of(2000, 1, 1, 13, 0, 0).TimeText(Clock.Is24Hour);
+            // (by hand only: dimmed while the network sets it)
+            dateRow.Enabled = !a;
+            timeRow.Enabled = !a;
+            dateRow.Alpha = a ? 0.38 : 1.0;
+            timeRow.Alpha = a ? 0.38 : 1.0;
+            time.SummaryView.Text = TimeSummary();
+        };
+        Action changed = () => { time.Refresh(); };
+        autoSwitch.OnChanged = on => {
+            Clock.Automatic = on;
+            changed();
+        };
+        h24.OnChanged = on => {
+            Clock.Is24Hour = on;
+            changed();
+        };
+        dateRow.OnClick = v => AskDate(changed);
+        timeRow.OnClick = v => AskTime(changed);
+        zoneRow.OnClick = v => AskZone(changed);
+        time.Refresh();
+        return new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
+            autoRow,
+            dateRow,
+            timeRow,
+            Category("Time zone"),
+            zoneRow,
+            Category("Time format"),
+            formatRow
+        });
+    }
+
     View Display() {
         TextView level = Summary("");
         int now = Settings.GetInt(Settings.Brightness, 50);
@@ -480,9 +705,11 @@ class Program {
 
     void Main() {
         network = new Section("Network & internet", NetworkSummary(), Glyph.Wifi, C.Network, Network);
+        time = new Section("Date & time", TimeSummary(), Glyph.Clock, C.Time, DateTimePage);
         sections = new Section[] {
             network,
             new Section("Display", "Brightness, rendering", Glyph.Display, C.Display, Display),
+            time
         };
         Column list = new Column(spacing: 4, crossAxis: CrossAxis.Stretch);
         foreach (Section s in sections) {

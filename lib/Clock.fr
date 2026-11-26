@@ -1,0 +1,178 @@
+namespace Ferrite;
+
+// The wall clock (Android's System.currentTimeMillis, AlarmManager's
+// setTime, the date & time settings): UTC as seconds since 2000-01-01
+// 00:00 (an int: until 2068), the device's time zone as an offset from
+// UTC, 12- or 24-hour time. Kept by the system: on the board an RTC that
+// runs while it is off, set from the network while `Automatic` is on.
+// Reading needs nothing; changing needs the permission `settings`.
+//
+//     DateTime now = DateTime.Now;
+//     clock.Text = now.TimeText(Clock.Is24Hour);
+public class Clock {
+    // the settings' keys
+    public static string AutoKey => "time.auto";
+    public static string ZoneKey => "time.zone";
+    public static string Hour24Key => "time.24h";
+    public static string SetKey => "time";
+
+    // seconds since 2000-01-01 00:00 UTC
+    public static extern int Seconds();
+    // milliseconds into the current second (0..999)
+    public static extern int Fraction();
+
+    // milliseconds until the next whole minute (to tick a clock on it)
+    public static int UntilNextMinute() {
+        return (59 - Seconds() % 60) * 1000 + 1000 - Fraction();
+    }
+
+    // the time zone: minutes east of UTC (Istanbul: 180)
+    public static int Zone {
+        get { return Settings.GetInt(ZoneKey, 0); }
+        set { Settings.SetInt(ZoneKey, value); }
+    }
+
+    // the time from the network (as it can be: else the RTC's)
+    public static bool Automatic {
+        get { return Settings.GetBool(AutoKey, true); }
+        set { Settings.SetBool(AutoKey, value); }
+    }
+
+    public static bool Is24Hour {
+        get { return Settings.GetBool(Hour24Key, true); }
+        set { Settings.SetBool(Hour24Key, value); }
+    }
+
+    // where the time came from: "network", "rtc", "manual", "none" (not
+    // set: it counts from 2000-01-01 since the device started)
+    public static string Source {
+        get {
+            string s = Device.Info("time.source");
+            return s == null ? "none" : s;
+        }
+    }
+
+    // sets the time (UTC seconds since 2000): whether it took it
+    public static bool Set(int utcSeconds) {
+        return Settings.Set(SetKey, utcSeconds.ToString());
+    }
+
+    // "UTC+03:00"
+    public static string ZoneText(int minutes) {
+        string sign = minutes < 0 ? "-" : "+";
+        int m = minutes < 0 ? -minutes : minutes;
+        return "UTC" + sign + DateTime.Two(m / 60) + ":" + DateTime.Two(m % 60);
+    }
+}
+
+// A date and time to the second, in no zone of its own (Now is the
+// device's, UtcNow UTC); years from 2000. Immutable: Add* make new ones.
+public class DateTime {
+    public int Year;
+    // 1..12
+    public int Month;
+    // 1..31
+    public int Day;
+    public int Hour;
+    public int Minute;
+    public int Second;
+    // 0 Sunday .. 6 Saturday
+    public int DayOfWeek;
+    // seconds since 2000-01-01 00:00 of its own zone
+    public int Seconds;
+
+    // the moment `seconds` after 2000-01-01 00:00 (Howard Hinnant's
+    // civil_from_days)
+    public DateTime(int seconds) {
+        Seconds = seconds;
+        int days = seconds / 86400;
+        int rest = seconds % 86400;
+        if (rest < 0) {
+            rest += 86400;
+            days--;
+        }
+        Hour = rest / 3600;
+        Minute = rest / 60 % 60;
+        Second = rest % 60;
+        // 2000-01-01 was a Saturday
+        DayOfWeek = ((days + 6) % 7 + 7) % 7;
+        int z = days + 10957 + 719468;
+        int era = (z >= 0 ? z : z - 146096) / 146097;
+        int doe = z - era * 146097;
+        int yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        int doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        int mp = (5 * doy + 2) / 153;
+        Day = doy - (153 * mp + 2) / 5 + 1;
+        Month = mp < 10 ? mp + 3 : mp - 9;
+        Year = yoe + era * 400 + (Month <= 2 ? 1 : 0);
+    }
+
+    // seconds since 2000-01-01 00:00 of a date and time (days_from_civil);
+    // a day past its month's end runs into the next
+    public static int ToSeconds(int year, int month, int day, int hour, int minute, int second) {
+        int y = month <= 2 ? year - 1 : year;
+        int era = (y >= 0 ? y : y - 399) / 400;
+        int yoe = y - era * 400;
+        int doy = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1;
+        int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        int days = era * 146097 + doe - 719468 - 10957;
+        return days * 86400 + hour * 3600 + minute * 60 + second;
+    }
+
+    public static DateTime Of(int year, int month, int day, int hour = 0, int minute = 0, int second = 0) {
+        return new DateTime(ToSeconds(year, month, day, hour, minute, second));
+    }
+
+    public static DateTime UtcNow => new DateTime(Clock.Seconds());
+    // in the device's time zone
+    public static DateTime Now => new DateTime(Clock.Seconds() + Clock.Zone * 60);
+
+    public DateTime AddSeconds(int s) { return new DateTime(Seconds + s); }
+    public DateTime AddDays(int d) { return new DateTime(Seconds + d * 86400); }
+
+    public static bool IsLeap(int year) {
+        return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    }
+
+    public static int DaysInMonth(int year, int month) {
+        if (month == 2) { return IsLeap(year) ? 29 : 28; }
+        if (month == 4 || month == 6 || month == 9 || month == 11) { return 30; }
+        return 31;
+    }
+
+    public static string MonthName(int month) {
+        string[] names = new string[] { "January", "February", "March", "April", "May", "June", "July",
+            "August", "September", "October", "November", "December" };
+        return names[month - 1];
+    }
+
+    public static string DayName(int dayOfWeek) {
+        string[] names = new string[] { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
+            "Saturday" };
+        return names[dayOfWeek];
+    }
+
+    public static string Two(int n) { return n < 10 ? "0" + n : "" + n; }
+
+    // "14:05" or "2:05 PM"
+    public string TimeText(bool hour24) {
+        if (hour24) { return Two(Hour) + ":" + Two(Minute); }
+        int h = Hour % 12 == 0 ? 12 : Hour % 12;
+        return h + ":" + Two(Minute) + (Hour < 12 ? " AM" : " PM");
+    }
+
+    // "November 26, 2026"
+    public string DateText() {
+        return MonthName(Month) + " " + Day + ", " + Year;
+    }
+
+    // "Thu, Nov 26"
+    public string ShortDateText() {
+        return DayName(DayOfWeek).Substring(0, 3) + ", " + MonthName(Month).Substring(0, 3) + " " + Day;
+    }
+
+    // "2026-11-26 14:05:09"
+    public string Text() {
+        return Year + "-" + Two(Month) + "-" + Two(Day) + " " + Two(Hour) + ":" + Two(Minute) + ":" + Two(Second);
+    }
+}
