@@ -15,6 +15,8 @@
 //! | `GET /api/status` | JSON: the firmware's version, the processes (running ones, the last ended ones: pid, app, instructions, result), the apps' windows (`apps`: pids, the one in front last) |
 //! | `GET /api/screen[?scale=<n>]` | what the panel shows, a BMP (every `n`th pixel each way; no frame played meanwhile) |
 //! | `POST /api/gpu?on=0\|1[&damage=0\|1]` | frames by the GPU or in software; `damage=0`: every tile rendered every frame |
+//! | `POST /api/sample?us=<n>` | CPU0 sampled every `n` µs from now (`sampler`; 0: stopped) |
+//! | `GET /api/samples` | the samples since: (PC, LR) pairs of little-endian words (`tools/samples.py`) |
 //! | `POST /api/sleep` | standby, as the power key's (the WiFi off: the power key wakes the board) |
 //! | `GET /api/packages` | JSON: installed packages (id, bytes) and the image's |
 //! | `PUT /api/packages/<id>` | installs a module (`.frx`): read, linked with what it requires (as a run would), saved |
@@ -1123,7 +1125,8 @@ POST /api/front?pid=N[&anim=slide|fade|scale|none] (an app's window in front)\n\
 POST /api/recents (the recent apps; again: back)\n\
 PUT /api/firmware (a .bin: saved for uart_boot)\n\
 POST /api/gpu?on=0|1[&damage=0|1] (frames by the GPU or in software; damage=0: every tile rendered every frame)\n\
-POST /api/sleep (standby, as the power key's: the WiFi off, the power key wakes the board)\n";
+POST /api/sleep (standby, as the power key's: the WiFi off, the power key wakes the board)\n\
+POST /api/sample?us=N (CPU0 sampled every N us; 0: off) | GET /api/samples (PC, LR pairs)\n";
 
 /// The first line says what runs: `ferrite-xxl <version>`.
 fn usage() -> String {
@@ -1229,6 +1232,17 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
             crate::display::REDRAW.store(true, core::sync::atomic::Ordering::Relaxed);
             procs::FRAME.signal(());
             text(socket, "200 OK", if on { "gpu on\n" } else { "gpu off\n" }).await
+        }
+        ("POST", "/api/sample") => {
+            let us = query(q, "us").and_then(|v| v.parse().ok()).unwrap_or(0);
+            crate::sampler::start(us);
+            text(socket, "200 OK", if us == 0 { "sampling off
+" } else { "sampling
+" }).await
+        }
+        ("GET", "/api/samples") => {
+            let bytes = crate::sampler::samples();
+            answer(socket, "200 OK", "application/octet-stream", "", &bytes).await
         }
         ("POST", "/api/sleep") => {
             crate::display::set_asleep(true);

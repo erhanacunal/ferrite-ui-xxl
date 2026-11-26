@@ -35,6 +35,7 @@ mod gpu;
 mod net;
 mod out;
 mod procs;
+mod sampler;
 mod settings;
 mod shaders;
 mod standby;
@@ -71,14 +72,14 @@ exynos_4412_rs::global_heap!();
 const COUNTS_PER_US: u64 = soc::MCT_CLOCK_HZ as u64 / 1_000_000;
 
 #[unsafe(no_mangle)]
-extern "C" fn handle_irq(_frame: &mut ExceptionFrame) {
+extern "C" fn handle_irq(frame: &mut ExceptionFrame) {
     let gic = Gic::new();
     let Some(irq) = gic.acknowledge() else {
         return;
     };
-    // the display's frame interrupt; the MCT (embassy time: every core's
-    // timers), the WiFi host wake, …
-    if !display::on_interrupt(irq.id()) {
+    // the display's frame interrupt; CPU0's sampling timer; the MCT
+    // (embassy time: every core's timers), the WiFi host wake, …
+    if !display::on_interrupt(irq.id()) && !sampler::on_interrupt(irq.id(), frame) {
         embassy::on_interrupt(irq.id());
     }
     gic.end_of_interrupt(irq);
@@ -115,6 +116,7 @@ fn main(_args: BootArgs) -> ! {
         settings::load();
     }
     Gic::new().init();
+    sampler::init();
     embassy::init();
     cpu::enable_irq();
     // the screen and touch: CPU0's tasks, apps' frames and input

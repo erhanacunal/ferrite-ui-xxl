@@ -266,8 +266,15 @@ struct Damage {
     /// this frame's tiles, row after row
     now: Vec<u64>,
     held: Vec<Held>,
-    /// the strip being drawn: its tiles to render
+    /// this frame's tiles to render (`compare`), and of each row of
+    /// tiles how many and from which to which (x0, x1)
     keep: Vec<bool>,
+    rows: Vec<(usize, usize, usize)>,
+    /// the first tile of the strip being drawn (`strip`), in `keep`
+    base: usize,
+    /// the tiles (x0, y0, x1, y1) the draw being numbered covers
+    /// (`cover` comes after its `add`s): not numbered by those
+    skip: Option<[usize; 4]>,
     /// for what can't be told from the last frame's: never the same
     unique: u64,
 }
@@ -306,47 +313,80 @@ impl Damage {
         let (x0, y0) = ((b[0] * k) as usize, (b[1] * k) as usize);
         let x1 = ((b[2] * k) as usize + 1).min(self.across);
         let y1 = ((b[3] * k) as usize + 1).min(down);
-        for y in y0..y1 {
-            for t in &mut self.now[y * self.across + x0.min(x1)..y * self.across + x1] {
+        let x0 = x0.min(x1);
+        let fold = |ts: &mut [u64]| {
+            for t in ts {
                 *t = (*t ^ key)
                     .wrapping_mul(0x9e37_79b9_7f4a_7c15)
                     .wrapping_add(0x2545_f491);
             }
+        };
+        for y in y0..y1 {
+            let row = &mut self.now[y * self.across..(y + 1) * self.across];
+            match self.skip {
+                // the cover's tiles take its number after: only the rest
+                Some([s0, sy0, s1, sy1]) if y >= sy0 && y < sy1 && s0 < x1 && s1 > x0 => {
+                    fold(&mut row[x0..s0.max(x0)]);
+                    fold(&mut row[s1.min(x1)..x1]);
+                }
+                _ => fold(&mut row[x0..x1]),
+            }
         }
     }
 
-    /// The tiles to render of the strip of `count` tiles from tile
-    /// `first`, for the framebuffer at `address` cleared to `clear`, into
-    /// `keep`: how many, and the box around them in the strip's tiles
-    /// (x0, y0, x1, y1). At least a tile for each PP, or none.
-    fn strip(
-        &mut self,
-        address: usize,
-        clear: u32,
-        first: usize,
-        count: usize,
-    ) -> (usize, [usize; 4]) {
+    /// Which of this frame's tiles aren't what the framebuffer at
+    /// `address` cleared to `clear` holds, into `keep` (and `rows`): how
+    /// many.
+    fn compare(&mut self, address: usize, clear: u32) -> usize {
         let held = self
             .held
             .iter()
             .find(|h| h.address == address && h.clear == clear && h.tiles.len() == self.now.len());
         let across = self.across;
-        let rows = count / across;
         self.keep.clear();
+        self.keep.resize(self.now.len(), true);
+        self.rows.clear();
+        let Some(held) = held else {
+            self.rows.resize(self.down, (across, 0, across));
+            return self.now.len();
+        };
+        let mut all = 0;
+        for ((now, old), keep) in self
+            .now
+            .chunks_exact(across)
+            .zip(held.tiles.chunks_exact(across))
+            .zip(self.keep.chunks_exact_mut(across))
+        {
+            let (mut n, mut x0, mut x1) = (0, usize::MAX, 0);
+            for (x, ((a, b), k)) in now.iter().zip(old).zip(keep.iter_mut()).enumerate() {
+                let changed = a != b;
+                *k = changed;
+                if changed {
+                    n += 1;
+                    x0 = x0.min(x);
+                    x1 = x + 1;
+                }
+            }
+            self.rows.push((n, x0, x1));
+            all += n;
+        }
+        all
+    }
+
+    /// The tiles to render of the strip of tile rows `y0..y1` (`compare`
+    /// first): how many, and the box around them in the strip's tiles (x0,
+    /// y0, x1, y1). At least a tile for each PP, or none (the box widened,
+    /// `keep` with it). `keep` from `base` on is the strip's.
+    fn strip(&mut self, y0: usize, y1: usize) -> (usize, [usize; 4]) {
+        let across = self.across;
+        self.base = y0 * across;
+        let rows = y1 - y0;
         let mut n = 0;
         let mut b = [usize::MAX, usize::MAX, 0, 0];
-        // (no division a tile: the A9 has none)
-        let (mut x, mut y) = (0, 0);
-        for t in first..first + count {
-            let changed = held.is_none_or(|h| h.tiles[t] != self.now[t]);
-            self.keep.push(changed);
-            if changed {
-                n += 1;
-                b = [b[0].min(x), b[1].min(y), b[2].max(x + 1), b[3].max(y + 1)];
-            }
-            x += 1;
-            if x == across {
-                (x, y) = (0, y + 1);
+        for (y, &(k, x0, x1)) in self.rows[y0..y1].iter().enumerate() {
+            if k > 0 {
+                n += k;
+                b = [b[0].min(x0), b[1].min(y), b[2].max(x1), y + 1];
             }
         }
         if n > 0 && n < mali::PP_COUNT {
@@ -367,7 +407,7 @@ impl Damage {
             n = 0;
             for y in b[1]..b[3] {
                 for x in b[0]..b[2] {
-                    self.keep[y * across + x] = true;
+                    self.keep[self.base + y * across + x] = true;
                     n += 1;
                 }
             }
@@ -375,13 +415,11 @@ impl Damage {
         (n, b)
     }
 
-    /// An opaque plain colour numbered `key` (its colour alone) over the
-    /// box `b`, all of which it covers whole: the tiles inside it show
-    /// that colour, whatever was under it and wherever the shape is
-    /// (what scrolls past keeps the tiles inside its rows as they were).
-    fn cover(&mut self, key: u64, b: [f32; 4]) {
+    /// The whole tiles (x0, y0, x1, y1) inside the box `b`, as `cover`
+    /// fills them; None if none.
+    fn whole(&self, b: [f32; 4]) -> Option<[usize; 4]> {
         if self.across == 0 || !(b[0] < b[2] && b[1] < b[3]) {
-            return;
+            return None;
         }
         let k = 1.0 / TILE as f32;
         // the tiles from the first whole one to the last (a float as
@@ -393,9 +431,18 @@ impl Damage {
         let (x0, y0) = (up(b[0] * k), up(b[1] * k));
         let x1 = ((b[2] * k) as usize).min(self.across);
         let y1 = ((b[3] * k) as usize).min(self.down);
-        if x0 >= x1 {
+        (x0 < x1 && y0 < y1).then_some([x0, y0, x1, y1])
+    }
+
+    /// An opaque plain colour numbered `key` (its colour alone) over the
+    /// box `b`, all of which it covers whole: the tiles inside it show
+    /// that colour, whatever was under it and wherever the shape is
+    /// (what scrolls past keeps the tiles inside its rows as they were).
+    fn cover(&mut self, key: u64, b: [f32; 4]) {
+        self.skip = None;
+        let Some([x0, y0, x1, y1]) = self.whole(b) else {
             return;
-        }
+        };
         for y in y0..y1 {
             self.now[y * self.across + x0..y * self.across + x1].fill(key);
         }
@@ -1195,10 +1242,12 @@ impl Player {
         // few tiles changed: the screen as one GPU frame of those (the
         // tiles share polygon lists then, but a frame costs more than
         // that)
-        let all = across * h.div_ceil(TILE);
-        let (n, b) = self.damage.strip(address, self.clear, 0, all);
-        let one = n <= ONE_FRAME_TILES && n < all;
-        if one && n > 0 {
+        let down = h.div_ceil(TILE);
+        let all = across * down;
+        let changed = self.damage.compare(address, self.clear);
+        let one = changed <= ONE_FRAME_TILES && changed < all;
+        if one && changed > 0 {
+            let (n, b) = self.damage.strip(0, down);
             self.times.tiles += n as u64;
             result = self.strip(w, 0, h, Some(b.map(|t| (t * TILE) as f32)));
         }
@@ -1208,9 +1257,7 @@ impl Player {
             let y1 = (y + lines).min(h);
             // the tiles that aren't what the buffer holds
             let count = across * (y1 - y).div_ceil(TILE);
-            let (n, b) = self
-                .damage
-                .strip(address, self.clear, y / TILE * across, count);
+            let (n, b) = self.damage.strip(y / TILE, y1.div_ceil(TILE));
             if n == 0 {
                 continue;
             }
@@ -1312,6 +1359,7 @@ impl Player {
 
     /// One thing of the list as triangles.
     fn draw(&mut self, d: Draw<'_>, screen: IRect) -> Result<(), Fail> {
+        self.damage.skip = None;
         self.first = self.items.len();
         self.adds.clear();
         self.cover = None;
@@ -1573,9 +1621,14 @@ impl Player {
                                 color: [c[0] * v.c, c[1] * v.c, c[2] * v.c, c[3] * v.c],
                             });
                         }
+                        let covers = c[3] == 1.0 && !inside.is_empty();
+                        let b = [inside.x0, inside.y0, inside.x1, inside.y1].map(|v| v as f32);
+                        if covers {
+                            // (what `cover` fills isn't numbered first)
+                            self.damage.skip = self.damage.whole(moved(b, off));
+                        }
                         self.ran(Tex::None, at, key, true);
-                        if c[3] == 1.0 && !inside.is_empty() {
-                            let b = [inside.x0, inside.y0, inside.x1, inside.y1].map(|v| v as f32);
+                        if covers {
                             self.cover(c, b);
                         }
                         if id != 0 {
@@ -1728,6 +1781,10 @@ impl Player {
             y1: i32::MAX,
         };
         let color = premultiplied(color);
+        if color[3] == 1.0 {
+            // (what `cover` fills isn't numbered first)
+            self.damage.skip = self.damage.whole(moved(r, self.off));
+        }
         self.quad(r, [white, white, white, white], color, Tex::None, all);
         if color[3] == 1.0 {
             self.cover(color, r);
@@ -1875,9 +1932,12 @@ impl Player {
         self.times.kept += 1;
         let shape = shape.clone();
         let there = place(off);
+        // (what `cover` fills isn't numbered first)
+        self.damage.skip = shape.cover.and_then(|(_, b)| self.damage.whole(moved(b, off)));
         for &(key, b) in &shape.adds {
             self.damage.add(key ^ there, moved(b, off));
         }
+        self.damage.skip = None;
         if let Some((key, b)) = shape.cover {
             self.damage.cover(key, moved(b, off));
         }
@@ -2194,8 +2254,8 @@ impl Player {
         let t1 = mct.count();
         let mut frame = self.gpu.frame(Area::new(0, y0, w, y1 - y0), self.clear);
         if part.is_some() {
-            let keep = &self.damage.keep;
-            frame.only(|i| keep[i]);
+            let (keep, base) = (&self.damage.keep, self.damage.base);
+            frame.only(|i| keep[base + i]);
         }
         let t2 = mct.count();
         self.times.gather += t1 - t0;
