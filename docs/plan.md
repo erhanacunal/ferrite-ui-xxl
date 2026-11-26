@@ -1402,17 +1402,40 @@ opaque.
   the layer 1.77 ms a frame to draw, made once; without, 2.83 ms (the
   turned text a coverage mask each frame), and the overlaps show
   through.
+- 2026-11-26: the board's keys and sleep (the user's next step, from
+  xl's). `buttons.rs`: CPU0 reads the three keys every 10 ms (GPX1-3
+  power, GPX3-4 / GPX3-3 volume, active low). Power, a short press: the
+  screen sleeps or wakes (`display::set_asleep`); held 2 s: off once the
+  keys are up, with volume up a restart, with volume down fastboot (the
+  HAL's `PowerKeys` rules; the settings saved first). The volume keys
+  step (at the press, then every 100 ms after 400 ms held): for the
+  audio, next. Asleep, unlike xl's (the HAL's `standby::enter`, CPU0 in
+  `wfi` with its interrupts masked), nothing stops: the display task
+  turns the backlight, the LVDS and the FIMD off, gives no app frames
+  (`procs::set_shown(&[])`) and slows the CPU to 200 MHz (0.9 V); the
+  apps' timers, the network (`fr run --host` works, and wakes the
+  screen; `POST /api/sleep?on=0|1`) and the battery go on; touches are
+  dropped (a lift still goes). Awake: the clock back, the FIMD resumed,
+  the LVDS's 300 ms, the backlight. The screen also sleeps after
+  `screen.timeout` seconds (`Settings.ScreenTimeout`, default 300, 0
+  never; Settings > Display > Screen timeout; golden `settings`) without
+  a touch or a key. Board: asleep 1000 -> 200 MHz, awake 1000 MHz, the
+  launcher as it was.
 
 ## Next steps
 
 1. Views next: a scroll frame's rest (the GPU's 1.8 ms of 4: the tiles
    with text or edges in them still change); text input's rest (the
-   board's buttons as keys: the HAL has no driver for them yet; the
-   selection's handles; an IME's composing text). The display side:
+   selection's handles; an IME's composing text); audio, the volume
+   keys its global volume. The display side:
    the triangle count (~1.3 us each, CPU + GP + PP: small round shapes
    as cached coverage, like glyphs); (done: layers and `ClipPath`s on the GPU,
    inside one another too). Later
    for speed: inlining small methods (constructors and accessors that only
    move fields), a generational collector.
 2. (Done: interpolation, `StringBuilder`, packed `byte[]`.)
+   The recent apps: while they show, the apps freeze (their processes
+   get no slices, no frames, no timers: the cards show their last
+   pictures; Android's apps behind Overview are paused too), and go on
+   when one is chosen or the recent apps close.
 3. Multicast delegates / events.

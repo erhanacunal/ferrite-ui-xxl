@@ -137,6 +137,11 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   touches as messages to the window under the finger, in its coordinates:
   `display::touch`, the manager's hit test; `procs` keeps the windows'
   state for the VMs: kind, shown, insets),
+  `buttons.rs` (CPU0: the power and volume keys every 10 ms; power
+  a short press: the screen asleep / awake, `display::set_asleep`: the
+  panel off, no frames, the CPU at 200 MHz, the rest running; held
+  2 s: off, + volume up a restart, + down fastboot; the screen's
+  timeout, `screen.timeout`; `POST /api/sleep?on=0|1`),
   `battery.rs` (CPU0: the MAX17040 gauge on I2C3, the MAX8903's pins,
   every 2 s; the level every 5 minutes for a day: `Ferrite.Battery`),
   `clock.rs` (the wall clock: the RTC's at boot, an offset from the

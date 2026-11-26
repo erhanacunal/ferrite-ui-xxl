@@ -580,9 +580,17 @@ fn settings() {
     assert!((75..=85).contains(&b), "brightness {b}");
     g.step(&s, "9-brighter", &[SETTINGS]);
     // the GPU's row: nothing (there is none)
-    s.tap(800, 405);
+    s.tap(800, 537);
     s.run_for(SECOND);
     assert_eq!(s.setting("gpu").as_deref(), Some("off"));
+    // the screen's timeout: the choices, one minute taken
+    s.tap(600, 405);
+    s.run_for(SECOND);
+    g.step(&s, "9a-timeouts", &[SETTINGS]);
+    s.tap(470, 345);
+    s.run_for(SECOND);
+    assert_eq!(s.setting("screen.timeout").as_deref(), Some("60"));
+    g.step(&s, "9b-a-minute", &[SETTINGS]);
     // the third, Date & time: the network's time, the zone
     s.tap(220, 382);
     s.run_for(SECOND);

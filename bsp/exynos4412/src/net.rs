@@ -15,6 +15,7 @@
 //! | `GET /api/status` | JSON: the firmware's version, the processes (running ones, the last ended ones: pid, app, instructions, result), the apps' windows (`apps`: pids, the one in front last) |
 //! | `GET /api/screen[?scale=<n>]` | what the panel shows, a BMP (every `n`th pixel each way; no frame played meanwhile) |
 //! | `POST /api/gpu?on=0\|1[&damage=0\|1]` | frames by the GPU or in software; `damage=0`: every tile rendered every frame |
+//! | `POST /api/sleep?on=0\|1` | the screen to sleep or awake, as the power key does |
 //! | `GET /api/packages` | JSON: installed packages (id, bytes) and the image's |
 //! | `PUT /api/packages/<id>` | installs a module (`.frx`): read, linked with what it requires (as a run would), saved |
 //! | `DELETE /api/packages/<id>` | removes an installed one (`apps::uninstall`: its processes stopped; refused while another requires it) |
@@ -1086,7 +1087,8 @@ POST /api/send[?pid=N&what=N&arg=N] (the body: the text)\n\
 POST /api/front?pid=N[&anim=slide|fade|scale|none] (an app's window in front)\n\
 POST /api/recents (the recent apps; again: back)\n\
 PUT /api/firmware (a .bin: saved for uart_boot)\n\
-POST /api/gpu?on=0|1[&damage=0|1] (frames by the GPU or in software; damage=0: every tile rendered every frame)\n";
+POST /api/gpu?on=0|1[&damage=0|1] (frames by the GPU or in software; damage=0: every tile rendered every frame)\n\
+POST /api/sleep?on=0|1 (the screen to sleep or awake, as the power key does)\n";
 
 /// The first line says what runs: `ferrite-xxl <version>`.
 fn usage() -> String {
@@ -1193,7 +1195,17 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
             procs::FRAME.signal(());
             text(socket, "200 OK", if on { "gpu on\n" } else { "gpu off\n" }).await
         }
+        ("POST", "/api/sleep") => {
+            let on = query(q, "on") != Some("0");
+            if !on {
+                crate::buttons::touched();
+            }
+            crate::display::set_asleep(on);
+            text(socket, "200 OK", if on { "asleep\n" } else { "awake\n" }).await
+        }
         ("POST", "/api/run") => {
+            // (the screen on, to see it)
+            wake();
             let id = query(q, "app").unwrap_or("").to_string();
             if !apps::valid_id(&id) {
                 return text(
@@ -1248,6 +1260,8 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
             }
         }
         ("POST", "/api/front") => {
+            // (the screen on, to see it)
+            wake();
             let pid = query(q, "pid").and_then(|v| v.parse::<u32>().ok());
             let anim = match query(q, "anim") {
                 None => Some(ferrite_wm::Anim::Slide),
@@ -1526,4 +1540,11 @@ fn packages_json() -> String {
         .unwrap_or_default();
     s.push_str(&format!("], \"boot\": {}}}", json_str(&boot)));
     s
+}
+
+/// The screen awake (an app run or brought in front over HTTP), and kept
+/// on a while.
+fn wake() {
+    crate::buttons::touched();
+    crate::display::set_asleep(false);
 }

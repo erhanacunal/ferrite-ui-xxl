@@ -20,6 +20,9 @@ public class Settings {
     public static string Dns => "net.dns";
     // the status bar shows the battery's level as a number ("on" / "off")
     public static string BatteryPercent => "battery.percent";
+    // how long the screen stays on without a touch or a key, in seconds
+    // (0: always; else 10 to 3600); then it sleeps, as on the power key
+    public static string ScreenTimeout => "screen.timeout";
 
     // setting `key`'s value, or null if there is no such setting
     public static extern string Get(string key);

@@ -1339,6 +1339,32 @@ class Program {
         });
     }
 
+    // the screen's timeouts offered, in seconds (0: never)
+    int[] timeouts = new int[] { 15, 30, 60, 120, 300, 600, 1800, 0 };
+
+    string TimeoutName(int s) {
+        if (s == 0) { return "Never"; }
+        if (s < 60) { return $"{s} seconds"; }
+        if (s == 60) { return "1 minute"; }
+        return $"{s / 60} minutes";
+    }
+
+    void AskTimeout(TextView after) {
+        RadioGroup group = new RadioGroup(Settings.GetInt(Settings.ScreenTimeout, 0));
+        Column list = new Column(crossAxis: CrossAxis.Stretch);
+        for (int i = 0; i < timeouts.Length; i++) {
+            list.Add(new RadioButton(TimeoutName(timeouts[i]), group, timeouts[i], size: 22,
+                color: C.Accent));
+        }
+        Dialog d = new Dialog(page, "Screen timeout", "", list).SetNegativeButton("Cancel");
+        group.OnChanged = t => {
+            Settings.SetInt(Settings.ScreenTimeout, t);
+            after.Text = TimeoutName(t);
+            d.Dismiss();
+        };
+        d.Show();
+    }
+
     View Display() {
         TextView level = Summary("");
         int now = Settings.GetInt(Settings.Brightness, 50);
@@ -1372,9 +1398,15 @@ class Program {
             tell();
         };
 
+        TextView after = Summary(TimeoutName(Settings.GetInt(Settings.ScreenTimeout, 0)));
+        Tile timeoutRow = new Tile(Texts("Screen timeout", after));
+        timeoutRow.OnClick = v => AskTimeout(after);
+
         return new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
             Category("Brightness"),
             brightness,
+            Category("Screen"),
+            timeoutRow,
             Category("Rendering"),
             SwitchPref("Draw with the GPU", how, gpu)
         });
@@ -1435,7 +1467,7 @@ class Program {
         about = new Section("About tablet", Known(Device.Model), Glyph.About, C.About, AboutPage);
         sections = new Section[] {
             network,
-            new Section("Display", "Brightness, rendering", Glyph.Display, C.Display, Display),
+            new Section("Display", "Brightness, screen timeout", Glyph.Display, C.Display, Display),
             time,
             apps,
             battery,

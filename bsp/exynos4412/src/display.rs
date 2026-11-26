@@ -48,7 +48,9 @@ use embassy_time::{Duration, Instant, Timer, with_timeout};
 use exynos_4412_rs::drivers::display::{
     self, Fimd, Framebuffer, LTN101AL03, LVDS_SETTLE_MS, Overlay, Timing, rgb,
 };
+use exynos_4412_rs::cpufreq;
 use exynos_4412_rs::drivers::gic::Gic;
+use exynos_4412_rs::drivers::i2c::{Bus, I2c};
 use exynos_4412_rs::drivers::max77686::Max77686;
 use exynos_4412_rs::drivers::timer::Mct;
 use exynos_4412_rs::smp::SpinLock;
@@ -192,6 +194,27 @@ pub static GPU_OK: AtomicBool = AtomicBool::new(false);
 /// Draw the shown frames again (after [`GPU`] changed).
 pub static REDRAW: AtomicBool = AtomicBool::new(false);
 
+/// The screen asleep (the backlight, the LVDS and the FIMD off, no
+/// frames for anyone, the CPU slowed): asked for ([`set_asleep`]: the
+/// power key, the screen's timeout), and as the display task has it.
+static WANT_ASLEEP: AtomicBool = AtomicBool::new(false);
+static ASLEEP: AtomicBool = AtomicBool::new(false);
+/// The CPU clock while asleep (MHz): the lowest point, 0.9 V.
+const ASLEEP_MHZ: u32 = 200;
+
+/// Puts the screen to sleep, or wakes it (any core); the display task
+/// does it at its next pass.
+pub fn set_asleep(on: bool) {
+    if WANT_ASLEEP.swap(on, Ordering::AcqRel) != on {
+        procs::FRAME.signal(());
+    }
+}
+
+/// Whether the screen is asleep, or going to (touches are dropped).
+pub fn asleep() -> bool {
+    WANT_ASLEEP.load(Ordering::Acquire)
+}
+
 /// A vsync began ([`on_interrupt`]).
 static VSYNC: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// The frame interrupt comes ([`init`] turned it on, and it behaves).
@@ -245,6 +268,8 @@ pub struct Display {
     /// pictures' serials
     composed: Vec<(ferrite_wm::Layer, u64)>,
     gpu: Option<gpu::Player>,
+    /// the CPU's clock before the screen went to sleep (MHz)
+    awake_mhz: u32,
     /// a failure was said (once)
     told: bool,
 }
@@ -295,7 +320,13 @@ pub fn init(mct: Mct, pmic: Max77686) -> Result<Display, display::Error> {
         composed: Vec::new(),
         gpu,
         told: false,
+        awake_mhz: 0,
     })
+}
+
+/// The PMIC, for the CPU's clock (its voltage).
+fn pmic() -> Max77686 {
+    Max77686::new(I2c::new(Bus::I2c0))
 }
 
 /// The interrupt `id`, if it is the FIMD's (`handle_irq`, CPU0): a vsync
@@ -357,6 +388,38 @@ fn overlay_start(fb: &Framebuffer, x: i32, y: i32) -> u32 {
 }
 
 impl Display {
+    /// The screen off, in the reverse of the order it goes on; no frames
+    /// for anyone; the CPU slowed (the apps' timers and the network go on).
+    fn sleep(&mut self) {
+        display::set_brightness(0);
+        display::set_lvds(false);
+        self.fimd.stop();
+        procs::set_shown(&[]);
+        ASLEEP.store(true, Ordering::Release);
+        let mhz = cpufreq::arm_hz() / 1_000_000;
+        self.awake_mhz = mhz;
+        let r = cpufreq::set_arm_mhz(pmic(), Mct::new(), ASLEEP_MHZ);
+        say!("display: asleep (CPU {mhz} -> {} MHz{})", cpufreq::arm_hz() / 1_000_000,
+            if r.is_err() { ", not slowed" } else { "" });
+    }
+
+    /// The CPU's clock back, the screen on again; the next pass gives the
+    /// apps seen frames again.
+    async fn wake(&mut self) {
+        if self.awake_mhz != 0
+            && cpufreq::arm_hz() / 1_000_000 != self.awake_mhz
+            && let Err(e) = cpufreq::set_arm_mhz(pmic(), Mct::new(), self.awake_mhz)
+        {
+            say!("display: CPU clock not back: {e:?}");
+        }
+        self.fimd.resume();
+        display::set_lvds(true);
+        Timer::after(Duration::from_millis(u64::from(LVDS_SETTLE_MS))).await;
+        display::set_brightness(crate::settings::backlight());
+        ASLEEP.store(false, Ordering::Release);
+        say!("display: awake (CPU {} MHz)", cpufreq::arm_hz() / 1_000_000);
+    }
+
     /// The index of `pid`'s surface (a window of `kind`), made if it has
     /// none (None: no memory for its buffers).
     fn surface(&mut self, pid: u32, kind: u16) -> Option<usize> {
@@ -694,6 +757,17 @@ pub async fn task(mut d: Display) {
         }
         while SHOOTING.load(Ordering::Acquire) {
             Timer::after(Duration::from_millis(1)).await;
+        }
+        let sleep = WANT_ASLEEP.load(Ordering::Acquire);
+        if sleep != ASLEEP.load(Ordering::Relaxed) {
+            match sleep {
+                true => d.sleep(),
+                false => d.wake().await,
+            }
+        }
+        if sleep {
+            animating = false;
+            continue;
         }
         let windows = procs::windows();
         live.clear();

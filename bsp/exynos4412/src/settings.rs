@@ -10,7 +10,7 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use exynos_4412_rs::drivers::display as panel;
 
@@ -39,6 +39,11 @@ static HOUR_24: AtomicBool = AtomicBool::new(true);
 /// The status bar shows the battery's level as a number
 /// (`battery.percent`).
 static BATTERY_PERCENT: AtomicBool = AtomicBool::new(true);
+
+/// How long the screen stays on without a touch or a key (`screen.timeout`,
+/// seconds; 0: always on).
+static TIMEOUT: AtomicU32 = AtomicU32::new(DEFAULT_TIMEOUT);
+const DEFAULT_TIMEOUT: u32 = 300;
 
 /// The DNS servers chosen (`net.dns`: none, the network's).
 static DNS: SpinLock<Vec<[u8; 4]>> = SpinLock::new(Vec::new());
@@ -71,6 +76,11 @@ pub fn load() {
             "time.auto" => TIME_AUTO.store(v.trim() != "off", Ordering::Relaxed),
             "time.24h" => HOUR_24.store(v.trim() != "off", Ordering::Relaxed),
             "battery.percent" => BATTERY_PERCENT.store(v.trim() != "off", Ordering::Relaxed),
+            "screen.timeout" => {
+                if let Some(t) = v.trim().parse::<u32>().ok().filter(|t| timeout_ok(*t)) {
+                    TIMEOUT.store(t, Ordering::Relaxed);
+                }
+            }
             "time.zone" => {
                 if let Some(z) = v.trim().parse::<i32>().ok().filter(|z| zone_ok(*z)) {
                     ZONE.store(z, Ordering::Relaxed);
@@ -93,6 +103,16 @@ pub fn backlight() -> u8 {
 
 fn percent_to_level(p: u8) -> u8 {
     ((u16::from(p.min(100)) * 255 + 50) / 100) as u8
+}
+
+/// The screen's timeout in seconds, 0 for none.
+pub fn screen_timeout() -> u32 {
+    TIMEOUT.load(Ordering::Relaxed)
+}
+
+/// Never, or 10 s to an hour.
+fn timeout_ok(t: u32) -> bool {
+    t == 0 || (10..=3600).contains(&t)
 }
 
 /// UTC-12:00 to UTC+14:00, in quarter hours.
@@ -168,6 +188,7 @@ pub fn get(key: &str) -> Option<String> {
         "time.24h" => on_off(HOUR_24.load(Ordering::Relaxed)),
         "battery.percent" => on_off(BATTERY_PERCENT.load(Ordering::Relaxed)),
         "time.zone" => ZONE.load(Ordering::Relaxed).to_string(),
+        "screen.timeout" => TIMEOUT.load(Ordering::Relaxed).to_string(),
         "net.dns" => dns_text(&DNS.lock()),
         _ => return None,
     })
@@ -229,6 +250,15 @@ pub fn set(key: &str, value: &str) -> bool {
             }
             true
         }
+        "screen.timeout" => {
+            let Some(t) = value.parse::<u32>().ok().filter(|t| timeout_ok(*t)) else {
+                return false;
+            };
+            if TIMEOUT.swap(t, Ordering::Relaxed) != t {
+                changed();
+            }
+            true
+        }
         "time.zone" => {
             let Some(z) = value.parse::<i32>().ok().filter(|z| zone_ok(*z)) else {
                 return false;
@@ -270,6 +300,15 @@ pub fn set(key: &str, value: &str) -> bool {
     }
 }
 
+/// What changed and isn't saved yet, saved now (CPU0: before a restart
+/// or a power off).
+pub fn save_now() {
+    if DIRTY.load(Ordering::Acquire) {
+        CHANGED_US.store(0, Ordering::Relaxed);
+        service();
+    }
+}
+
 fn changed() {
     CHANGED_US.store(embassy_time::Instant::now().as_micros(), Ordering::Relaxed);
     DIRTY.store(true, Ordering::Release);
@@ -278,7 +317,11 @@ fn changed() {
 /// CPU0, often (`keys_task`): a backlight asked for, applied; the file
 /// written a while after the last change.
 pub fn service() {
-    let p = WANT.swap(NONE, Ordering::Relaxed);
+    // (asleep: the backlight stays off; the screen wakes to the newest)
+    let p = match display::asleep() {
+        true => NONE,
+        false => WANT.swap(NONE, Ordering::Relaxed),
+    };
     if p != NONE {
         panel::set_brightness(percent_to_level(p));
     }
@@ -288,7 +331,7 @@ pub fn service() {
     {
         DIRTY.store(false, Ordering::Release);
         let text = format!(
-            "brightness={}\ngpu={}\ntime.auto={}\ntime.zone={}\ntime.24h={}\nnet.dns={}\nbattery.percent={}\n",
+            "brightness={}\ngpu={}\ntime.auto={}\ntime.zone={}\ntime.24h={}\nnet.dns={}\nbattery.percent={}\nscreen.timeout={}\n",
             BRIGHTNESS.load(Ordering::Relaxed),
             on_off(display::GPU.load(Ordering::Relaxed)),
             on_off(TIME_AUTO.load(Ordering::Relaxed)),
@@ -296,6 +339,7 @@ pub fn service() {
             on_off(HOUR_24.load(Ordering::Relaxed)),
             dns_text(&DNS.lock()),
             on_off(BATTERY_PERCENT.load(Ordering::Relaxed)),
+            TIMEOUT.load(Ordering::Relaxed),
         );
         if let Err(e) = storage::write(storage::DIR, FILE, text.as_bytes()) {
             say!("settings: not saved: {e}");

@@ -40,6 +40,7 @@ mod storage;
 mod touch;
 mod version;
 mod battery;
+mod buttons;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -144,6 +145,7 @@ fn main(_args: BootArgs) -> ! {
     procs::run(&boot);
     embassy::run(|spawner| {
         spawner.spawn(keys_task().unwrap());
+        spawner.spawn(buttons::task().unwrap());
         if let Some(d) = panel {
             spawner.spawn(display::task(d).unwrap());
         }
@@ -629,6 +631,7 @@ fn print_profile(vm: &Vm) {
 /// No network: `r` restarts, `f` restarts into fastboot, and after 15 s it
 /// restarts anyway, so the board goes back to its saved application.
 fn restart(mode: BootMode) -> ! {
+    settings::save_now();
     say!("restarting");
     console::flush();
     power::restart(mode)

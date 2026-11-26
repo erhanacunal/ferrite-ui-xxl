@@ -214,6 +214,7 @@ impl Sim {
             s.hour24 = true;
             s.dns = "auto".into();
             s.battery_percent = true;
+            s.screen_timeout = 300;
             s.clip = None;
         });
         Sim {
@@ -645,6 +646,9 @@ struct SystemView {
     dns: String,
     /// `Settings.BatteryPercent`
     battery_percent: bool,
+    /// `Settings.ScreenTimeout` (seconds, 0: never; the sim's screen
+    /// doesn't sleep)
+    screen_timeout: u32,
     /// `Ferrite.Clipboard` (every app's)
     clip: Option<String>,
     running: Vec<(u32, String)>,
@@ -812,6 +816,7 @@ impl ferrite_vm::System for SimSystem {
             "time.24h" => Some(on_off(system_view(|s| s.hour24))),
             "battery.percent" => Some(on_off(system_view(|s| s.battery_percent))),
             "time.zone" => Some(system_view(|s| s.zone).to_string()),
+            "screen.timeout" => Some(system_view(|s| s.screen_timeout).to_string()),
             "net.dns" => Some(system_view(|s| s.dns.clone())),
             _ => None,
         }
@@ -872,6 +877,13 @@ impl ferrite_vm::System for SimSystem {
                 system_view(|s| s.battery_percent = v == "on");
                 true
             }
+            ("screen.timeout", v) => match v.parse::<u32>() {
+                Ok(t) if t == 0 || (10..=3600).contains(&t) => {
+                    system_view(|s| s.screen_timeout = t);
+                    true
+                }
+                _ => false,
+            },
             ("time.zone", v) => match v.parse::<i32>() {
                 Ok(z) if (-720..=840).contains(&z) && z % 15 == 0 => {
                     system_view(|s| s.zone = z);
