@@ -1055,6 +1055,15 @@ opaque.
   by their translation) and `Insert`. The frame clock was the panel's
   vsync already (`Vm::vsync`). Left: a faded group as one layer, a clip
   that turns (both in gfx and the GPU player).
+- 2026-11-26: Settings, section 2: Network & internet. `Ferrite.Device`
+  (`lib/Device.fr`: facts by key, any app reads them; `System::info`):
+  the WiFi's state, network, address, signal and channel when it joined,
+  the chip's MAC, the host name (`net::info`: what `join` and the DHCP
+  task found, in atomics). The page: the network with Android's WiFi
+  glyph lit by the signal (its thresholds), then the network's details
+  and the HTTP API's address; read again every two seconds while it
+  shows. The sim's WiFi is a fixed one. Next: Date & time (the RTC, the
+  offset from UTC, kept), then apps, storage, about.
 - 2026-11-26: Settings, its first section (the user's choice: like
   Android's, section by section). `Ferrite.Settings` (`lib/Settings.fr`,
   Android's Settings.System: values by key, any app reads them, changing

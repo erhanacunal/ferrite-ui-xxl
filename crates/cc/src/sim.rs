@@ -577,6 +577,23 @@ impl ferrite_vm::System for SimSystem {
         system_view(|s| s.asks.push(Ask::Recents));
     }
 
+    /// The sim's device: a WiFi joined, always the same.
+    fn info(&self, key: &str) -> Option<String> {
+        Some(
+            match key {
+                "wifi" => "connected",
+                "wifi.ssid" => "Ferrite Sim",
+                "wifi.ip" => "10.0.2.15",
+                "wifi.signal" => "-52",
+                "wifi.channel" => "6",
+                "wifi.mac" => "02:00:00:00:00:01",
+                "hostname" => "sim",
+                _ => return None,
+            }
+            .into(),
+        )
+    }
+
     fn setting(&self, key: &str) -> Option<String> {
         match key {
             "brightness" => Some(system_view(|s| s.brightness).to_string()),

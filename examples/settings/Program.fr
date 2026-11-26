@@ -9,7 +9,9 @@ using Ferrite;
 // system's (Ferrite.Settings, the permission `settings`): a change takes
 // effect at once and the system keeps it.
 //
-// Sections so far: Display (the backlight; who draws the frames).
+// Sections so far: Network & internet (the WiFi: Ferrite.Device, read
+// every two seconds while shown), Display (the backlight; who draws the
+// frames).
 
 // The colors (Material 3's dark scheme).
 class C {
@@ -23,11 +25,13 @@ class C {
     public static int Accent => 0xffd0bcff;
     public static int OnIcon => 0xff1d1b20;
     public static int Display => 0xfffdd663;
+    public static int Network => 0xff8ab4f8;
 }
 
 // What a section's icon shows.
 class Glyph {
     public static int Display => 0;
+    public static int Wifi => 1;
 }
 
 // A section's icon: a disc of its color, a glyph on it (`size`: the
@@ -38,6 +42,18 @@ class Icon : View {
     int color;
     int size;
     bool bare;
+    int level = 4;
+
+    // how much of a WiFi glyph is lit: 0 (none) to 4 (all)
+    public int Level {
+        get { return level; }
+        set {
+            if (level != value) {
+                level = value;
+                Invalidate();
+            }
+        }
+    }
 
     public Icon(int glyph, int color, int size = 40, bool bare = false) {
         this.glyph = glyph;
@@ -64,6 +80,22 @@ class Icon : View {
             r = r * 0.62;
         }
         if (glyph == Glyph.Display) { Sun(canvas, cx, cy, r, ink); }
+        if (glyph == Glyph.Wifi) { Wifi(canvas, cx, cy, r, ink); }
+    }
+
+    // Android's WiFi: a quarter of a disc, pointing down, lit from its
+    // point by `level` (the rest faint)
+    void Wifi(Canvas canvas, float cx, float cy, float r, int ink) {
+        float big = r * 1.45;
+        float py = cy + r * 0.8;
+        paint.Style = Paint.Fill;
+        paint.Color = level < 4 ? (ink & 0xffffff) | 0x4d000000 : ink;
+        canvas.DrawArc(cx - big, py - big, cx + big, py + big, 225, 90, true, paint);
+        if (level > 0 && level < 4) {
+            float lit = big * (0.25 + 0.75 * level / 4.0);
+            paint.Color = ink;
+            canvas.DrawArc(cx - lit, py - lit, cx + lit, py + lit, 225, 90, true, paint);
+        }
     }
 
     // a sun: a disc and eight rays
@@ -109,8 +141,11 @@ class Section {
     public int Glyph;
     public int Color;
     public Tile Entry;
+    public TextView SummaryView;
     public View Page;
     public Func Make;
+    // the page's numbers read again (every two seconds while it shows)
+    public Action Refresh;
 
     public Section(string title, string summary, int glyph, int color, Func make) {
         Title = title;
@@ -160,7 +195,93 @@ class Program {
         return row;
     }
 
+    // a row that only tells: a title, the value under it
+    View InfoPref(string title, TextView value) {
+        return new Tile(Texts(title, value));
+    }
+
     // --- the sections ---
+
+    Section network;
+
+    // what the WiFi does, in a few words
+    string WifiState() {
+        string state = Device.Info(Device.Wifi);
+        if (state == "connected") { return "Connected"; }
+        if (state == "connecting") { return "Connecting…"; }
+        if (state == "failed") { return "Couldn't connect"; }
+        return "Off";
+    }
+
+    string NetworkSummary() {
+        string ssid = Device.Info(Device.WifiSsid);
+        return Device.Info(Device.Wifi) == "connected" && ssid != null ? ssid : "Wi-Fi: " + WifiState();
+    }
+
+    // 0..4 bars of a signal in dBm (Android's thresholds)
+    int Bars(int dbm) {
+        if (dbm >= -55) { return 4; }
+        if (dbm >= -66) { return 3; }
+        if (dbm >= -77) { return 2; }
+        if (dbm >= -88) { return 1; }
+        return 0;
+    }
+
+    string Quality(int bars) {
+        string[] words = new string[] { "Very poor", "Poor", "Fair", "Good", "Excellent" };
+        return words[bars];
+    }
+
+    string Or(string v, string none) {
+        return v == null ? none : v;
+    }
+
+    View Network() {
+        Icon icon = new Icon(Glyph.Wifi, C.Title, size: 40, bare: true);
+        TextView name = new TextView("", size: 24, color: C.Title);
+        TextView state = Summary("");
+        TextView signal = Summary("");
+        TextView band = Summary("");
+        TextView ip = Summary("");
+        TextView mac = Summary("");
+        TextView host = Summary("");
+        TextView api = Summary("");
+        network.Refresh = () => {
+            string wifi = Device.Info(Device.Wifi);
+            bool on = wifi == "connected";
+            name.Text = Or(Device.Info(Device.WifiSsid), "Wi-Fi");
+            state.Text = wifi == "off" || wifi == null ? "Not set up (system/wifi.txt on the device's storage)" : WifiState();
+            int dbm = Device.InfoInt(Device.WifiSignal, -1000);
+            int bars = dbm > -1000 ? Bars(dbm) : 0;
+            icon.Level = on ? bars : 0;
+            signal.Text = dbm > -1000 ? $"{Quality(bars)} ({dbm} dBm when it joined)" : "Unknown";
+            int ch = Device.InfoInt(Device.WifiChannel, 0);
+            band.Text = ch == 0 ? "Unknown" : ch <= 14 ? $"2.4 GHz, channel {ch}" : $"5 GHz, channel {ch}";
+            string addr = Device.Info(Device.WifiIp);
+            ip.Text = Or(addr, "None yet");
+            mac.Text = Or(Device.Info(Device.WifiMac), "Unknown");
+            host.Text = Or(Device.Info(Device.HostName), "Unknown");
+            api.Text = addr == null ? "When the device has an address" : $"http://{addr}/  (fr --host {addr})";
+            network.SummaryView.Text = NetworkSummary();
+        };
+        network.Refresh();
+        return new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
+            Category("Wi-Fi"),
+            new Tile(new Row(spacing: 20, children: new View[] {
+                icon,
+                new Expanded(new Column(spacing: 2, crossAxis: CrossAxis.Start, children: new View[] { name, state }))
+            })),
+            Category("Network details"),
+            InfoPref("Signal strength", signal),
+            InfoPref("Frequency", band),
+            InfoPref("Security", Summary("WPA2-Personal")),
+            InfoPref("IP address", ip),
+            InfoPref("MAC address", mac),
+            InfoPref("Device name", host),
+            Category("Remote access"),
+            InfoPref("HTTP API", api)
+        });
+    }
 
     View Display() {
         TextView level = Summary("");
@@ -206,11 +327,12 @@ class Program {
     // --- the frame ---
 
     Tile Entry(Section s) {
+        s.SummaryView = new TextView(s.Summary, size: 18, color: C.Summary, maxLines: 1);
         Tile t = new Tile(new Row(spacing: 20, children: new View[] {
             new Icon(s.Glyph, s.Color),
             new Expanded(new Column(spacing: 2, crossAxis: CrossAxis.Start, children: new View[] {
                 new TextView(s.Title, size: 24, color: C.Title),
-                new TextView(s.Summary, size: 18, color: C.Summary, maxLines: 1)
+                s.SummaryView
             }))
         }), radius: 36, padding: 20);
         t.OnClick = v => Show(s);
@@ -232,6 +354,12 @@ class Program {
         page.Add(s.Page);
     }
 
+    // the page showing read again, every two seconds
+    void Tick() {
+        if (shown != null && shown.Refresh != null) { shown.Refresh(); }
+        Looper.PostDelayed(2000, Tick);
+    }
+
     void On(int what, int arg, string text) {
         if (what == 0 || (Input.IsKey(what) && arg == 'q')) {
             Looper.Quit();
@@ -239,7 +367,9 @@ class Program {
     }
 
     void Main() {
+        network = new Section("Network & internet", NetworkSummary(), Glyph.Wifi, C.Network, Network);
         sections = new Section[] {
+            network,
             new Section("Display", "Brightness, rendering", Glyph.Display, C.Display, Display),
         };
         Column list = new Column(spacing: 4, crossAxis: CrossAxis.Stretch);
@@ -257,5 +387,6 @@ class Program {
         })));
         window.Handler = On;
         Show(sections[0]);
+        Looper.PostDelayed(2000, Tick);
     }
 }

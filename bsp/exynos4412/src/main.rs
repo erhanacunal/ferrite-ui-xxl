@@ -345,6 +345,10 @@ impl ferrite_vm::System for BoardSystem {
         display::recents();
     }
 
+    fn info(&self, key: &str) -> Option<String> {
+        net::info(key)
+    }
+
     fn setting(&self, key: &str) -> Option<String> {
         settings::get(key)
     }

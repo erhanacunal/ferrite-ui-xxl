@@ -148,7 +148,8 @@ Working branch: `main`.
   USERDATA, the host's `ferrite_cc::files` in memory or `--data DIR`),
   `Preferences.fr` (SharedPreferences on a `NAME.prefs`), `Settings.fr`
   (the system's settings by key: `System::setting` / `set_setting`, the
-  permission `settings` to change one), `Exception.fr`
+  permission `settings` to change one), `Device.fr` (facts by key:
+  `System::info`, the WiFi's from `net::info`), `Exception.fr`
   (exceptions: a method's `handlers` and `throw`; `Vm::catch` unwinds, the
   VM's faults thrown as these classes; the compiler's `try_stmt`, `leave`
   copies a `finally` onto `return` / `break` / `continue`); `$"..."` is the compiler's (lexer:

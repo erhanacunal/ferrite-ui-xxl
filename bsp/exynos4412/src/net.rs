@@ -32,7 +32,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::ptr::addr_of_mut;
-use core::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use embassy_net::tcp::TcpSocket;
 use embassy_net::{Config, DhcpConfig, Stack, StackResources};
@@ -169,6 +169,49 @@ enum State {
 
 static STATE: AtomicU8 = AtomicU8::new(State::Off as u8);
 
+/// What the join found (CPU3 writes, any core reads; `Device.Info`): the
+/// signal (dBm) and channel of the access point, the chip's address (6
+/// bytes, 0: not yet), the address DHCP gave (0: none).
+static SIGNAL: AtomicI32 = AtomicI32::new(0);
+static CHANNEL: AtomicU8 = AtomicU8::new(0);
+static MAC: AtomicU64 = AtomicU64::new(0);
+static IP: AtomicU32 = AtomicU32::new(0);
+
+/// A fact about the WiFi (`Ferrite.Device.Info`'s `wifi...` and
+/// `hostname` keys).
+pub fn info(key: &str) -> Option<String> {
+    let p = SETTINGS.load(Ordering::Acquire);
+    // SAFETY: as `settings`: a leaked Box, never written after it was set.
+    let s = (!p.is_null()).then(|| unsafe { &*p });
+    let joined = CHANNEL.load(Ordering::Acquire) != 0;
+    match key {
+        "wifi" => Some(String::from(match STATE.load(Ordering::Acquire) {
+            1 => "connecting",
+            2 => "connected",
+            3 => "failed",
+            _ => "off",
+        })),
+        "wifi.ssid" => s.map(|s| s.ssid.clone()),
+        "hostname" => Some(s.map_or(String::from(DEFAULT_HOSTNAME), |s| s.hostname.clone())),
+        "wifi.signal" if joined => Some(SIGNAL.load(Ordering::Relaxed).to_string()),
+        "wifi.channel" if joined => Some(CHANNEL.load(Ordering::Relaxed).to_string()),
+        "wifi.mac" => match MAC.load(Ordering::Relaxed).to_be_bytes() {
+            [0, 0, 0, 0, 0, 0, 0, 0] => None,
+            [_, _, a, b, c, d, e, f] => {
+                Some(format!("{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}"))
+            }
+        },
+        "wifi.ip" => match IP.load(Ordering::Relaxed) {
+            0 => None,
+            ip => {
+                let [a, b, c, d] = ip.to_be_bytes();
+                Some(format!("{a}.{b}.{c}.{d}"))
+            }
+        },
+        _ => None,
+    }
+}
+
 /// Whether CPU3 serves (or is joining): CPU0 then stays up after a run.
 pub fn active() -> bool {
     matches!(STATE.load(Ordering::Acquire), 1 | 2)
@@ -248,6 +291,9 @@ fn join(mct: Mct) -> Result<Option<Joined>, Error> {
     chip.get_variable("cur_etheraddr", &mut address)?;
     let mut own = [0; 6];
     own.copy_from_slice(&address[..6]);
+    let mut mac = [0; 8];
+    mac[2..].copy_from_slice(&own);
+    MAC.store(u64::from_be_bytes(mac), Ordering::Relaxed);
     chip.prepare_radio()?;
 
     struct Target {
@@ -308,6 +354,8 @@ fn join(mct: Mct) -> Result<Option<Joined>, Error> {
         return Ok(None);
     };
     chip.connect(s.ssid.as_bytes(), &mut supplicant, JOIN_TIMEOUT_MS, report)?;
+    SIGNAL.store(i32::from(target.rssi), Ordering::Relaxed);
+    CHANNEL.store(target.channel, Ordering::Release);
     say!(
         "net: joined {} in {} ms, channel {}, {} dBm",
         s.ssid,
@@ -402,6 +450,7 @@ async fn dhcp_task(stack: Stack<'static>) {
     loop {
         stack.wait_config_up().await;
         if let Some(c) = stack.config_v4() {
+            IP.store(u32::from_be_bytes(c.address.address().octets()), Ordering::Relaxed);
             STATE.store(State::Up as u8, Ordering::Release);
             say!(
                 "net: http://{}/ ({})",
@@ -410,6 +459,7 @@ async fn dhcp_task(stack: Stack<'static>) {
             );
         }
         stack.wait_config_down().await;
+        IP.store(0, Ordering::Relaxed);
     }
 }
 

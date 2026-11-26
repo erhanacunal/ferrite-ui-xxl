@@ -437,9 +437,9 @@ fn freecell() {
     g.finish();
 }
 
-/// Settings: the Display section; the brightness slider dragged, the
-/// system's setting changed with it; the GPU's switch off where there is
-/// none (the sim).
+/// Settings: Network & internet (the sim's WiFi); the Display section,
+/// the brightness slider dragged, the system's setting changed with it;
+/// the GPU's switch off where there is none (the sim).
 #[test]
 fn settings() {
     let packages = Dirs::examples(&["statusbar", "launcher", "settings"]).unwrap();
@@ -451,6 +451,10 @@ fn settings() {
     s.settle(2 * SECOND);
     assert!(s.pid(SETTINGS).is_some(), "{:?}", s.log);
     assert_eq!(s.setting("brightness").as_deref(), Some("50"));
+    g.step(&s, "1-network", &[SETTINGS]);
+    // the second section, Display
+    s.tap(220, 287);
+    s.run_for(SECOND);
     g.step(&s, "1-display", &[SETTINGS]);
     // the thumb dragged to the right: the backlight follows
     s.drag((846, 275), (1030, 275), 10);

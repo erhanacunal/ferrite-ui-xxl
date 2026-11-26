@@ -1,0 +1,35 @@
+namespace Ferrite;
+
+// Facts about the device, by key (Android's Build, WifiManager, ... as
+// text): any app may read them. Null for a key the system doesn't know
+// (or without a system: a run on the host without one).
+//
+//     if (Device.Info(Device.Wifi) == "connected") { ... Device.Info(Device.WifiIp) ... }
+public class Device {
+    // the WiFi: "off" (not set up), "connecting", "connected", "failed"
+    public static string Wifi => "wifi";
+    // the network's name (null when the WiFi is off)
+    public static string WifiSsid => "wifi.ssid";
+    // the address DHCP gave ("192.168.1.20"; null until it has one)
+    public static string WifiIp => "wifi.ip";
+    // the signal when it joined, in dBm ("-57")
+    public static string WifiSignal => "wifi.signal";
+    // the channel it joined on ("11")
+    public static string WifiChannel => "wifi.channel";
+    // the WiFi chip's address ("aa:bb:cc:dd:ee:ff")
+    public static string WifiMac => "wifi.mac";
+    // the name the device gives itself on the network
+    public static string HostName => "hostname";
+
+    public static extern string Info(string key);
+
+    public static int InfoInt(string key, int def = 0) {
+        string v = Info(key);
+        if (v == null) { return def; }
+        try {
+            return int.Parse(v);
+        } catch (FormatException e) {
+            return def;
+        }
+    }
+}

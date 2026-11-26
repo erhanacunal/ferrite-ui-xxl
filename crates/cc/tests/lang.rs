@@ -1718,6 +1718,9 @@ impl ferrite_vm::System for FakeSystem {
     fn recents(&self) {
         SYSTEM_CALLS.lock().unwrap().1 += 1;
     }
+    fn info(&self, key: &str) -> Option<String> {
+        (key == "wifi.channel").then(|| "11".into())
+    }
     fn setting(&self, key: &str) -> Option<String> {
         (key == "brightness").then(|| SETTING.lock().unwrap().clone())
     }
@@ -1750,10 +1753,12 @@ fn settings_service() {
     let read = r#"class Program { void Main() {
         Debug.Log(Settings.Get(Settings.Brightness) + " " + Settings.GetInt("brightness", 7) + " "
             + (Settings.Get("none") == null) + " " + Settings.GetBool("none", true));
+        Debug.Log(Device.Info(Device.WifiChannel) + " " + Device.InfoInt(Device.WifiSignal, -1) + " "
+            + (Device.Info("none") == null));
     } }"#;
     // reading needs nothing; without a system there are none
-    assert_eq!(run(0, true, read), (vec!["40 40 true true".to_string()], Ok(())));
-    assert_eq!(run(0, false, read), (vec![" 7 true true".to_string()], Ok(())));
+    assert_eq!(run(0, true, read), (vec!["40 40 true true".to_string(), "11 -1 true".to_string()], Ok(())));
+    assert_eq!(run(0, false, read), (vec![" 7 true true".to_string(), " -1 true".to_string()], Ok(())));
     let write = r#"class Program { void Main() {
         Debug.Log("" + Settings.SetInt(Settings.Brightness, 75) + " " + Settings.Set("brightness", "x")
             + " " + Settings.Set("none", "1") + " " + Settings.GetInt(Settings.Brightness));

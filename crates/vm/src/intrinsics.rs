@@ -66,6 +66,7 @@ enum Op {
     SystemFront,
     SystemHome,
     SystemRecents,
+    DeviceInfo,
     SettingGet,
     SettingSet,
     FileRead,
@@ -189,6 +190,7 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (SYSTEM, "Front", Op::SystemFront, &[I], B),
     (SYSTEM, "Home", Op::SystemHome, &[], V),
     (SYSTEM, "Recents", Op::SystemRecents, &[], V),
+    ("Ferrite.Device", "Info", Op::DeviceInfo, &[S], S),
     (SETTINGS, "Get", Op::SettingGet, &[S], S),
     (SETTINGS, "SetValue", Op::SettingSet, &[S, S], B),
     (FILES, "ReadFile", Op::FileRead, &[S], BS),
@@ -772,6 +774,13 @@ impl Vm {
                     s.recents();
                 }
                 0
+            }
+            Op::DeviceInfo => {
+                let key = self.text(a(0))?;
+                match self.system.and_then(|s| s.info(&key)) {
+                    Some(v) => self.new_string(v.as_bytes())?,
+                    None => 0,
+                }
             }
             Op::SettingGet => {
                 let key = self.text(a(0))?;

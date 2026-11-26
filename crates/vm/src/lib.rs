@@ -271,6 +271,12 @@ pub trait System {
         let _ = key;
         None
     }
+    /// A fact about the device (`Ferrite.Device.Info`: its WiFi, ...),
+    /// None: not known.
+    fn info(&self, key: &str) -> Option<String> {
+        let _ = key;
+        None
+    }
     /// Changes setting `key` (`Ferrite.Settings.Set`, with the permission
     /// `settings`): whether it took `value`.
     fn set_setting(&self, key: &str, value: &str) -> bool {

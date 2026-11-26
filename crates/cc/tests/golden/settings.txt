@@ -1,4 +1,6 @@
-1-display.screen 86edc752f8ee7d64
-1-display.settings 6184372f98bfc3e8
-2-brighter.screen b3f440f8d3993c3e
-2-brighter.settings 638b02cbd6f71b04
+1-display.screen 40710a472936ad54
+1-display.settings 0489126c24868802
+1-network.screen 154880dcf8fb7f76
+1-network.settings f34a98ba12c3c6ca
+2-brighter.screen f39f1c36125da31a
+2-brighter.settings 3f2b6dc5bfd0adda
