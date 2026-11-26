@@ -98,6 +98,9 @@ pub mod matrix;
 pub mod paint;
 mod raster;
 pub mod tess;
+mod turned;
+
+use turned::Turned;
 
 pub use cache::{Cache, Hash};
 pub use matrix::Matrix;
@@ -661,6 +664,7 @@ impl List {
         sc.frame += 1;
         let st = State {
             clip: screen,
+            turned: Turned::default(),
             paint: Paint::default(),
             shader: None,
             m: Matrix::IDENTITY,
@@ -696,7 +700,8 @@ impl List {
             // to doesn't depend on where it is: a view that moves, or
             // the same shape in another place, is the kept one.
             let (rs, ox, oy) = st.placed();
-            let mut g = |d: Draw<'_>| f(d.moved(ox, oy));
+            let turned = st.turned;
+            let mut g = |d: Draw<'_>| turned.draw(d.moved(ox, oy), &mut *f);
             if rs.inv.is_some()
                 && !rs.clip.is_empty()
                 && let Some((key, ink)) = cache::key(&op, &rs.m, &rs.paint)
@@ -748,16 +753,22 @@ impl List {
                         continue;
                     }
                     if st.alpha == 255 {
-                        f(Draw::Clear {
-                            color,
-                            clip: st.clip,
-                        });
+                        st.turned.draw(
+                            Draw::Clear {
+                                color,
+                                clip: st.clip,
+                            },
+                            &mut *f,
+                        );
                     } else {
                         // in a node that fades
-                        f(Draw::FillRect {
-                            rect: st.clip,
-                            color: fade(color, st.alpha),
-                        });
+                        st.turned.draw(
+                            Draw::FillRect {
+                                rect: st.clip,
+                                color: fade(color, st.alpha),
+                            },
+                            &mut *f,
+                        );
                     }
                     continue;
                 }
@@ -864,12 +875,12 @@ impl List {
                         image_under(sc, &rs, inv, Pixels::Surface(id), [x, y, w, h], &mut g);
                     }
                 }
-                Op::Save => sc.stack.push((st.clip, st.m)),
+                Op::Save => sc.stack.push((st.clip, st.turned, st.m)),
                 Op::Restore => {
                     if sc.stack.len() > base
-                        && let Some((c, m)) = sc.stack.pop()
+                        && let Some((c, t, m)) = sc.stack.pop()
                     {
-                        (st.clip, st.m) = (c, m);
+                        (st.clip, st.turned, st.m) = (c, t, m);
                         st.inv = m.invert();
                     }
                 }
@@ -885,20 +896,21 @@ impl List {
                     if !n.matrix.is_identity() {
                         m = m.concat(&n.matrix);
                     }
-                    let mut clip = st.clip;
+                    let (mut clip, mut turned) = (st.clip, st.turned);
                     if n.clip {
                         let (r, b) = (n.width as f32, n.height as f32);
                         let round =
                             |v: f32| floorf(v + 0.5).clamp(i32::MIN as f32, i32::MAX as f32) as i64;
-                        let [l, t, r, b] = bounds(
-                            [(0.0, 0.0), (r, 0.0), (r, b), (0.0, b)]
-                                .iter()
-                                .map(|p| m.apply(*p)),
-                        );
+                        let q = [(0.0, 0.0), (r, 0.0), (r, b), (0.0, b)].map(|p| m.apply(p));
+                        let [l, t, r, b] = bounds(q.iter().copied());
                         clip = clip.meet(IRect::of(round(l), round(t), round(r), round(b)));
+                        if !m.square() {
+                            turned.add(q);
+                        }
                     }
                     let inner = State {
                         clip,
+                        turned,
                         paint: Paint::default(),
                         shader: None,
                         m,
@@ -931,14 +943,16 @@ impl List {
                     let round =
                         |v: f32| floorf(v + 0.5).clamp(i32::MIN as f32, i32::MAX as f32) as i64;
                     // where the rectangle lands; turned, the box around it
-                    let [l, t, r, b] = bounds(
-                        [(r[0], r[1]), (r[2], r[1]), (r[2], r[3]), (r[0], r[3])]
-                            .iter()
-                            .map(|p| st.m.apply(*p)),
-                    );
+                    // and its sides (`Turned`)
+                    let q = [(r[0], r[1]), (r[2], r[1]), (r[2], r[3]), (r[0], r[3])]
+                        .map(|p| st.m.apply(p));
+                    let [l, t, r, b] = bounds(q.iter().copied());
                     st.clip = st
                         .clip
                         .meet(IRect::of(round(l), round(t), round(r), round(b)));
+                    if !st.m.square() {
+                        st.turned.add(q);
+                    }
                 }
                 Op::Concat(c) => {
                     st.m = st.m.concat(&c);
@@ -1043,6 +1057,9 @@ impl List {
 #[derive(Clone, Copy)]
 struct State<'a> {
     clip: IRect,
+    /// the sides of the turned rectangles among the clips (`clip` is the
+    /// box around them)
+    turned: Turned,
     paint: Paint,
     shader: Option<Gradient<'a>>,
     m: Matrix,
@@ -1173,6 +1190,7 @@ fn layer(root: &List, id: u32, n: &Node, depth: usize, sc: &mut Scratch) -> Arc<
                 x1: n.width,
                 y1: n.height,
             },
+            turned: Turned::default(),
             paint: Paint::default(),
             shader: None,
             m: Matrix::IDENTITY,
@@ -1229,7 +1247,7 @@ fn draw_layer<F: FnMut(Draw<'_>) + ?Sized>(
     f: &mut F,
 ) {
     let (rs, ox, oy) = st.placed();
-    let mut g = |d: Draw<'_>| f(d.moved(ox, oy));
+    let mut g = |d: Draw<'_>| st.turned.draw(d.moved(ox, oy), &mut *f);
     if rs.m.is_identity() {
         g(Draw::Image {
             image,
@@ -2086,7 +2104,7 @@ pub struct Scratch {
     dev: Vec<tess::P>,
     /// the last gradient baked
     baked: Option<BakedFor>,
-    stack: Vec<(IRect, Matrix)>,
+    stack: Vec<(IRect, Turned, Matrix)>,
     ranges: Vec<(usize, usize, bool)>,
     acc: Vec<f32>,
     mask: Vec<u8>,
@@ -2809,6 +2827,76 @@ mod tests {
 
     fn red(px: &[u32]) -> f32 {
         px.iter().map(|p| (p >> 16 & 255) as f32 / 255.0).sum()
+    }
+
+    #[test]
+    fn clips_turn_with_their_matrix() {
+        // what each draws (in red) in a box that turns
+        type Content = (&'static str, fn(&mut List));
+        let contents: [Content; 5] = [
+            ("fill rect", |l| l.fill_rect(-50, -50, 200, 200, 0xffff_0000)),
+            ("shape", |l| {
+                l.set_paint(&Paint {
+                    color: 0xffff_0000,
+                    ..Paint::default()
+                });
+                l.oval(-60.0, -60.0, 100.0, 100.0)
+            }),
+            ("image", |l| {
+                let image = Arc::new(Image::new(4, 4, vec![0xffff_0000; 16]));
+                l.image(&image, -30, -30, 100, 100)
+            }),
+            ("text", |l| l.text(-20, 30, 60, 0xffff_0000, "MMMMMM")),
+            ("clear", |l| l.clear(0xffff_0000)),
+        ];
+        let (w, h) = (100, 100);
+        for (name, content) in contents {
+            let mut inner = List::new();
+            content(&mut inner);
+            // a 40 x 40 box turned 30 degrees about its centre, at (30, 30)
+            let mut node = Node::new(Arc::new(inner), 30, 30, 40, 40, true);
+            node.matrix = Matrix::translate(20.0, 20.0)
+                .concat(&Matrix::rotate(30.0))
+                .concat(&Matrix::translate(-20.0, -20.0));
+            let mut frame = List::new();
+            frame.clear(0xff00_0000);
+            frame.node(1);
+            frame.set_nodes(BTreeMap::from([(1, node)]));
+            let px = play_list(&frame, w, h);
+            let lit = red(&px);
+            // the square's corners stick out of it (at 30 degrees, about
+            // (37, 23) and (63, 77) of the screen): nothing there
+            let at = |x: usize, y: usize| px[y * w + x] >> 16 & 255;
+            if name != "text" {
+                assert!((1560.0..=1640.0).contains(&lit), "{name}: {lit}");
+                assert_eq!(at(50, 50), 255, "{name}");
+            } else {
+                assert!(lit > 100.0 && lit < 1640.0, "{name}: {lit}");
+            }
+            for (x, y) in [(28, 28), (72, 72), (72, 28), (28, 72)] {
+                assert_eq!(at(x, y), 0, "{name} ({x}, {y})");
+            }
+        }
+        // a CLIP_RECT under a matrix that turns it: the same square
+        let mut l = List::new();
+        l.clear(0xff00_0000);
+        l.save();
+        l.concat(
+            &Matrix::translate(50.0, 50.0)
+                .concat(&Matrix::rotate(30.0))
+                .concat(&Matrix::translate(-20.0, -20.0)),
+        );
+        l.clip_rect(0.0, 0.0, 40.0, 40.0);
+        l.fill_rect(-50, -50, 200, 200, 0xffff_0000);
+        l.restore();
+        // and after the restore no clip
+        l.fill_rect(0, 0, 4, 4, 0xffff_0000);
+        let px = play_list(&l, w, h);
+        let lit = red(&px);
+        assert!((1576.0..=1656.0).contains(&lit), "clip rect: {lit}");
+        assert_eq!(px[0] >> 16 & 255, 255);
+        // the turned square's edge is anti-aliased: some pixels between
+        assert!(px.iter().any(|p| (1..255).contains(&(p >> 16 & 255))));
     }
 
     #[test]

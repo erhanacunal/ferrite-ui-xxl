@@ -128,4 +128,10 @@ impl Matrix {
     pub fn upright(&self) -> bool {
         self.0[1] == 0.0 && self.0[3] == 0.0
     }
+
+    /// Whether a rectangle stays one with its sides along the axes
+    /// (upright, or a quarter turn): the box around it is all of it.
+    pub fn square(&self) -> bool {
+        self.upright() || (self.0[0] == 0.0 && self.0[4] == 0.0)
+    }
 }

@@ -23,7 +23,8 @@ class Spinner : View {
 // Animator that repeats, moving a view's TranslationX); a card that
 // fades, slides, grows and turns at a tap of its buttons (View.FadeTo /
 // SlideTo / ScaleTo / RotateTo: nothing is drawn again, and the card
-// takes its taps where it is); a spinner, a switch and progress bars.
+// takes its taps where it is; its picture is cut to its box, which turns
+// with it); a spinner, a switch and progress bars.
 // Message 1 does what button `arg` does; key q (or message 0) quits.
 class Program {
     Window window;
@@ -113,7 +114,8 @@ class Program {
                 spacing: 8,
                 shrink: true,
                 children: new View[] {
-                    new ImageView(Image.Load("star.png"), height: 64),
+                    // (the star cut to a strip: cut where the card turns)
+                    new ImageView(Image.Load("star.png"), fit: Fit.Cover, width: 160, height: 64),
                     taps
                 }));
         card.OnClick = v => {

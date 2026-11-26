@@ -1088,6 +1088,20 @@ opaque.
   back): 3040 -> 1950 tiles a frame, the GPU's run 2.39 -> 1.77 ms, a
   frame 4.5-4.9 -> 3.9-4.2 ms; after short flings the screen equals a
   whole software redraw within 2.
+- 2026-11-26: clips that turn. A CLIP_RECT under a matrix that turns it,
+  and a node's box that turns with its view, were the box around the
+  turned rectangle. Now the state keeps the turned rectangles' sides
+  too (`gfx::turned::Turned`, up to eight, saved and restored with the
+  clip) and every draw under them goes through them: one inside them
+  as it is (a shape by its corners, its fringe allowed half a pixel past
+  a side: kept shapes stay kept), one outside any not at all, one across
+  cut: triangles by Sutherland-Hodgman against each side, a half-pixel
+  ramp of coverage across it (a shape's own fringe), a coverage times
+  the sides' (kept as it is when that changes none of its pixels), and
+  text, images, pictures, plain rectangles as those. Both players draw
+  the result as they draw anything. `examples/animation`: the card's
+  picture is a strip of the star (`Fit.Cover`), cut where the card
+  turns. Board: a frame of the turning card 3.2 ms (2.3 at rest).
 - 2026-11-26: Settings: Battery (Android's). `battery.rs` (CPU0's
   `keys_task`): the MAX17040 gauge on I2C3 and the MAX8903's pins read
   every 2 s into atomics, the level sampled every 5 minutes (a day kept,
@@ -1312,12 +1326,12 @@ opaque.
    with text or edges in them still change); text input's rest (the
    board's buttons as keys: the HAL has no driver for them yet; the
    selection's handles; an IME's composing text),
-   animation's rest (a clip that turns with its view). The display side: the triangle count (~1.3 us each,
+   The display side: the triangle count (~1.3 us each,
    CPU + GP + PP: small round shapes as cached coverage, like glyphs);
    turned text as glyph quads on the GPU (no mask: 4 ms of the matrix
    example's 10); an upright scaled image filtered in the software
-   player too (the GPU's is); a clip
-   that isn't a rectangle (a `ClipRect` under a `Rotate`, `ClipPath`);
+   player too (the GPU's is); `ClipPath` (a clip that isn't a
+   rectangle, turned or not: done);
    layers on the GPU (a layer is played in software now, when it
    changes). Later
    for speed: inlining small methods (constructors and accessors that only
