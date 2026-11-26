@@ -8,7 +8,9 @@
 //! `ui_solid` (the colour alone: one instruction a pixel instead of two,
 //! and the PPs fill twice as fast) for plain rectangles and shapes. Text
 //! samples the glyphs in an atlas (premultiplied white x coverage, filled
-//! from `ferrite_text`'s cache as glyphs are first drawn); a small plain
+//! from `ferrite_text`'s cache as glyphs are first drawn; turned text,
+//! `Draw::Glyphs`, each glyph's quad through its matrix, sampled
+//! bilinear); a small plain
 //! shape after text samples the atlas's white block instead, in the
 //! text's draw (`Player::ran`); a shape's anti-aliasing is its vertices'
 //! coverage (gfx `tess`) times their colour; a gradient is a 256-texel
@@ -190,8 +192,9 @@ impl Atlas {
     fn empty(&mut self) {
         self.slots.clear();
         self.emptied += 1;
-        // the white block stays; a texel's gap after it
-        (self.x, self.y, self.row_h) = (WHITE + 1, 0, WHITE + 1);
+        // the white block stays; a texel's gap after it, and above the
+        // first row (every glyph has empty texels all round)
+        (self.x, self.y, self.row_h) = (WHITE + 1, 1, WHITE);
     }
 
     /// Glyph `g` (`ch` at `px`) in the atlas: its top left. None if full.
@@ -204,9 +207,11 @@ impl Atlas {
         // nothing)
         let (w, h) = (g.width as usize + 1, g.rows as usize + 1);
         if self.x + w > ATLAS {
-            (self.x, self.y, self.row_h) = (0, self.y + self.row_h, 0);
+            // (a texel's gap on the left too: turned text samples half a
+            // texel around a glyph, bilinear)
+            (self.x, self.y, self.row_h) = (1, self.y + self.row_h, 0);
         }
-        if self.y + h > ATLAS || w > ATLAS {
+        if self.y + h > ATLAS || w + 1 > ATLAS {
             return None;
         }
         let at = (self.x, self.y);
@@ -442,6 +447,8 @@ enum Tex {
     /// nothing: a plain colour (`ui_solid`)
     None,
     Atlas,
+    /// the atlas sampled bilinear: turned text's glyphs
+    Glyphs,
     /// an image's texture, by its `Arc`'s address
     Image(usize),
     /// a gradient's texture of this frame, by its index in `gradients`
@@ -986,7 +993,7 @@ impl Player {
             }
             let kind = match d {
                 Draw::Clear { .. } | Draw::FillRect { .. } => 0,
-                Draw::Text { .. } => 1,
+                Draw::Text { .. } | Draw::Glyphs { .. } => 1,
                 Draw::Image { .. } | Draw::Surface { .. } => 2,
                 Draw::Mask { .. } => 3,
                 Draw::Tris { .. } => 4,
@@ -1079,6 +1086,75 @@ impl Player {
                 for (r, uv) in quads {
                     self.quad(r, uv, color, Tex::Atlas, clip);
                 }
+                if keep && !self.cut {
+                    self.keep(name);
+                }
+            }
+            Draw::Glyphs {
+                m,
+                size,
+                color,
+                text,
+                clip,
+                dx,
+                dy,
+            } => {
+                // as upright text: its glyphs' quads, kept, where it is
+                let off = [dx as f32, dy as f32];
+                let mut hash = Hash::new(9 + (self.atlas.emptied << 8));
+                hash.floats(&m.0);
+                hash.words(&[size as u32, color]);
+                hash.bytes(text.as_bytes());
+                let name = hash.get();
+                if self.again(name, Tex::Glyphs, off, Some(clip)) {
+                    return Ok(());
+                }
+                let keep = self.last.binary_search(&name).is_ok();
+                if !keep {
+                    self.seen.push(name);
+                }
+                let mut quads = Vec::new();
+                let mut full = false;
+                let atlas = &mut self.atlas;
+                ferrite_text::with(|e| {
+                    e.layout(text, size, |ch, g, pen| {
+                        if g.width == 0 || g.rows == 0 || full {
+                            return;
+                        }
+                        let Some((ax, ay)) = atlas.slot(ch, size, g) else {
+                            full = true;
+                            return;
+                        };
+                        // the bitmap and half a texel around it (what a
+                        // pixel's sample there reaches), through the matrix
+                        let (l, t) = ((pen + g.left as i32) as f32 - 0.5, -(g.top as f32) - 0.5);
+                        let (r, b) = (l + g.width as f32 + 1.0, t + g.rows as f32 + 1.0);
+                        let texel = |v: u16, d: f32| (v as f32 + d) / ATLAS as f32;
+                        let (u0, v0) = (texel(ax, -0.5), texel(ay, -0.5));
+                        let (u1, v1) = (texel(ax, g.width as f32 + 0.5), texel(ay, g.rows as f32 + 0.5));
+                        let corner = |x: f32, y: f32, u: f32, v: f32| {
+                            let (px, py) = m.apply((x, y));
+                            (px, py, u, v)
+                        };
+                        quads.push([
+                            corner(l, t, u0, v0),
+                            corner(r, t, u1, v0),
+                            corner(r, b, u1, v1),
+                            corner(l, b, u0, v1),
+                        ]);
+                    })
+                });
+                if full {
+                    return Err(Fail::AtlasFull);
+                }
+                self.off = off;
+                let clip = clip.moved(-dx, -dy);
+                let color = premultiplied(color);
+                let at = self.verts.len();
+                for q in quads {
+                    self.glyph(q, color, clip);
+                }
+                self.ran(Tex::Glyphs, at, name, false);
                 if keep && !self.cut {
                     self.keep(name);
                 }
@@ -1401,11 +1477,64 @@ impl Player {
         self.ran(tex, at, hash.get(), false);
     }
 
+    /// A turned glyph's quad (corners in order: place, texel) in `color`,
+    /// its triangles into the frame's vertices, cut to `clip` (its texels
+    /// with it).
+    fn glyph(&mut self, q: [(f32, f32, f32, f32); 4], color: [f32; 4], clip: IRect) {
+        let (cx0, cy0) = (clip.x0 as f32, clip.y0 as f32);
+        let (cx1, cy1) = (clip.x1 as f32, clip.y1 as f32);
+        let inside = q
+            .iter()
+            .all(|p| p.0 >= cx0 && p.0 <= cx1 && p.1 >= cy0 && p.1 <= cy1);
+        let mut poly: Vec<(f32, f32, f32, f32)> = q.to_vec();
+        if !inside {
+            self.cut = true;
+            // Sutherland-Hodgman against each side of the clip
+            let sides = [
+                (1.0, 0.0, -cx0),
+                (-1.0, 0.0, cx1),
+                (0.0, 1.0, -cy0),
+                (0.0, -1.0, cy1),
+            ];
+            for (a, b, c) in sides {
+                let d = |p: &(f32, f32, f32, f32)| a * p.0 + b * p.1 + c;
+                let mut out = Vec::with_capacity(poly.len() + 1);
+                for i in 0..poly.len() {
+                    let (p, r) = (poly[i], poly[(i + 1) % poly.len()]);
+                    let (dp, dr) = (d(&p), d(&r));
+                    if dp >= 0.0 {
+                        out.push(p);
+                    }
+                    if (dp >= 0.0) != (dr >= 0.0) {
+                        let t = dp / (dp - dr);
+                        let lerp = |x: f32, y: f32| x + (y - x) * t;
+                        out.push((lerp(p.0, r.0), lerp(p.1, r.1), lerp(p.2, r.2), lerp(p.3, r.3)));
+                    }
+                }
+                poly = out;
+                if poly.len() < 3 {
+                    return;
+                }
+            }
+        }
+        let vert = |p: (f32, f32, f32, f32)| Vert {
+            pos: [p.0, p.1],
+            uv: [p.2, p.3],
+            color,
+        };
+        for i in 1..poly.len() - 1 {
+            for p in [poly[0], poly[i], poly[i + 1]] {
+                self.verts.push(vert(p));
+            }
+        }
+    }
+
     /// A number for what `tex`'s texels are.
     fn tex_key(&self, tex: Tex) -> u64 {
         match tex {
             Tex::None => 0,
             Tex::Atlas => 1 + (self.atlas.emptied << 8),
+            Tex::Glyphs => 6 + (self.atlas.emptied << 8),
             Tex::Image(key) => 2 + (self.textures.get(&key).map_or(0, |t| t.serial) << 8),
             // (only in triangles, numbered there)
             Tex::Gradient(_) => 3,
@@ -1852,6 +1981,13 @@ impl Player {
                     ATLAS,
                     ATLAS * 4,
                     Filter::Nearest,
+                ),
+                Tex::Glyphs => (
+                    self.atlas.texels.addr(),
+                    ATLAS,
+                    ATLAS,
+                    ATLAS * 4,
+                    Filter::Bilinear,
                 ),
                 Tex::Image(key) => {
                     let t = &self.textures[&key];

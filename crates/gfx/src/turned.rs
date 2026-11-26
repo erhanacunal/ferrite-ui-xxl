@@ -110,6 +110,7 @@ impl Turned {
                 Some(r) => rect(r.meet(clip)),
                 None => return,
             },
+            Draw::Glyphs { .. } => [f32::MIN, f32::MIN, f32::MAX, f32::MAX],
             Draw::Image {
                 x, y, w, h, clip, ..
             }
@@ -136,6 +137,35 @@ impl Turned {
             if self.sides().iter().all(|&s| ds(s).all(|d| d >= -0.5)) {
                 return f(d);
             }
+        }
+        if let Draw::Glyphs {
+            m,
+            size,
+            color,
+            text,
+            clip,
+            dx,
+            dy,
+        } = d
+        {
+            // its coverage: as it is if the sides leave all of it
+            let mut cov = Vec::new();
+            let Some(r) = crate::glyph_coverage(&m, size, text, clip.moved(-dx, -dy), &mut cov) else {
+                return;
+            };
+            let r = r.moved(dx, dy);
+            let cut = self.times(r, &cov);
+            if cut == cov {
+                return f(d);
+            }
+            return f(Draw::Mask {
+                rect: r,
+                cov: &cut,
+                fill: Fill::Solid(color),
+                id: 0,
+                dx: 0,
+                dy: 0,
+            });
         }
         match self.against(b) {
             Against::Inside => return f(d),
@@ -208,6 +238,7 @@ impl Turned {
                     dy,
                 });
             }
+            Draw::Glyphs { .. } => {}
             Draw::Text {
                 x,
                 y,

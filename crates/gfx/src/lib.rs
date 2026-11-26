@@ -1483,9 +1483,34 @@ fn text_under(
     // a glyph's place (from the baseline's start, at `size`) to pixels
     let k = px as f32 / size;
     let g = Matrix([m[0] * k, m[1] * k, at.0, m[3] * k, m[4] * k, at.1]);
-    let Some(back) = g.invert() else {
+    if g.invert().is_none() {
         return;
-    };
+    }
+    // (glyphs: the player's)
+    sc.cache.spoil();
+    f(Draw::Glyphs {
+        m: g,
+        size: size as i32,
+        color,
+        text,
+        clip: st.clip,
+        dx: 0,
+        dy: 0,
+    });
+}
+
+/// The coverage of text drawn by the glyphs' matrix `g` (a glyph's place
+/// at `size`, from the baseline's start, to pixels), each pixel what the
+/// bitmaps give its centre (bilinear), into `cov` over the pixels it
+/// returns (inside `clip`).
+pub(crate) fn glyph_coverage(
+    g: &Matrix,
+    size: i32,
+    text: &str,
+    clip: IRect,
+    cov: &mut Vec<u8>,
+) -> Option<IRect> {
+    let back = g.invert()?;
     // a glyph's bitmap and half a texel around it (what its samples reach)
     let frame = |gl: &ferrite_text::Glyph, pen: i32| {
         let (l, t) = ((pen + gl.left as i32) as f32, -(gl.top as f32));
@@ -1497,9 +1522,7 @@ fn text_under(
                 .map(|p| g.apply(*p)),
         ))
     };
-    let size = size as i32;
-    let cov = &mut sc.mask;
-    let rect = ferrite_text::with(|e| {
+    ferrite_text::with(|e| {
         let mut all: Option<IRect> = None;
         e.layout(text, size, |_, gl, pen| {
             if gl.width > 0 && gl.rows > 0 {
@@ -1507,7 +1530,7 @@ fn text_under(
                 all = Some(all.map_or(r, |a| a.join(r)));
             }
         });
-        let all = all?.meet(st.clip);
+        let all = all?.meet(clip);
         if all.is_empty() {
             return None;
         }
@@ -1583,18 +1606,7 @@ fn text_under(
             }
         });
         Some(all)
-    });
-    if let Some(rect) = rect {
-        let id = sc.cache.mask(rect, &sc.mask);
-        f(Draw::Mask {
-            rect,
-            cov: &sc.mask,
-            fill: Fill::Solid(color),
-            id,
-            dx: 0,
-            dy: 0,
-        });
-    }
+    })
 }
 
 /// What an IMAGE or a SURFACE op draws over its box.
@@ -1929,6 +1941,20 @@ pub enum Draw<'a> {
         text: &'a str,
         clip: IRect,
     },
+    /// text under a matrix that isn't a translation and one size (turned,
+    /// stretched): `m` takes a glyph's place at `size` pixels (from the
+    /// baseline's start) to pixels, and the text is drawn (dx, dy) from
+    /// there; each pixel what the glyphs' bitmaps give its centre
+    /// (bilinear: [`glyph_coverage`]), inside `clip`
+    Glyphs {
+        m: Matrix,
+        size: i32,
+        color: u32,
+        text: &'a str,
+        clip: IRect,
+        dx: i32,
+        dy: i32,
+    },
     Image {
         image: &'a Arc<Image>,
         x: i32,
@@ -2023,6 +2049,23 @@ impl<'a> Draw<'a> {
                 color,
                 text,
                 clip: clip.moved(dx, dy),
+            },
+            Draw::Glyphs {
+                m,
+                size,
+                color,
+                text,
+                clip,
+                dx: x,
+                dy: y,
+            } => Draw::Glyphs {
+                m,
+                size,
+                color,
+                text,
+                clip: clip.moved(dx, dy),
+                dx: x + dx,
+                dy: y + dy,
             },
             Draw::Image {
                 image,
@@ -2357,6 +2400,22 @@ fn draw_soft<'p>(s: &mut impl Target, d: Draw<'_>, pictures: &dyn Fn(u32) -> Opt
             text: t,
             clip,
         } => text(s, clip, x, y, px, color, t),
+        Draw::Glyphs {
+            m,
+            size,
+            color,
+            text,
+            clip,
+            dx,
+            dy,
+        } => {
+            // (worked out in its own place, then moved)
+            let mut cov = Vec::new();
+            let clip = clip.meet(screen(s)).moved(-dx, -dy);
+            if let Some(r) = glyph_coverage(&m, size, text, clip, &mut cov) {
+                raster::mask(s, r.moved(dx, dy), &cov, &Fill::Solid(color), 0, 0);
+            }
+        }
         Draw::Image {
             image: img,
             x,
@@ -3634,9 +3693,10 @@ mod tests {
             let l = frame(turn, color);
             assert!(kept(&l) == fresh(&l), "frame {i}");
         }
-        // the card, the stroke, the rectangle and the text under the
-        // matrix, and the square that stayed for the last two frames
-        assert_eq!(sc.cache().len(), 5);
+        // the card, the stroke and the rectangle under the matrix, and the
+        // square that stayed for the last two frames (text under it is the
+        // player's: `Draw::Glyphs`)
+        assert_eq!(sc.cache().len(), 4);
         // gone after a frame that didn't draw them
         let mut empty = List::new();
         empty.clear(0);

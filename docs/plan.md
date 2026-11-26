@@ -1102,6 +1102,17 @@ opaque.
   the result as they draw anything. `examples/animation`: the card's
   picture is a strip of the star (`Fit.Cover`), cut where the card
   turns. Board: a frame of the turning card 3.2 ms (2.3 at rest).
+- 2026-11-26: turned text as glyphs on the GPU. Text under a matrix that
+  isn't a translation and one size was a coverage of the frame (each
+  pixel through the matrix into the bitmaps, bilinear): now gfx gives it
+  to the player as it is (`Draw::Glyphs`: the glyphs' matrix, size,
+  colour, text, clip). The software player and a turned clip work its
+  coverage out as before (`glyph_coverage`, in the text's own place:
+  the pixels as before); the GPU player draws each glyph as a quad
+  through the matrix sampling the atlas bilinear (`Tex::Glyphs`; the
+  atlas now leaves an empty texel all round each glyph), cut to the
+  clip with its texels, kept and moved as upright text is. Board,
+  `examples/matrix`: 8.3 -> 6.7 ms a frame (turned text 4.0 -> 0.4 ms).
 - 2026-11-26: Settings: Battery (Android's). `battery.rs` (CPU0's
   `keys_task`): the MAX17040 gauge on I2C3 and the MAX8903's pins read
   every 2 s into atomics, the level sampled every 5 minutes (a day kept,
@@ -1328,8 +1339,7 @@ opaque.
    selection's handles; an IME's composing text),
    The display side: the triangle count (~1.3 us each,
    CPU + GP + PP: small round shapes as cached coverage, like glyphs);
-   turned text as glyph quads on the GPU (no mask: 4 ms of the matrix
-   example's 10); an upright scaled image filtered in the software
+   an upright scaled image filtered in the software
    player too (the GPU's is); `ClipPath` (a clip that isn't a
    rectangle, turned or not: done);
    layers on the GPU (a layer is played in software now, when it
