@@ -1502,6 +1502,29 @@ opaque.
   34.6; bench 1565 -> 1321 ms. The cost: a process loads ~8 ms slower
   (the second inlining pass over every method; 76-83 -> 86-95 ms at
   1000 MHz): the framework's could be done once, at its install.
+- 2026-11-26: a generational collector, tried and dropped. Two
+  generations in the one arena (survivors old at once, a young
+  collection sliding only what is above them, a remembered set from a
+  barrier on every write into an old object). The apps hardly collect
+  (the golden tests' runs: 0-4 collections in millions of instructions,
+  views are kept, not rebuilt as Flutter's widgets are), and it made more
+  of them: settings 177 -> 220 us of GC on the host, scroll 19 -> 36.
+  Dart's (`runtime/vm/heap`) would differ in what made it lose: a copying
+  young space (costs the survivors only), promotion at the second
+  survival (early tenuring past 66 %), a barrier only for an old object
+  newly pointing at a young one (none for Smis / constants / a fresh
+  object). Worth it again only when apps allocate per frame.
+- 2026-11-26: collections while idle (Flutter's engine's
+  `Dart_NotifyIdle`, Dart's `Heap::NotifyIdle`): a looper idle 51 ms
+  since it last ran something, with the heap over half full, collects
+  then (`Vm::idle`, from `resume`'s wait; the wait ends at that time so
+  the host wakes it) rather than in the next animation, if the last
+  collection's pace (`clock_per_us`, the board's CPU clock) has it done
+  before the next message is due (100 ms at most); a heap a quarter full
+  of live data grows, as after an allocation's collection. A frame or
+  timer due sooner is work: never during an animation. Board at 1000
+  MHz: Settings collected while idle twice after starting (384, 282 us,
+  630 objects live), the input app once (401 us).
 
 ## Next steps
 
@@ -1511,9 +1534,10 @@ opaque.
    the triangle count (~1.3 us each, CPU + GP + PP: small round shapes
    as cached coverage, like glyphs); (done: layers and `ClipPath`s on the GPU,
    inside one another too). Later
-   for speed: a generational collector, an inline cache for the virtual
-   calls with several targets (done: small methods inlined at load, calls
-   that reach one method made direct).
+   for speed: an inline cache for the virtual calls with several targets
+   (done: small methods inlined at load, calls that reach one method made
+   direct; collections while idle; a generational collector measured, no
+   gain while the apps allocate this little).
 2. (Done: interpolation, `StringBuilder`, packed `byte[]`.)
    (Done 2026-11-26: the recent apps freeze the apps: `procs::set_frozen`
    from the display task while `wm.recents()`, a frozen process's task

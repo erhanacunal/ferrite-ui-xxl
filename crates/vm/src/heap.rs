@@ -93,6 +93,12 @@ impl Heap {
         (self.top + HDR + slots) * 4 > self.arena.len()
     }
 
+    /// Worth collecting while idle: over half the arena in use, so the
+    /// next allocation's collection is likely near.
+    pub fn idle_worth(&self) -> bool {
+        self.top * 2 > self.arena.len()
+    }
+
     /// Grow the arena so `slots` fit; false at the limit.
     pub fn grow_for(&mut self, slots: usize) -> bool {
         let need = self.top + HDR + slots;

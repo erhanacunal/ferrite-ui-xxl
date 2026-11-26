@@ -73,7 +73,8 @@ Working branch: `main`.
   load (`inline.rs`: faults reported at the module's offsets,
   `Program::origin`; `Program::finish` at `Vm::new`: virtual / interface
   calls that reach one method made direct, class hierarchy analysis),
-  heap + GC (`heap.rs`),
+  heap + GC (`heap.rs`; a collection also when the looper is idle 51 ms
+  with the heap over half full, `Vm::idle`, Flutter's `NotifyIdle`),
   interpreter: threaded handlers (`tc.rs`, `become`) for the hot opcodes,
   `Vm::step` (`lib.rs`) for the rest and the reference semantics. `no_std` +
   alloc; must build for `armv7a-none-eabihf`. Feature `prof`: per-opcode

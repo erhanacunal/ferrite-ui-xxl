@@ -224,6 +224,7 @@ async fn control_task(spawner: Spawner, core: usize) {
 async fn process_task(mut p: Proc, mct: Mct, at: usize) {
     const _: () = assert!(procs::MAX == 16);
     let (mut used, mut seen, mut decoded) = (0, u32::MAX, 0);
+    let (mut idle, mut gc_ticks) = (0, 0);
     // the MCT's count (embassy's `Instant` is it in µs)
     let mut t = mct.count();
     let result = loop {
@@ -264,6 +265,19 @@ async fn process_task(mut p: Proc, mct: Mct, at: usize) {
         if let Some(frame) = p.vm.take_frame() {
             procs::show(p.pid, frame);
         }
+        if p.vm.idle_collections != idle {
+            idle = p.vm.idle_collections;
+            let mhz = (cpufreq::arm_hz() / 1_000_000).max(1) as u64;
+            let st = p.vm.heap.stats();
+            say!(
+                "[{}] collected while idle in {} us ({} objects live, arena {} words)",
+                p.pid,
+                (p.vm.gc_ticks - gc_ticks) / mhz,
+                st.live_objects,
+                st.arena_words
+            );
+        }
+        gc_ticks = p.vm.gc_ticks;
         if p.vm.decoded != decoded {
             decoded = p.vm.decoded;
             let mhz = (cpufreq::arm_hz() / 1_000_000).max(1) as u64;
@@ -545,6 +559,7 @@ fn spawn(pid: u32, app: &str, mct: Mct) -> Result<Proc, String> {
     let prog = apps::program(app)?;
     let mut vm = Vm::new(prog, Limits::default());
     vm.clock = Some(cpu::read_cycle_counter);
+    vm.clock_per_us = cpufreq::arm_hz() / 1_000_000;
     vm.pid = pid;
     vm.send = Some(send_message);
     vm.system = Some(&SYSTEM);

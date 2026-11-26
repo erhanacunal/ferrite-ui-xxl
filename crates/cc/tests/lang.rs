@@ -3169,7 +3169,14 @@ fn messages_from_outside() {
         assert!(vm.deliver(-1, 'k' as i32, None));
         assert_eq!(vm.resume(&mut h, u64::MAX).unwrap(), Slice::Wait(50_000));
         vm.now = 60_000;
+        // the heap is over half full: woken when idle 51 ms to collect,
+        // then waiting for messages
+        assert_eq!(vm.resume(&mut h, u64::MAX).unwrap(), Slice::Wait(111_000));
+        vm.now = 111_000;
+        let collections = vm.heap.stats().collections;
         assert_eq!(vm.resume(&mut h, u64::MAX).unwrap(), Slice::Wait(u64::MAX));
+        assert_eq!(vm.heap.stats().collections, collections + 1);
+        assert_eq!(vm.idle_collections, 1);
         for i in 0..20 {
             assert!(vm.deliver(100 + i, 0, Some(&format!("m{i}"))));
         }

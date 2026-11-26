@@ -248,6 +248,14 @@ const RECORDING_DEPTH: usize = 64;
 /// The framework's delegate receiving messages from outside the app.
 const HANDLER: &str = "Ferrite.MessageHandler";
 
+/// The looper idle this long (µs) after it last ran something: a time to
+/// collect (Flutter's engine: a little more than three frames at 60 Hz
+/// without one, then `Dart_NotifyIdle`).
+const IDLE_AFTER_US: u64 = 51_000;
+/// how long an idle collection may take at most, from when it starts (µs;
+/// the engine's deadline)
+const IDLE_DEADLINE_US: u64 = 100_000;
+
 /// `Vm::send`: deliver a message to process `pid` (not this one); whether
 /// it was taken.
 pub type SendFn = fn(pid: u32, what: i32, arg: i32, text: Option<&str>) -> bool;
@@ -546,6 +554,17 @@ pub struct Vm {
     pub clock: Option<fn() -> u32>,
     /// the clock's ticks spent collecting
     pub gc_ticks: u64,
+    /// the clock's ticks per µs (0: unknown; an idle collection is then
+    /// not timed against the next message)
+    pub clock_per_us: u32,
+    /// collections done while the looper was idle (`idle`)
+    pub idle_collections: u32,
+    /// the last collection's clock ticks and the arena words it went over
+    gc_cost: (u64, u64),
+    /// `now` when the looper last ran something, and whether an idle
+    /// check is owed since
+    worked_at: u64,
+    idle_owed: bool,
     /// images decoded (`Image.Load`), the clock's ticks for them, and the
     /// last one's width, height and ticks
     pub decoded: u32,
@@ -705,6 +724,11 @@ impl Vm {
             threaded: true,
             clock: None,
             gc_ticks: 0,
+            clock_per_us: 0,
+            idle_collections: 0,
+            gc_cost: (0, 0),
+            worked_at: 0,
+            idle_owed: false,
             decoded: 0,
             decode_ticks: 0,
             last_decode: (0, 0, 0),
@@ -1100,8 +1124,10 @@ impl Vm {
             if self.frames.is_empty() {
                 let entry = match self.next_entry() {
                     Ok(e) => e,
-                    Err(s) => return Ok(s),
+                    Err(s) => return Ok(self.idle(s)),
                 };
+                self.worked_at = self.now;
+                self.idle_owed = true;
                 match self.enter_entry(entry) {
                     Ok(true) => {}
                     Ok(false) => continue,
@@ -1125,6 +1151,48 @@ impl Vm {
                 }
             }
         }
+    }
+
+    /// The looper would wait (`slice`): if it has been idle `IDLE_AFTER_US`
+    /// since it last ran something and the heap is over half full, collect
+    /// now rather than in the middle of the next animation, if the last
+    /// collection's pace says it is done before the next message is due
+    /// (`IDLE_DEADLINE_US` at most). Not idle that long yet: wait till it
+    /// is (a message due sooner comes first, and is work).
+    fn idle(&mut self, slice: Slice) -> Slice {
+        let Slice::Wait(due) = slice else {
+            return slice;
+        };
+        // (nothing to gain: no wake for it)
+        if !self.idle_owed || !self.heap.idle_worth() {
+            return slice;
+        }
+        let at = self.worked_at.saturating_add(IDLE_AFTER_US);
+        if self.now < at {
+            return Slice::Wait(due.min(at));
+        }
+        self.idle_owed = false;
+        let deadline = due.min(self.now.saturating_add(IDLE_DEADLINE_US));
+        if self.now.saturating_add(self.collect_us()) <= deadline {
+            self.collect();
+            self.idle_collections += 1;
+            // as an allocation's collection: a quarter full of live data,
+            // grow
+            if self.heap.tight(0) {
+                self.heap.grow_for(0);
+            }
+        }
+        slice
+    }
+
+    /// A collection's time now (µs) at the last one's pace (0: unknown).
+    fn collect_us(&self) -> u64 {
+        let (ticks, words) = self.gc_cost;
+        if words == 0 || self.clock_per_us == 0 {
+            return 0;
+        }
+        let used = self.heap.stats().used_words as u64;
+        used * ticks / words / self.clock_per_us as u64
     }
 
     /// A fault: the program ends (nothing left to run, nothing taken).
@@ -1675,9 +1743,12 @@ impl Vm {
     /// reference registers.
     pub fn collect(&mut self) {
         let t = self.clock.map(|c| c());
+        let words = self.heap.stats().used_words as u64;
         self.collect_now();
         if let (Some(c), Some(t)) = (self.clock, t) {
-            self.gc_ticks += c().wrapping_sub(t) as u64;
+            let ticks = c().wrapping_sub(t) as u64;
+            self.gc_ticks += ticks;
+            self.gc_cost = (ticks, words.max(1));
         }
     }
 
