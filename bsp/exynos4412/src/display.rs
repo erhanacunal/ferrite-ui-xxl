@@ -40,7 +40,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::alloc::Layout;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
@@ -48,7 +48,7 @@ use embassy_time::{Duration, Instant, Timer, with_timeout};
 use exynos_4412_rs::drivers::display::{
     self, Fimd, Framebuffer, LTN101AL03, LVDS_SETTLE_MS, Overlay, Timing, rgb,
 };
-use exynos_4412_rs::cpufreq;
+use exynos_4412_rs::standby::{self, PowerButton, Press};
 use exynos_4412_rs::drivers::gic::Gic;
 use exynos_4412_rs::drivers::i2c::{Bus, I2c};
 use exynos_4412_rs::drivers::max77686::Max77686;
@@ -199,11 +199,13 @@ pub static REDRAW: AtomicBool = AtomicBool::new(false);
 /// power key, the screen's timeout), and as the display task has it.
 static WANT_ASLEEP: AtomicBool = AtomicBool::new(false);
 static ASLEEP: AtomicBool = AtomicBool::new(false);
-/// The CPU clock while asleep (MHz): the lowest point, 0.9 V.
-const ASLEEP_MHZ: u32 = 200;
+/// When the screen last woke (`Instant` µs): the touches the controller
+/// kept meanwhile are dropped a while ([`just_woke`]).
+static WOKE_US: AtomicU64 = AtomicU64::new(0);
+const WOKE_DROP_US: u64 = 300_000;
 
-/// Puts the screen to sleep, or wakes it (any core); the display task
-/// does it at its next pass.
+/// Puts the board in standby (any core): the display task does it at its
+/// next pass, until the power key wakes it (`false`: no longer asked).
 pub fn set_asleep(on: bool) {
     if WANT_ASLEEP.swap(on, Ordering::AcqRel) != on {
         procs::FRAME.signal(());
@@ -213,6 +215,12 @@ pub fn set_asleep(on: bool) {
 /// Whether the screen is asleep, or going to (touches are dropped).
 pub fn asleep() -> bool {
     WANT_ASLEEP.load(Ordering::Acquire)
+}
+
+/// The screen woke a moment ago (touches are dropped).
+pub fn just_woke() -> bool {
+    let at = WOKE_US.load(Ordering::Acquire);
+    at != 0 && Instant::now().as_micros() < at + WOKE_DROP_US
 }
 
 /// A vsync began ([`on_interrupt`]).
@@ -268,8 +276,6 @@ pub struct Display {
     /// pictures' serials
     composed: Vec<(ferrite_wm::Layer, u64)>,
     gpu: Option<gpu::Player>,
-    /// the CPU's clock before the screen went to sleep (MHz)
-    awake_mhz: u32,
     /// a failure was said (once)
     told: bool,
 }
@@ -320,7 +326,6 @@ pub fn init(mct: Mct, pmic: Max77686) -> Result<Display, display::Error> {
         composed: Vec::new(),
         gpu,
         told: false,
-        awake_mhz: 0,
     })
 }
 
@@ -388,36 +393,56 @@ fn overlay_start(fb: &Framebuffer, x: i32, y: i32) -> u32 {
 }
 
 impl Display {
-    /// The screen off, in the reverse of the order it goes on; no frames
-    /// for anyone; the CPU slowed (the apps' timers and the network go on).
-    fn sleep(&mut self) {
-        display::set_brightness(0);
-        display::set_lvds(false);
-        self.fimd.stop();
+    /// Light standby (xl's): no frames for anyone, the other cores
+    /// parked (`standby`: CPU3 with the WiFi chip off), the GPU off,
+    /// every interrupt but the power key's off at the GIC, then the HAL's
+    /// `standby::enter` (the screen off, the CPU at 200 MHz, CPU0 in
+    /// `wfi` until the power key); after, all back in the reverse order.
+    /// Held 2 s asleep: off.
+    async fn standby(&mut self) {
         procs::set_shown(&[]);
         ASLEEP.store(true, Ordering::Release);
-        let mhz = cpufreq::arm_hz() / 1_000_000;
-        self.awake_mhz = mhz;
-        let r = cpufreq::set_arm_mhz(pmic(), Mct::new(), ASLEEP_MHZ);
-        say!("display: asleep (CPU {mhz} -> {} MHz{})", cpufreq::arm_hz() / 1_000_000,
-            if r.is_err() { ", not slowed" } else { "" });
-    }
-
-    /// The CPU's clock back, the screen on again; the next pass gives the
-    /// apps seen frames again.
-    async fn wake(&mut self) {
-        if self.awake_mhz != 0
-            && cpufreq::arm_hz() / 1_000_000 != self.awake_mhz
-            && let Err(e) = cpufreq::set_arm_mhz(pmic(), Mct::new(), self.awake_mhz)
-        {
-            say!("display: CPU clock not back: {e:?}");
+        crate::settings::save_now();
+        let mct = Mct::new();
+        if !crate::standby::park_others().await {
+            return;
         }
-        self.fimd.resume();
-        display::set_lvds(true);
-        Timer::after(Duration::from_millis(u64::from(LVDS_SETTLE_MS))).await;
-        display::set_brightness(crate::settings::backlight());
-        ASLEEP.store(false, Ordering::Release);
-        say!("display: awake (CPU {} MHz)", cpufreq::arm_hz() / 1_000_000);
+        let gpu = self.gpu.as_mut().is_some_and(|g| g.suspend());
+        let gic = Gic::new();
+        let on: Vec<u16> = (32..160u16).filter(|&id| gic.is_enabled(id)).collect();
+        on.iter().for_each(|&id| gic.disable(id));
+        let mut button = PowerButton::new();
+        let result = standby::enter(mct, Some(pmic()), &mut button);
+        on.iter().for_each(|&id| gic.enable(id));
+        // (the HAL's wait may have set the timers' comparator)
+        exynos_4412_rs::embassy::rearm();
+        if gpu && !self.gpu.as_mut().is_some_and(|g| g.resume(mct, pmic())) {
+            self.gpu = None;
+            GPU_OK.store(false, Ordering::Relaxed);
+        }
+        crate::standby::release();
+        WOKE_US.store(Instant::now().as_micros(), Ordering::Release);
+        match result {
+            Ok(r) => {
+                say!(
+                    "display: standby {} ms ({:?}, {} wakes), asleep {}%, {} -> {} -> {} MHz",
+                    r.standby_us / 1000,
+                    r.press,
+                    r.wakes,
+                    r.slept_us * 100 / r.standby_us.max(1),
+                    r.before_hz / 1_000_000,
+                    r.standby_hz / 1_000_000,
+                    r.after_hz / 1_000_000
+                );
+                if r.press == Press::Long {
+                    // held 2 s asleep: off, as awake
+                    say!("display: off");
+                    exynos_4412_rs::console::flush();
+                    exynos_4412_rs::drivers::power::power_off();
+                }
+            }
+            Err(e) => say!("display: standby ERROR {e:?}"),
+        }
     }
 
     /// The index of `pid`'s surface (a window of `kind`), made if it has
@@ -758,16 +783,13 @@ pub async fn task(mut d: Display) {
         while SHOOTING.load(Ordering::Acquire) {
             Timer::after(Duration::from_millis(1)).await;
         }
-        let sleep = WANT_ASLEEP.load(Ordering::Acquire);
-        if sleep != ASLEEP.load(Ordering::Relaxed) {
-            match sleep {
-                true => d.sleep(),
-                false => d.wake().await,
-            }
-        }
-        if sleep {
-            animating = false;
-            continue;
+        if WANT_ASLEEP.load(Ordering::Acquire) {
+            // (back when the power key is pressed again)
+            d.standby().await;
+            ASLEEP.store(false, Ordering::Release);
+            WANT_ASLEEP.store(false, Ordering::Release);
+            crate::buttons::touched();
+            // (this pass gives the apps seen their frames again)
         }
         let windows = procs::windows();
         live.clear();

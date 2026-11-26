@@ -952,6 +952,27 @@ fn premultiplied(c: u32) -> [f32; 4] {
 }
 
 impl Player {
+    /// Standby: the GPU off (its `G3D` power domain; its memory, the
+    /// kept textures and buffers, stays). Whether it is.
+    pub fn suspend(&mut self) -> bool {
+        self.gpu.power_down().inspect_err(|e| say!("gpu: not off: {e:?}")).is_ok()
+    }
+
+    /// After [`suspend`](Self::suspend): on again, at its clock. Whether
+    /// it came back (else the frames are drawn in software).
+    pub fn resume(&mut self, mct: Mct, pmic: Max77686) -> bool {
+        match self.gpu.power_up() {
+            Ok(_) => {
+                raise_clock(mct, pmic);
+                true
+            }
+            Err(e) => {
+                say!("gpu: not back from standby: {e:?}");
+                false
+            }
+        }
+    }
+
     /// Plays `list` into `fb` (a framebuffer the CPU doesn't touch till
     /// this returns), a buffer of the surface `kept` is of.
     pub fn play(&mut self, list: &List, fb: &Framebuffer, kept: &mut Retained) -> Result<(), Fail> {

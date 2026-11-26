@@ -15,7 +15,7 @@
 //! | `GET /api/status` | JSON: the firmware's version, the processes (running ones, the last ended ones: pid, app, instructions, result), the apps' windows (`apps`: pids, the one in front last) |
 //! | `GET /api/screen[?scale=<n>]` | what the panel shows, a BMP (every `n`th pixel each way; no frame played meanwhile) |
 //! | `POST /api/gpu?on=0\|1[&damage=0\|1]` | frames by the GPU or in software; `damage=0`: every tile rendered every frame |
-//! | `POST /api/sleep?on=0\|1` | the screen to sleep or awake, as the power key does |
+//! | `POST /api/sleep` | standby, as the power key's (the WiFi off: the power key wakes the board) |
 //! | `GET /api/packages` | JSON: installed packages (id, bytes) and the image's |
 //! | `PUT /api/packages/<id>` | installs a module (`.frx`): read, linked with what it requires (as a run would), saved |
 //! | `DELETE /api/packages/<id>` | removes an installed one (`apps::uninstall`: its processes stopped; refused while another requires it) |
@@ -63,7 +63,7 @@ use exynos_4412_rs::{cpu, soc};
 use crate::out::say;
 use crate::{apps, out, procs, storage};
 
-const CORE: usize = 3;
+pub const CORE: usize = 3;
 const WIFI_FILE: &str = "wifi.txt";
 const FW_FILE: &str = "wififw.bin";
 const NVRAM_FILE: &str = "wifinv.txt";
@@ -267,6 +267,9 @@ static SCANNING: AtomicBool = AtomicBool::new(false);
 static SCANS: AtomicU32 = AtomicU32::new(0);
 /// The network changed: leave the one joined.
 static REJOIN: AtomicBool = AtomicBool::new(false);
+/// Standby: CPU3 leaves the network, turns the chip off and parks
+/// (`standby`); let go, the chip on again, it joins.
+static SLEEP: AtomicBool = AtomicBool::new(false);
 /// Wakes the WiFi task (CPU3) for one of those.
 static WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
@@ -696,6 +699,22 @@ async fn wifi_task(chip: Bcm4334, mut port: wifi::Port<'static>) {
     let mut joined: Option<Supplicant> = None;
     let mut errors = 0;
     loop {
+        if SLEEP.load(Ordering::Acquire) {
+            if joined.take().is_some() {
+                let _ = chip.disassociate();
+                CHANNEL.store(0, Ordering::Release);
+            }
+            bcm4334::power_off();
+            STATE.store(State::Joining as u8, Ordering::Release);
+            crate::standby::park_here();
+            SLEEP.store(false, Ordering::Release);
+            // the chip from reset, and the network again
+            match restart_chip(mct) {
+                Ok(c) => chip = c,
+                Err(e) => say!("net: WiFi chip ERROR {e:?}"),
+            }
+            continue;
+        }
         if SCAN_WANTED.swap(false, Ordering::AcqRel) {
             scan_now(&mut chip);
         }
@@ -756,6 +775,22 @@ async fn wifi_task(chip: Bcm4334, mut port: wifi::Port<'static>) {
             }
         }
     }
+}
+
+/// CPU0, standby: CPU3 to park (its chip off first). Whether it will
+/// (it runs the chip).
+pub fn sleep() -> bool {
+    if !CHIP.load(Ordering::Acquire) {
+        return false;
+    }
+    SLEEP.store(true, Ordering::Release);
+    WAKE.signal(());
+    true
+}
+
+/// CPU0, after standby (or when it didn't happen): CPU3 doesn't park.
+pub fn unsleep() {
+    SLEEP.store(false, Ordering::Release);
 }
 
 /// Asks for the network's time now (any core; `time.auto` turned on).
@@ -1088,7 +1123,7 @@ POST /api/front?pid=N[&anim=slide|fade|scale|none] (an app's window in front)\n\
 POST /api/recents (the recent apps; again: back)\n\
 PUT /api/firmware (a .bin: saved for uart_boot)\n\
 POST /api/gpu?on=0|1[&damage=0|1] (frames by the GPU or in software; damage=0: every tile rendered every frame)\n\
-POST /api/sleep?on=0|1 (the screen to sleep or awake, as the power key does)\n";
+POST /api/sleep (standby, as the power key's: the WiFi off, the power key wakes the board)\n";
 
 /// The first line says what runs: `ferrite-xxl <version>`.
 fn usage() -> String {
@@ -1196,12 +1231,8 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
             text(socket, "200 OK", if on { "gpu on\n" } else { "gpu off\n" }).await
         }
         ("POST", "/api/sleep") => {
-            let on = query(q, "on") != Some("0");
-            if !on {
-                crate::buttons::touched();
-            }
-            crate::display::set_asleep(on);
-            text(socket, "200 OK", if on { "asleep\n" } else { "awake\n" }).await
+            crate::display::set_asleep(true);
+            text(socket, "200 OK", "standby\n").await
         }
         ("POST", "/api/run") => {
             // (the screen on, to see it)

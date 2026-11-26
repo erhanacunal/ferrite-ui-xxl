@@ -1409,18 +1409,26 @@ opaque.
   keys are up, with volume up a restart, with volume down fastboot (the
   HAL's `PowerKeys` rules; the settings saved first). The volume keys
   step (at the press, then every 100 ms after 400 ms held): for the
-  audio, next. Asleep, unlike xl's (the HAL's `standby::enter`, CPU0 in
-  `wfi` with its interrupts masked), nothing stops: the display task
-  turns the backlight, the LVDS and the FIMD off, gives no app frames
-  (`procs::set_shown(&[])`) and slows the CPU to 200 MHz (0.9 V); the
-  apps' timers, the network (`fr run --host` works, and wakes the
-  screen; `POST /api/sleep?on=0|1`) and the battery go on; touches are
-  dropped (a lift still goes). Awake: the clock back, the FIMD resumed,
-  the LVDS's 300 ms, the backlight. The screen also sleeps after
-  `screen.timeout` seconds (`Settings.ScreenTimeout`, default 300, 0
-  never; Settings > Display > Screen timeout; golden `settings`) without
-  a touch or a key. Board: asleep 1000 -> 200 MHz, awake 1000 MHz, the
-  launcher as it was.
+  audio, next. Asleep (standby, as xl's; first it was a lighter
+  one, the user wanted xl's): the display task gives no app frames,
+  parks the other cores (`standby.rs`: a task on each process core
+  waits in `wfe` with its interrupts masked, the processes stopping
+  where they are; CPU3's WiFi task leaves the network, turns the chip
+  off and parks the same; let go, the chip from reset, it joins
+  again), turns the GPU's power domain off, every interrupt but the
+  power key's off at the GIC, then the HAL's `standby::enter`: the
+  backlight, the LVDS and the FIMD off, the CPU at 200 MHz, CPU0 in
+  `wfi` until the power key; then all back in the reverse order (the
+  timers' comparator armed again: the HAL's `embassy::rearm`), a long
+  press asleep powers off. (xl powered CPU3 off and started it again:
+  its tasks held nothing; here they do.) Touches kept by the
+  controller meanwhile are dropped for 300 ms. The screen also
+  sleeps after `screen.timeout` seconds (`Settings.ScreenTimeout`,
+  default 300, 0 never; Settings > Display > Screen timeout; golden
+  `settings`) without a touch or a key; `POST /api/sleep` for tests
+  (only the power key wakes it). Board: 31 minutes asleep, 99 % of it
+  in `wfi` (40 wakes), 1000 -> 200 -> 1000 MHz; awake, the GPU drew
+  again, the network joined in 2.5 s, the status bar's clock right.
 
 ## Next steps
 

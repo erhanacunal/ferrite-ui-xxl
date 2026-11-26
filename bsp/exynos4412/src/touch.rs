@@ -141,7 +141,7 @@ const LIFT_HOLD_US: u64 = 30_000;
 /// Sends a touch of finger `id` at (`x`, `y`) on the panel, came at `at`.
 fn report(what: i32, id: usize, (x, y): (u32, u32), at: u64) {
     // (asleep: only a lift goes, for a finger that was down)
-    if crate::display::asleep() && what != -4 {
+    if (crate::display::asleep() || crate::display::just_woke()) && what != -4 {
         return;
     }
     crate::buttons::touched();

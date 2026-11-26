@@ -36,6 +36,7 @@ mod out;
 mod procs;
 mod settings;
 mod shaders;
+mod standby;
 mod storage;
 mod touch;
 mod version;
@@ -189,6 +190,7 @@ static RUNNING: AtomicUsize = AtomicUsize::new(0);
 async fn control_task(spawner: Spawner, core: usize) {
     const _: () = assert!(procs::CORES.len() == 2);
     let at = procs::CORES.iter().position(|&c| c == core).unwrap();
+    spawner.spawn(standby::park_task(core).unwrap());
     let mct = Mct::new();
     loop {
         let procs::Run { pid, app } = procs::RUNS[at].receive().await;
