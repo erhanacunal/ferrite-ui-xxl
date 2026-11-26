@@ -171,6 +171,8 @@ pub(crate) struct Tris {
     all: Vec<Vtx>,
     b: [f32; 4],
     id: u64,
+    /// the pixels they cover whole ([`crate::Draw::Tris`]'s)
+    inside: IRect,
     cut: Option<Cut>,
 }
 
@@ -249,8 +251,9 @@ impl Tris {
 
 /// A kept piece as it is drawn.
 pub(crate) enum Kept<'a> {
-    /// triangles (inside the clip) and their number for the player
-    Tris(&'a [Vtx], u64),
+    /// triangles (inside the clip), their number for the player and the
+    /// pixels they cover whole
+    Tris(&'a [Vtx], u64, IRect),
     Mask(IRect, &'a [u8], u64),
 }
 
@@ -326,10 +329,11 @@ impl Cache {
                     match p {
                         Piece::Tris(t) => {
                             let before = t.bytes();
+                            let inside = t.inside.meet(clip);
                             let (tris, id) =
                                 t.inside(clip, frame, &mut self.ids, &mut self.clipped);
                             if !tris.is_empty() {
-                                f(Kept::Tris(tris, id));
+                                f(Kept::Tris(tris, id, inside));
                             }
                             // (a cut kept, or another in its place)
                             grown += t.bytes() as isize - before as isize;
@@ -356,9 +360,9 @@ impl Cache {
     }
 
     /// The op being rendered made these triangles (before the clip cuts
-    /// them), inside the box `b`: their number for the player (0: not
-    /// kept).
-    pub(crate) fn tris(&mut self, tris: &[Vtx], b: [f32; 4]) -> u64 {
+    /// them), inside the box `b`, covering `inside` whole: their number
+    /// for the player (0: not kept).
+    pub(crate) fn tris(&mut self, tris: &[Vtx], b: [f32; 4], inside: IRect) -> u64 {
         match &mut self.capture {
             Some((_, pieces, ..)) => {
                 self.ids += 1;
@@ -366,6 +370,7 @@ impl Cache {
                     all: tris.to_vec(),
                     b,
                     id: self.ids,
+                    inside,
                     cut: None,
                 }));
                 self.ids

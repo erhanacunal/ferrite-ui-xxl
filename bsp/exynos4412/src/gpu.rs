@@ -23,6 +23,10 @@
 //! the framebuffer already holds (two buffers: the frame before last's)
 //! is left as it is: the PPs get the other tiles only, the GP only the
 //! triangles that reach them, and a strip without any isn't a GPU frame.
+//! A tile wholly under an opaque plain fill (a FILL_RECT, a shape's
+//! `inside`) is numbered by that colour alone ([`Damage::cover`]): it shows
+//! the same wherever the shape is, so a row that scrolls keeps the tiles
+//! inside it.
 //! A coverage gfx keeps from frame to frame (`Draw::Mask`'s `id`) keeps
 //! its texture here.
 //!
@@ -358,6 +362,32 @@ impl Damage {
         (n, b)
     }
 
+    /// An opaque plain colour numbered `key` (its colour alone) over the
+    /// box `b`, all of which it covers whole: the tiles inside it show
+    /// that colour, whatever was under it and wherever the shape is
+    /// (what scrolls past keeps the tiles inside its rows as they were).
+    fn cover(&mut self, key: u64, b: [f32; 4]) {
+        if self.across == 0 || !(b[0] < b[2] && b[1] < b[3]) {
+            return;
+        }
+        let k = 1.0 / TILE as f32;
+        // the tiles from the first whole one to the last (a float as
+        // usize: below 0 is 0)
+        let up = |v: f32| {
+            let i = v as usize;
+            i + usize::from((i as f32) < v)
+        };
+        let (x0, y0) = (up(b[0] * k), up(b[1] * k));
+        let x1 = ((b[2] * k) as usize).min(self.across);
+        let y1 = ((b[3] * k) as usize).min(self.down);
+        if x0 >= x1 {
+            return;
+        }
+        for y in y0..y1 {
+            self.now[y * self.across + x0..y * self.across + x1].fill(key);
+        }
+    }
+
     /// The frame is in the framebuffer at `address`.
     fn played(&mut self, address: usize, clear: u32) {
         match self.held.iter_mut().find(|h| h.address == address) {
@@ -464,6 +494,8 @@ struct Piece {
 struct Shape {
     verts: Verts,
     adds: Vec<(u64, [f32; 4])>,
+    /// a plain colour's [`Damage::cover`], after the adds
+    cover: Option<(u64, [f32; 4])>,
     /// its [`Item`]'s
     small: bool,
     b: [f32; 4],
@@ -659,6 +691,7 @@ pub struct Player {
     /// (in its own place), where it is drawn, whether a clip cut it
     first: usize,
     adds: Vec<(u64, [f32; 4])>,
+    cover: Option<(u64, [f32; 4])>,
     off: [f32; 2],
     cut: bool,
     /// what draws came to, by a number of the draw, and the frame each was
@@ -772,6 +805,7 @@ pub fn start(mct: Mct, first: &Framebuffer, pmic: Max77686) -> Option<Player> {
         verts: Verts::default(),
         first: 0,
         adds: Vec::new(),
+        cover: None,
         off: [0.0; 2],
         cut: false,
         shapes: BTreeMap::new(),
@@ -977,6 +1011,7 @@ impl Player {
     fn draw(&mut self, d: Draw<'_>, screen: IRect) -> Result<(), Fail> {
         self.first = self.items.len();
         self.adds.clear();
+        self.cover = None;
         self.off = [0.0; 2];
         self.cut = false;
         match d {
@@ -1135,6 +1170,7 @@ impl Player {
                 tris,
                 fill,
                 id,
+                inside,
                 dx,
                 dy,
             } => {
@@ -1166,6 +1202,10 @@ impl Player {
                             });
                         }
                         self.ran(Tex::None, at, key, true);
+                        if c[3] == 1.0 && !inside.is_empty() {
+                            let b = [inside.x0, inside.y0, inside.x1, inside.y1].map(|v| v as f32);
+                            self.cover(c, b);
+                        }
                         if id != 0 {
                             self.keep(name);
                         }
@@ -1315,13 +1355,22 @@ impl Player {
             x1: i32::MAX,
             y1: i32::MAX,
         };
-        self.quad(
-            r,
-            [white, white, white, white],
-            premultiplied(color),
-            Tex::None,
-            all,
-        );
+        let color = premultiplied(color);
+        self.quad(r, [white, white, white, white], color, Tex::None, all);
+        if color[3] == 1.0 {
+            self.cover(color, r);
+        }
+    }
+
+    /// The draw is an opaque plain `color` (premultiplied) over all of the
+    /// box `b` (where its vertices say): [`Damage::cover`], once its
+    /// numbers are in.
+    fn cover(&mut self, color: [f32; 4], b: [f32; 4]) {
+        let mut hash = Hash::new(0x636f_7665);
+        hash.floats(&color);
+        let key = hash.get();
+        self.damage.cover(key, moved(b, self.off));
+        self.cover = Some((key, b));
     }
 
     /// The rectangle `r` (left, top, right, bottom) textured by `uv` (the
@@ -1403,6 +1452,9 @@ impl Player {
         for &(key, b) in &shape.adds {
             self.damage.add(key ^ there, moved(b, off));
         }
+        if let Some((key, b)) = shape.cover {
+            self.damage.cover(key, moved(b, off));
+        }
         self.items.push(Item {
             tex,
             small: shape.small,
@@ -1431,6 +1483,7 @@ impl Player {
         let shape = Arc::new(Shape {
             verts,
             adds: self.adds.clone(),
+            cover: self.cover,
             small: item.small,
             b: moved(item.b, back),
         });

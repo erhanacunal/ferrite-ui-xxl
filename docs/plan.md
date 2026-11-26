@@ -1074,6 +1074,20 @@ opaque.
   above the soft keyboard. The soft keyboard's Del repeats when held
   (400 ms, then every 50 ms). `examples/input`: notes on several lines in
   a ScrollView; golden steps 4 .. 11.
+- 2026-11-26: a scroll frame's GPU, by what doesn't change under it. The
+  GPU's time is the tiles it writes (~0.75 us each, clear and write-back,
+  whatever is drawn), and in a scroll every tile's draws move. But a tile
+  wholly inside an opaque plain fill shows that colour wherever the
+  shape is: gfx's `Draw::Tris` says which pixels its triangles cover
+  whole (`inside`: a convex fill's inner polygon, coverage 1, a large
+  rectangle in it by `tess::inscribed`, kept with the triangles and cut
+  by the clip), and the GPU player's `Damage::cover` numbers the tiles
+  in it (and in an opaque FILL_RECT) by the colour alone, over what was
+  folded into them before. A row's inside keeps its tiles while the row
+  is still over them. Board, `examples/scroll` flung (6000 px/s and
+  back): 3040 -> 1950 tiles a frame, the GPU's run 2.39 -> 1.77 ms, a
+  frame 4.5-4.9 -> 3.9-4.2 ms; after short flings the screen equals a
+  whole software redraw within 2.
 - 2026-11-26: Settings: Battery (Android's). `battery.rs` (CPU0's
   `keys_task`): the MAX17040 gauge on I2C3 and the MAX8903's pins read
   every 2 s into atomics, the level sampled every 5 minutes (a day kept,
@@ -1294,8 +1308,8 @@ opaque.
 
 ## Next steps
 
-1. Views next: a scroll frame's rest (the GPU's 2.4 ms of 4.35: every
-   tile changes; the rows' damage adds); text input's rest (the
+1. Views next: a scroll frame's rest (the GPU's 1.8 ms of 4: the tiles
+   with text or edges in them still change); text input's rest (the
    board's buttons as keys: the HAL has no driver for them yet; the
    selection's handles; an IME's composing text),
    animation's rest (a clip that turns with its view). The display side: the triangle count (~1.3 us each,

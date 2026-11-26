@@ -12,7 +12,7 @@
 //! itself.
 
 use alloc::vec::Vec;
-use libm::{acosf, atan2f, ceilf, cosf, sinf, sqrtf};
+use libm::{acosf, atan2f, ceilf, cosf, floorf, sinf, sqrtf};
 
 /// A triangle corner: where, and the coverage there (0..=1).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -43,6 +43,61 @@ fn add(a: P, b: P, k: f32) -> P {
 
 fn len(d: P) -> f32 {
     sqrtf(d.0 * d.0 + d.1 * d.1)
+}
+
+/// A large rectangle of whole pixels inside the convex polygon `poly`
+/// (left, top, right, bottom), if one is 16 pixels or more each way.
+///
+/// Across a band of lines `ya..yb` the polygon's left edge is furthest
+/// right at one of the band's ends (it is convex), its right edge furthest
+/// left likewise: the band's rectangle is between those. Of a few bands,
+/// from the whole height to the middle half, the largest (a rectangle's is
+/// all of it, a rounded one's the band between its corners' ends, an
+/// oval's about the square in it).
+pub fn inscribed(poly: &[P]) -> Option<[i32; 4]> {
+    let (mut top, mut bottom) = (f32::MAX, f32::MIN);
+    for p in poly {
+        (top, bottom) = (top.min(p.1), bottom.max(p.1));
+    }
+    // the polygon's span along line y
+    let span = |y: f32| {
+        let (mut l, mut r) = (f32::MAX, f32::MIN);
+        for (i, &a) in poly.iter().enumerate() {
+            let b = poly[(i + 1) % poly.len()];
+            let (lo, hi) = if a.1 <= b.1 { (a, b) } else { (b, a) };
+            if y < lo.1 || y > hi.1 {
+                continue;
+            }
+            let x = if hi.1 > lo.1 {
+                lo.0 + (hi.0 - lo.0) * (y - lo.1) / (hi.1 - lo.1)
+            } else {
+                lo.0.min(hi.0)
+            };
+            let x2 = if hi.1 > lo.1 { x } else { lo.0.max(hi.0) };
+            (l, r) = (l.min(x), r.max(x2));
+        }
+        (l, r)
+    };
+    let h = bottom - top;
+    let mut best: Option<[i32; 4]> = None;
+    let mut most = 0i64;
+    for k in 0..5 {
+        let (ya, yb) = (ceilf(top + h * k as f32 / 16.0), floorf(bottom - h * k as f32 / 16.0));
+        if yb - ya < 16.0 {
+            break;
+        }
+        let ((la, ra), (lb, rb)) = (span(ya), span(yb));
+        let (l, r) = (ceilf(la.max(lb)), floorf(ra.min(rb)));
+        if r - l < 16.0 {
+            continue;
+        }
+        let area = (r - l) as i64 * (yb - ya) as i64;
+        if area > most {
+            most = area;
+            best = Some([l as i32, ya as i32, r as i32, yb as i32]);
+        }
+    }
+    best
 }
 
 /// Chords for `sweep` radians of a circle of radius `r`, none further
@@ -251,7 +306,13 @@ pub struct Mesh {
     pub fringe: f32,
     /// How far chords may stray from round caps and joins.
     pub tol: f32,
+    /// A rectangle (left, top, right, bottom: whole pixels) every pixel of
+    /// which the triangles cover whole, at coverage 1 (a fill's inside,
+    /// drawn the same wherever it is: for a player's damage); None if
+    /// none was worked out. Only of a mesh that is one convex fill.
+    pub inside: Option<[i32; 4]>,
     pts: Vec<P>,
+    inner: Vec<P>,
     ms: Vec<P>,
     joints: Vec<Option<(P, P, f32)>>,
 }
@@ -262,7 +323,9 @@ impl Default for Mesh {
             tris: Vec::new(),
             fringe: FRINGE,
             tol: TOLERANCE,
+            inside: None,
             pts: Vec::new(),
+            inner: Vec::new(),
             ms: Vec::new(),
             joints: Vec::new(),
         }
@@ -276,6 +339,7 @@ impl Mesh {
 
     pub fn clear(&mut self) {
         self.tris.clear();
+        self.inside = None;
     }
 
     fn tri(&mut self, a: Vtx, b: Vtx, c: Vtx) {
@@ -317,6 +381,15 @@ impl Mesh {
                 1.0
             };
             let n = pts.len();
+            let first = self.tris.is_empty();
+            self.inside = None;
+            if first && cov >= 1.0 && x1 - x0 >= 2.0 * f + 16.0 && y1 - y0 >= 2.0 * f + 16.0 {
+                let mut inner = core::mem::take(&mut self.inner);
+                inner.clear();
+                inner.extend((0..n).map(|i| add(pts[i], ms[i], -inset)));
+                self.inside = inscribed(&inner);
+                self.inner = inner;
+            }
             let inner = |i: usize| v(add(pts[i], ms[i], -inset), cov);
             let outer = |i: usize| v(add(pts[i], ms[i], f), 0.0);
             for i in 1..n - 1 {
@@ -365,6 +438,7 @@ impl Mesh {
     /// `cap`), its corners joined by `join`; a width under a pixel is a
     /// pixel wide at that coverage.
     pub fn stroke(&mut self, contour: &[P], width: f32, closed: bool, cap: Cap, join: Join) {
+        self.inside = None;
         let (f, tol) = (self.fringe, self.tol);
         let mut pts = core::mem::take(&mut self.pts);
         pts.clear();

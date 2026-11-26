@@ -711,10 +711,11 @@ impl List {
                     continue;
                 };
                 let kept = cache.replay(key, rs.clip, |piece| match piece {
-                    cache::Kept::Tris(tris, id) => g(Draw::Tris {
+                    cache::Kept::Tris(tris, id, inside) => g(Draw::Tris {
                         tris,
                         fill,
                         id,
+                        inside,
                         dx: 0,
                         dy: 0,
                     }),
@@ -1269,19 +1270,23 @@ fn emit_mesh(sc: &mut Scratch, st: &State, f: &mut impl FnMut(Draw<'_>)) {
         return;
     }
     let b = bounds(sc.mesh.tris.iter().map(|v| (v.x, v.y)));
-    let id = sc.cache.tris(&sc.mesh.tris, b);
+    let inside = sc.mesh.inside.map_or(IRect::default(), |[x0, y0, x1, y1]| IRect { x0, y0, x1, y1 });
+    let id = sc.cache.tris(&sc.mesh.tris, b, inside);
     if let Some(fill) = fill_of(st, &mut sc.baked) {
-        emit_tris(&sc.mesh.tris, b, id, st.clip, &mut sc.clipped, fill, f);
+        emit_tris(&sc.mesh.tris, b, id, inside, st.clip, &mut sc.clipped, fill, f);
     }
 }
 
-/// `tris` (inside the box `b`; kept as `id`, or 0) filled with `fill`
-/// inside `clip`: as they are when the clip leaves them whole, else cut
-/// to it into `clipped` (and no longer the kept ones).
+/// `tris` (inside the box `b`; kept as `id`, or 0; covering `inside`
+/// whole) filled with `fill` inside `clip`: as they are when the clip
+/// leaves them whole, else cut to it into `clipped` (and no longer the
+/// kept ones).
+#[allow(clippy::too_many_arguments)]
 fn emit_tris(
     tris: &[Vtx],
     b: [f32; 4],
     id: u64,
+    inside: IRect,
     clip: IRect,
     clipped: &mut Vec<Vtx>,
     fill: Fill<'_>,
@@ -1294,6 +1299,7 @@ fn emit_tris(
             tris,
             fill,
             id,
+            inside,
             dx: 0,
             dy: 0,
         });
@@ -1306,6 +1312,7 @@ fn emit_tris(
             tris: clipped,
             fill,
             id: 0,
+            inside: inside.meet(clip),
             dx: 0,
             dy: 0,
         });
@@ -1650,6 +1657,7 @@ fn image_under(
                 Pixels::Surface(id) => Fill::Surface(id, to_image, st.alpha),
             },
             id: 0,
+            inside: IRect::default(),
             dx: 0,
             dy: 0,
         });
@@ -1830,7 +1838,7 @@ fn sorted(r: [f32; 4]) -> [f32; 4] {
 }
 
 /// Pixels x0..x1, y0..y1.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct IRect {
     pub x0: i32,
     pub y0: i32,
@@ -1935,10 +1943,16 @@ pub enum Draw<'a> {
     /// pixels: where the shape is; the kept ones of a shape that moves,
     /// or is drawn in several places, are the same). The fill is in
     /// their coordinates: what it gives a vertex doesn't move with them.
+    ///
+    /// `inside`: pixels (in their coordinates) the triangles cover whole,
+    /// at coverage 1, or none (empty): there the fill alone shows, all
+    /// that was under it hidden if it is opaque (a player's damage may
+    /// take a plain one there for its colour alone, wherever it is).
     Tris {
         tris: &'a [Vtx],
         fill: Fill<'a>,
         id: u64,
+        inside: IRect,
         dx: i32,
         dy: i32,
     },
@@ -2030,12 +2044,14 @@ impl<'a> Draw<'a> {
                 tris,
                 fill,
                 id,
+                inside,
                 dx: x,
                 dy: y,
             } => Draw::Tris {
                 tris,
                 fill,
                 id,
+                inside,
                 dx: x + dx,
                 dy: y + dy,
             },
@@ -2793,6 +2809,91 @@ mod tests {
 
     fn red(px: &[u32]) -> f32 {
         px.iter().map(|p| (p >> 16 & 255) as f32 / 255.0).sum()
+    }
+
+    #[test]
+    fn fills_say_what_they_cover_whole() {
+        type Shape = (&'static str, fn(&mut List), f32);
+        // each shape, and the least of its box its `inside` is
+        let shapes: [Shape; 6] = [
+            ("rect", |l| l.rect(10.25, 12.5, 70.0, 50.75), 0.9),
+            ("round rect", |l| l.round_rect(10.5, 12.25, 90.0, 50.0, 12.0, 12.0), 0.65),
+            ("circle", |l| l.oval(20.0, 20.0, 80.0, 80.0), 0.4),
+            ("turned", |l| {
+                l.concat(&Matrix::translate(50.0, 50.0).concat(&Matrix::rotate(45.0)).concat(&Matrix::translate(-50.0, -50.0)));
+                l.rect(20.0, 20.0, 80.0, 80.0)
+            }, 0.2),
+            ("clipped", |l| {
+                l.clip_rect(0.0, 0.0, 60.0, 100.0);
+                l.round_rect(10.0, 10.0, 90.0, 70.0, 8.0, 8.0)
+            }, 0.5),
+            ("moved", |l| {
+                l.concat(&Matrix::translate(33.0, 7.0));
+                l.round_rect(10.0, 10.0, 50.0, 60.0, 8.0, 8.0)
+            }, 0.6),
+        ];
+        let (w, h) = (110, 110);
+        for (name, draw, least) in shapes {
+            let mut l = List::new();
+            l.clear(0xffff_0000);
+            l.set_paint(&Paint {
+                color: 0xff00_8040,
+                ..Paint::default()
+            });
+            draw(&mut l);
+            let mut found = Vec::new();
+            l.render(w, h, &mut Scratch::default(), |d| {
+                if let Draw::Tris {
+                    tris,
+                    inside,
+                    dx,
+                    dy,
+                    ..
+                } = d
+                {
+                    found.push((tris.to_vec(), inside.moved(dx, dy), dx, dy));
+                }
+            });
+            assert_eq!(found.len(), 1, "{name}");
+            let (tris, inside, dx, dy) = &found[0];
+            assert!(!inside.is_empty(), "{name}: none");
+            let b = bounds(tris.iter().map(|v| (v.x, v.y)));
+            let area = (b[2] - b[0]) * (b[3] - b[1]);
+            let got = ((inside.x1 - inside.x0) * (inside.y1 - inside.y0)) as f32;
+            assert!(got >= least * area, "{name}: {inside:?} of {b:?}");
+            // every pixel there the fill's, and the triangles over its
+            // centre at coverage 1
+            let px = play_list(&l, w, h);
+            for y in inside.y0..inside.y1 {
+                for x in inside.x0..inside.x1 {
+                    assert_eq!(px[y as usize * w + x as usize], 0x008040, "{name} ({x}, {y})");
+                    let (cx, cy) = ((x - dx) as f32 + 0.5, (y - dy) as f32 + 0.5);
+                    for t in tris.chunks_exact(3) {
+                        let s = |a: &Vtx, b: &Vtx| (b.x - a.x) * (cy - a.y) - (b.y - a.y) * (cx - a.x);
+                        let (u, v, q) = (s(&t[0], &t[1]), s(&t[1], &t[2]), s(&t[2], &t[0]));
+                        let over = (u >= 0.0 && v >= 0.0 && q >= 0.0) || (u <= 0.0 && v <= 0.0 && q <= 0.0);
+                        if over && (u, v, q) != (0.0, 0.0, 0.0) {
+                            assert!(t.iter().all(|v| v.c == 1.0), "{name} ({x}, {y}): {t:?}");
+                        }
+                    }
+                }
+            }
+        }
+        // a stroke, a translucent paint's shape: still said (the player
+        // looks at the fill); a stroke covers nothing whole
+        let mut l = List::new();
+        l.set_paint(&Paint {
+            color: 0xff00_8040,
+            style: Style::Stroke,
+            width: 30.0,
+            ..Paint::default()
+        });
+        l.rect(10.0, 10.0, 90.0, 90.0);
+        l.render(w, h, &mut Scratch::default(), |d| {
+            if let Draw::Tris { inside, .. } = d {
+                assert!(inside.is_empty(), "stroke: {inside:?}");
+            }
+        });
     }
 
     #[test]
