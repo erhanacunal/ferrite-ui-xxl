@@ -91,9 +91,16 @@ public class Screen {
     }
 
     // what is drawn from here on is cut to left, top, right, bottom (inside
-    // the clip there is: rounded to pixels; under a Rotate, the box around
-    // the turned rectangle)
+    // the clip there is: rounded to pixels; under a Rotate, the turned
+    // rectangle)
     public static extern void ClipRect(float left, float top, float right, float bottom);
+    // what is drawn from here on (till the Restore of what was saved
+    // before) is cut to `path`'s inside, by its FillType (its edges
+    // anti-aliased; it is drawn as one picture, kept while it doesn't
+    // change)
+    public static void ClipPath(Path path) {
+        ClipPathData(path.Verbs, path.VerbCount, path.Points, path.PointCount, path.FillType);
+    }
     // the clip and the matrix onto a stack; Restore takes them back
     public static extern void Save();
     public static extern void Restore();
@@ -138,4 +145,5 @@ public class Screen {
     private static extern void Arc(float left, float top, float right, float bottom, float start, float sweep, bool center);
     private static extern void Line(float x0, float y0, float x1, float y1);
     private static extern void PathData(int[] verbs, int verbCount, float[] points, int pointCount, int fillType);
+    private static extern void ClipPathData(int[] verbs, int verbCount, float[] points, int pointCount, int fillType);
 }

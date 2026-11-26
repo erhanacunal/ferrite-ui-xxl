@@ -23,7 +23,13 @@
 //! size the matrix scales it to (turned or sheared: its glyphs resampled
 //! into coverage), an image off the pixel grid as a shape filled with it
 //! (the nearest pixel), a CLIP_RECT as the box around where its rectangle
-//! lands (the clip stays a rectangle of pixels).
+//! lands and its sides ([`turned`]).
+//!
+//! A CLIP_PATH cuts what is drawn after it (until the RESTORE of what was
+//! saved before it, else the list's end) to a path's inside: that is
+//! played in software into a picture of the path's box (as a layer is),
+//! its alpha times the path's exact coverage, and drawn as an image; kept
+//! while what is under it is the same.
 //!
 //! The encoding is a stream of `u32` words: an op, then its operands.
 //!
@@ -47,6 +53,7 @@
 //! | [`op::PATH`] | flags (1: even-odd, else non-zero), word count n, n words of verbs: [`verb`] then its points (f32) |
 //! | [`op::NODE`] | id: the [`Node`] of that id in the frame's table ([`List::set_nodes`]) drawn here |
 //! | [`op::SURFACE`] | id, x, y, width, height: the picture the player has under that id, over that box |
+//! | [`op::CLIP_PATH`] | as PATH's: what follows is cut to the path's inside |
 //!
 //! A node is a view's own list and its box in its parent (Android's
 //! RenderNode): a NODE moves to the box's corner, cuts to the box if the
@@ -127,6 +134,7 @@ pub mod op {
     pub const CONCAT: u32 = 16;
     pub const NODE: u32 = 17;
     pub const SURFACE: u32 = 18;
+    pub const CLIP_PATH: u32 = 19;
 }
 
 /// A PATH's verbs (each followed by its points' coordinates, f32).
@@ -272,6 +280,16 @@ pub const LAYER_MAX: i32 = 2048;
 struct Layer {
     of: Vec<Node>,
     image: Arc<Image>,
+    used: u64,
+}
+
+/// A CLIP_PATH's picture: what it is of (the nodes and images under it,
+/// as they were), where, the frame it was last drawn in.
+struct ClipLayer {
+    of: Vec<Node>,
+    images: Vec<Arc<Image>>,
+    image: Arc<Image>,
+    rect: IRect,
     used: u64,
 }
 
@@ -525,6 +543,16 @@ impl List {
     /// filled by the even-odd rule or the non-zero one. It ends at a verb
     /// that isn't one, or lacks points, or has one that isn't finite.
     pub fn path(&mut self, even_odd: bool, verbs: &[u32], pts: &[f32]) {
+        self.path_op(op::PATH, even_odd, verbs, pts);
+    }
+
+    /// What is drawn from here on (till the RESTORE of what was saved
+    /// before) is cut to the path's inside (its fill by `even_odd`).
+    pub fn clip_path(&mut self, even_odd: bool, verbs: &[u32], pts: &[f32]) {
+        self.path_op(op::CLIP_PATH, even_odd, verbs, pts);
+    }
+
+    fn path_op(&mut self, code: u32, even_odd: bool, verbs: &[u32], pts: &[f32]) {
         let mut body = Vec::new();
         let mut at = 0;
         for &v in verbs {
@@ -538,10 +566,14 @@ impl List {
             at += n;
         }
         if body.is_empty() {
-            return;
+            // (a clip to nothing: a path of no area)
+            if code != op::CLIP_PATH {
+                return;
+            }
+            body.extend_from_slice(&[verb::MOVE, 0, 0]);
         }
         self.words
-            .extend_from_slice(&[op::PATH, even_odd as u32, body.len() as u32]);
+            .extend_from_slice(&[code, even_odd as u32, body.len() as u32]);
         self.words.extend_from_slice(&body);
     }
 
@@ -621,7 +653,11 @@ impl List {
 
     /// Its ops in order; an undecodable one ends it there.
     pub fn ops(&self) -> Ops<'_> {
-        Ops { list: self, at: 0 }
+        Ops {
+            list: self,
+            at: 0,
+            end: self.words.len(),
+        }
     }
 
     /// Play it into `s` (the software player).
@@ -676,6 +712,7 @@ impl List {
         // the layers not drawn this frame
         let frame = sc.frame;
         sc.layers.retain(|_, l| l.used == frame);
+        sc.clips.retain(|_, l| l.used == frame);
     }
 
     /// This list's ops from state `st` (its own copy: the caller's stays),
@@ -683,14 +720,56 @@ impl List {
     fn run<'a, F: FnMut(Draw<'_>) + ?Sized>(
         &'a self,
         root: &'a List,
-        mut st: State<'a>,
+        st: State<'a>,
         depth: usize,
         sc: &mut Scratch,
         f: &mut F,
     ) {
+        self.run_range(root, st, depth, sc, f, 0, self.words.len());
+    }
+
+    /// Where what a CLIP_PATH cuts ends: the word of the RESTORE (from
+    /// `from`, before `to`) that takes back what was saved before it, if
+    /// the list `saved` something before it; else `to`.
+    fn clip_end(&self, from: usize, to: usize, saved: bool) -> usize {
+        let mut ops = Ops {
+            list: self,
+            at: from,
+            end: to,
+        };
+        let mut depth = 0usize;
+        loop {
+            let at = ops.at;
+            match ops.next() {
+                None => return to,
+                Some(Op::Save) => depth += 1,
+                Some(Op::Restore) if depth > 0 => depth -= 1,
+                Some(Op::Restore) if saved => return at,
+                _ => {}
+            }
+        }
+    }
+
+    /// As [`run`](Self::run), the ops in words `from..to` only.
+    #[allow(clippy::too_many_arguments)]
+    fn run_range<'a, F: FnMut(Draw<'_>) + ?Sized>(
+        &'a self,
+        root: &'a List,
+        mut st: State<'a>,
+        depth: usize,
+        sc: &mut Scratch,
+        f: &mut F,
+        from: usize,
+        to: usize,
+    ) {
         // what was saved before this list isn't its to restore
         let base = sc.stack.len();
-        for op in self.ops() {
+        let mut ops = Ops {
+            list: self,
+            at: from,
+            end: to,
+        };
+        while let Some(op) = ops.next() {
             // what the op before made is kept; this one's, if it was made
             // before, is drawn as it was
             sc.cache.store();
@@ -1013,6 +1092,30 @@ impl List {
                         draw_path(sc, &rs, even_odd, words, &mut g);
                     }
                 }
+                Op::ClipPath { even_odd, words } => {
+                    // what is under it: up to the RESTORE of what was
+                    // saved before it (one saved by this list), else the
+                    // range's end; played as one picture, then on after
+                    let start = ops.at;
+                    let end = self.clip_end(start, to, sc.stack.len() > base);
+                    if depth < NODE_DEPTH
+                        && let Some((image, r)) =
+                            clip_layer(self, root, &st, even_odd, words, (start, end), depth, sc)
+                    {
+                        // (through `g`: a turned clip cuts it there)
+                        let r = r.moved(-ox, -oy);
+                        g(Draw::Image {
+                            image: &image,
+                            x: r.x0,
+                            y: r.y0,
+                            w: r.x1 - r.x0,
+                            h: r.y1 - r.y0,
+                            alpha: 255,
+                            clip: r,
+                        });
+                    }
+                    ops.at = end;
+                }
             }
             if (shape.is_none() && !line) || rs.inv.is_none() || rs.clip.is_empty() {
                 continue;
@@ -1209,21 +1312,7 @@ fn layer(root: &List, id: u32, n: &Node, depth: usize, sc: &mut Scratch) -> Arc<
         sc.stack.truncate(saved);
         sc.baked = baked;
     }
-    let pixels = black
-        .iter()
-        .zip(&white)
-        .map(|(&b, &wh)| {
-            let ch = |p: u32, k: u32| (p >> k) & 255;
-            // the background through: white less black, of green
-            let a = 255 - (ch(wh, 8) as i32 - ch(b, 8) as i32).clamp(0, 255) as u32;
-            if a == 0 {
-                return 0;
-            }
-            // over black: each channel times alpha; back to straight
-            let un = |k: u32| ((ch(b, k) * 255 + a / 2) / a).min(255);
-            a << 24 | un(16) << 16 | un(8) << 8 | un(0)
-        })
-        .collect();
+    let pixels = unblend(&black, &white, None);
     let image = Arc::new(Image::new(n.width as u32, n.height as u32, pixels));
     sc.layers.insert(
         id,
@@ -1234,6 +1323,163 @@ fn layer(root: &List, id: u32, n: &Node, depth: usize, sc: &mut Scratch) -> Arc<
         },
     );
     image
+}
+
+/// Pixels played over black and over white (opaque) as straight ARGB:
+/// where they differ, what was drawn lets the background through, which
+/// gives each pixel's alpha; times `cov`'s (0..=255) if given.
+fn unblend(black: &[u32], white: &[u32], cov: Option<&[u8]>) -> Vec<u32> {
+    // x / 255 rounded, x <= 255 * 255 (the A9 has no division)
+    let by255 = |x: u32| (x + 128 + ((x + 128) >> 8)) >> 8;
+    black
+        .iter()
+        .zip(white)
+        .enumerate()
+        .map(|(i, (&b, &wh))| {
+            let k = cov.map_or(255, |c| c[i] as u32);
+            if k == 0 {
+                return 0;
+            }
+            let ch = |p: u32, k: u32| (p >> k) & 255;
+            // the background through: white less black, of green
+            let a = 255 - (ch(wh, 8) as i32 - ch(b, 8) as i32).clamp(0, 255) as u32;
+            if a == 0 {
+                return 0;
+            }
+            // over black: each channel times alpha; back to straight
+            let rgb = if a == 255 {
+                b & 0x00ff_ffff
+            } else {
+                let un = |k: u32| ((ch(b, k) * 255 + a / 2) / a).min(255);
+                un(16) << 16 | un(8) << 8 | un(0)
+            };
+            let a = if k == 255 { a } else { by255(a * k) };
+            if a == 0 {
+                return 0;
+            }
+            a << 24 | rgb
+        })
+        .collect()
+}
+
+/// A CLIP_PATH's picture (`st` the state at it): the ops in words
+/// `range` of `list` played in software into the box of the path's
+/// inside (in the clip), its alpha times the path's coverage there (a
+/// turned clip cuts the picture where it is drawn); the kept one while they, the state and what they draw
+/// are the same. None: nothing shows.
+#[allow(clippy::too_many_arguments)]
+fn clip_layer<'a>(
+    list: &'a List,
+    root: &'a List,
+    st: &State<'a>,
+    even_odd: bool,
+    words: &[u32],
+    range: (usize, usize),
+    depth: usize,
+    sc: &mut Scratch,
+) -> Option<(Arc<Image>, IRect)> {
+    if st.clip.is_empty() || st.inv.is_none() || range.0 >= range.1 {
+        return None;
+    }
+    // what it is of: its ops, the path, the state, the nodes and images
+    let mut hash = Hash::new(0x636c_6970);
+    hash.words(&list.words[range.0..range.1]);
+    hash.word(even_odd as u32);
+    hash.words(words);
+    hash.floats(&st.m.0);
+    hash.words(&[st.clip.x0 as u32, st.clip.y0 as u32, st.clip.x1 as u32, st.clip.y1 as u32]);
+    hash.word(st.alpha as u32);
+    hash.words(&[st.paint.color, st.paint.flags()]);
+    hash.floats(&[st.paint.width]);
+    if let Some(g) = &st.shader {
+        hash.floats(&[g.x0, g.y0, g.x1, g.y1]);
+        hash.words(g.stops);
+    }
+    let mut of = Vec::new();
+    let mut images = Vec::new();
+    let ops = Ops {
+        list,
+        at: range.0,
+        end: range.1,
+    };
+    for op in ops {
+        match op {
+            Op::Node(id) => {
+                if let Some(n) = root.nodes.get(&id) {
+                    of.push(n.clone());
+                    nodes_under(root, &n.list, depth + 1, &mut of);
+                }
+            }
+            Op::Image { image, .. } => images.push(image.clone()),
+            _ => {}
+        }
+    }
+    let key = hash.get();
+    let frame = sc.frame;
+    if let Some(l) = sc.clips.get_mut(&key)
+        && l.of.len() == of.len()
+        && l.of.iter().zip(&of).all(|(a, b)| a.same(b))
+        && l.images.len() == images.len()
+        && l.images.iter().zip(&images).all(|(a, b)| Arc::ptr_eq(a, b))
+    {
+        l.used = frame;
+        return Some((l.image.clone(), l.rect));
+    }
+    // the path's coverage in the clip
+    flatten(words, &st.m, mask::TOLERANCE, &mut sc.dev, &mut sc.ranges);
+    let fills: Vec<&[tess::P]> = sc
+        .ranges
+        .iter()
+        .map(|&(a, b, _)| &sc.dev[a..b])
+        .filter(|c| c.len() >= 3)
+        .collect();
+    let rect = cover(&fills, st.clip, even_odd, &mut sc.acc, &mut sc.mask)?;
+    let cov = core::mem::take(&mut sc.mask);
+    let (w, h) = ((rect.x1 - rect.x0) as usize, (rect.y1 - rect.y0) as usize);
+    let mut black = alloc::vec![0u32; w * h];
+    let mut white = alloc::vec![0x00ff_ffffu32; w * h];
+    {
+        let mut sb = Surface::new(&mut black, w, h, w).unwrap();
+        let mut sw = Surface::new(&mut white, w, h, w).unwrap();
+        let none = |_| None;
+        let mut both = |d: Draw<'_>| {
+            let d = d.moved(-rect.x0, -rect.y0);
+            draw_soft(&mut sb, d, &none);
+            draw_soft(&mut sw, d, &none);
+        };
+        let inner = State {
+            clip: rect,
+            turned: Turned::default(),
+            ..*st
+        };
+        let saved = sc.stack.len();
+        let baked = sc.baked.take();
+        list.run_range(
+            root,
+            inner,
+            depth + 1,
+            sc,
+            &mut both as &mut dyn FnMut(Draw<'_>),
+            range.0,
+            range.1,
+        );
+        sc.cache.store();
+        sc.stack.truncate(saved);
+        sc.baked = baked;
+    }
+    let image = Arc::new(Image::new(w as u32, h as u32, unblend(&black, &white, Some(&cov))));
+    sc.mask = cov;
+    sc.clips.insert(
+        key,
+        ClipLayer {
+            of,
+            images,
+            image: image.clone(),
+            rect,
+            used: frame,
+        },
+    );
+    Some((image, rect))
 }
 
 /// A layer's picture over its box, under the node's state `st` (as an
@@ -2155,6 +2401,8 @@ pub struct Scratch {
     cache: Cache,
     /// the layers' pictures, by node id; the frames rendered
     layers: BTreeMap<u32, Layer>,
+    /// the CLIP_PATHs' pictures, by a number of what they are of
+    clips: BTreeMap<u64, ClipLayer>,
     frame: u64,
 }
 
@@ -2212,6 +2460,11 @@ pub enum Op<'a> {
         even_odd: bool,
         words: &'a [u32],
     },
+    /// what follows cut to the path's inside (verbs and points as PATH's)
+    ClipPath {
+        even_odd: bool,
+        words: &'a [u32],
+    },
     /// the node of this id ([`List::set_nodes`])
     Node(u32),
     /// the player's picture of this id over a box
@@ -2228,13 +2481,15 @@ pub enum Op<'a> {
 pub struct Ops<'a> {
     list: &'a List,
     at: usize,
+    /// (the word it stops at)
+    end: usize,
 }
 
 impl<'a> Iterator for Ops<'a> {
     type Item = Op<'a>;
 
     fn next(&mut self) -> Option<Op<'a>> {
-        let w = &self.list.words[..];
+        let w = &self.list.words[..self.end.min(self.list.words.len())];
         let i = self.at;
         let arg = |k: usize| w.get(i + k).copied();
         let i32_ = |k: usize| arg(k).map(|v| v as i32);
@@ -2336,16 +2591,15 @@ impl<'a> Iterator for Ops<'a> {
                 8,
             ),
             op::LINE => (Op::Line(fs(1)?), 5),
-            op::PATH => {
+            op::PATH | op::CLIP_PATH => {
                 let n = arg(2)? as usize;
                 let words = w.get(i + 3..i + 3 + n)?;
-                (
-                    Op::Path {
-                        even_odd: arg(1)? & 1 != 0,
-                        words,
-                    },
-                    3 + n,
-                )
+                let even_odd = arg(1)? & 1 != 0;
+                let op = match w[i] {
+                    op::PATH => Op::Path { even_odd, words },
+                    _ => Op::ClipPath { even_odd, words },
+                };
+                (op, 3 + n)
             }
             _ => return None,
         };
@@ -2911,6 +3165,76 @@ mod tests {
 
     fn red(px: &[u32]) -> f32 {
         px.iter().map(|p| (p >> 16 & 255) as f32 / 255.0).sum()
+    }
+
+    /// A circle of radius `r` about (cx, cy) as a path's verbs and points.
+    fn circle_path(cx: f32, cy: f32, r: f32) -> (Vec<u32>, Vec<f32>) {
+        let (mut verbs, mut pts) = (vec![verb::MOVE], vec![cx + r, cy]);
+        for k in 1..64 {
+            let a = k as f32 * core::f32::consts::TAU / 64.0;
+            verbs.push(verb::LINE);
+            pts.extend_from_slice(&[cx + r * libm::cosf(a), cy + r * libm::sinf(a)]);
+        }
+        verbs.push(verb::CLOSE);
+        (verbs, pts)
+    }
+
+    #[test]
+    fn clip_paths_cut_what_follows() {
+        let (w, h) = (100, 100);
+        let (verbs, pts) = circle_path(50.0, 50.0, 30.0);
+        let area = core::f32::consts::PI * 900.0;
+        let mut l = List::new();
+        l.clear(0xff00_0000);
+        l.save();
+        l.clip_path(false, &verbs, &pts);
+        l.fill_rect(0, 0, 100, 100, 0xffff_0000);
+        l.text(20, 60, 40, 0xffff_0000, "MMM");
+        l.restore();
+        // after the restore: not cut
+        l.fill_rect(0, 0, 4, 4, 0xffff_0000);
+        let px = play_list(&l, w, h);
+        let lit = red(&px) - 16.0;
+        assert!((lit - area).abs() < 0.01 * area, "{lit} of {area}");
+        assert_eq!(px[0] >> 16 & 255, 255);
+        assert_eq!(px[50 * w + 50] >> 16 & 255, 255);
+        assert_eq!(px[50 * w + 15] >> 16 & 255, 0);
+        // the edge anti-aliased
+        assert!(px.iter().any(|p| (1..255).contains(&(p >> 16 & 255))));
+        // nested: two circles meet; a clip with nothing saved before it
+        // lasts to the list's end
+        let (v2, p2) = circle_path(80.0, 50.0, 30.0);
+        let mut l = List::new();
+        l.clear(0xff00_0000);
+        l.clip_path(false, &verbs, &pts);
+        l.save();
+        l.clip_path(false, &v2, &p2);
+        l.fill_rect(0, 0, 100, 100, 0xffff_0000);
+        l.restore();
+        l.fill_rect(0, 0, 4, 4, 0xffff_0000);
+        let px = play_list(&l, w, h);
+        // the lens of two circles 30 apart, radius 30
+        let lens = 2.0 * 900.0 * libm::acosf(0.5) - 15.0 * libm::sqrtf(3600.0 - 900.0);
+        let lit = red(&px);
+        assert!((lit - lens).abs() < 0.02 * lens, "{lit} of {lens}");
+        assert_eq!(px[0] >> 16 & 255, 0);
+        // kept from frame to frame: one picture, the same
+        let mut sc = Scratch::default();
+        let mut pictures = Vec::new();
+        for _ in 0..3 {
+            let mut px = vec![0u32; w * h];
+            l.play_with(&mut Surface::new(&mut px, w, h, w).unwrap(), &mut sc);
+            assert!(px == play_list(&l, w, h));
+            l.render(w, h, &mut sc, |d| {
+                if let Draw::Image { image, .. } = d {
+                    pictures.push(image.clone());
+                }
+            });
+        }
+        assert_eq!(sc.clips.len(), 1);
+        assert!(pictures.windows(2).all(|p| Arc::ptr_eq(&p[0], &p[1])));
+        // a GPU player gets an image: upright, its own size
+        assert_eq!(pictures[0].width(), 60);
     }
 
     #[test]

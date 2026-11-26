@@ -270,9 +270,11 @@ carry no state).
   acts first), a `Clear` apart: shapes, paths and their gradients exactly
   (a stroke's width scales, a hairline stays one pixel), `FillRect`,
   text (at the size the matrix makes it; turned, its glyphs are
-  resampled), images (off the pixel grid or turned: the nearest pixel,
-  edges anti-aliased); a `ClipRect` under a `Rotate` is the box around
-  the turned rectangle (`examples/matrix`). `Screen.DrawPath(path, paint)`: a `Path` of `MoveTo`,
+  resampled), images (off the pixel grid or turned: bilinear, edges anti-aliased); a `ClipRect` under a `Rotate` cuts to
+  the turned rectangle (`examples/matrix`). `Screen.ClipPath(path)` /
+  `Canvas.ClipPath` cut what follows (till the `Restore` of what was
+  saved before) to a path's inside, edges anti-aliased (drawn as one
+  picture, kept while nothing under it changes). `Screen.DrawPath(path, paint)`: a `Path` of `MoveTo`,
   `LineTo`, `QuadTo`, `CubicTo`, `Close` (and `AddRect` / `AddCircle(...,
   Path.CW | Path.CCW)`, `Reset`), filled by its `FillType`
   (`Path.Winding`, the default, or `Path.EvenOdd`), any outline, holes

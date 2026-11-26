@@ -1,5 +1,5 @@
-1-list.screen 9e91c9d86049f14e
-1-list.settings a31171bc50a96435
+1-list.screen 9a64f8df04ffe268
+1-list.settings 22cea6e4355a3dbb
 1a-storage.screen 50eebae4527765b2
 1a-storage.settings 86d420a349fed285
 1b-by-size.screen 4b9d10715f05aab1
@@ -14,6 +14,6 @@
 5-cleared.settings 5f94f03fa6c6e75c
 6-uninstall-asked.screen e2e296802168ee9d
 6-uninstall-asked.settings 80b616eb520180aa
-7-uninstalled.screen d5021debd0e47ac7
-7-uninstalled.settings 5e8161c4f9b8539c
+7-uninstalled.screen 6535b91ee431c725
+7-uninstalled.settings 3b0757540e8af696
 8-home.screen c765ec42d821e899

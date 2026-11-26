@@ -3460,6 +3460,45 @@ fn canvas_matrix_and_joins() {
 }
 
 #[test]
+fn canvas_clip_path() {
+    let fw = framework();
+    let app = build_app(
+        r#"
+        class Program {
+            void Main() {
+                Path round = new Path();
+                round.AddCircle(40, 40, 30, Path.CW);
+                Canvas canvas = new Canvas();
+                canvas.Save();
+                canvas.ClipPath(round);
+                Screen.FillRect(0, 0, 80, 80, 0xffff0000);
+                canvas.Restore();
+                Screen.FillRect(0, 0, 4, 4, 0xff00ff00);
+                Screen.Show();
+            }
+        }
+        "#,
+        std::slice::from_ref(&fw),
+    )
+    .unwrap();
+    let mut vm = Vm::new(load(vec![fw, app]).unwrap(), Limits::default());
+    vm.screen = (80, 80);
+    let mut h = Rec::default();
+    vm.start().unwrap();
+    assert_eq!(vm.resume(&mut h, u64::MAX).unwrap(), Slice::Done);
+    let f = vm.take_frame().unwrap();
+    let mut px = vec![0u32; 80 * 80];
+    f.play(&mut ferrite_gfx::Surface::new(&mut px, 80, 80, 80).unwrap());
+    let at = |x: usize, y: usize| px[y * 80 + x];
+    // red inside the circle only; the corner after the restore green
+    assert_eq!((at(40, 40), at(40, 12), at(8, 8), at(75, 75)), (0xff0000, 0xff0000, 0, 0));
+    assert_eq!(at(1, 1), 0x00ff00);
+    let red: f32 = px.iter().map(|p| (p >> 16 & 255) as f32 / 255.0).sum();
+    let area = core::f32::consts::PI * 900.0;
+    assert!((red - area).abs() < 0.01 * area, "{red}");
+}
+
+#[test]
 fn canvas_paths() {
     let fw = framework();
     let app = build_app(

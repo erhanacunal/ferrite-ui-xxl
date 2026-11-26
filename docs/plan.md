@@ -1120,6 +1120,23 @@ opaque.
   scaled down, icons up): GPU against a whole software redraw within 4
   (182 channel values over 2), where they differed all over the photo.
   Golden `switching` takes the animation card's smoother star.
+- 2026-11-26: `ClipPath` (Android's `clipPath`). gfx's CLIP_PATH (PATH's
+  operands) cuts what follows it, till the RESTORE of what was saved
+  before it (else the list's end), to a path's inside: those ops are
+  played in software into a picture of the path's box in the clip (over
+  black and over white: its alpha, `unblend`, now shared with layers),
+  its alpha times the path's exact coverage (`mask.rs`, non-zero /
+  even-odd), and drawn as an image (both players; a turned clip around
+  it cuts the image). The picture is kept (`Scratch::clips`) by a number
+  of its ops, the path, the state, and the nodes and images under it, as
+  a layer's is. Language: `Screen.ClipPath(path)` / `Canvas.ClipPath`
+  (`ClipPathData`, as `PathData`); lang test `canvas_clip_path`, gfx
+  `clip_paths_cut_what_follows` (a circle's area, nested ones meet, kept
+  from frame to frame). Board, `examples/canvas`'s stripes in a star:
+  cut, anti-aliased; while the stripes move the picture is played again
+  each frame: 19 ms of the A9 (25.6 before `unblend` lost its divisions
+  where the alpha is whole); a still one costs nothing. Golden `apps`:
+  the framework's size.
 - 2026-11-26: Settings: Battery (Android's). `battery.rs` (CPU0's
   `keys_task`): the MAX17040 gauge on I2C3 and the MAX8903's pins read
   every 2 s into atomics, the level sampled every 5 minutes (a day kept,
@@ -1345,9 +1362,8 @@ opaque.
    board's buttons as keys: the HAL has no driver for them yet; the
    selection's handles; an IME's composing text). The display side:
    the triangle count (~1.3 us each, CPU + GP + PP: small round shapes
-   as cached coverage, like glyphs); `ClipPath` (a clip that isn't a
-   rectangle; a turned one is done); layers on the GPU (a layer is played in software now, when it
-   changes). Later
+   as cached coverage, like glyphs); layers on the GPU (a layer, and a
+   `ClipPath`'s picture, is played in software now, when it changes). Later
    for speed: inlining small methods (constructors and accessors that only
    move fields), a generational collector.
 2. (Done: interpolation, `StringBuilder`, packed `byte[]`.)

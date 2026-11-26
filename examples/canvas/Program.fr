@@ -5,7 +5,8 @@ using Ferrite;
 // Android Canvas shapes, anti-aliased: a gradient background, cards (round
 // rects), a pie chart and a progress ring (arcs), a line chart (round-capped
 // lines), translucent circles, outlines and hairlines, paths (an even-odd
-// star, cubic curves, a ring with a hole) and a clipped stripe. It animates (the ring and the pie turn); a touch pauses it, key q
+// star, cubic curves, a ring with a hole) and stripes clipped to a
+// rectangle and to a path. It animates (the ring and the pie turn); a touch pauses it, key q
 // quits.
 class Program {
     int phase;
@@ -142,22 +143,42 @@ class Program {
         p.Color = 0xff3949ab;
         Screen.DrawPath(wave, p);
 
-        // clipped stripes
-        Card(860, 410, 380, 350, "ClipRect");
+        // clipped stripes: to a rectangle, to a path (a star)
+        Card(860, 410, 380, 350, "ClipRect, ClipPath");
         Screen.Save();
-        Screen.ClipRect(890, 480, 1210, 730);
+        Screen.ClipRect(890, 480, 1030, 730);
+        Stripes();
+        Screen.Restore();
+        p.Style = Paint.Stroke;
+        p.StrokeWidth = 2;
+        p.Color = 0xff37474f;
+        Screen.DrawRect(890, 480, 1030, 730, p);
+        Path rays = new Path();
+        for (int k = 0; k < 10; k++) {
+            float a = k * Math.Pi / 5 - Math.Pi / 2;
+            float r = k % 2 == 0 ? 100 : 45;
+            float x = 1130 + r * Math.Cos(a);
+            float y = 605 + r * Math.Sin(a);
+            if (k == 0) { rays.MoveTo(x, y); } else { rays.LineTo(x, y); }
+        }
+        rays.Close();
+        Screen.Save();
+        Screen.ClipPath(rays);
+        Stripes();
+        Screen.Restore();
+        p.Style = Paint.Stroke;
+        p.Color = 0xff37474f;
+        Screen.DrawPath(rays, p);
+        Screen.Show();
+    }
+
+    void Stripes() {
         p.Style = Paint.Fill;
         for (int i = 0; i < 12; i++) {
             if (i % 2 == 0) { p.Color = 0xffffa726; } else { p.Color = 0xff8d6e63; }
             float x = 850 + i * 40 + phase % 80;
             Screen.DrawRoundRect(x, 450, x + 30, 760, 15, 15, p);
         }
-        Screen.Restore();
-        p.Style = Paint.Stroke;
-        p.StrokeWidth = 2;
-        p.Color = 0xff37474f;
-        Screen.DrawRect(890, 480, 1210, 730, p);
-        Screen.Show();
     }
 
     void Tick() {

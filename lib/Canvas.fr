@@ -54,6 +54,10 @@ public class Canvas {
         Screen.ClipRect(left, top, right, bottom);
     }
 
+    public void ClipPath(Path path) {
+        Screen.ClipPath(path);
+    }
+
     public void Save() { Screen.Save(); }
     public void Restore() { Screen.Restore(); }
     public void Translate(float dx, float dy) { Screen.Translate(dx, dy); }
