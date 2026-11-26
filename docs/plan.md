@@ -1485,6 +1485,10 @@ opaque.
   ~20% fewer instructions (`widgets` 22904 to 18425, `scroll` 162500 to
   132637); bench on the host: `new` 16.9 to 11 ns, `call` 6.1 to 2.2 ns,
   `static` 6.4 to 0.3 ns (`frame`: a call that isn't inlined, 6.8 ns).
+  Board at 1400 MHz: static call 103 -> 6.8 ns, instance call 105 ->
+  23.3, `new Node(i, null)` 281 -> 205; `frame` (a call kept) 119 ns;
+  bench 1565 ms with the new `frame` section (~1450 without it; was
+  ~1630).
 
 ## Next steps
 
