@@ -1525,6 +1525,19 @@ opaque.
   timer due sooner is work: never during an animation. Board at 1000
   MHz: Settings collected while idle twice after starting (384, 282 us,
   630 objects live), the input app once (401 us).
+- 2026-11-26: a scroll frame's GPU, measured (a knob for the run, not
+  kept: the most changed tiles of one GPU frame). Board, `examples/scroll`
+  flung at 6000 px/s, ~2100 tiles a frame: in strips of 1024 tiles (as
+  is) 5 GPU frames, GP 1.1 ms, the GPU's run 1.84-1.92 ms; as one frame
+  of 2048 / 4096 the GP 0.5-0.8 / 0.30 ms but the run 2.14-2.24 ms (the
+  strips' PPs ran while the next strip was made and went through the
+  GP), a frame the same 3.9-4.4 ms. The PPs alone: ~1.85 ms, ~0.87 us a
+  tile, the write-back (xl's notes: an empty tile ~1100 cycles a PP, the
+  DRAM's timing not ours to change). So a scroll's GPU time goes down
+  only with fewer tiles written: the pixels that move must not be
+  written again (a FIMD window scanning a surface of the scroll's
+  content, its start address moved), the CPU's part (list walk, shapes,
+  numbering, streams: ~2 ms) is the rest.
 
 ## Next steps
 
