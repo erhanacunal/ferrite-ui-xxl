@@ -168,6 +168,9 @@ const NO_LAYER: Layer = Layer {
 
 /// What the panel shows, its windows from the bottom: for [`screenshot`].
 static SCANNED: SpinLock<[Layer; PLANES]> = SpinLock::new([NO_LAYER; PLANES]);
+/// A screenshot reads the buffers scanned (`screenshot`): no frame is
+/// played till it is done.
+static SHOOTING: AtomicBool = AtomicBool::new(false);
 
 /// What a FIMD window shows: whose surface, which of its buffers (its
 /// address), where and how opaque.
@@ -575,6 +578,16 @@ fn buffer(width: usize, height: usize) -> Result<Framebuffer, display::Error> {
 /// those below by its plane alpha; their pixels are opaque). Any core; a
 /// frame switched meanwhile may tear it. None without a panel.
 pub fn screenshot(scale: usize) -> Option<Vec<u8>> {
+    // no frame played meanwhile: a buffer read here would be the next
+    // one's back buffer, drawn into while it is read (a torn picture)
+    struct Shot;
+    impl Drop for Shot {
+        fn drop(&mut self) {
+            SHOOTING.store(false, Ordering::Release);
+        }
+    }
+    SHOOTING.store(true, Ordering::Release);
+    let _shot = Shot;
     let layers = *SCANNED.lock();
     if layers[0].pixels == 0 {
         return None;
@@ -678,6 +691,9 @@ pub async fn task(mut d: Display) {
             procs::FRAME.reset();
         } else {
             procs::FRAME.wait().await;
+        }
+        while SHOOTING.load(Ordering::Acquire) {
+            Timer::after(Duration::from_millis(1)).await;
         }
         let windows = procs::windows();
         live.clear();
@@ -894,7 +910,7 @@ pub async fn task(mut d: Display) {
             if t.frames > 0 {
                 let each = |c: u64| c / COUNTS_PER_US / u64::from(frames);
                 say!(
-                    "display: us a frame: render {:?}, draw {:?} ({:?}), strips {} (gather {}, streams {}, meshes {}, GPU run {}, clean {}), {} vertices, {} tiles, {} draws kept, {} made",
+                    "display: us a frame: render {:?}, draw {:?} ({:?}), strips {} (gather {}, streams {}, meshes {}, GPU run {}, clean {}), {} vertices, {} tiles, {} draws kept, {} made, {} layers played",
                     t.render.map(each),
                     t.draw.map(each),
                     gpu::KINDS,
@@ -907,7 +923,8 @@ pub async fn task(mut d: Display) {
                     t.verts / u64::from(frames),
                     t.tiles / u64::from(frames),
                     t.kept / u64::from(frames),
-                    t.made / u64::from(frames)
+                    t.made / u64::from(frames),
+                    t.layers
                 );
             }
             (frames, busy, since) = (0, 0, Instant::now());

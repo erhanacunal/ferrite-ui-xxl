@@ -13,7 +13,8 @@
 //! | Request | Does |
 //! |---|---|
 //! | `GET /api/status` | JSON: the firmware's version, the processes (running ones, the last ended ones: pid, app, instructions, result), the apps' windows (`apps`: pids, the one in front last) |
-//! | `GET /api/screen[?scale=<n>]` | what the panel shows, a BMP (every `n`th pixel each way) |
+//! | `GET /api/screen[?scale=<n>]` | what the panel shows, a BMP (every `n`th pixel each way; no frame played meanwhile) |
+//! | `POST /api/gpu?on=0\|1[&damage=0\|1]` | frames by the GPU or in software; `damage=0`: every tile rendered every frame |
 //! | `GET /api/packages` | JSON: installed packages (id, bytes) and the image's |
 //! | `PUT /api/packages/<id>` | installs a module (`.frx`): read, linked with what it requires (as a run would), saved |
 //! | `DELETE /api/packages/<id>` | removes an installed one (`apps::uninstall`: its processes stopped; refused while another requires it) |
@@ -1085,7 +1086,7 @@ POST /api/send[?pid=N&what=N&arg=N] (the body: the text)\n\
 POST /api/front?pid=N[&anim=slide|fade|scale|none] (an app's window in front)\n\
 POST /api/recents (the recent apps; again: back)\n\
 PUT /api/firmware (a .bin: saved for uart_boot)\n\
-POST /api/gpu?on=0|1 (frames by the GPU or in software)\n";
+POST /api/gpu?on=0|1[&damage=0|1] (frames by the GPU or in software; damage=0: every tile rendered every frame)\n";
 
 /// The first line says what runs: `ferrite-xxl <version>`.
 fn usage() -> String {
@@ -1185,6 +1186,9 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
         ("POST", "/api/gpu") => {
             let on = query(q, "on") != Some("0");
             crate::display::GPU.store(on, core::sync::atomic::Ordering::Relaxed);
+            if let Some(d) = query(q, "damage") {
+                crate::gpu::WHOLE.store(d == "0", core::sync::atomic::Ordering::Relaxed);
+            }
             crate::display::REDRAW.store(true, core::sync::atomic::Ordering::Relaxed);
             procs::FRAME.signal(());
             text(socket, "200 OK", if on { "gpu on\n" } else { "gpu off\n" }).await

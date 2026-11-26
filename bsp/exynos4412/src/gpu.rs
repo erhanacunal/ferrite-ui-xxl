@@ -48,7 +48,11 @@
 //! here, the buffers' tiles), handed to [`Player::play`] with the list; the
 //! GPU, the programs, the glyph atlas and the images' textures are all the
 //! windows'. A SURFACE op's picture is a buffer the player is told of
-//! ([`Player::set_pictures`]), sampled where it is.
+//! ([`Player::set_pictures`]), sampled where it is. A layer (a view's
+//! `Layer`) is played by the GPU too, when it changes: into a buffer of
+//! its own (premultiplied over transparent, its own `Retained`: only its
+//! tiles that changed), whose texture gfx then draws as the layer's
+//! picture (`Player::play_layers`, gfx's `List::layers_to_play`).
 //!
 //! [`start`] brings the GPU up (the heap mapped: the framebuffers, textures
 //! and atlas are heap memory; the clock raised to 400 MHz) and runs a
@@ -419,7 +423,10 @@ struct Texture {
     /// keeps the image's memory, so its address (the key) is not reused
     /// while the entry lives; dropped once nothing else holds the image
     image: Weak<Image>,
-    texels: Buffer,
+    /// its own texels (held: the GPU reads them at `at`); None: a
+    /// layer's buffer ([`GpuLayer`])
+    _texels: Option<Buffer>,
+    at: usize,
     stride: usize,
     /// which texture of all there were (an address comes again)
     serial: u64,
@@ -624,6 +631,8 @@ pub struct Times {
     /// draws that were kept ones, and that weren't
     pub kept: u64,
     pub made: u64,
+    /// layers played (into their own buffers)
+    pub layers: u64,
 }
 
 /// What [`Times::render`] and [`Times::draw`] are split by.
@@ -643,6 +652,34 @@ pub struct Retained {
     seen: Vec<u64>,
     frame: u32,
     damage: Damage,
+    layers: BTreeMap<u32, GpuLayer>,
+}
+
+/// A layer the GPU plays (gfx's [`ferrite_gfx::PlayLayer`]): its picture's buffer (its
+/// box rounded up to 16 pixels each way, premultiplied ARGB over
+/// transparent, sampled as an image's texture where the frame draws it),
+/// and what is kept of its own frames.
+struct GpuLayer {
+    texels: Buffer,
+    width: usize,
+    height: usize,
+    stride: usize,
+    kept: Retained,
+}
+
+/// What a frame is (gfx's `List::render` or `render_layer` into the
+/// player's draws), with the surface's `Scratch`.
+type Render<'r> = &'r mut dyn FnMut(&mut Scratch, &mut dyn FnMut(Draw<'_>));
+
+/// Where a frame is played.
+#[derive(Clone, Copy)]
+struct Dest {
+    address: usize,
+    width: usize,
+    height: usize,
+    stride: usize,
+    /// the CPU reads it cached (a window's buffer: screenshots)
+    read: bool,
 }
 
 impl Retained {
@@ -658,6 +695,10 @@ impl Retained {
         &mut self.scratch
     }
 }
+
+/// Every tile rendered every frame (`POST /api/gpu?damage=0`): to tell
+/// a fault of [`Damage`]'s numbers from one of the drawing.
+pub static WHOLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 pub struct Player {
     gpu: Gpu,
@@ -716,6 +757,8 @@ pub struct Player {
     /// a draw leaves the buffer as it was).
     clear: u32,
     scratch: Scratch,
+    /// (the surface's: [`Retained`]'s) its layers' buffers, by node id
+    layers: BTreeMap<u32, GpuLayer>,
     pub times: Times,
 }
 
@@ -821,6 +864,7 @@ pub fn start(mct: Mct, first: &Framebuffer, pmic: Max77686) -> Option<Player> {
         lines: TILE,
         clear: 0xff00_0000,
         scratch: Scratch::default(),
+        layers: BTreeMap::new(),
         times: Times::default(),
     };
     match p.self_test() {
@@ -872,9 +916,70 @@ impl Player {
     /// this returns), a buffer of the surface `kept` is of.
     pub fn play(&mut self, list: &List, fb: &Framebuffer, kept: &mut Retained) -> Result<(), Fail> {
         self.swap(kept);
-        let result = self.play_kept(list, fb);
+        let result = self.play_layers(list).and_then(|()| self.play_kept(list, fb));
+        // the layers' buffers gfx no longer draws
+        let sc = &self.scratch;
+        self.layers.retain(|id, _| sc.holds_layer(*id));
         self.swap(kept);
         result
+    }
+
+    /// The layers of `list` that changed (gfx's [`List::layers_to_play`]),
+    /// each played into its own buffer, then given to gfx as the picture
+    /// the frame draws: a texture of that buffer, of a new number (what it
+    /// shows changed).
+    fn play_layers(&mut self, list: &List) -> Result<(), Fail> {
+        for l in list.layers_to_play(&mut self.scratch) {
+            let (w, h) = (l.width as usize, l.height as usize);
+            let (bw, bh) = (w.next_multiple_of(TILE), h.next_multiple_of(TILE));
+            let mut layer = match self.layers.remove(&l.id) {
+                Some(g) if (g.width, g.height) == (bw, bh) => g,
+                _ => {
+                    let stride = bw * 4;
+                    let mut texels = Buffer::new(stride * bh).ok_or(Fail::NoMemory)?;
+                    // (nothing of the CPU's in the caches over it to
+                    // come out later over the GPU's)
+                    texels.words().fill(0);
+                    texels.clean();
+                    GpuLayer {
+                        texels,
+                        width: bw,
+                        height: bh,
+                        stride,
+                        kept: Retained::default(),
+                    }
+                }
+            };
+            let dest = Dest {
+                address: layer.texels.addr(),
+                width: bw,
+                height: bh,
+                stride: layer.stride,
+                read: false,
+            };
+            self.swap(&mut layer.kept);
+            let result = self.play_into(dest, 0, &mut |sc, f| list.render_layer(&l, sc, f));
+            self.swap(&mut layer.kept);
+            let at = layer.texels.addr();
+            let stride = layer.stride;
+            self.layers.insert(l.id, layer);
+            result?;
+            self.times.layers += 1;
+            let image = Arc::new(Image::elsewhere(w as u32, h as u32));
+            self.serials += 1;
+            self.textures.insert(
+                Arc::as_ptr(&image) as usize,
+                Texture {
+                    image: Arc::downgrade(&image),
+                    _texels: None,
+                    at,
+                    stride,
+                    serial: self.serials,
+                },
+            );
+            list.set_layer(&l, &mut self.scratch, image);
+        }
+        Ok(())
     }
 
     /// The pictures SURFACE ops draw from now on, by id (the compositor's:
@@ -893,21 +998,44 @@ impl Player {
         swap(&mut self.seen, &mut kept.seen);
         swap(&mut self.frame, &mut kept.frame);
         swap(&mut self.damage, &mut kept.damage);
+        swap(&mut self.layers, &mut kept.layers);
     }
 
     fn play_kept(&mut self, list: &List, fb: &Framebuffer) -> Result<(), Fail> {
-        let (w, h) = (fb.width(), fb.height());
+        let dest = Dest {
+            address: fb.address(),
+            width: fb.width(),
+            height: fb.height(),
+            stride: fb.width() * 4,
+            read: !fb.is_uncached(),
+        };
+        let (w, h) = (dest.width, dest.height);
+        self.play_into(dest, 0xff00_0000, &mut |sc, f| list.render(w, h, sc, f))
+    }
+
+    /// A frame into `dest`, from `clear`: the draws `render` gives (gfx's,
+    /// with the surface's `Scratch`).
+    fn play_into(
+        &mut self,
+        dest: Dest,
+        clear: u32,
+        render: Render<'_>,
+    ) -> Result<(), Fail> {
+        let (w, h) = (dest.width, dest.height);
         let lines = ((FRAME_TILES / w.div_ceil(TILE)).max(1) * TILE).min(h);
         self.lines = lines;
-        let built = self.build(list, w, h);
+        let built = self.build(render, w, h, clear);
         if let Err(Fail::AtlasFull) = built {
             self.atlas.empty();
         }
         built?;
-        let address = fb.address();
+        let address = dest.address;
+        if WHOLE.load(core::sync::atomic::Ordering::Relaxed) {
+            self.damage.lost(address);
+        }
         let target = Target {
-            address: fb.address(),
-            stride: w * 4,
+            address,
+            stride: dest.stride,
             width: w,
             height: h,
         };
@@ -961,16 +1089,22 @@ impl Player {
         }
         // textures of images gone
         self.textures.retain(|_, t| t.image.strong_count() > 0);
-        if !fb.is_uncached() {
+        if dest.read {
             // the CPU reads it (screenshots): not stale lines
-            mmu::invalidate_dcache_range(fb.address(), w * h * 4);
+            mmu::invalidate_dcache_range(address, dest.stride * h);
         }
         result
     }
 
     /// The list as triangles on a `w` x `h` screen (`List::render`), the
     /// textures it needs made.
-    fn build(&mut self, list: &List, w: usize, h: usize) -> Result<(), Fail> {
+    fn build(
+        &mut self,
+        render: Render<'_>,
+        w: usize,
+        h: usize,
+        clear: u32,
+    ) -> Result<(), Fail> {
         self.damage.begin(w, h);
         self.forget();
         self.used_gradients = 0;
@@ -982,12 +1116,12 @@ impl Player {
             x1: w as i32,
             y1: h as i32,
         };
-        self.clear = 0xff00_0000;
+        self.clear = clear;
         let mut sc = core::mem::take(&mut self.scratch);
         let mut result = Ok(());
         let mct = Mct::new();
         let mut last = mct.count();
-        list.render(w, h, &mut sc, |d| {
+        render(&mut sc, &mut |d| {
             if result.is_err() {
                 return;
             }
@@ -1863,7 +1997,8 @@ impl Player {
             key,
             Texture {
                 image: Arc::downgrade(image),
-                texels,
+                at: texels.addr(),
+                _texels: Some(texels),
                 stride,
                 serial: self.serials,
             },
@@ -1995,7 +2130,7 @@ impl Player {
                         continue;
                     };
                     (
-                        t.texels.addr(),
+                        t.at,
                         img.width() as usize,
                         img.height() as usize,
                         t.stride,

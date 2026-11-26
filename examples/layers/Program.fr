@@ -6,11 +6,20 @@ using Ferrite;
 // With Layer on it is drawn as one picture: it fades as one (no shape
 // shows through the one over it) and each frame draws one image; off,
 // every shape is drawn on its own, faded on its own. Key q (or a message
-// 0) quits.
+// 0) quits. A count in it ticks: the picture is played again (on the
+// board's GPU, into a buffer of its own) each time it changes.
 class Program {
     Window window;
     Stack group;
     TextView state;
+    TextView count;
+    int ticks;
+
+    void Tick() {
+        ticks++;
+        count.Text = $"{ticks / 10}.{ticks % 10} s";
+        Looper.PostDelayed(100, Tick);
+    }
 
     View Disc(int x, int y, int color) {
         return new Positioned(left: x, top: y,
@@ -24,6 +33,7 @@ class Program {
     }
 
     void Main() {
+        count = new TextView("0.0 s", size: 28, color: 0xffffeb3b);
         View[] parts = new View[] {
             // (its size)
             new Container(width: 360, height: 360),
@@ -33,7 +43,8 @@ class Program {
             new Positioned(left: 20, top: 260,
                 child: new TextView("One picture", size: 36)),
             new Positioned(left: 20, top: 304,
-                child: new TextView("fades and turns as one", size: 24, color: 0xffb0bec5))
+                child: new TextView("fades and turns as one", size: 24, color: 0xffb0bec5)),
+            new Positioned(left: 250, top: 200, child: count)
         };
         group = new Stack(children: parts);
         group.Layer = true;
@@ -56,5 +67,6 @@ class Program {
                     new Expanded(new Center(group))
                 })));
         window.Handler = On;
+        Tick();
     }
 }

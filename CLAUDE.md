@@ -47,7 +47,10 @@ Working branch: `main`.
   `Layer`) is played by the software player into an `Image` of its box
   (over black and over white: the difference gives the alpha), kept in
   the `Scratch` by node id while its lists (`Arc`s) and nodes stay, and
-  drawn as an image under the node's matrix and alpha; images under a
+  drawn as an image under the node's matrix and alpha; the GPU plays a
+  layer that changed into a buffer of its own first
+  (`List::layers_to_play` / `render_layer` / `set_layer`, an
+  `Image::elsewhere` its texture); images under a
   matrix are sampled bilinear in both players.
 - `crates/text` — text: FreeType (`vendor/freetype`, 2.13.3, FTL) built by
   its build.rs with `cc` (TrueType, sfnt, autofit, smooth only; our
@@ -120,7 +123,9 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   a kept draw's vertices and numbers, in its own place (an `Item`'s `off`
   is added as they are copied), so what they depend on, but where they are, must be
   in its name; self-tested at start, else the software player;
-  `POST /api/gpu?on=0|1` switches it, the two agree to rounding),
+  `POST /api/gpu?on=0|1` switches it, the two agree to rounding;
+  `&damage=0` renders every tile every frame; a layer that changed is
+  played into a buffer of its own, `play_layers`),
   `shaders.rs` (generated from `shaders/*.vert|frag` by the HAL's
   `tools/shaderc` in WSL: `shaderc.py -o src/shaders.rs shaders/ui_flat.vert
   shaders/ui_solid.vert`, then the header by hand; `ui_flat` is xl's,

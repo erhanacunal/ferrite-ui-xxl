@@ -68,7 +68,11 @@
 //! nodes) played into an image of its box, transparent where nothing is
 //! drawn, kept while none of them changes ([`Scratch`]), and that image
 //! drawn under the node's matrix and alpha (a faded group fades as one;
-//! an animated view draws one image). The lists of a frame
+//! an animated view draws one image). A player that plays layers itself
+//! (the GPU's) is told which changed before a frame
+//! ([`List::layers_to_play`]), plays each ([`List::render_layer`]) and
+//! gives its picture ([`List::set_layer`], an [`Image::elsewhere`]); the
+//! software player plays those again itself. The lists of a frame
 //! name nodes by id and the frame's list carries the table, a snapshot:
 //! a view that didn't change keeps its list (the same `Arc`) from frame to
 //! frame, one that only moved its list too.
@@ -184,6 +188,23 @@ impl Image {
             pixels,
             opaque,
         }
+    }
+
+    /// A picture of that size whose pixels a player has elsewhere (a
+    /// GPU's layer, [`List::set_layer`]): no pixels here; the software
+    /// player draws nothing of it.
+    pub fn elsewhere(width: u32, height: u32) -> Image {
+        Image {
+            width,
+            height,
+            pixels: Vec::new(),
+            opaque: false,
+        }
+    }
+
+    /// Its pixels are elsewhere ([`Image::elsewhere`]).
+    pub fn is_elsewhere(&self) -> bool {
+        self.pixels.is_empty() && self.width as usize * self.height as usize > 0
     }
 
     pub fn width(&self) -> u32 {
@@ -679,6 +700,8 @@ impl List {
         sc: &mut Scratch,
         pictures: &dyn Fn(u32) -> Option<Picture<'p>>,
     ) {
+        // (its layers its own: a GPU's pictures aren't here)
+        sc.elsewhere = false;
         let (w, h) = s.size();
         self.render(w, h, sc, |d| draw_soft(s, d, pictures));
     }
@@ -713,6 +736,79 @@ impl List {
         let frame = sc.frame;
         sc.layers.retain(|_, l| l.used == frame);
         sc.clips.retain(|_, l| l.used == frame);
+    }
+
+    /// The layers a player that plays them itself (a GPU's) has to play
+    /// before it renders this frame: those it reaches whose picture `sc`
+    /// keeps isn't the player's for what they are now. From now on `sc`
+    /// draws the pictures the player gives ([`set_layer`](Self::set_layer))
+    /// while their layers stay the same; one not given is played in
+    /// software as before (and a layer under another one is always: it is
+    /// in the other's picture).
+    pub fn layers_to_play(&self, sc: &mut Scratch) -> Vec<PlayLayer> {
+        sc.elsewhere = true;
+        let mut all = Vec::new();
+        layers_under(self, self, 0, &mut all);
+        all.dedup_by_key(|l| l.id);
+        all.retain(|l| {
+            let Some(n) = self.nodes.get(&l.id) else {
+                return false;
+            };
+            match sc.layers.get(&l.id) {
+                Some(kept) if kept.image.is_elsewhere() => {
+                    let of = layer_of(self, n, l.depth);
+                    kept.of.len() != of.len() || !kept.of.iter().zip(&of).all(|(a, b)| a.same(b))
+                }
+                _ => true,
+            }
+        });
+        all
+    }
+
+    /// Layer `l`'s list as a frame of its own, its box at (0, 0) the
+    /// screen (its picture, for the player to draw into one of that
+    /// size, from clear), into `f`; `sc` the layer's own (what it keeps
+    /// of shapes; not the frame's).
+    pub fn render_layer(&self, l: &PlayLayer, sc: &mut Scratch, mut f: impl FnMut(Draw<'_>)) {
+        let Some(n) = self.nodes.get(&l.id) else {
+            return;
+        };
+        sc.stack.clear();
+        sc.baked = None;
+        sc.cache.begin();
+        sc.frame += 1;
+        sc.elsewhere = false;
+        let st = State {
+            clip: IRect {
+                x0: 0,
+                y0: 0,
+                x1: n.width,
+                y1: n.height,
+            },
+            turned: Turned::default(),
+            paint: Paint::default(),
+            shader: None,
+            m: Matrix::IDENTITY,
+            inv: Some(Matrix::IDENTITY),
+            alpha: 255,
+        };
+        n.list.run(self, st, l.depth + 1, sc, &mut f);
+        sc.cache.store();
+        let frame = sc.frame;
+        sc.layers.retain(|_, l| l.used == frame);
+        sc.clips.retain(|_, l| l.used == frame);
+    }
+
+    /// The player's picture of layer `l` as it is now (its pixels its own:
+    /// [`Image::elsewhere`] of the layer's size), drawn by the next frames
+    /// while the layer stays the same.
+    pub fn set_layer(&self, l: &PlayLayer, sc: &mut Scratch, image: Arc<Image>) {
+        let Some(n) = self.nodes.get(&l.id) else {
+            return;
+        };
+        let of = layer_of(self, n, l.depth);
+        let used = sc.frame;
+        sc.layers.insert(l.id, Layer { of, image, used });
     }
 
     /// This list's ops from state `st` (its own copy: the caller's stays),
@@ -1260,22 +1356,55 @@ fn nodes_under(root: &List, list: &List, depth: usize, out: &mut Vec<Node>) {
     }
 }
 
+/// What a layer (node `n`, reached at `depth`) is made of: the node
+/// itself (wherever it is and however it is drawn) and the nodes under it.
+fn layer_of(root: &List, n: &Node, depth: usize) -> Vec<Node> {
+    let mut own = Node::new(n.list.clone(), 0, 0, n.width, n.height, false);
+    own.layer = true;
+    let mut of = alloc::vec![own];
+    nodes_under(root, &n.list, depth + 1, &mut of);
+    of
+}
+
+/// The layer nodes `list` (at `depth`) reaches, not under another layer,
+/// as [`List::run`] would take them, into `out`.
+fn layers_under(root: &List, list: &List, depth: usize, out: &mut Vec<PlayLayer>) {
+    if depth >= NODE_DEPTH {
+        return;
+    }
+    for op in list.ops() {
+        if let Op::Node(id) = op
+            && let Some(n) = root.nodes.get(&id)
+        {
+            if n.layer {
+                if (1..=LAYER_MAX).contains(&n.width) && (1..=LAYER_MAX).contains(&n.height) {
+                    out.push(PlayLayer {
+                        id,
+                        width: n.width,
+                        height: n.height,
+                        depth,
+                    });
+                }
+            } else {
+                layers_under(root, &n.list, depth + 1, out);
+            }
+        }
+    }
+}
+
 /// Layer `id`'s picture (node `n`): the kept one while nothing it is made
 /// of changed, else its list played into an image of its box. Played
 /// over black and over white (the software player blends over opaque
 /// pixels): where they differ, what was drawn lets the background through,
 /// which gives each pixel's alpha.
 fn layer(root: &List, id: u32, n: &Node, depth: usize, sc: &mut Scratch) -> Arc<Image> {
-    let mut of = Vec::new();
-    // the node itself, wherever it is and however it is drawn
-    let mut own = Node::new(n.list.clone(), 0, 0, n.width, n.height, false);
-    own.layer = true;
-    of.push(own);
-    nodes_under(root, &n.list, depth + 1, &mut of);
+    let of = layer_of(root, n, depth);
     let frame = sc.frame;
+    let elsewhere = sc.elsewhere;
     if let Some(l) = sc.layers.get_mut(&id)
         && l.of.len() == of.len()
         && l.of.iter().zip(&of).all(|(a, b)| a.same(b))
+        && (elsewhere || !l.image.is_elsewhere())
     {
         l.used = frame;
         return l.image.clone();
@@ -2403,6 +2532,9 @@ pub struct Scratch {
     layers: BTreeMap<u32, Layer>,
     /// the CLIP_PATHs' pictures, by a number of what they are of
     clips: BTreeMap<u64, ClipLayer>,
+    /// the player plays the layers itself ([`List::layers_to_play`]):
+    /// pictures it made ([`Image::elsewhere`]) are drawn as they are kept
+    elsewhere: bool,
     frame: u64,
 }
 
@@ -2410,6 +2542,22 @@ impl Scratch {
     pub fn cache(&self) -> &Cache {
         &self.cache
     }
+
+    /// Whether layer `id`'s picture is kept (drawn in the last frame).
+    pub fn holds_layer(&self, id: u32) -> bool {
+        self.layers.contains_key(&id)
+    }
+}
+
+/// A layer for the player to play ([`List::layers_to_play`]): node `id`,
+/// its box's size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlayLayer {
+    pub id: u32,
+    pub width: i32,
+    pub height: i32,
+    /// (of its node, as the list's run reaches it)
+    depth: usize,
 }
 
 /// A decoded op of a [`List`] (the table in the module's header).
@@ -2643,6 +2791,19 @@ pub(crate) const SPAN: usize = 256;
 /// One of [`List::render`]'s draws into `s` (the software player), with
 /// the pictures SURFACE ops draw.
 fn draw_soft<'p>(s: &mut impl Target, d: Draw<'_>, pictures: &dyn Fn(u32) -> Option<Picture<'p>>) {
+    // (a picture a GPU has: never this player's, `Scratch::elsewhere`)
+    match d {
+        Draw::Image { image, .. }
+        | Draw::Tris {
+            fill: Fill::Image(image, ..),
+            ..
+        }
+        | Draw::Mask {
+            fill: Fill::Image(image, ..),
+            ..
+        } if image.is_elsewhere() => return,
+        _ => {}
+    }
     match d {
         Draw::Clear { color, clip } => fill(s, clip, color),
         Draw::FillRect { rect, color } => fill(s, rect, color),
@@ -4224,5 +4385,51 @@ mod tests {
         // a frame without it: dropped
         frame.render(12, 10, &mut sc, |_| {});
         assert!(sc.layers.is_empty());
+
+        // a player that plays layers itself: told which, given its
+        // picture, it draws that while the layer stays
+        let mut sc = Scratch::default();
+        let mut own = Scratch::default();
+        let mut lists = Vec::new();
+        for (k, c) in [child.clone(), child.clone(), Arc::new(List::new())].into_iter().enumerate() {
+            let mut f = frame.clone();
+            f.set_nodes(tree(true, 255, &c));
+            let to_play = f.layers_to_play(&mut sc);
+            assert_eq!(to_play.len(), if k == 1 { 0 } else { 1 }, "frame {k}");
+            for l in &to_play {
+                assert_eq!((l.id, l.width, l.height), (1, 8, 8));
+                let mut draws = 0;
+                f.render_layer(l, &mut own, |d| {
+                    // (in its own box: nothing past it)
+                    if let Draw::FillRect { rect: r, .. } = d {
+                        assert!(r.x0 >= 0 && r.y0 >= 0 && r.x1 <= 8 && r.y1 <= 8, "{r:?}");
+                    }
+                    draws += 1;
+                });
+                assert!(draws >= 2);
+                f.set_layer(l, &mut sc, Arc::new(Image::elsewhere(8, 8)));
+            }
+            let mut drawn = None;
+            f.render(12, 10, &mut sc, |d| {
+                if let Draw::Image { image, x, y, .. } = d {
+                    drawn = Some((image.clone(), x, y));
+                }
+            });
+            let (image, x, y) = drawn.unwrap();
+            assert!(image.is_elsewhere());
+            assert_eq!((x, y), (2, 1));
+            lists.push(image);
+            if k == 2 {
+                // the software player plays it itself, the same as ever
+                let mut px = vec![0u32; 12 * 10];
+                f.play_with(&mut Surface::new(&mut px, 12, 10, 12).unwrap(), &mut sc);
+                assert_eq!(px, play_list(&f, 12, 10));
+            }
+        }
+        assert!(Arc::ptr_eq(&lists[0], &lists[1]));
+        // the software play's picture isn't the player's: played again
+        let mut f = frame.clone();
+        f.set_nodes(tree(true, 255, &child));
+        assert_eq!(f.layers_to_play(&mut sc).len(), 1);
     }
 }

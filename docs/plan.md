@@ -1137,6 +1137,27 @@ opaque.
   each frame: 19 ms of the A9 (25.6 before `unblend` lost its divisions
   where the alpha is whole); a still one costs nothing. Golden `apps`:
   the framework's size.
+- 2026-11-26: layers on the GPU. Before a frame the GPU player asks gfx
+  which layers changed (`List::layers_to_play`: those the frame reaches,
+  not under another layer, whose kept picture isn't the player's for what
+  they are now), plays each (`render_layer`: its list, its box the
+  screen) into a buffer of its own (the box rounded up to 16, cleared
+  transparent, premultiplied; its own `Retained`, so only its changed
+  tiles are rendered) and gives gfx the picture (`set_layer`: an
+  `Image::elsewhere`, no pixels, whose texture is that buffer, of a new
+  number each time). gfx draws it as it drew the software one (under the
+  node's matrix and alpha, bilinear); the software player plays a
+  layer the GPU made again itself (`Scratch::elsewhere`), and the GPU
+  one the software made. A layer under another is in the other's
+  picture (software, as before). Board, `examples/layers` (now with a
+  count ticking inside the turning group): 10 layers played a second,
+  2.2 ms a frame; the frame's "tris" time, which held the layer's
+  software play, went from 4.6-5.5 ms to 0.2 ms. Software and GPU
+  pictures alike. The notches seen on the discs' edges were the
+  screenshot's: `GET /api/screen` read the scanned buffers while the
+  next frames were drawn into them; no frame is played while one is
+  taken now. `POST /api/gpu?damage=0` renders every tile every frame (to
+  tell the damage's faults from the drawing's).
 - 2026-11-26: Settings: Battery (Android's). `battery.rs` (CPU0's
   `keys_task`): the MAX17040 gauge on I2C3 and the MAX8903's pins read
   every 2 s into atomics, the level sampled every 5 minutes (a day kept,
@@ -1362,8 +1383,8 @@ opaque.
    board's buttons as keys: the HAL has no driver for them yet; the
    selection's handles; an IME's composing text). The display side:
    the triangle count (~1.3 us each, CPU + GP + PP: small round shapes
-   as cached coverage, like glyphs); layers on the GPU (a layer, and a
-   `ClipPath`'s picture, is played in software now, when it changes). Later
+   as cached coverage, like glyphs); a `ClipPath`'s picture on the GPU
+   (played in software now, when what is under it changes). Later
    for speed: inlining small methods (constructors and accessors that only
    move fields), a generational collector.
 2. (Done: interpolation, `StringBuilder`, packed `byte[]`.)
