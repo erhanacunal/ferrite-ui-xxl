@@ -413,5 +413,10 @@ fn freecell() {
     s.tap(1222, 67);
     s.run_for(500_000);
     g.step(&s, "5-new-asked", &[FREECELL]);
+    // "New game": the new deal, each column's cards over those under them
+    // (also one that was already where it goes)
+    s.tap(830, 502);
+    s.run_for(2 * SECOND);
+    g.step(&s, "6-new-deal", &[FREECELL]);
     g.finish();
 }

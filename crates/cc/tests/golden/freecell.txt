@@ -8,3 +8,5 @@
 4-undo.screen d81ecefc9c54668b
 5-new-asked.freecell 6aa04e4b8508badd
 5-new-asked.screen 40c3dbcd1bf9d8cc
+6-new-deal.freecell e97db9f9db754e9d
+6-new-deal.screen 0870b75c7bfbb079

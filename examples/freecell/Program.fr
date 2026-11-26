@@ -454,22 +454,27 @@ class Table : ViewGroup {
 
     // Every card to its place: those that aren't there slide from where
     // they show (over `ms`; 0: at once) and come in front, in the piles'
-    // order; `then` once they are there.
+    // order, and so do the cards over them in their pile (one that is
+    // already where it goes, as after a new deal, would stay under them);
+    // `then` once they are there.
     void Sync(int ms, Action then) {
         bool any = false;
         for (int p = 0; p < 16; p++) {
+            bool lift = false;
             if (p < 8) {
                 int n = tabN[p];
                 int f = FanOf(n);
                 for (int k = 0; k < n; k++) {
-                    if (PlaceCard(tab[p * G.Slots + k], PileX(p), G.ColY + k * f, ms, any ? null : then)) { any = true; }
+                    if (PlaceCard(tab[p * G.Slots + k], PileX(p), G.ColY + k * f, ms, any ? null : then)) { any = true; lift = true; }
+                    else if (lift) { Add(cards[tab[p * G.Slots + k]]); }
                 }
             } else if (p < 12) {
                 if (cell[p - 8] >= 0 && PlaceCard(cell[p - 8], PileX(p), G.TopY, ms, any ? null : then)) { any = true; }
             } else if (fnd[p - 12] >= 0) {
                 int top = fnd[p - 12];
                 for (int cd = top - Rank(top) + 1; cd <= top; cd++) {
-                    if (PlaceCard(cd, PileX(p), G.TopY, ms, any ? null : then)) { any = true; }
+                    if (PlaceCard(cd, PileX(p), G.TopY, ms, any ? null : then)) { any = true; lift = true; }
+                    else if (lift) { Add(cards[cd]); }
                 }
             }
         }
