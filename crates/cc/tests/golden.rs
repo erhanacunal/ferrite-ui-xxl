@@ -21,6 +21,7 @@ const ANIMATION: &str = "com.example.animation";
 const ERRORS: &str = "com.example.errors";
 const DIALOGS: &str = "com.example.dialogs";
 const FREECELL: &str = "com.example.freecell";
+const SETTINGS: &str = "ferrite.settings";
 
 /// The golden hashes of test `name`.
 fn golden_file(name: &str) -> PathBuf {
@@ -433,5 +434,33 @@ fn freecell() {
     s.settle(2 * SECOND);
     assert_eq!(stats(), "played=3\nwon=0\n");
     g.step(&s, "7-started-again", &[FREECELL]);
+    g.finish();
+}
+
+/// Settings: the Display section; the brightness slider dragged, the
+/// system's setting changed with it; the GPU's switch off where there is
+/// none (the sim).
+#[test]
+fn settings() {
+    let packages = Dirs::examples(&["statusbar", "launcher", "settings"]).unwrap();
+    let mut s = Sim::new(Box::new(packages));
+    let mut g = Golden::new_in("settings");
+    s.boot(&[]).unwrap();
+    s.run_for(SECOND);
+    s.tap(tile(0).0, tile(0).1);
+    s.settle(2 * SECOND);
+    assert!(s.pid(SETTINGS).is_some(), "{:?}", s.log);
+    assert_eq!(s.setting("brightness").as_deref(), Some("50"));
+    g.step(&s, "1-display", &[SETTINGS]);
+    // the thumb dragged to the right: the backlight follows
+    s.drag((846, 275), (1030, 275), 10);
+    s.run_for(SECOND);
+    let b: u32 = s.setting("brightness").unwrap().parse().unwrap();
+    assert!((75..=85).contains(&b), "brightness {b}");
+    g.step(&s, "2-brighter", &[SETTINGS]);
+    // the GPU's row: nothing (there is none)
+    s.tap(800, 405);
+    s.run_for(SECOND);
+    assert_eq!(s.setting("gpu").as_deref(), Some("off"));
     g.finish();
 }

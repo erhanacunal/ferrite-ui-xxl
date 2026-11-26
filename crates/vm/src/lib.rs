@@ -265,6 +265,18 @@ pub trait System {
     fn home(&self);
     /// The recent apps (while they show: back to the app in front).
     fn recents(&self);
+    /// Setting `key`'s value (`Ferrite.Settings.Get`), None: no such
+    /// setting.
+    fn setting(&self, key: &str) -> Option<String> {
+        let _ = key;
+        None
+    }
+    /// Changes setting `key` (`Ferrite.Settings.Set`, with the permission
+    /// `settings`): whether it took `value`.
+    fn set_setting(&self, key: &str, value: &str) -> bool {
+        let _ = (key, value);
+        false
+    }
 }
 
 /// `Vm::files`: where an app's own files are kept (Android's internal

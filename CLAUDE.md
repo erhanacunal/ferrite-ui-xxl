@@ -87,7 +87,8 @@ Working branch: `main`.
   recent apps; `--release` for the real pace).
 - `bsp/exynos4412` — the firmware (its own cargo workspace, custom target
   `armv7a-ferrite-eabihf.json`: no frame pointers, build-std, `divide.rs`): `build.rs` compiles `lib/`, the image's app
-  and the system's packages (`SYSTEM`: status bar, launcher, two apps)
+  and the system's packages (`SYSTEM`: status bar, launcher, Settings,
+  two apps)
   into the image; `main.rs`'s `BoardSystem` is `Ferrite.System`
   (`Vm::system`: the apps, start, front, home, recents); `main.rs` runs apps as processes (`procs.rs`: a task each
   on CPU1-2's executors, mailboxes for their loopers; CPU0 keys/restarts),
@@ -122,6 +123,9 @@ Working branch: `main`.
   touches as messages to the window under the finger, in its coordinates:
   `display::touch`, the manager's hit test; `procs` keeps the windows'
   state for the VMs: kind, shown, insets),
+  `settings.rs` (`Ferrite.Settings`: the backlight and the GPU switch,
+  `xxl/settings.txt`, applied at boot, the backlight by CPU0's
+  `keys_task`, saved a second after the last change),
   `storage.rs` (USERDATA ext4: `xxl/packages/<id>.frx`, `xxl/boot.txt`,
   the apps' own files in `xxl/data/<id>/` (`main.rs`'s `BoardFiles`);
   `system/` WiFi files shared with uart_boot and ferrite-ui-xl), `net.rs`
@@ -142,7 +146,9 @@ Working branch: `main`.
   `byte[]`: packed, `ARRAY_BYTE`, `bget` / `bput`), `Files.fr` (the
   app's own files, whole, by `Vm::files`: `ferrite_vm::Files`, the board's
   USERDATA, the host's `ferrite_cc::files` in memory or `--data DIR`),
-  `Preferences.fr` (SharedPreferences on a `NAME.prefs`), `Exception.fr`
+  `Preferences.fr` (SharedPreferences on a `NAME.prefs`), `Settings.fr`
+  (the system's settings by key: `System::setting` / `set_setting`, the
+  permission `settings` to change one), `Exception.fr`
   (exceptions: a method's `handlers` and `throw`; `Vm::catch` unwinds, the
   VM's faults thrown as these classes; the compiler's `try_stmt`, `leave`
   copies a `finally` onto `return` / `break` / `continue`); `$"..."` is the compiler's (lexer:
@@ -179,7 +185,9 @@ Working branch: `main`.
   (`Looper.PostFrame`, `Vm::frame_us`). A board keeps the
   framework it has installed: after changing `lib/`, `fr run --host`
   installs the new one.
-- `examples/` — programs.
+- `examples/` — programs. `examples/settings`: the system's Settings app
+  (Android's tablet layout: sections on the left, a section's preferences
+  on the right; built section by section, golden test `settings`).
 
 ## Commands
 

@@ -33,10 +33,10 @@
 //! (`run`, `sim`) in `DIR/<app id>/`.
 //!
 //! `fr sim` runs the board's system on the host (`ferrite_cc::sim`): the
-//! status bar, the launcher and the example apps (views, animation) plus
-//! the packages given, in a window: the mouse is a finger, H the home
-//! screen, R the recent apps, Esc ends it (`--screen`: the last screen
-//! into an image).
+//! status bar, the launcher, Settings and the example apps (views,
+//! animation) plus the packages given, in a window: the mouse is a finger,
+//! H the home screen, R the recent apps, Esc ends it (`--screen`: the last
+//! screen into an image).
 
 mod board;
 
@@ -337,7 +337,7 @@ fn sim(a: &Args) -> Result<(), String> {
     use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
     use sim::{HEIGHT, WIDTH};
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
-    let mut dirs: Vec<PathBuf> = ["statusbar", "launcher", "views", "animation"]
+    let mut dirs: Vec<PathBuf> = ["statusbar", "launcher", "settings", "views", "animation"]
         .iter()
         .map(|d| root.join(d))
         .collect();

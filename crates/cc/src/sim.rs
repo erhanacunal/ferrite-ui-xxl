@@ -152,6 +152,7 @@ impl Sim {
     pub fn new(packages: Box<dyn Packages>) -> Sim {
         // the apps' files: in memory, none yet (`fr sim --data` changes it)
         crate::files::use_memory();
+        system_view(|s| s.brightness = SIM_BRIGHTNESS);
         Sim {
             now: 0,
             wm: Manager::new(WIDTH, HEIGHT, BAR_HEIGHT),
@@ -167,6 +168,11 @@ impl Sim {
             log: Vec::new(),
             echo: false,
         }
+    }
+
+    /// Setting `key` as an app reads it (`Settings.Get`).
+    pub fn setting(&self, key: &str) -> Option<String> {
+        ferrite_vm::System::setting(&SIM_SYSTEM, key)
     }
 
     /// As the board boots: the status bar, the launcher, then `apps`.
@@ -504,10 +510,15 @@ enum Ask {
     Send(u32, i32, i32, Option<String>),
 }
 
+/// `Settings.Brightness` when a sim starts.
+const SIM_BRIGHTNESS: u8 = 50;
+
 /// What `Ferrite.System` sees of the sim running on this thread.
 #[derive(Default)]
 struct SystemView {
     apps: Vec<(String, String)>,
+    /// `Settings.Brightness`, 0..=100 (the sim has no GPU: "gpu" is off)
+    brightness: u8,
     running: Vec<(u32, String)>,
     next_pid: u32,
     asks: Vec<Ask>,
@@ -564,6 +575,29 @@ impl ferrite_vm::System for SimSystem {
 
     fn recents(&self) {
         system_view(|s| s.asks.push(Ask::Recents));
+    }
+
+    fn setting(&self, key: &str) -> Option<String> {
+        match key {
+            "brightness" => Some(system_view(|s| s.brightness).to_string()),
+            "gpu" => Some("off".into()),
+            "gpu.available" => Some("no".into()),
+            _ => None,
+        }
+    }
+
+    fn set_setting(&self, key: &str, value: &str) -> bool {
+        match (key, value) {
+            ("brightness", v) => match v.parse::<u8>() {
+                Ok(b) if b <= 100 => {
+                    system_view(|s| s.brightness = b);
+                    true
+                }
+                _ => false,
+            },
+            ("gpu", "off") => true,
+            _ => false,
+        }
     }
 }
 

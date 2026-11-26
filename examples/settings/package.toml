@@ -1,0 +1,4 @@
+id = "ferrite.settings"
+version = 1
+label = "Settings"
+permissions = ["apps", "settings"]

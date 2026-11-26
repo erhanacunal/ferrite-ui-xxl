@@ -1,0 +1,56 @@
+namespace Ferrite;
+
+// The device's settings (Android's Settings.System): values by key, kept
+// by the system across restarts. Any app may read them; changing one
+// needs the permission `settings` (package.toml). Without a system (a run
+// on the host without one) there are none and nothing changes.
+//
+//     int level = Settings.GetInt(Settings.Brightness, 50);
+//     Settings.SetInt(Settings.Brightness, 80);
+public class Settings {
+    // the backlight, 0 (darkest) to 100 (full)
+    public static string Brightness => "brightness";
+    // frames drawn by the GPU ("on") or in software ("off"; "on" can't be
+    // set where the GPU isn't working)
+    public static string Gpu => "gpu";
+    // whether the GPU works (read only: "yes" / "no")
+    public static string GpuAvailable => "gpu.available";
+
+    // setting `key`'s value, or null if there is no such setting
+    public static extern string Get(string key);
+    private static extern bool SetValue(string key, string value);
+
+    // changes setting `key`: whether it took `value` (a key there is, a
+    // value it can have)
+    public static bool Set(string key, string value) {
+        if (key == null) { throw new ArgumentNullException("key"); }
+        if (value == null) { throw new ArgumentNullException("value"); }
+        return SetValue(key, value);
+    }
+
+    public static int GetInt(string key, int def = 0) {
+        string v = Get(key);
+        if (v == null) { return def; }
+        try {
+            return int.Parse(v);
+        } catch (FormatException e) {
+            return def;
+        }
+    }
+
+    public static bool SetInt(string key, int value) {
+        return Set(key, value.ToString());
+    }
+
+    // "on" / "yes" / "true" as true, "off" / "no" / "false" as false
+    public static bool GetBool(string key, bool def = false) {
+        string v = Get(key);
+        if (v == "on" || v == "yes" || v == "true") { return true; }
+        if (v == "off" || v == "no" || v == "false") { return false; }
+        return def;
+    }
+
+    public static bool SetBool(string key, bool value) {
+        return Set(key, value ? "on" : "off");
+    }
+}

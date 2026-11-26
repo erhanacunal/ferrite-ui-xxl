@@ -1,0 +1,144 @@
+//! The device's settings (`Ferrite.Settings`, `main`'s `BoardSystem`):
+//! the backlight and who draws the frames, kept in [`FILE`] in
+//! `storage::DIR` (`xxl/settings.txt`, `key=value` lines) and applied at
+//! boot. An app's change takes effect at once (the backlight by CPU0, in
+//! [`service`], the PWM being CPU0's) and is saved a second after the last
+//! one (a slider sets many).
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+
+use exynos_4412_rs::drivers::display as panel;
+
+use crate::display;
+use crate::out::say;
+use crate::procs;
+use crate::storage;
+
+pub const FILE: &str = "settings.txt";
+
+/// The backlight until one is set: 6 %, to spare the battery while
+/// developing (the HAL's default is much brighter).
+const DEFAULT_BRIGHTNESS: u8 = 6;
+
+/// The backlight, in percent.
+static BRIGHTNESS: AtomicU8 = AtomicU8::new(DEFAULT_BRIGHTNESS);
+/// A backlight to apply (CPU0's `service`), `NONE`: none.
+static WANT: AtomicU8 = AtomicU8::new(NONE);
+const NONE: u8 = u8::MAX;
+/// Changed since saved; when last (`Instant` µs).
+static DIRTY: AtomicBool = AtomicBool::new(false);
+static CHANGED_US: AtomicU64 = AtomicU64::new(0);
+/// How long after the last change the file is written.
+const SAVE_AFTER_US: u64 = 1_000_000;
+
+/// CPU0 at boot, after `storage::init`, before `display::init`: the saved
+/// settings (none: the defaults).
+pub fn load() {
+    let Some(text) = storage::read(storage::DIR, FILE, 4096) else {
+        return;
+    };
+    for line in String::from_utf8_lossy(&text).lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        match k.trim() {
+            "brightness" => {
+                if let Some(b) = v.trim().parse::<u8>().ok().filter(|b| *b <= 100) {
+                    BRIGHTNESS.store(b, Ordering::Relaxed);
+                }
+            }
+            "gpu" => display::GPU.store(v.trim() != "off", Ordering::Relaxed),
+            _ => {}
+        }
+    }
+}
+
+/// The backlight as the HAL takes it: 0..=255.
+pub fn backlight() -> u8 {
+    percent_to_level(BRIGHTNESS.load(Ordering::Relaxed))
+}
+
+fn percent_to_level(p: u8) -> u8 {
+    ((u16::from(p.min(100)) * 255 + 50) / 100) as u8
+}
+
+fn gpu_available() -> bool {
+    display::GPU_OK.load(Ordering::Relaxed)
+}
+
+/// Setting `key`'s value.
+pub fn get(key: &str) -> Option<String> {
+    Some(match key {
+        "brightness" => BRIGHTNESS.load(Ordering::Relaxed).to_string(),
+        "gpu" => {
+            let on = gpu_available() && display::GPU.load(Ordering::Relaxed);
+            String::from(if on { "on" } else { "off" })
+        }
+        "gpu.available" => String::from(if gpu_available() { "yes" } else { "no" }),
+        _ => return None,
+    })
+}
+
+/// Changes setting `key` (any core): whether it took `value`.
+pub fn set(key: &str, value: &str) -> bool {
+    match key {
+        "brightness" => {
+            let Some(b) = value.parse::<u8>().ok().filter(|b| *b <= 100) else {
+                return false;
+            };
+            if BRIGHTNESS.swap(b, Ordering::Relaxed) != b {
+                WANT.store(b, Ordering::Relaxed);
+                changed();
+            }
+            true
+        }
+        "gpu" => {
+            let on = match value {
+                "on" if gpu_available() => true,
+                "off" => false,
+                _ => return false,
+            };
+            if display::GPU.swap(on, Ordering::Relaxed) != on {
+                display::REDRAW.store(true, Ordering::Relaxed);
+                procs::FRAME.signal(());
+                changed();
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn changed() {
+    CHANGED_US.store(embassy_time::Instant::now().as_micros(), Ordering::Relaxed);
+    DIRTY.store(true, Ordering::Release);
+}
+
+/// CPU0, often (`keys_task`): a backlight asked for, applied; the file
+/// written a while after the last change.
+pub fn service() {
+    let p = WANT.swap(NONE, Ordering::Relaxed);
+    if p != NONE {
+        panel::set_brightness(percent_to_level(p));
+    }
+    let now = embassy_time::Instant::now().as_micros();
+    if DIRTY.load(Ordering::Acquire)
+        && now.saturating_sub(CHANGED_US.load(Ordering::Relaxed)) >= SAVE_AFTER_US
+    {
+        DIRTY.store(false, Ordering::Release);
+        let text = format!(
+            "brightness={}\ngpu={}\n",
+            BRIGHTNESS.load(Ordering::Relaxed),
+            if display::GPU.load(Ordering::Relaxed) {
+                "on"
+            } else {
+                "off"
+            }
+        );
+        if let Err(e) = storage::write(storage::DIR, FILE, text.as_bytes()) {
+            say!("settings: not saved: {e}");
+        }
+    }
+}

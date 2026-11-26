@@ -1,0 +1,261 @@
+namespace SystemSettings;
+
+using Ferrite;
+
+// Settings, as Android's on a tablet: the sections on the left (a round
+// icon, a title and what is in it), the one chosen on the right, its
+// preferences in rows under category headers (a title, a summary, a
+// switch at the end; a slider under its title). The settings are the
+// system's (Ferrite.Settings, the permission `settings`): a change takes
+// effect at once and the system keeps it.
+//
+// Sections so far: Display (the backlight; who draws the frames).
+
+// The colors (Material 3's dark scheme).
+class C {
+    public static int Background => 0xff141218;
+    public static int Pane => 0xff1d1b20;
+    public static int Chosen => 0xff4a4458;
+    public static int Pressed => 0x14e6e0e9;
+    public static int Title => 0xffe6e0e9;
+    public static int Summary => 0xffcac4d0;
+    public static int Disabled => 0x61e6e0e9;
+    public static int Accent => 0xffd0bcff;
+    public static int OnIcon => 0xff1d1b20;
+    public static int Display => 0xfffdd663;
+}
+
+// What a section's icon shows.
+class Glyph {
+    public static int Display => 0;
+}
+
+// A section's icon: a disc of its color, a glyph on it (`size`: the
+// disc's); `bare`: the glyph alone, in `color` (a slider's ends).
+class Icon : View {
+    Paint paint = new Paint();
+    int glyph;
+    int color;
+    int size;
+    bool bare;
+
+    public Icon(int glyph, int color, int size = 40, bool bare = false) {
+        this.glyph = glyph;
+        this.color = color;
+        this.size = size;
+        this.bare = bare;
+    }
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(int.Max(minWidth, size), int.Max(minHeight, size));
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        float cx = Width / 2.0;
+        float cy = Height / 2.0;
+        float r = size / 2.0;
+        int ink = C.OnIcon;
+        if (bare) {
+            ink = color;
+        } else {
+            paint.Style = Paint.Fill;
+            paint.Color = color;
+            canvas.DrawCircle(cx, cy, r, paint);
+            r = r * 0.62;
+        }
+        if (glyph == Glyph.Display) { Sun(canvas, cx, cy, r, ink); }
+    }
+
+    // a sun: a disc and eight rays
+    void Sun(Canvas canvas, float cx, float cy, float r, int ink) {
+        paint.Color = ink;
+        paint.Style = Paint.Fill;
+        canvas.DrawCircle(cx, cy, r * 0.42, paint);
+        paint.Style = Paint.Stroke;
+        paint.StrokeWidth = int.Max(2, size / 16);
+        paint.StrokeCap = Paint.CapRound;
+        for (int i = 0; i < 8; i++) {
+            float a = i * 3.14159265 / 4;
+            float dx = Math.Cos(a);
+            float dy = Math.Sin(a);
+            canvas.DrawLine(cx + dx * r * 0.66, cy + dy * r * 0.66, cx + dx * r * 0.95, cy + dy * r * 0.95, paint);
+        }
+    }
+}
+
+// A row that can be tapped: rounded, tinted while pressed.
+class Tile : Container {
+    Paint shade = new Paint();
+    int round;
+
+    public Tile(View child, int radius = 28, int padding = 16) : base(child, padding: padding, radius: radius) {
+        round = radius;
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        base.OnDraw(canvas);
+        if (Pressed && Enabled && OnClick != null) {
+            shade.Color = C.Pressed;
+            canvas.DrawRoundRect(0, 0, Width, Height, round, round, shade);
+        }
+    }
+}
+
+// A section: its entry on the left, its page on the right (made when
+// first shown).
+class Section {
+    public string Title;
+    public string Summary;
+    public int Glyph;
+    public int Color;
+    public Tile Entry;
+    public View Page;
+    public Func Make;
+
+    public Section(string title, string summary, int glyph, int color, Func make) {
+        Title = title;
+        Summary = summary;
+        Glyph = glyph;
+        Color = color;
+        Make = make;
+    }
+}
+
+delegate View Func();
+
+class Program {
+    Window window;
+    Section[] sections;
+    Wrapper page;
+    Section shown;
+
+    // --- the parts of a page ---
+
+    TextView Header(string text) {
+        return new TextView(text, size: 40, color: C.Title);
+    }
+
+    View Category(string text) {
+        return new Padding(new TextView(text, size: 18, color: C.Accent), left: 16, top: 24, bottom: 4);
+    }
+
+    // a title and a summary under it (none if null)
+    View Texts(string title, TextView summary, bool enabled = true) {
+        TextView t = new TextView(title, size: 24, color: enabled ? C.Title : C.Disabled);
+        if (summary == null) { return t; }
+        return new Column(spacing: 2, crossAxis: CrossAxis.Start, children: new View[] { t, summary });
+    }
+
+    TextView Summary(string text, bool enabled = true) {
+        return new TextView(text, size: 18, color: enabled ? C.Summary : C.Disabled);
+    }
+
+    // a preference with a switch at its end: the whole row toggles it
+    View SwitchPref(string title, TextView summary, Switch sw) {
+        Tile row = new Tile(new Row(spacing: 16, children: new View[] {
+            new Expanded(Texts(title, summary, sw.Enabled)),
+            sw
+        }));
+        if (sw.Enabled) { row.OnClick = v => { sw.Checked = !sw.Checked; }; }
+        return row;
+    }
+
+    // --- the sections ---
+
+    View Display() {
+        TextView level = Summary("");
+        int now = Settings.GetInt(Settings.Brightness, 50);
+        level.Text = $"{now}%";
+        Slider slider = new Slider(now, 0, 100, v => {
+            int p = (int)(v + 0.5);
+            level.Text = $"{p}%";
+            Settings.SetInt(Settings.Brightness, p);
+        }, color: C.Accent);
+        View brightness = new Tile(new Column(spacing: 8, crossAxis: CrossAxis.Stretch, children: new View[] {
+            Texts("Brightness level", level),
+            new Row(spacing: 12, children: new View[] {
+                new Icon(Glyph.Display, C.Summary, size: 28, bare: true),
+                new Expanded(slider),
+                new Icon(Glyph.Display, C.Summary, size: 40, bare: true)
+            })
+        }));
+
+        bool can = Settings.GetBool(Settings.GpuAvailable);
+        Switch gpu = new Switch(value: can && Settings.GetBool(Settings.Gpu), color: C.Accent);
+        gpu.Enabled = can;
+        TextView how = Summary("", can);
+        Action tell = () => {
+            how.Text = !can ? "The GPU isn't available: frames are drawn in software"
+                : gpu.Checked ? "The Mali-400 GPU draws the frames"
+                : "Frames are drawn in software, by the CPU";
+        };
+        tell();
+        gpu.OnChanged = on => {
+            Settings.SetBool(Settings.Gpu, on);
+            tell();
+        };
+
+        return new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
+            Category("Brightness"),
+            brightness,
+            Category("Rendering"),
+            SwitchPref("Draw with the GPU", how, gpu)
+        });
+    }
+
+    // --- the frame ---
+
+    Tile Entry(Section s) {
+        Tile t = new Tile(new Row(spacing: 20, children: new View[] {
+            new Icon(s.Glyph, s.Color),
+            new Expanded(new Column(spacing: 2, crossAxis: CrossAxis.Start, children: new View[] {
+                new TextView(s.Title, size: 24, color: C.Title),
+                new TextView(s.Summary, size: 18, color: C.Summary, maxLines: 1)
+            }))
+        }), radius: 36, padding: 20);
+        t.OnClick = v => Show(s);
+        return t;
+    }
+
+    void Show(Section s) {
+        if (shown == s) { return; }
+        if (shown != null) { shown.Entry.Color = 0; }
+        shown = s;
+        s.Entry.Color = C.Chosen;
+        if (s.Page == null) {
+            s.Page = new ScrollView(new Padding(new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
+                new Padding(Header(s.Title), left: 16, bottom: 8),
+                s.Make()
+            }), bottom: 32));
+        }
+        page.RemoveAll();
+        page.Add(s.Page);
+    }
+
+    void On(int what, int arg, string text) {
+        if (what == 0 || (Input.IsKey(what) && arg == 'q')) {
+            Looper.Quit();
+        }
+    }
+
+    void Main() {
+        sections = new Section[] {
+            new Section("Display", "Brightness, rendering", Glyph.Display, C.Display, Display),
+        };
+        Column list = new Column(spacing: 4, crossAxis: CrossAxis.Stretch);
+        foreach (Section s in sections) {
+            s.Entry = Entry(s);
+            list.Add(s.Entry);
+        }
+        page = new Wrapper();
+        window = new Window(new Container(color: C.Background, child: new Row(crossAxis: CrossAxis.Stretch, children: new View[] {
+            new Container(width: 440, color: C.Pane, padding: 24, child: new Column(crossAxis: CrossAxis.Stretch, spacing: 24, children: new View[] {
+                new Padding(new TextView("Settings", size: 44, color: C.Title), left: 20, top: 16),
+                new Expanded(new ScrollView(list))
+            })),
+            new Expanded(new Padding(page, left: 32, right: 48, top: 40))
+        })));
+        window.Handler = On;
+        Show(sections[0]);
+    }
+}

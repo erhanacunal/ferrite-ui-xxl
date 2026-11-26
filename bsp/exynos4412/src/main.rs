@@ -33,6 +33,7 @@ mod gpu;
 mod net;
 mod out;
 mod procs;
+mod settings;
 mod shaders;
 mod storage;
 mod touch;
@@ -104,6 +105,9 @@ fn main(_args: BootArgs) -> ! {
     cpu::start_cycle_counter();
 
     let stored = storage::init();
+    if stored {
+        settings::load();
+    }
     Gic::new().init();
     embassy::init();
     cpu::enable_irq();
@@ -340,6 +344,14 @@ impl ferrite_vm::System for BoardSystem {
     fn recents(&self) {
         display::recents();
     }
+
+    fn setting(&self, key: &str) -> Option<String> {
+        settings::get(key)
+    }
+
+    fn set_setting(&self, key: &str, value: &str) -> bool {
+        settings::set(key, value)
+    }
 }
 
 static SYSTEM: BoardSystem = BoardSystem;
@@ -371,7 +383,11 @@ impl ferrite_vm::Files for BoardFiles {
     fn list(&self, app: &str) -> alloc::vec::Vec<String> {
         let files = storage::list(&Self::dir(app)).unwrap_or_default();
         // (a write cut short leaves `NAME.new`)
-        files.into_iter().map(|f| f.0).filter(|n| !n.ends_with(".new")).collect()
+        files
+            .into_iter()
+            .map(|f| f.0)
+            .filter(|n| !n.ends_with(".new"))
+            .collect()
     }
 }
 
@@ -400,6 +416,7 @@ async fn keys_task() {
     let mut idle_since: Option<Instant> = None;
     loop {
         keys();
+        settings::service();
         if let Some(mode) = procs::restart_requested() {
             restart(mode);
         }

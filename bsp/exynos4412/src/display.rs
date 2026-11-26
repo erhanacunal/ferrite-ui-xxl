@@ -61,10 +61,6 @@ use crate::gpu;
 use crate::out::say;
 use crate::procs;
 
-/// The backlight while developing: 6 % (15 / 255), to spare the battery
-/// (the HAL's default is much brighter).
-const BRIGHTNESS: u8 = 15;
-
 pub const PANEL: Timing = LTN101AL03;
 /// The status bar's height (a multiple of 16: a GPU target's).
 pub const BAR_HEIGHT: usize = 32;
@@ -184,9 +180,12 @@ struct Shown {
     alpha: u8,
 }
 
-/// Frames played by the GPU when it is up (else in software); HTTP
-/// `POST /api/gpu?on=0|1` switches it, for A/B screenshots and timing.
+/// Frames played by the GPU when it is up (else in software); the setting
+/// `gpu` (`settings`, kept) and HTTP `POST /api/gpu?on=0|1` (not kept,
+/// for A/B screenshots and timing) switch it.
 pub static GPU: AtomicBool = AtomicBool::new(true);
+/// Whether the GPU passed its self-test (its player runs): `GPU` can be on.
+pub static GPU_OK: AtomicBool = AtomicBool::new(false);
 /// Draw the shown frames again (after [`GPU`] changed).
 pub static REDRAW: AtomicBool = AtomicBool::new(false);
 
@@ -261,7 +260,7 @@ pub fn init(mct: Mct, pmic: Max77686) -> Result<Display, display::Error> {
     while mct.count() < end {
         core::hint::spin_loop();
     }
-    display::set_brightness(BRIGHTNESS);
+    display::set_brightness(crate::settings::backlight());
     SCANNED.lock()[0] = layer(&blank, 0, 0, 255);
     say!(
         "display: {}x{}, {} framebuffers",
@@ -274,6 +273,7 @@ pub fn init(mct: Mct, pmic: Max77686) -> Result<Display, display::Error> {
         }
     );
     let gpu = gpu::start(mct, &blank, pmic);
+    GPU_OK.store(gpu.is_some(), Ordering::Relaxed);
     // the frame interrupt, to this core
     fimd.enable_frame_interrupt();
     let gic = Gic::new();

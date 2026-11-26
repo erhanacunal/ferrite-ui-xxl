@@ -1718,6 +1718,49 @@ impl ferrite_vm::System for FakeSystem {
     fn recents(&self) {
         SYSTEM_CALLS.lock().unwrap().1 += 1;
     }
+    fn setting(&self, key: &str) -> Option<String> {
+        (key == "brightness").then(|| SETTING.lock().unwrap().clone())
+    }
+    fn set_setting(&self, key: &str, value: &str) -> bool {
+        let ok = key == "brightness" && value.parse::<u8>().is_ok_and(|b| b <= 100);
+        if ok {
+            *SETTING.lock().unwrap() = value.into();
+        }
+        ok
+    }
+}
+
+/// `FakeSystem`'s one setting, "brightness".
+static SETTING: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+#[test]
+fn settings_service() {
+    *SETTING.lock().unwrap() = "40".into();
+    let fw = framework();
+    let run = |perms: u32, system: bool, src: &str| {
+        let app = build_pkg("com.app", src, std::slice::from_ref(&fw), perms, &[]).unwrap();
+        let mut vm = Vm::new(load(vec![fw.clone(), app]).unwrap(), Limits::default());
+        if system {
+            vm.system = Some(&FAKE_SYSTEM);
+        }
+        let mut host = Rec::default();
+        let r = vm.run_main(&mut host).map_err(|f| f.fault);
+        (host.log, r)
+    };
+    let read = r#"class Program { void Main() {
+        Debug.Log(Settings.Get(Settings.Brightness) + " " + Settings.GetInt("brightness", 7) + " "
+            + (Settings.Get("none") == null) + " " + Settings.GetBool("none", true));
+    } }"#;
+    // reading needs nothing; without a system there are none
+    assert_eq!(run(0, true, read), (vec!["40 40 true true".to_string()], Ok(())));
+    assert_eq!(run(0, false, read), (vec![" 7 true true".to_string()], Ok(())));
+    let write = r#"class Program { void Main() {
+        Debug.Log("" + Settings.SetInt(Settings.Brightness, 75) + " " + Settings.Set("brightness", "x")
+            + " " + Settings.Set("none", "1") + " " + Settings.GetInt(Settings.Brightness));
+    } }"#;
+    assert_eq!(run(permissions::SETTINGS, true, write), (vec!["true false false 75".to_string()], Ok(())));
+    // changing one needs the permission
+    assert_eq!(run(0, true, write).1, Err(Fault::PermissionDenied));
 }
 
 static FAKE_SYSTEM: FakeSystem = FakeSystem;

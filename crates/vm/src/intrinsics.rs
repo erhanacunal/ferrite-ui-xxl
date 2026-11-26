@@ -66,6 +66,8 @@ enum Op {
     SystemFront,
     SystemHome,
     SystemRecents,
+    SettingGet,
+    SettingSet,
     FileRead,
     FileWrite,
     FileDelete,
@@ -134,6 +136,7 @@ const PROCESS: &str = "Ferrite.Process";
 const SYSTEM: &str = "Ferrite.System";
 const SCREEN: &str = "Ferrite.Screen";
 const FILES: &str = "Ferrite.Files";
+const SETTINGS: &str = "Ferrite.Settings";
 const IMAGE: &str = "Ferrite.Image";
 const VIEW: &str = "Ferrite.View";
 
@@ -186,6 +189,8 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (SYSTEM, "Front", Op::SystemFront, &[I], B),
     (SYSTEM, "Home", Op::SystemHome, &[], V),
     (SYSTEM, "Recents", Op::SystemRecents, &[], V),
+    (SETTINGS, "Get", Op::SettingGet, &[S], S),
+    (SETTINGS, "SetValue", Op::SettingSet, &[S, S], B),
     (FILES, "ReadFile", Op::FileRead, &[S], BS),
     (FILES, "WriteFile", Op::FileWrite, &[S, BS], B),
     (FILES, "DeleteFile", Op::FileDelete, &[S], B),
@@ -256,10 +261,11 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
 ];
 
 /// The permission intrinsic `id` (with `BIT`) needs: `Ferrite.System`'s
-/// `apps`.
+/// `apps`, changing a setting `settings`.
 pub fn permission(id: u32) -> u32 {
     match TABLE.get((id & !BIT) as usize) {
         Some((SYSTEM, ..)) => ferrite_format::permissions::APPS,
+        Some((SETTINGS, _, Op::SettingSet, ..)) => ferrite_format::permissions::SETTINGS,
         _ => 0,
     }
 }
@@ -766,6 +772,17 @@ impl Vm {
                     s.recents();
                 }
                 0
+            }
+            Op::SettingGet => {
+                let key = self.text(a(0))?;
+                match self.system.and_then(|s| s.setting(&key)) {
+                    Some(v) => self.new_string(v.as_bytes())?,
+                    None => 0,
+                }
+            }
+            Op::SettingSet => {
+                let (key, value) = (self.text(a(0))?, self.text(a(1))?);
+                self.system.is_some_and(|s| s.set_setting(&key, &value)) as u32
             }
             Op::FileRead => {
                 let name = self.text(a(0))?;

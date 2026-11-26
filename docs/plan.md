@@ -1055,6 +1055,24 @@ opaque.
   by their translation) and `Insert`. The frame clock was the panel's
   vsync already (`Vm::vsync`). Left: a faded group as one layer, a clip
   that turns (both in gfx and the GPU player).
+- 2026-11-26: Settings, its first section (the user's choice: like
+  Android's, section by section). `Ferrite.Settings` (`lib/Settings.fr`,
+  Android's Settings.System: values by key, any app reads them, changing
+  one needs the permission `settings`): `System::setting` /
+  `set_setting`. On the board `settings.rs`: `brightness` (0-100 %, the
+  backlight, applied by CPU0, the PWM being its) and `gpu` (on / off,
+  `display::GPU`; on only if the GPU passed its self-test,
+  `gpu.available`), in `xxl/settings.txt`, read at boot (the backlight
+  6 % until one is set, as before), written a second after the last
+  change (a slider sets many). The sim keeps a brightness of its own
+  and no GPU. `examples/settings` (`ferrite.settings`, in the image's
+  `SYSTEM`): Android's tablet layout, Material 3's dark colors, the
+  sections on the left (a round icon drawn in the language, a title, a
+  summary; the chosen one in a pill), the page on the right (category
+  headers, preference rows: a switch row toggles from anywhere on it, a
+  slider row). Section 1: Display (the brightness slider, the GPU
+  switch). Golden test `settings`, lang test `settings_service`. Next
+  sections: network, apps, storage, about.
 - 2026-11-26: phase 6 begun: the apps' own files (the user's choice).
   `Vm::files` (`ferrite_vm::Files`: read, write, delete, list, by the
   app's package id, the last module loaded): `Ferrite.Files`
