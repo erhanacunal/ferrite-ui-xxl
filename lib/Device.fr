@@ -23,6 +23,12 @@ public class Device {
     public static string WifiDns => "wifi.dns";
     // the name the device gives itself on the network
     public static string HostName => "hostname";
+    // the storage (Android's StorageStatsManager), in KiB: its size, what
+    // is free, the system's own files (the apps' are the PackageManager's:
+    // PackageInfo.Size, DataSize)
+    public static string StorageTotal => "storage.total";
+    public static string StorageFree => "storage.free";
+    public static string StorageSystem => "storage.system";
 
     public static extern string Info(string key);
 

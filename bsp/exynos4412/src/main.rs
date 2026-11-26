@@ -347,6 +347,14 @@ impl ferrite_vm::System for BoardSystem {
         match key {
             "time.source" => Some(String::from(clock::source())),
             "time.synced" => clock::synced().map(|s| s.to_string()),
+            // KiB: USERDATA's size, free, the system's files (WiFi's,
+            // the saved firmware)
+            "storage.total" => storage::usage().map(|u| (u.0 / 1024).to_string()),
+            "storage.free" => storage::usage().map(|u| (u.1 / 1024).to_string()),
+            "storage.system" => {
+                let bytes = storage::tree_size(storage::SYSTEM_DIR) + storage::tree_size("ferrite");
+                Some((bytes / 1024).to_string())
+            }
             _ => net::info(key),
         }
     }

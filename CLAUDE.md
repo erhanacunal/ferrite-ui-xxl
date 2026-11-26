@@ -155,7 +155,8 @@ Working branch: `main`.
   `Preferences.fr` (SharedPreferences on a `NAME.prefs`), `Settings.fr`
   (the system's settings by key: `System::setting` / `set_setting`, the
   permission `settings` to change one), `Device.fr` (facts by key:
-  `System::info`, the WiFi's from `net::info`), `Wifi.fr` (Android's
+  `System::info`, the WiFi's from `net::info`, the storage's from
+  `storage::usage` / `tree_size`), `Wifi.fr` (Android's
   WifiManager on those keys: scan, networks, connect, forget),
   `PackageManager.fr` (Android's: `System::packages` / `package` /
   `uninstall` / `stop`, the board's `apps.rs`; `System.Apps` is built on

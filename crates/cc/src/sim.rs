@@ -39,6 +39,12 @@ const SLICE: u64 = 1 << 20;
 const INSETS: i32 = -6;
 /// `Ferrite.Input.Notice`: for the user, the text; arg its kind.
 const NOTICE: i32 = -7;
+/// The sim's USERDATA (KiB): its size, what is used besides the
+/// packages and their files (the journal, others'), the system's files.
+const SIM_STORAGE_KB: u64 = 4 * 1024 * 1024;
+const SIM_USED_KB: u64 = 1_310_720;
+const SIM_SYSTEM_KB: u64 = 18_250;
+
 /// `Ferrite.Input.PackagesChanged`: to every process, a package's id.
 const PACKAGES_CHANGED: i32 = -8;
 /// `Ferrite.Input.NoticeError`: a title and the reason (an error dialog).
@@ -741,6 +747,17 @@ impl ferrite_vm::System for SimSystem {
                 "wifi.dns" if s.dns == "auto" => joined.map(|_| "10.0.2.3".to_string())?,
                 "wifi.dns" => s.dns.clone(),
                 "time.source" => if s.time_manual { "manual" } else { "network" }.into(),
+                // KiB: a 4 GiB USERDATA; the installed packages and the
+                // apps' files take of it
+                "storage.total" => SIM_STORAGE_KB.to_string(),
+                "storage.free" => {
+                    let apps: u64 = (s.packages.iter())
+                        .filter(|p| p.installed)
+                        .map(|p| p.size + crate::files::list(&p.id).len() as u64 * 4096)
+                        .sum();
+                    (SIM_STORAGE_KB - SIM_USED_KB - apps / 1024).to_string()
+                }
+                "storage.system" => SIM_SYSTEM_KB.to_string(),
                 _ => return None,
             })
         })

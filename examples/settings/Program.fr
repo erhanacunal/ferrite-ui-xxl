@@ -15,7 +15,9 @@ using Ferrite;
 // draws the frames), Date & time (Ferrite.Clock: from the network or set
 // by hand, the time zone, 24-hour time), Apps (Ferrite.PackageManager:
 // the apps and the system's packages, an app's info: open, force stop,
-// uninstall, its storage, permissions, what it requires).
+// uninstall, its storage, permissions, what it requires), Storage (what
+// is used, by what: the PackageManager's apps and their data, Device's
+// numbers).
 
 // The colors (Material 3's dark scheme).
 class C {
@@ -32,6 +34,12 @@ class C {
     public static int Network => 0xff8ab4f8;
     public static int Time => 0xff81c995;
     public static int Apps => 0xff78d9ec;
+    public static int Storage => 0xffc58af9;
+    // the storage's parts
+    public static int AppsPart => 0xff8ab4f8;
+    public static int DataPart => 0xff81c995;
+    public static int SystemPart => 0xfffdd663;
+    public static int OtherPart => 0xff938f99;
 }
 
 // What a section's icon shows.
@@ -40,6 +48,7 @@ class Glyph {
     public static int Wifi => 1;
     public static int Clock => 2;
     public static int Apps => 3;
+    public static int Storage => 4;
 }
 
 // A section's icon: a disc of its color, a glyph on it (`size`: the
@@ -103,6 +112,7 @@ class Icon : View {
         if (glyph == Glyph.Wifi) { Wifi(canvas, cx, cy, r, ink); }
         if (glyph == Glyph.Clock) { Dial(canvas, cx, cy, r, ink); }
         if (glyph == Glyph.Apps) { Grid(canvas, cx, cy, r, ink); }
+        if (glyph == Glyph.Storage) { Shelves(canvas, cx, cy, r, ink); }
         if (locked) { Lock(canvas, cx + r * 0.55, cy + r * 0.45, r * 0.42, ink); }
     }
 
@@ -143,6 +153,20 @@ class Icon : View {
         canvas.DrawCircle(cx, cy, r * 0.85, paint);
         canvas.DrawLine(cx, cy, cx, cy - r * 0.55, paint);
         canvas.DrawLine(cx, cy, cx + r * 0.4, cy + r * 0.2, paint);
+    }
+
+    // three bars, a hole at each one's start (Android's storage)
+    void Shelves(Canvas canvas, float cx, float cy, float r, int ink) {
+        float w = r * 1.5;
+        float h = r * 0.42;
+        float g = r * 0.12;
+        for (int i = 0; i < 3; i++) {
+            float y = cy - h * 1.5 - g + i * (h + g);
+            paint.Color = ink;
+            canvas.DrawRoundRect(cx - w / 2, y, cx + w / 2, y + h, h * 0.25, h * 0.25, paint);
+            paint.Color = 0xffc58af9;
+            canvas.DrawCircle(cx - w / 2 + h * 0.6, y + h / 2, h * 0.17, paint);
+        }
     }
 
     // four rounded squares (Android's apps)
@@ -206,6 +230,8 @@ class Section {
     public Func Make;
     // the page's numbers read again (every two seconds while it shows)
     public Action Refresh;
+    // called each time the section shows (its page made)
+    public Action Shown;
 
     public Section(string title, string summary, int glyph, int color, Func make) {
         Title = title;
@@ -245,6 +271,69 @@ class LetterIcon : View {
         int t = size * 11 / 20;
         int w = Screen.TextWidth(letter, t);
         canvas.DrawText((Width - w) / 2, Height / 2 + t * 36 / 100, letter, t, C.OnIcon);
+    }
+}
+
+// A part's color, a dot.
+class Swatch : View {
+    Paint paint = new Paint();
+    int color;
+
+    public Swatch(int color) {
+        this.color = color;
+    }
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(int.Max(minWidth, 40), int.Max(minHeight, 16));
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        paint.Style = Paint.Fill;
+        paint.Color = color;
+        canvas.DrawCircle(Width / 2.0, Height / 2.0, 8, paint);
+    }
+}
+
+// A bar of parts one after the other (the storage used, by what), the
+// track left over.
+class UsageBar : View {
+    Paint paint = new Paint();
+    float[] parts = new float[0];
+    int[] colors = new int[0];
+    int height;
+    int track;
+
+    public UsageBar(int height = 12, int track = 0xff4a4458) {
+        this.height = height;
+        this.track = track;
+    }
+
+    // the parts' fractions of the whole, their colors
+    public void Set(float[] parts, int[] colors) {
+        this.parts = parts;
+        this.colors = colors;
+        Invalidate();
+    }
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(maxWidth < View.Unbounded ? maxWidth : 200, height);
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        float r = Height / 2.0;
+        paint.Style = Paint.Fill;
+        paint.Color = track;
+        canvas.DrawRoundRect(0, 0, Width, Height, r, r, paint);
+        // the last first, each from the start: each part's end rounded
+        float sum = 0;
+        for (int i = 0; i < parts.Length; i++) { sum += parts[i]; }
+        for (int i = parts.Length - 1; i >= 0; i--) {
+            float end = (sum < 1 ? sum : 1.0) * Width;
+            sum -= parts[i];
+            if (end - sum * Width < 0.5) { continue; }
+            paint.Color = colors[i];
+            canvas.DrawRoundRect(0, 0, end > Height ? end : (float)Height, Height, r, r, paint);
+        }
     }
 }
 
@@ -743,6 +832,145 @@ class Program {
         return appsPage;
     }
 
+    // --- Storage ---
+
+    Section storage;
+    // the section's page: the parts, or the apps by size
+    Wrapper storagePage;
+
+    // `kb` KiB as Android tells sizes
+    string KbText(int kb) {
+        if (kb < 1024) { return kb + " KB"; }
+        if (kb < 1024 * 1024) {
+            int t = (kb * 10 + 512) / 1024;
+            return t / 10 + "." + t % 10 + " MB";
+        }
+        int g = (kb / 1024 * 10 + 512) / 1024;
+        return g / 10 + "." + g % 10 + " GB";
+    }
+
+    int Kb(int bytes) {
+        return (bytes + 1023) / 1024;
+    }
+
+    string StorageSummary() {
+        int total = Device.InfoInt(Device.StorageTotal);
+        int free = Device.InfoInt(Device.StorageFree);
+        if (total <= 0) { return "Not available"; }
+        int used = (int)((float)(total - free) * 100 / total + 0.5);
+        return $"{used}% used, {KbText(free)} free";
+    }
+
+    // what a package takes of the storage: its module if installed (the
+    // image's is in the firmware), its files
+    int Taken(PackageInfo p) {
+        return (p.IsInstalled ? p.Size : 0) + p.DataSize;
+    }
+
+    View PartRow(string title, int kb, int total, int color, bool open) {
+        UsageBar bar = new UsageBar(height: 6);
+        bar.Set(new float[] { total > 0 ? (float)kb / total : 0.0 }, new int[] { color });
+        Tile row = new Tile(new Row(spacing: 20, children: new View[] {
+            new Swatch(color),
+            new Expanded(new Column(spacing: 8, crossAxis: CrossAxis.Stretch, children: new View[] {
+                new Row(children: new View[] {
+                    new Expanded(new TextView(title, size: 24, color: C.Title)),
+                    new TextView(KbText(kb), size: 18, color: C.Summary)
+                }),
+                bar
+            }))
+        }));
+        if (open) { row.OnClick = v => ShowBySize(); }
+        return row;
+    }
+
+    // Android's Storage: what is used of it, by what
+    void ShowStorage() {
+        storagePage.RemoveAll();
+        int total = Device.InfoInt(Device.StorageTotal);
+        int free = Device.InfoInt(Device.StorageFree);
+        storage.SummaryView.Text = StorageSummary();
+        if (total <= 0) {
+            storagePage.Add(new Padding(Summary("The device's storage can't be read."), left: 16, top: 8));
+            return;
+        }
+        int used = total - free;
+        int appsKb = 0;
+        int dataKb = 0;
+        foreach (PackageInfo p in PackageManager.GetInstalledPackages()) {
+            if (p.IsInstalled) { appsKb += Kb(p.Size); }
+            dataKb += Kb(p.DataSize);
+        }
+        int systemKb = Device.InfoInt(Device.StorageSystem);
+        int otherKb = int.Max(0, used - appsKb - dataKb - systemKb);
+        float all = total;
+        UsageBar bar = new UsageBar(height: 16);
+        bar.Set(new float[] { appsKb / all, dataKb / all, systemKb / all, otherKb / all },
+            new int[] { C.AppsPart, C.DataPart, C.SystemPart, C.OtherPart });
+        storagePage.Add(new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
+            new Padding(new Column(spacing: 4, crossAxis: CrossAxis.Stretch, children: new View[] {
+                new TextView(KbText(used), size: 44, color: C.Title),
+                Summary($"used of {KbText(total)}"),
+                new Padding(bar, top: 16, bottom: 8),
+                Summary($"{KbText(free)} free")
+            }), left: 16, right: 16, top: 8),
+            Category("Used by"),
+            PartRow("Apps", appsKb, total, C.AppsPart, true),
+            PartRow("App data", dataKb, total, C.DataPart, true),
+            PartRow("System", systemKb, total, C.SystemPart, false),
+            PartRow("Other", otherKb, total, C.OtherPart, false),
+            new Padding(Summary("System: the WiFi's files and the saved firmware. Other: the file "
+                + "system's journal and files no app owns. The system's own apps are in the firmware."),
+                left: 16, right: 16, top: 16)
+        }));
+    }
+
+    // the apps that take storage, the most first (Android's Storage > Apps)
+    void ShowBySize() {
+        PackageInfo[] all = PackageManager.GetInstalledPackages();
+        // by what they take (insertion: a few)
+        for (int i = 1; i < all.Length; i++) {
+            PackageInfo p = all[i];
+            int j = i;
+            while (j > 0 && Taken(all[j - 1]) < Taken(p)) {
+                all[j] = all[j - 1];
+                j--;
+            }
+            all[j] = p;
+        }
+        Column rows = new Column(crossAxis: CrossAxis.Stretch);
+        foreach (PackageInfo p in all) {
+            if (Taken(p) == 0) { continue; }
+            string id = p.Id;
+            string parts = p.IsInstalled ? $"app {KbText(Kb(p.Size))}, data {KbText(Kb(p.DataSize))}"
+                : $"data {KbText(Kb(p.DataSize))}";
+            Tile row = new Tile(new Row(spacing: 20, children: new View[] {
+                new LetterIcon(p.Label, id),
+                new Expanded(Texts(p.Label, Summary(parts))),
+                new TextView(KbText(Kb(Taken(p))), size: 18, color: C.Summary)
+            }));
+            row.OnClick = v => {
+                Show(apps);
+                ShowApp(id);
+            };
+            rows.Add(row);
+        }
+        TextView back = new TextView("‹  Storage", size: 20, color: C.Accent);
+        back.OnClick = v => ShowStorage();
+        storagePage.RemoveAll();
+        storagePage.Add(new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
+            new Padding(back, left: 16, bottom: 4),
+            Category("Apps, by the storage they take"),
+            rows
+        }));
+    }
+
+    View StorageSection() {
+        storagePage = new Wrapper();
+        storage.Shown = ShowStorage;
+        return storagePage;
+    }
+
     // --- Date & time ---
 
     Section time;
@@ -967,6 +1195,7 @@ class Program {
         }
         page.RemoveAll();
         page.Add(s.Page);
+        if (s.Shown != null) { s.Shown(); }
     }
 
     // the page showing read again, every two seconds
@@ -981,17 +1210,20 @@ class Program {
         }
         // the apps' list again (one shows the app's info: refreshed anyway)
         if (Input.IsPackagesChanged(what) && appsPage != null && infoId == null) { ShowList(); }
+        if (Input.IsPackagesChanged(what) && shown == storage) { ShowStorage(); }
     }
 
     void Main() {
         network = new Section("Network & internet", NetworkSummary(), Glyph.Wifi, C.Network, Network);
         time = new Section("Date & time", TimeSummary(), Glyph.Clock, C.Time, DateTimePage);
         apps = new Section("Apps", "Installed apps, their storage", Glyph.Apps, C.Apps, AppsSection);
+        storage = new Section("Storage", StorageSummary(), Glyph.Storage, C.Storage, StorageSection);
         sections = new Section[] {
             network,
             new Section("Display", "Brightness, rendering", Glyph.Display, C.Display, Display),
             time,
-            apps
+            apps,
+            storage
         };
         Column list = new Column(spacing: 4, crossAxis: CrossAxis.Stretch);
         foreach (Section s in sections) {

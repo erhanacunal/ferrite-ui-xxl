@@ -219,6 +219,8 @@ carry no state).
   `Uninstall(id)` (null, or why not: a system package, one another
   requires; an update goes back to the image's), `ClearData(id)`,
   `ForceStop(id)` (how many processes), never on the caller itself.
+  The storage's size and what is free: `Device.StorageTotal` /
+  `StorageFree` / `StorageSystem` (KiB).
   Every process hears of a package installed or removed:
   `Input.IsPackagesChanged(what)`, its id the text (the launcher lists
   its apps again).

@@ -572,7 +572,14 @@ fn apps() {
     s.tap(220, 477);
     s.run_for(SECOND);
     g.step(&s, "1-list", &[SETTINGS]);
-    // FreeCell's info
+    // the storage, the apps by size
+    s.tap(220, 572);
+    s.run_for(SECOND);
+    g.step(&s, "1a-storage", &[SETTINGS]);
+    s.tap(700, 370);
+    s.run_for(SECOND);
+    g.step(&s, "1b-by-size", &[SETTINGS]);
+    // FreeCell's info, in Apps
     s.tap(600, 219);
     s.run_for(SECOND);
     g.step(&s, "2-info", &[SETTINGS]);

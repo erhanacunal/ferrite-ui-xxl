@@ -1055,6 +1055,13 @@ opaque.
   by their translation) and `Insert`. The frame clock was the panel's
   vsync already (`Vm::vsync`). Left: a faded group as one layer, a clip
   that turns (both in gfx and the GPU player).
+- 2026-11-26: Settings, section 5: Storage (Android's). `Device` keys
+  `storage.total` / `storage.free` (KiB: the ext4's own counts,
+  `storage::usage`) and `storage.system` (`system/` and `ferrite/`,
+  `storage::tree_size`); the apps and their data from the
+  PackageManager, Other the rest (the journal, xl's files). A bar of the
+  parts, a row each; Apps / App data open the apps by what they take,
+  one opens its info in Apps. On the board: 102.8 MB used of 13.5 GB.
 - 2026-11-26: the PackageManager (Android's), and Settings' section 4:
   Apps. `System` (Rust) has `packages()` / `package(id)` (a
   `ferrite_vm::PackageInfo`, `PackageInfo::of` a module) / `uninstall` /

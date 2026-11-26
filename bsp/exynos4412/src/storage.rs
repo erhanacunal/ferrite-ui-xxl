@@ -225,6 +225,42 @@ pub fn remove(dir: &str, name: &str) -> Result<bool, String> {
     .map_err(error_text)
 }
 
+/// USERDATA's size and what is free of it, in bytes.
+pub fn usage() -> Option<(u64, u64)> {
+    let s = with(|fs| Ok(fs.stats())).ok()?;
+    let block = ext4_rs::BLOCK_SIZE as u64;
+    Some((s.blocks * block, s.free_blocks * block))
+}
+
+/// The bytes of the files under `dir`, its directories' too (0 when it
+/// isn't there).
+pub fn tree_size(dir: &str) -> u64 {
+    fn walk(fs: &mut Fs, ino: u32, depth: u32) -> Result<u64, E> {
+        let mut found = Vec::new();
+        fs.read_dir(ino, |e| {
+            if e.name != b"." && e.name != b".." && e.kind != Kind::Other {
+                found.push((e.ino, e.kind));
+            }
+            true
+        })?;
+        let mut total = 0;
+        for (ino, kind) in found {
+            total += match kind {
+                Kind::Dir if depth < 8 => walk(fs, ino, depth + 1)?,
+                Kind::Dir => 0,
+                _ => fs.metadata(ino)?.size,
+            };
+        }
+        Ok(total)
+    }
+    let at = format!("/{dir}").to_ascii_lowercase();
+    with(|fs| match fs.lookup(&at)? {
+        Some(ino) => walk(fs, ino, 0),
+        None => Ok(0),
+    })
+    .unwrap_or(0)
+}
+
 /// The files in `dir`: (name, size). Empty when it isn't there.
 pub fn list(dir: &str) -> Result<Vec<(String, u64)>, String> {
     let at = format!("/{dir}").to_ascii_lowercase();
