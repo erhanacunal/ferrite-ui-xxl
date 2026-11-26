@@ -372,6 +372,22 @@ pub trait System {
         let _ = text;
         false
     }
+    /// Plays `pcm` for process `pid` (`Ferrite.Sound.Play`) at `volume`
+    /// (0 to 1, times the system's volume), again and again when
+    /// `looping`: the sound's id, 0 if this system has no sound.
+    fn sound_play(&self, pid: u32, pcm: &alloc::sync::Arc<ferrite_audio::Pcm>, volume: f32, looping: bool) -> u32 {
+        let _ = (pid, pcm, volume, looping);
+        0
+    }
+    /// Stops sound `id`, one of process `pid`'s.
+    fn sound_stop(&self, pid: u32, id: u32) {
+        let _ = (pid, id);
+    }
+    /// Whether sound `id` still plays.
+    fn sound_playing(&self, id: u32) -> bool {
+        let _ = id;
+        false
+    }
 }
 
 /// The most a clipboard holds (bytes of UTF-8).
@@ -597,6 +613,9 @@ pub struct Vm {
     /// entry goes when the collector frees its object (a frame that draws
     /// it keeps its own reference)
     pub(crate) images: alloc::collections::BTreeMap<u32, alloc::sync::Arc<ferrite_gfx::Image>>,
+    /// each `Ferrite.Sound` object's frames, by its handle (as an image's
+    /// pixels; one playing keeps its own)
+    pub(crate) sounds: alloc::collections::BTreeMap<u32, alloc::sync::Arc<ferrite_audio::Pcm>>,
     /// each `Ferrite.View` object's render node, by its handle: the list
     /// its last drawing recorded and its box in its parent; goes with its
     /// object, as an image's pixels
@@ -711,6 +730,7 @@ impl Vm {
             drawing: ferrite_gfx::List::new(),
             shown: None,
             images: alloc::collections::BTreeMap::new(),
+            sounds: alloc::collections::BTreeMap::new(),
             nodes: alloc::collections::BTreeMap::new(),
             recording: Vec::new(),
             depth: 0,
@@ -1669,6 +1689,7 @@ impl Vm {
             messages,
             handler,
             images,
+            sounds,
             nodes,
             ..
         } = self;
@@ -1698,6 +1719,7 @@ impl Vm {
         );
         // freed handles are reused only by later allocations
         images.retain(|&h, _| heap.is_live(h));
+        sounds.retain(|&h, _| heap.is_live(h));
         nodes.retain(|&h, _| heap.is_live(h));
     }
 

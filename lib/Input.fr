@@ -32,6 +32,11 @@ public class Input {
     public static bool IsPackagesChanged(int what) { return what == -8; }
     public static int PackageAdded => 0;
     public static int PackageRemoved => 1;
+    // the system's volume changed (the volume keys, Settings), to every
+    // process: arg the new one, 0 to 100 (Android's VOLUME_CHANGED; the
+    // status bar shows it)
+    public static int VolumeChanged => -9;
+    public static bool IsVolumeChanged(int what) { return what == -9; }
     public static int X(int arg) { return arg & 4095; }
     public static int Y(int arg) { return (arg >> 12) & 4095; }
     // which finger, from 0 (several may touch at once)

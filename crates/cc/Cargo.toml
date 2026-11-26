@@ -20,4 +20,6 @@ ferrite-vm = { path = "../vm", features = ["prof"] }
 ferrite-gfx = { path = "../gfx" }
 # the sim (`sim.rs`, `fr sim`): the window manager and its compositor
 ferrite-wm = { path = "../wm" }
+# the sim's sounds (`Ferrite.Sound`: mixed, unheard)
+ferrite-audio = { path = "../audio" }
 minifb = "0.29.0"

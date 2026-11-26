@@ -113,6 +113,22 @@ pub const NOTICE_ERROR: i32 = 1;
 /// (arg 1), its id the text; to every process.
 pub const PACKAGES_CHANGED: i32 = -8;
 
+/// `Ferrite.Input.VolumeChanged`: the system's volume, arg; to every
+/// process.
+pub const VOLUME_CHANGED: i32 = -9;
+
+/// Message `what` (`arg`, `text`) to every running process (Android's
+/// broadcasts).
+pub fn broadcast(what: i32, arg: i32, text: Option<&str>) {
+    let pids: Vec<u32> = (list().into_iter())
+        .filter(|p| p.running)
+        .map(|p| p.pid)
+        .collect();
+    for pid in pids {
+        let _ = send(Some(pid), Msg::new(what, arg, text.map(String::from)));
+    }
+}
+
 /// Tells every running process that package `id` was installed
 /// (`removed`: removed).
 pub fn packages_changed(id: &str, removed: bool) {

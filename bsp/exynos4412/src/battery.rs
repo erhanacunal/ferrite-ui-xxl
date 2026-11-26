@@ -104,6 +104,11 @@ pub fn service() {
     }
 }
 
+/// A charger is plugged in (charging, or full).
+pub fn plugged() -> bool {
+    matches!(STATUS.load(Ordering::Relaxed), CHARGING | FULL)
+}
+
 /// `Device` keys `battery.*` (`Ferrite.Battery`).
 pub fn info(key: &str) -> Option<String> {
     let known = |v: i32| (v >= 0).then(|| alloc::format!("{v}"));

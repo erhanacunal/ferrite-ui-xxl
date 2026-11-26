@@ -27,6 +27,7 @@
 extern crate alloc;
 
 mod apps;
+mod audio;
 mod clock;
 mod display;
 mod divide;
@@ -123,6 +124,8 @@ fn main(_args: BootArgs) -> ! {
     let touch = touch::init(Max77686::new(pmic_bus), mct)
         .inspect_err(|e| say!("touch: {e}"))
         .ok();
+    // the sound's output, playing silence (its pop now)
+    let sound = audio::init(Max77686::new(pmic_bus), settings::volume());
     if stored {
         net::start(Max77686::new(pmic_bus), mct);
     }
@@ -147,6 +150,9 @@ fn main(_args: BootArgs) -> ! {
     embassy::run(|spawner| {
         spawner.spawn(keys_task().unwrap());
         spawner.spawn(buttons::task().unwrap());
+        if sound {
+            spawner.spawn(audio::task().unwrap());
+        }
         if let Some(d) = panel {
             spawner.spawn(display::task(d).unwrap());
         }
@@ -294,6 +300,7 @@ async fn process_task(mut p: Proc, mct: Mct, at: usize) {
         t = mct.count();
     };
     RUNNING.fetch_sub(1, Ordering::Relaxed);
+    audio::stop_owner(p.pid);
     report(&p, &result);
 }
 
@@ -404,6 +411,18 @@ impl ferrite_vm::System for BoardSystem {
     fn set_clipboard(&self, text: &str) -> bool {
         *CLIPBOARD.lock() = String::from(text);
         true
+    }
+
+    fn sound_play(&self, pid: u32, pcm: &alloc::sync::Arc<ferrite_audio::Pcm>, volume: f32, looping: bool) -> u32 {
+        audio::play(pid, pcm, volume, looping)
+    }
+
+    fn sound_stop(&self, pid: u32, id: u32) {
+        audio::stop(pid, id);
+    }
+
+    fn sound_playing(&self, id: u32) -> bool {
+        audio::playing(id)
     }
 
     fn wall_offset_us(&self) -> i64 {

@@ -215,6 +215,10 @@ impl Sim {
             s.dns = "auto".into();
             s.battery_percent = true;
             s.screen_timeout = 300;
+            s.volume = 50;
+            s.stay_awake = true;
+            s.mixer.stop_all();
+            s.mixed_at = 0;
             s.clip = None;
         });
         Sim {
@@ -420,6 +424,12 @@ impl Sim {
             s.running = self.procs.iter().map(|p| (p.pid, p.app.clone())).collect();
             s.next_pid = self.last_pid + 1;
             s.now = self.now;
+            // the sounds as far as now
+            let frames = (self.now.saturating_sub(s.mixed_at) * u64::from(ferrite_audio::RATE) / 1_000_000) as usize;
+            if frames > 0 {
+                s.mixer.advance(frames);
+                s.mixed_at += frames as u64 * 1_000_000 / u64::from(ferrite_audio::RATE);
+            }
         });
         let now = self.now;
         let p = &mut self.procs[i];
@@ -460,6 +470,7 @@ impl Sim {
 
     fn end(&mut self, i: usize, result: String) {
         let p = self.procs.remove(i);
+        system_view(|s| s.mixer.stop_owner(p.pid));
         self.say(format!("[{}] {} ended: {result}", p.pid, p.app));
         // stopped by a fault or an exception: the app in front is told
         // (the next frame, the window manager without its window)
@@ -649,6 +660,14 @@ struct SystemView {
     /// `Settings.ScreenTimeout` (seconds, 0: never; the sim's screen
     /// doesn't sleep)
     screen_timeout: u32,
+    /// `Settings.Volume`
+    volume: u8,
+    /// `Settings.StayAwake`
+    stay_awake: bool,
+    /// `Ferrite.Sound`: what plays, mixed for nothing (no output), as far
+    /// as `mixed_at` (the clock's µs)
+    mixer: ferrite_audio::Mixer,
+    mixed_at: u64,
     /// `Ferrite.Clipboard` (every app's)
     clip: Option<String>,
     running: Vec<(u32, String)>,
@@ -817,6 +836,8 @@ impl ferrite_vm::System for SimSystem {
             "battery.percent" => Some(on_off(system_view(|s| s.battery_percent))),
             "time.zone" => Some(system_view(|s| s.zone).to_string()),
             "screen.timeout" => Some(system_view(|s| s.screen_timeout).to_string()),
+            "volume" => Some(system_view(|s| s.volume).to_string()),
+            "screen.stay_awake" => Some(on_off(system_view(|s| s.stay_awake))),
             "net.dns" => Some(system_view(|s| s.dns.clone())),
             _ => None,
         }
@@ -828,6 +849,18 @@ impl ferrite_vm::System for SimSystem {
 
     fn clipboard(&self) -> Option<String> {
         system_view(|s| s.clip.clone())
+    }
+
+    fn sound_play(&self, pid: u32, pcm: &std::sync::Arc<ferrite_audio::Pcm>, volume: f32, looping: bool) -> u32 {
+        system_view(|s| s.mixer.play(pid, pcm.clone(), volume, looping))
+    }
+
+    fn sound_stop(&self, pid: u32, id: u32) {
+        system_view(|s| s.mixer.stop(pid, id));
+    }
+
+    fn sound_playing(&self, id: u32) -> bool {
+        system_view(|s| s.mixer.playing(id))
     }
 
     fn set_clipboard(&self, text: &str) -> bool {
@@ -873,10 +906,21 @@ impl ferrite_vm::System for SimSystem {
                 system_view(|s| s.hour24 = v == "on");
                 true
             }
+            ("screen.stay_awake", v @ ("on" | "off")) => {
+                system_view(|s| s.stay_awake = v == "on");
+                true
+            }
             ("battery.percent", v @ ("on" | "off")) => {
                 system_view(|s| s.battery_percent = v == "on");
                 true
             }
+            ("volume", v) => match v.parse::<u8>() {
+                Ok(b) if b <= 100 => {
+                    system_view(|s| s.volume = b);
+                    true
+                }
+                _ => false,
+            },
             ("screen.timeout", v) => match v.parse::<u32>() {
                 Ok(t) if t == 0 || (10..=3600).contains(&t) => {
                     system_view(|s| s.screen_timeout = t);

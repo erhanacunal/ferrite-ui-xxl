@@ -249,8 +249,20 @@ carry no state).
   `image.Width` / `Height`; `Screen.DrawImage(image, x, y)` draws it,
   `Screen.DrawImageScaled(image, x, y, w, h)` stretched (nearest pixel),
   its alpha blended. The pixels go when the `Image` is unreferenced
-  (collected); a frame keeps what it draws (`examples/gallery`). A
-  frame is the whole picture. Shapes as Android's Canvas (float pixels,
+  (collected); a frame keeps what it draws (`examples/gallery`).
+  `Sound` (Android's SoundPool, `lib/Sound.fr`): `Sound.Load(name)` reads
+  a WAV of `res/` (PCM 8 to 32 bits, mono or stereo, any rate, up to a
+  minute; null if it can't), `FromBytes(data)`, `Tone(hz, millis)`;
+  `sound.Millis`; `sound.Play(volume = 1, loop = false)` gives a stream
+  id (0 where there is no sound), `Sound.Stop(id)`, `Sound.IsPlaying(id)`.
+  Several play at once, each at its volume times the system's
+  (`Settings.Volume`; the volume keys, `Input.VolumeChanged` to every
+  process); a process's stop when it ends. Decoded once at the output's
+  48 kHz (`crates/audio`: `decode_wav`, `tone`, the `Mixer`), kept by the
+  object's handle as an image's pixels (`Vm::sounds`); played by the
+  system (`System::sound_play` / `sound_stop` / `sound_playing`: the
+  board's `audio.rs`, the sim's mixer that nobody hears). Lang test
+  `sounds`, `examples/sounds`. A frame is the whole picture. Shapes as Android's Canvas (float pixels,
   anti-aliased): `Screen.DrawRect` / `DrawRoundRect(l, t, r, b, rx, ry)` /
   `DrawCircle` / `DrawOval` / `DrawArc(l, t, r, b, start, sweep,
   useCenter)` / `DrawLine(x0, y0, x1, y1)`, each with a `Paint`: `Color`,

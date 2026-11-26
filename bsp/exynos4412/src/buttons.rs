@@ -7,18 +7,22 @@
 //! - Power held 2 s: off once every key is up; with volume up held, a
 //!   restart; with volume down, a restart into fastboot (the HAL's
 //!   `PowerKeys`, which xl used). What the settings hold is saved first.
-//! - Volume up / down: a step at the press, then again every 100 ms while
-//!   held after 400 ms ([`volume`]).
+//! - Volume up / down: the system's volume a step (of 15) up or down, a
+//!   beep at it; at the press, then again every 100 ms while held after
+//!   400 ms ([`volume`]).
 //!
 //! The screen also sleeps after `screen.timeout` seconds (`settings`)
-//! without a touch or a key ([`touched`]).
+//! without a touch or a key ([`touched`]), unless a charger is plugged in
+//! and `screen.stay_awake` is on (Android's "Stay awake" while charging).
 
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use embassy_time::{Duration, Instant, Timer};
 use exynos_4412_rs::console;
 use exynos_4412_rs::drivers::gpio::{self, Pin, Pull};
 use exynos_4412_rs::drivers::power::{self, BootMode};
+use ferrite_audio::Pcm;
 
 use crate::display;
 use crate::out::say;
@@ -92,6 +96,7 @@ pub async fn task() {
     }
     touched();
     let (mut up, mut down) = (Key::default(), Key::default());
+    let beep = Arc::new(ferrite_audio::tone(1200, 40));
     let mut power_since: Option<u64> = None;
     let mut armed: Option<Action> = None;
     let mut released_since: Option<u64> = None;
@@ -136,13 +141,14 @@ pub async fn task() {
             for (key, held, step) in [(&mut up, plus, 1), (&mut down, minus, -1)] {
                 if key.repeats(held, now) {
                     touched();
-                    volume(step);
+                    volume(step, &beep);
                 }
             }
         }
         let timeout = u64::from(settings::screen_timeout()) * 1_000_000;
         if timeout != 0
             && !display::asleep()
+            && !(settings::stay_awake() && crate::battery::plugged())
             && now.saturating_sub(LAST_INPUT_US.load(Ordering::Relaxed)) >= timeout
         {
             say!("buttons: no touch for {} s: the screen sleeps", timeout / 1_000_000);
@@ -151,9 +157,21 @@ pub async fn task() {
     }
 }
 
-/// A volume key's step (+1 up, -1 down).
-fn volume(step: i32) {
-    say!("buttons: volume {}", if step > 0 { "up" } else { "down" });
+/// The volume's steps (Android's media volume has 15).
+const VOLUME_STEPS: i32 = 15;
+
+/// A volume key's step (+1 up, -1 down): the system's volume one step
+/// up or down, a short beep at it (`beep`) (the setting applied and told to every
+/// process by `settings::service`).
+fn volume(step: i32, beep: &Arc<Pcm>) {
+    let now = i32::from(settings::volume());
+    let at = ((now * VOLUME_STEPS + 50) / 100 + step).clamp(0, VOLUME_STEPS);
+    let v = ((at * 100 + VOLUME_STEPS / 2) / VOLUME_STEPS) as u8;
+    if settings::set("volume", &alloc::format!("{v}")) {
+        // (at once: the beep at it)
+        crate::audio::set_volume(v);
+    }
+    crate::audio::play(0, beep, 0.5, false);
 }
 
 fn act(action: Action) -> ! {

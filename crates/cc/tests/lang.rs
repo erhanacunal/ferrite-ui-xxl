@@ -1772,6 +1772,17 @@ impl ferrite_vm::System for FakeSystem {
     fn wall_offset_us(&self) -> i64 {
         849_017_109_250_000
     }
+    /// (stream 5 plays, whatever is asked)
+    fn sound_play(&self, pid: u32, pcm: &std::sync::Arc<ferrite_audio::Pcm>, volume: f32, looping: bool) -> u32 {
+        SOUNDS.lock().unwrap().push(format!("play {pid} {} {volume} {looping}", pcm.frames.len()));
+        5
+    }
+    fn sound_stop(&self, pid: u32, id: u32) {
+        SOUNDS.lock().unwrap().push(format!("stop {pid} {id}"));
+    }
+    fn sound_playing(&self, id: u32) -> bool {
+        id == 5
+    }
     fn set_setting(&self, key: &str, value: &str) -> bool {
         let ok = key == "brightness" && value.parse::<u8>().is_ok_and(|b| b <= 100);
         if ok {
@@ -1779,6 +1790,67 @@ impl ferrite_vm::System for FakeSystem {
         }
         ok
     }
+}
+
+/// What `FakeSystem` was asked to play.
+static SOUNDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[test]
+fn sounds() {
+    let fw = framework();
+    let src = r#"
+        class Program {
+            void Main() {
+                Sound s = Sound.Load("a.wav");
+                Debug.Print(s.Millis);
+                if (Sound.Load("none.wav") == null) { Debug.Print(1); }
+                if (Sound.Load("bad.wav") == null) { Debug.Print(2); }
+                Sound t = Sound.Tone(440, 250);
+                Debug.Print(t.Millis);
+                int id = t.Play(0.5);
+                Debug.Print(id);
+                if (Sound.IsPlaying(id)) { Debug.Print(3); }
+                Sound.Stop(id);
+                Debug.Print(s.Play(loop: true));
+                Debug.Print(Sound.FromBytes(Resource.Read("a.wav")).Millis);
+            }
+        }
+    "#;
+    // 100 ms of mono 16-bit at 24 kHz
+    let mut wav = Vec::new();
+    let body = vec![0u8; 2400 * 2];
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + body.len() as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    for v in [16u32, 1 | 1 << 16, 24_000, 48_000, 2 | 16 << 16] {
+        wav.extend_from_slice(&v.to_le_bytes());
+    }
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    wav.extend_from_slice(&body);
+    let mut app = build_pkg("com.app", src, std::slice::from_ref(&fw), 0, &[]).unwrap();
+    let res = |name: &str, data: &[u8]| ferrite_format::module::Resource {
+        name: name.into(),
+        data: data.to_vec(),
+    };
+    app.resources = vec![res("a.wav", &wav), res("bad.wav", b"RIFF    WAVE")];
+    let run = |system: bool| {
+        let mut vm = Vm::new(load(vec![fw.clone(), app.clone()]).unwrap(), Limits::default());
+        vm.pid = 9;
+        if system {
+            vm.system = Some(&FAKE_SYSTEM);
+        }
+        let mut host = Rec::default();
+        vm.run_main(&mut host).unwrap();
+        host.out
+    };
+    // no sound here: nothing plays
+    assert_eq!(run(false), [100, 1, 2, 250, 0, 0, 100]);
+    assert_eq!(run(true), [100, 1, 2, 250, 5, 3, 5, 100]);
+    assert_eq!(
+        *SOUNDS.lock().unwrap(),
+        ["play 9 12000 0.5 false", "stop 9 5", "play 9 4800 1 true"]
+    );
 }
 
 /// `FakeSystem`'s one setting, "brightness".

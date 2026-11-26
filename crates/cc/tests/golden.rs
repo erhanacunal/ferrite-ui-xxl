@@ -580,9 +580,13 @@ fn settings() {
     assert!((75..=85).contains(&b), "brightness {b}");
     g.step(&s, "9-brighter", &[SETTINGS]);
     // the GPU's row: nothing (there is none)
-    s.tap(800, 537);
+    s.tap(800, 620);
     s.run_for(SECOND);
     assert_eq!(s.setting("gpu").as_deref(), Some("off"));
+    // staying awake while charging: off
+    s.tap(800, 490);
+    s.run_for(SECOND);
+    assert_eq!(s.setting("screen.stay_awake").as_deref(), Some("off"));
     // the screen's timeout: the choices, one minute taken
     s.tap(600, 405);
     s.run_for(SECOND);
@@ -591,8 +595,17 @@ fn settings() {
     s.run_for(SECOND);
     assert_eq!(s.setting("screen.timeout").as_deref(), Some("60"));
     g.step(&s, "9b-a-minute", &[SETTINGS]);
-    // the third, Date & time: the network's time, the zone
+    // Sound: the volume, its slider dragged to the left
     s.tap(220, 382);
+    s.run_for(SECOND);
+    g.step(&s, "9c-sound", &[SETTINGS]);
+    s.drag((846, 275), (600, 275), 10);
+    s.run_for(SECOND);
+    let v: u32 = s.setting("volume").unwrap().parse().unwrap();
+    assert!((5..=20).contains(&v), "volume {v}");
+    g.step(&s, "9d-quieter", &[SETTINGS]);
+    // Date & time: the network's time, the zone
+    s.tap(220, 477);
     s.run_for(SECOND);
     g.step(&s, "10-time", &[SETTINGS]);
     // by hand: the time picked, an hour on
@@ -623,13 +636,15 @@ fn settings() {
     s.run_for(2 * SECOND);
     g.step(&s, "15-automatic", &[SETTINGS]);
     // Battery: the level, the last day; the status bar's percentage off
-    s.tap(220, 572);
+    s.tap(220, 667);
     s.run_for(SECOND);
     g.step(&s, "16-battery", &[SETTINGS]);
     s.tap(1183, 587);
     s.run_for(2 * SECOND);
     g.step(&s, "17-no-percentage", &[SETTINGS]);
-    // About: the device, its software and hardware
+    // About, past the list's end: the device, its software and hardware
+    s.drag((220, 700), (220, 400), 10);
+    s.run_for(SECOND);
     s.tap(220, 762);
     s.run_for(SECOND);
     g.step(&s, "18-about", &[SETTINGS]);
@@ -651,11 +666,11 @@ fn apps() {
     assert!(s.pid(FREECELL).is_some(), "{:?}", s.log);
     s.start(SETTINGS).unwrap();
     s.settle(2 * SECOND);
-    s.tap(220, 477);
+    s.tap(220, 572);
     s.run_for(SECOND);
     g.step(&s, "1-list", &[SETTINGS]);
     // the storage, the apps by size
-    s.tap(220, 667);
+    s.tap(220, 762);
     s.run_for(SECOND);
     g.step(&s, "1a-storage", &[SETTINGS]);
     s.tap(700, 370);

@@ -95,6 +95,13 @@ enum Op {
     ResourceRead,
     ImageWidth,
     ImageHeight,
+    SoundDecode,
+    SoundDecodeBytes,
+    SoundTone,
+    SoundMillis,
+    SoundPlay,
+    SoundStop,
+    SoundPlaying,
     DrawImage,
     DrawImageScaled,
     SetPaint,
@@ -149,6 +156,7 @@ const SETTINGS: &str = "Ferrite.Settings";
 const PACKAGES: &str = "Ferrite.PackageManager";
 const IMAGE: &str = "Ferrite.Image";
 const VIEW: &str = "Ferrite.View";
+const SOUND: &str = "Ferrite.Sound";
 
 /// class, method, op, parameters, return
 const TABLE: &[(&str, &str, Op, &[T], T)] = &[
@@ -277,6 +285,13 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     ("Ferrite.Resource", "Read", Op::ResourceRead, &[S], BS),
     (IMAGE, "WidthOf", Op::ImageWidth, &[R], I),
     (IMAGE, "HeightOf", Op::ImageHeight, &[R], I),
+    (SOUND, "Decode", Op::SoundDecode, &[R, S], B),
+    (SOUND, "DecodeBytes", Op::SoundDecodeBytes, &[R, BS], B),
+    (SOUND, "MakeTone", Op::SoundTone, &[R, I, I], V),
+    (SOUND, "MillisOf", Op::SoundMillis, &[R], I),
+    (SOUND, "PlayOf", Op::SoundPlay, &[R, F, B], I),
+    (SOUND, "StopStream", Op::SoundStop, &[I], V),
+    (SOUND, "StreamPlaying", Op::SoundPlaying, &[I], B),
 ];
 
 /// The permission intrinsic `id` (with `BIT`) needs: `Ferrite.System`'s
@@ -682,6 +697,49 @@ impl Vm {
                     Err(_) => 0,
                 }
             }
+            Op::SoundDecode | Op::SoundDecodeBytes | Op::SoundTone | Op::SoundMillis | Op::SoundPlay
+                if a(0) == 0 =>
+            {
+                return Err(Fault::NullReference);
+            }
+            Op::SoundDecode | Op::SoundDecodeBytes => {
+                let data = if matches!(op, Op::SoundDecode) {
+                    let name = self.text(a(1))?;
+                    let Some(data) = self.prog.resource(&name).cloned() else {
+                        return Ok(0);
+                    };
+                    data
+                } else {
+                    alloc::sync::Arc::from(self.bytes_of(a(1))?)
+                };
+                match ferrite_audio::decode_wav(&data) {
+                    Ok(pcm) => {
+                        self.sounds.insert(a(0), alloc::sync::Arc::new(pcm));
+                        1
+                    }
+                    Err(_) => 0,
+                }
+            }
+            Op::SoundTone => {
+                let pcm = ferrite_audio::tone((a(1) as i32).max(0) as u32, (a(2) as i32).max(0) as u32);
+                self.sounds.insert(a(0), alloc::sync::Arc::new(pcm));
+                0
+            }
+            Op::SoundMillis => self.sounds.get(&a(0)).map_or(0, |p| p.millis()),
+            Op::SoundPlay => {
+                let volume = f32::from_bits(a(1));
+                match (self.system, self.sounds.get(&a(0))) {
+                    (Some(s), Some(pcm)) => s.sound_play(self.pid, pcm, volume, a(2) != 0),
+                    _ => 0,
+                }
+            }
+            Op::SoundStop => {
+                if let Some(s) = self.system {
+                    s.sound_stop(self.pid, a(0));
+                }
+                0
+            }
+            Op::SoundPlaying => self.system.is_some_and(|s| s.sound_playing(a(0))) as u32,
             Op::ImageWidth | Op::ImageHeight => {
                 if a(0) == 0 {
                     return Err(Fault::NullReference);

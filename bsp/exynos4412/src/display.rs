@@ -403,6 +403,8 @@ impl Display {
         procs::set_shown(&[]);
         ASLEEP.store(true, Ordering::Release);
         crate::settings::save_now();
+        // (the DMA plays the ring on while CPU0 sleeps)
+        crate::audio::silence();
         let mct = Mct::new();
         if !crate::standby::park_others().await {
             return;

@@ -40,6 +40,15 @@ static HOUR_24: AtomicBool = AtomicBool::new(true);
 /// (`battery.percent`).
 static BATTERY_PERCENT: AtomicBool = AtomicBool::new(true);
 
+/// The screen's timeout doesn't apply while charging (`screen.stay_awake`).
+static STAY_AWAKE: AtomicBool = AtomicBool::new(true);
+
+/// The volume of every sound (`volume`, 0 to 100; `audio`'s codec).
+static VOLUME: AtomicU8 = AtomicU8::new(DEFAULT_VOLUME);
+const DEFAULT_VOLUME: u8 = 50;
+/// A volume to apply (CPU0's `service`), `NONE`: none.
+static WANT_VOLUME: AtomicU8 = AtomicU8::new(NONE);
+
 /// How long the screen stays on without a touch or a key (`screen.timeout`,
 /// seconds; 0: always on).
 static TIMEOUT: AtomicU32 = AtomicU32::new(DEFAULT_TIMEOUT);
@@ -76,6 +85,12 @@ pub fn load() {
             "time.auto" => TIME_AUTO.store(v.trim() != "off", Ordering::Relaxed),
             "time.24h" => HOUR_24.store(v.trim() != "off", Ordering::Relaxed),
             "battery.percent" => BATTERY_PERCENT.store(v.trim() != "off", Ordering::Relaxed),
+            "volume" => {
+                if let Some(b) = v.trim().parse::<u8>().ok().filter(|b| *b <= 100) {
+                    VOLUME.store(b, Ordering::Relaxed);
+                }
+            }
+            "screen.stay_awake" => STAY_AWAKE.store(v.trim() != "off", Ordering::Relaxed),
             "screen.timeout" => {
                 if let Some(t) = v.trim().parse::<u32>().ok().filter(|t| timeout_ok(*t)) {
                     TIMEOUT.store(t, Ordering::Relaxed);
@@ -103,6 +118,16 @@ pub fn backlight() -> u8 {
 
 fn percent_to_level(p: u8) -> u8 {
     ((u16::from(p.min(100)) * 255 + 50) / 100) as u8
+}
+
+/// The screen stays on while charging.
+pub fn stay_awake() -> bool {
+    STAY_AWAKE.load(Ordering::Relaxed)
+}
+
+/// The volume, 0 to 100.
+pub fn volume() -> u8 {
+    VOLUME.load(Ordering::Relaxed)
 }
 
 /// The screen's timeout in seconds, 0 for none.
@@ -189,6 +214,8 @@ pub fn get(key: &str) -> Option<String> {
         "battery.percent" => on_off(BATTERY_PERCENT.load(Ordering::Relaxed)),
         "time.zone" => ZONE.load(Ordering::Relaxed).to_string(),
         "screen.timeout" => TIMEOUT.load(Ordering::Relaxed).to_string(),
+        "volume" => VOLUME.load(Ordering::Relaxed).to_string(),
+        "screen.stay_awake" => on_off(STAY_AWAKE.load(Ordering::Relaxed)),
         "net.dns" => dns_text(&DNS.lock()),
         _ => return None,
     })
@@ -246,6 +273,25 @@ pub fn set(key: &str, value: &str) -> bool {
                 return false;
             };
             if BATTERY_PERCENT.swap(on, Ordering::Relaxed) != on {
+                changed();
+            }
+            true
+        }
+        "screen.stay_awake" => {
+            let Some(on) = switch(value) else {
+                return false;
+            };
+            if STAY_AWAKE.swap(on, Ordering::Relaxed) != on {
+                changed();
+            }
+            true
+        }
+        "volume" => {
+            let Some(b) = value.parse::<u8>().ok().filter(|b| *b <= 100) else {
+                return false;
+            };
+            if VOLUME.swap(b, Ordering::Relaxed) != b {
+                WANT_VOLUME.store(b, Ordering::Relaxed);
                 changed();
             }
             true
@@ -325,13 +371,19 @@ pub fn service() {
     if p != NONE {
         panel::set_brightness(percent_to_level(p));
     }
+    // the volume, and every process told (the status bar shows it)
+    let v = WANT_VOLUME.swap(NONE, Ordering::Relaxed);
+    if v != NONE {
+        crate::audio::set_volume(v);
+        procs::broadcast(procs::VOLUME_CHANGED, i32::from(v), None);
+    }
     let now = embassy_time::Instant::now().as_micros();
     if DIRTY.load(Ordering::Acquire)
         && now.saturating_sub(CHANGED_US.load(Ordering::Relaxed)) >= SAVE_AFTER_US
     {
         DIRTY.store(false, Ordering::Release);
         let text = format!(
-            "brightness={}\ngpu={}\ntime.auto={}\ntime.zone={}\ntime.24h={}\nnet.dns={}\nbattery.percent={}\nscreen.timeout={}\n",
+            "brightness={}\ngpu={}\ntime.auto={}\ntime.zone={}\ntime.24h={}\nnet.dns={}\nbattery.percent={}\nscreen.timeout={}\nvolume={}\nscreen.stay_awake={}\n",
             BRIGHTNESS.load(Ordering::Relaxed),
             on_off(display::GPU.load(Ordering::Relaxed)),
             on_off(TIME_AUTO.load(Ordering::Relaxed)),
@@ -340,6 +392,8 @@ pub fn service() {
             dns_text(&DNS.lock()),
             on_off(BATTERY_PERCENT.load(Ordering::Relaxed)),
             TIMEOUT.load(Ordering::Relaxed),
+            VOLUME.load(Ordering::Relaxed),
+            on_off(STAY_AWAKE.load(Ordering::Relaxed)),
         );
         if let Err(e) = storage::write(storage::DIR, FILE, text.as_bytes()) {
             say!("settings: not saved: {e}");

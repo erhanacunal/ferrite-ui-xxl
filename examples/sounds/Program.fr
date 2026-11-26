@@ -1,0 +1,88 @@
+namespace SoundsDemo;
+
+using Ferrite;
+
+// Sounds (Ferrite.Sound, Android's SoundPool): a row of piano keys (tones
+// made on the spot), two WAVs of the package (a bell, a drum), a chord
+// that loops while its switch is on, all at once if wanted, at this app's
+// volume (the slider) times the system's (the volume keys: the line under
+// says it, Input.VolumeChanged). Key q (or a message 0) quits.
+class Program {
+    Window window;
+    TextView volume;
+    Sound chime;
+    Sound drum;
+    Sound pad;
+    int padStream;
+    float gain = 0.8;
+    // C major from middle C, and the next C
+    int[] hz = new int[] { 262, 294, 330, 349, 392, 440, 494, 523 };
+    string[] names = new string[] { "C", "D", "E", "F", "G", "A", "B", "C" };
+    Sound[] keys;
+
+    Button Key(int i) {
+        Button b = new Button(names[i], size: 28, padding: 24, color: 0xffeceff1, pressedColor: 0xffb0bec5,
+            onClick: v => keys[i].Play(gain));
+        b.TextColor = 0xff263238;
+        return b;
+    }
+
+    void Volume(int v) {
+        volume.Text = $"System volume {v}% (the volume keys)";
+    }
+
+    void On(int what, int arg, string text) {
+        if (what == 0 || (Input.IsKey(what) && arg == 'q')) {
+            Looper.Quit();
+        }
+        if (Input.IsVolumeChanged(what)) { Volume(arg); }
+    }
+
+    void Main() {
+        chime = Sound.Load("chime.wav");
+        drum = Sound.Load("drum.wav");
+        pad = Sound.Load("pad.wav");
+        keys = new Sound[hz.Length];
+        Row piano = new Row(spacing: 8, shrink: true);
+        for (int i = 0; i < hz.Length; i++) {
+            keys[i] = Sound.Tone(hz[i], 400);
+            piano.Add(Key(i));
+        }
+        TextView level = new TextView($"{(int)(gain * 100)}%", size: 24, color: 0xffcfd8dc);
+        Slider slider = new Slider(gain, 0, 1, v => {
+            gain = v;
+            level.Text = $"{(int)(gain * 100 + 0.5)}%";
+        });
+        Switch loop = new Switch("Chord, looping", onChanged: on => {
+            if (on) {
+                padStream = pad.Play(gain, loop: true);
+            } else {
+                Sound.Stop(padStream);
+            }
+        });
+        volume = new TextView("", size: 24, color: 0xffcfd8dc);
+        Volume(Settings.GetInt(Settings.Volume, 50));
+        window = new Window(new Container(
+            color: 0xff11171a,
+            padding: 32,
+            child: new Column(
+                crossAxis: CrossAxis.Start,
+                spacing: 24,
+                children: new View[] {
+                    new TextView("Sounds", size: 40),
+                    piano,
+                    new Row(spacing: 12, shrink: true, children: new View[] {
+                        new Button($"Bell ({chime.Millis} ms)", onClick: v => chime.Play(gain)),
+                        new Button($"Drum ({drum.Millis} ms)", onClick: v => drum.Play(gain))
+                    }),
+                    loop,
+                    new Row(spacing: 16, children: new View[] {
+                        new TextView("This app's volume", size: 24),
+                        new SizedBox(width: 360, child: slider),
+                        level
+                    }),
+                    volume
+                })));
+        window.Handler = On;
+    }
+}

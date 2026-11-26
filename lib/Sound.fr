@@ -1,0 +1,69 @@
+namespace Ferrite;
+
+// A sound to play (Android's SoundPool): a WAV of the app's package (its
+// `res/` directory), one in bytes, or a tone. Played as often as wanted,
+// several at once (others' too), each at its volume times the system's
+// (the volume keys). Play gives the stream's id, for Stop and IsPlaying.
+//
+//     Sound click = Sound.Load("click.wav");
+//     click.Play();
+//     int beep = Sound.Tone(880, 200).Play(0.5);
+//
+// Its frames go when it is no longer referenced (one playing keeps its
+// own); a process's sounds stop when it ends.
+public class Sound {
+    // `res/NAME` read (PCM WAV, 8 to 32 bits, mono or stereo, any rate, up
+    // to a minute); null if there is no such file or it can't be read
+    public static Sound Load(string name) {
+        Sound sound = new Sound();
+        if (!Decode(sound, name)) {
+            return null;
+        }
+        return sound;
+    }
+
+    // a WAV in `data` read; null if it can't be
+    public static Sound FromBytes(byte[] data) {
+        Sound sound = new Sound();
+        if (!DecodeBytes(sound, data)) {
+            return null;
+        }
+        return sound;
+    }
+
+    // a sine of `hz` for `millis` milliseconds, at half the full scale
+    public static Sound Tone(int hz, int millis) {
+        Sound sound = new Sound();
+        MakeTone(sound, hz, millis);
+        return sound;
+    }
+
+    // how long it plays once, in milliseconds
+    public int Millis { get { return MillisOf(this); } }
+
+    // starts it at `volume` (0 to 1), again and again when `loop`: the
+    // stream's id (0: there is no sound here)
+    public int Play(float volume = 1, bool loop = false) {
+        return PlayOf(this, volume, loop);
+    }
+
+    // stops stream `stream` (one of this process's)
+    public static void Stop(int stream) {
+        StopStream(stream);
+    }
+
+    // whether stream `stream` still plays
+    public static bool IsPlaying(int stream) {
+        return StreamPlaying(stream);
+    }
+
+    private Sound() { }
+
+    private static extern bool Decode(Sound sound, string name);
+    private static extern bool DecodeBytes(Sound sound, byte[] data);
+    private static extern void MakeTone(Sound sound, int hz, int millis);
+    private static extern int MillisOf(Sound sound);
+    private static extern int PlayOf(Sound sound, float volume, bool loop);
+    private static extern void StopStream(int stream);
+    private static extern bool StreamPlaying(int stream);
+}

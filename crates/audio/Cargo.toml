@@ -1,0 +1,13 @@
+[package]
+name = "ferrite-audio"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# Sounds: WAV decoded, tones made, both at the output's rate, and the mixer
+# that plays several at once. `no_std` + alloc.
+[lib]
+name = "ferrite_audio"
+
+[dependencies]
+libm = "0.2"

@@ -33,6 +33,7 @@ class C {
     public static int Accent => 0xffd0bcff;
     public static int OnIcon => 0xff1d1b20;
     public static int Display => 0xfffdd663;
+    public static int Sound => 0xfff6aea9;
     public static int Network => 0xff8ab4f8;
     public static int Time => 0xff81c995;
     public static int Apps => 0xff78d9ec;
@@ -59,6 +60,7 @@ class Glyph {
     public static int Storage => 4;
     public static int About => 5;
     public static int Battery => 6;
+    public static int Sound => 7;
 }
 
 // A section's icon: a disc of its color, a glyph on it (`size`: the
@@ -125,6 +127,7 @@ class Icon : View {
         if (glyph == Glyph.Storage) { Shelves(canvas, cx, cy, r, ink); }
         if (glyph == Glyph.About) { Info(canvas, cx, cy, r, ink); }
         if (glyph == Glyph.Battery) { Cell(canvas, cx, cy, r, ink); }
+        if (glyph == Glyph.Sound) { Speaker(canvas, cx, cy, r, ink); }
         if (locked) { Lock(canvas, cx + r * 0.55, cy + r * 0.45, r * 0.42, ink); }
     }
 
@@ -165,6 +168,29 @@ class Icon : View {
         canvas.DrawCircle(cx, cy, r * 0.85, paint);
         canvas.DrawLine(cx, cy, cx, cy - r * 0.55, paint);
         canvas.DrawLine(cx, cy, cx + r * 0.4, cy + r * 0.2, paint);
+    }
+
+    // a speaker: a box and its cone, two waves before it
+    void Speaker(Canvas canvas, float cx, float cy, float r, int ink) {
+        paint.Color = ink;
+        paint.Style = Paint.Fill;
+        float x = cx - r * 0.35;
+        Path cone = new Path();
+        cone.MoveTo(x - r * 0.75, cy - r * 0.3);
+        cone.LineTo(x - r * 0.35, cy - r * 0.3);
+        cone.LineTo(x + r * 0.15, cy - r * 0.75);
+        cone.LineTo(x + r * 0.15, cy + r * 0.75);
+        cone.LineTo(x - r * 0.35, cy + r * 0.3);
+        cone.LineTo(x - r * 0.75, cy + r * 0.3);
+        cone.Close();
+        canvas.DrawPath(cone, paint);
+        paint.Style = Paint.Stroke;
+        paint.StrokeWidth = r * 0.14;
+        paint.StrokeCap = Paint.CapRound;
+        for (int i = 1; i <= 2; i++) {
+            float w = r * 0.38 * i;
+            canvas.DrawArc(x + r * 0.2 - w, cy - w, x + r * 0.2 + w, cy + w, -50, 100, false, paint);
+        }
     }
 
     // an upright battery, two thirds full
@@ -1365,6 +1391,39 @@ class Program {
         d.Show();
     }
 
+    Section sound;
+    Slider volumeSlider;
+
+    string SoundSummary() {
+        int v = Settings.GetInt(Settings.Volume, 50);
+        return v == 0 ? "Muted" : $"Volume at {v}%";
+    }
+
+    View SoundPage() {
+        TextView level = Summary("");
+        int now = Settings.GetInt(Settings.Volume, 50);
+        level.Text = $"{now}%";
+        volumeSlider = new Slider(now, 0, 100, v => {
+            int p = (int)(v + 0.5);
+            level.Text = $"{p}%";
+            Settings.SetInt(Settings.Volume, p);
+            sound.SummaryView.Text = SoundSummary();
+        }, color: C.Accent);
+        View volume = new Tile(new Column(spacing: 8, crossAxis: CrossAxis.Stretch, children: new View[] {
+            Texts("Volume", level),
+            new Row(spacing: 12, children: new View[] {
+                new Icon(Glyph.Sound, C.Summary, size: 28, bare: true),
+                new Expanded(volumeSlider),
+                new Icon(Glyph.Sound, C.Summary, size: 40, bare: true)
+            })
+        }));
+        return new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
+            Category("Volume"),
+            volume,
+            new Padding(Summary("Every app's sounds; the volume keys change it too."), left: 24, top: 8)
+        });
+    }
+
     View Display() {
         TextView level = Summary("");
         int now = Settings.GetInt(Settings.Brightness, 50);
@@ -1401,12 +1460,16 @@ class Program {
         TextView after = Summary(TimeoutName(Settings.GetInt(Settings.ScreenTimeout, 0)));
         Tile timeoutRow = new Tile(Texts("Screen timeout", after));
         timeoutRow.OnClick = v => AskTimeout(after);
+        Switch awake = new Switch(value: Settings.GetBool(Settings.StayAwake, true), color: C.Accent);
+        awake.OnChanged = on => Settings.SetBool(Settings.StayAwake, on);
+        View awakeRow = SwitchPref("Stay awake while charging", Summary("The screen doesn't sleep by the timeout"), awake);
 
         return new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
             Category("Brightness"),
             brightness,
             Category("Screen"),
             timeoutRow,
+            awakeRow,
             Category("Rendering"),
             SwitchPref("Draw with the GPU", how, gpu)
         });
@@ -1456,10 +1519,15 @@ class Program {
         // the apps' list again (one shows the app's info: refreshed anyway)
         if (Input.IsPackagesChanged(what) && appsPage != null && infoId == null) { ShowList(); }
         if (Input.IsPackagesChanged(what) && shown == storage) { ShowStorage(); }
+        if (Input.IsVolumeChanged(what)) {
+            sound.SummaryView.Text = SoundSummary();
+            if (volumeSlider != null) { volumeSlider.Value = arg; }
+        }
     }
 
     void Main() {
         network = new Section("Network & internet", NetworkSummary(), Glyph.Wifi, C.Network, Network);
+        sound = new Section("Sound", SoundSummary(), Glyph.Sound, C.Sound, SoundPage);
         time = new Section("Date & time", TimeSummary(), Glyph.Clock, C.Time, DateTimePage);
         apps = new Section("Apps", "Installed apps, their storage", Glyph.Apps, C.Apps, AppsSection);
         storage = new Section("Storage", StorageSummary(), Glyph.Storage, C.Storage, StorageSection);
@@ -1468,6 +1536,7 @@ class Program {
         sections = new Section[] {
             network,
             new Section("Display", "Brightness, screen timeout", Glyph.Display, C.Display, Display),
+            sound,
             time,
             apps,
             battery,
