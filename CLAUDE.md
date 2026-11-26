@@ -175,7 +175,10 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   joins, leaves as Settings asks: `net::scan` / `connect` / `forget`,
   the network in `system/wifi.txt`; the stack outlives the networks:
   the HAL's `wifi::port`), `apps.rs` (package
-  resolution: installed, else the image's), `out.rs` (console + log ring).
+  resolution: installed, else the image's), `out.rs` (console + log ring),
+  `sampler.rs` (CPU0 sampled by its MCT local timer: PC and SVC's LR,
+  `POST /api/sample?us=N`, `GET /api/samples`; `python tools/samples.py
+  --seconds S` runs it and names the samples by function from the ELF).
   Code on both cores shares state only through `smp::SpinLock` / atomics;
   nothing may take a `SpinLock` or allocate before `mmu::enable` and
   `heap::init`.

@@ -1538,6 +1538,23 @@ opaque.
   written again (a FIMD window scanning a surface of the scroll's
   content, its start address moved), the CPU's part (list walk, shapes,
   numbering, streams: ~2 ms) is the rest.
+- 2026-11-26: CPU0 sampled (`sampler.rs`, `tools/samples.py`: its MCT
+  local timer every 50 us, the PC and SVC mode's LR, named from the ELF).
+  A fling's frame, of CPU0's busy time: `wait_gp` 27 % (the CPU spins
+  while the strip's GP runs, ~208 us a strip, ~5 us a draw: the PPs of
+  the strip before run meanwhile), the PPs' waits and starts 18 %,
+  `Player::strip` 12.5 %, `Damage::strip` 7.8 %, `Damage::add` 5 %. Now
+  the tiles are compared once a frame (`Damage::compare`: row by row, a
+  count and span a row; a strip's box from those) and a draw that covers
+  tiles (an opaque fill, a shape's `inside`) doesn't number them before
+  `cover` fills them (`Damage::skip`). Board: `draw rect` 139 -> 32 us,
+  `Damage` 3.2 % -> 0.9 % of the samples (~0.35 ms a frame), the screen
+  after a fling the same as every tile rendered (`damage=0`), byte for
+  byte. The frame is still ~4.0 ms: in the strips the CPU now waits for
+  the GPU instead (`wait_gp` 6.6 -> 7.2 %); the strips are the GPU's
+  (the PPs, ~1.85 ms, and each strip's GP before its PPs). What is the
+  CPU's alone: the list's render and draws (~0.65 ms) and the rest of
+  the display's loop (~0.5 ms).
 
 ## Next steps
 
