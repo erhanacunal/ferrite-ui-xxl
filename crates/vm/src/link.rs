@@ -123,6 +123,9 @@ pub struct Program {
     pub natives: Vec<Native>,
     /// per method: its vtable slot (NONE when not virtual)
     pub vslots: Vec<u32>,
+    /// per method rewritten by inlining: where its offsets were in the
+    /// module (`Program::origin`); empty for the others
+    pub origins: Vec<Vec<(u16, u16, bool)>>,
     /// string literals (`sconst` operands), UTF-8
     pub literals: Vec<Vec<u8>>,
     /// the app's `Program` class, NONE until an app is loaded
@@ -203,6 +206,7 @@ impl Program {
             self.method_names.truncate(nm);
             self.natives.truncate(nm);
             self.vslots.truncate(nm);
+            self.origins.truncate(nm);
             self.literals.truncate(nl);
             for c in &mut self.classes {
                 c.methods.retain(|&(_, m)| (m as usize) < nm);
@@ -493,6 +497,7 @@ impl Program {
             self.method_names.push(m.str(d.name).to_string());
             self.natives.push(Native::default());
             self.vslots.push(NONE);
+            self.origins.push(Vec::new());
             self.methods.push(def);
         }
         for c in base_c..base_c + own_c as u32 {
@@ -501,6 +506,7 @@ impl Program {
         for gi in base_m..base_m + own_m as u32 {
             self.check_method(gi, natives)?;
         }
+        crate::inline::inline_calls(self, base_m);
 
         if m.entry != NONE {
             if m.entry as usize >= own_c {
@@ -723,7 +729,7 @@ fn relocate(
     Ok(())
 }
 
-fn check_code(p: &Program, mi: u32) -> Result<(), LoadError> {
+pub(crate) fn check_code(p: &Program, mi: u32) -> Result<(), LoadError> {
     let m = &p.methods[mi as usize];
     let code = &m.code;
     let bad = |pc: usize| LoadError::BadCode {

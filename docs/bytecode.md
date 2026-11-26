@@ -141,6 +141,28 @@ interfaces) to the public instance method of that name, found in the vtable
 or along the class chain. A concrete class with an abstract vtable entry or
 an unimplemented interface method fails the load (`Unimplemented`).
 
+## Inlining (`crates/vm/src/inline.rs`)
+
+After a module's methods are checked, its direct `call`s to small methods
+(its own or a library's) are replaced by their bodies, as dex2oat does at
+install: a body of at most 8 straight-line instructions (`mov`, `const`,
+`sconst`, `getf`, `putf`, `new`, arithmetic, comparisons, conversions,
+calls; a direct call inside to such a body is inlined too), its one
+`ret` / `ret.void` last, no handlers, its parameters never written. So
+accessors, constructors that store their arguments (and their base
+constructors' calls), empty methods, constants and `a + b` cost no call.
+The parameters become the call's argument registers, the result the
+call's destination, other registers new ones of the caller (`regs` and
+the reference bitmap grow). A call's null check on its receiver stays:
+`jnei r, 0, +8; throw r` (a `NullReferenceException`, as the call's),
+left out when the instruction before is the receiver's `new` or when the
+first thing that touches the receiver faults on null anyway (a `getf` /
+`putf` / call on it) with nothing seen before. Branch targets and
+handlers are moved; the rewritten method is checked again (else it stays
+as it was). Faults are reported at the module's offsets
+(`Program::origin`; the call's for anything inlined), as `fr dis` shows
+them. Virtual and interface calls aren't inlined.
+
 ## Load-time checks
 
 Every instruction decodes, register operands are inside the frame, branch

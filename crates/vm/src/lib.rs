@@ -11,6 +11,7 @@
 extern crate alloc;
 
 pub mod heap;
+mod inline;
 mod intrinsics;
 pub mod link;
 mod tc;
@@ -1170,15 +1171,15 @@ impl Vm {
     }
 
     /// Where `fault` happened: an exception where it was thrown, else the
-    /// top frame's instruction.
+    /// top frame's instruction; at the module's offset (an inlined call's
+    /// faults at the call, `Program::origin`).
     fn fault_place(&self, fault: Fault) -> (u32, u32) {
-        if let Fault::Thrown(_) = fault {
-            return self.thrown_at;
-        }
-        match self.frames.last() {
-            Some(f) => (f.method, f.pc),
-            None => (NONE, 0),
-        }
+        let (method, pc) = match (fault, self.frames.last()) {
+            (Fault::Thrown(_), _) => self.thrown_at,
+            (_, Some(f)) => (f.method, f.pc),
+            (_, None) => (NONE, 0),
+        };
+        (method, self.prog.origin(method, pc))
     }
 
     /// The exception class a fault is thrown as (the framework's), if it

@@ -1473,6 +1473,18 @@ opaque.
   `19-composing`, `20-picked`. Caps lock (the user's ask): Shift held
   (`HoldKey`) or tapped twice quickly locks it ("CAPS") until a tap;
   ?123 and back keeps it (`21-caps`, `22-caps-off`).
+- 2026-11-26: small methods inlined at load (`crates/vm/src/inline.rs`,
+  dex2oat's): a direct `call` to a body of at most 8 straight-line
+  instructions (moves, fields, `new`, arithmetic, calls; nested ones too)
+  becomes that body in the caller, its registers the call's (new ones for
+  the temporaries). The receiver's null check stays as `jnei` + `throw`
+  unless the `new` before or the body's first `getf` / `putf` / call on it
+  makes it; handlers and branches moved, the method checked again; faults
+  at the module's offsets (`Program::origin`). No new instruction, no
+  compiler change. 1283 sites in the framework and an app; the apps run
+  ~20% fewer instructions (`widgets` 22904 to 18425, `scroll` 162500 to
+  132637); bench on the host: `new` 16.9 to 11 ns, `call` 6.1 to 2.2 ns,
+  `static` 6.4 to 0.3 ns (`frame`: a call that isn't inlined, 6.8 ns).
 
 ## Next steps
 
@@ -1482,8 +1494,9 @@ opaque.
    the triangle count (~1.3 us each, CPU + GP + PP: small round shapes
    as cached coverage, like glyphs); (done: layers and `ClipPath`s on the GPU,
    inside one another too). Later
-   for speed: inlining small methods (constructors and accessors that only
-   move fields), a generational collector.
+   for speed: a generational collector (done: small methods inlined at
+   load); virtual calls to methods nothing overrides could be inlined too
+   (a guard on the receiver's class).
 2. (Done: interpolation, `StringBuilder`, packed `byte[]`.)
    (Done 2026-11-26: the recent apps freeze the apps: `procs::set_frozen`
    from the display task while `wm.recents()`, a frozen process's task

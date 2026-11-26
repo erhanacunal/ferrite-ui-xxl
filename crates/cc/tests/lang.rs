@@ -3,6 +3,7 @@
 
 use ferrite_cc::{Options, Source, compile};
 use ferrite_format::Module;
+use ferrite_format::op;
 use ferrite_format::permissions;
 use ferrite_vm::{
     Fault, FaultAt, Heap, Host, Limits, LoadError, Native, Natives, PackageInfo, Program, Slice, Vm,
@@ -4970,4 +4971,92 @@ fn animations_run_by_frames() {
         (at(13, 15), at(36, 15), at(25, 3), at(25, 26), at(2, 2)),
         (0, 0, 0, 0, 0)
     );
+}
+
+/// Small methods are inlined at load (`ferrite_vm`'s `inline.rs`): what
+/// a program does stays the same (a null receiver still throws, inside a
+/// `try` too; a result into an argument's register; calls kept inside an
+/// inlined body), the calls are gone, and a fault is reported at the
+/// module's offset of the call it came from.
+#[test]
+fn small_methods_inlined() {
+    let src = "
+        class Base {
+            public int A { get; set; }
+            public Base(int a) { A = a; }
+            public virtual int Get() { return A; }
+            public int Twice => Get() * 2;
+            public void Nothing() { }
+        }
+        class Node : Base {
+            public Node Next;
+            public static int Seven => 7;
+            public static string Name => \"node\";
+            public Node(int a, Node next) : base(a) { Next = next; }
+            public override int Get() { return A + 100; }
+            public int Sum(int b) { return A + b; }
+        }
+        class Program {
+            void Main() {
+                Node n = new Node(1, new Node(2, new Node(3, null)));
+                int s = 0;
+                while (n != null) { s = s * 10 + n.A; n.A = n.A + 1; n = n.Next; }
+                Debug.Print(s);
+                Node m = new Node(5, null);
+                Debug.Print(m.Twice);
+                Debug.Print(m.Sum(Node.Seven));
+                Debug.Print(Node.Name.Length);
+                Node z = null;
+                try { Debug.Print(z.A); } catch (NullReferenceException e) { Debug.Print(-1); }
+                try { z.A = 3; } catch (NullReferenceException e) { Debug.Print(-2); }
+                try { z.Nothing(); } catch (NullReferenceException e) { Debug.Print(-3); }
+                try { Debug.Print(z.Sum(1)); } catch (NullReferenceException e) { Debug.Print(-4); }
+                m.Nothing();
+                Debug.Print(z.A);
+            }
+        }";
+    let fw = framework();
+    let app = build_app(src, std::slice::from_ref(&fw)).unwrap();
+    // the module's offset of Main's last call before the end: `z.A`'s
+    let main_code = |m: &Module| {
+        let d = (m.methods.iter())
+            .find(|d| m.str(d.name) == "Main")
+            .unwrap();
+        d.code.clone()
+    };
+    let code = main_code(&app);
+    let mut calls = Vec::new();
+    let mut pc = 0;
+    while pc < code.len() {
+        if code[pc] == op::CALL {
+            calls.push(pc as u32);
+        }
+        pc += op::len(&code, pc).unwrap();
+    }
+    // ..., get_A (z.A), Debug.Print, ret.void
+    let z_a = calls[calls.len() - 2];
+
+    let (host, r, vm) = run_both(vec![fw, app], Limits::default());
+    assert_eq!(host.out, [123, 210, 12, 4, -1, -2, -3, -4]);
+    let f = r.unwrap_err();
+    assert_eq!(f.fault, Fault::NullReference);
+    assert_eq!(vm.prog.method_names[f.method as usize], "Main");
+    assert_eq!(f.pc, z_a);
+
+    // Main's calls left: the framework's natives, the virtual one and the
+    // constructors' `new`s aren't calls any more
+    let mi = (0..vm.prog.methods.len())
+        .rfind(|&i| vm.prog.method_names[i] == "Main")
+        .unwrap();
+    let m = &vm.prog.methods[mi];
+    let mut left = Vec::new();
+    let mut pc = 0;
+    while pc < m.code.len() {
+        if m.code[pc] == op::CALL {
+            let callee = u16::from_le_bytes([m.code[pc + 1], m.code[pc + 2]]);
+            left.push(vm.prog.method_names[callee as usize].clone());
+        }
+        pc += op::len(&m.code, pc).unwrap();
+    }
+    assert!(left.iter().all(|n| n == "Print"), "{left:?}");
 }

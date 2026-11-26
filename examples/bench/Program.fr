@@ -2,8 +2,10 @@ namespace Bench;
 
 // Times the VM's basic operations: each section runs N passes of one
 // operation inside the same counting loop, and prints its time per pass
-// in ns with the empty loop's time subtracted. Runs on the host
-// (`fr run examples/bench`) and the board (`exynos4412.ps1 -App examples\bench`).
+// in ns with the empty loop's time subtracted. `static` and `call` are
+// inlined at load (small methods), `frame` is a call that isn't. Runs on
+// the host (`fr run examples/bench`) and the board (`exynos4412.ps1 -App
+// examples\bench`).
 
 delegate int Op(int a, int b);
 
@@ -33,6 +35,8 @@ class Program {
     int empty = 0;
 
     static int Add(int a, int b) { return a + b; }
+    // not inlined (it branches): what a call's frame costs
+    static int Kept(int a, int b) { if (b < 0) { return a; } return a + b; }
 
     void Report(string name, int n, int start) {
         int us = Debug.Micros() - start;
@@ -67,6 +71,10 @@ class Program {
         t = Debug.Micros();
         for (int i = 0; i < n; i++) { x = Add(x, i); }
         Report("static", n, t);
+
+        t = Debug.Micros();
+        for (int i = 0; i < n; i++) { x = Kept(x, i); }
+        Report("frame", n, t);
 
         t = Debug.Micros();
         for (int i = 0; i < n; i++) { x = b.Plain(x, i); }

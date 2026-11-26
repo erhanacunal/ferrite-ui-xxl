@@ -69,7 +69,9 @@ Working branch: `main`.
   the output's 48 kHz (`Pcm`: frames packed as I2S0 takes them), the
   `Mixer` that plays several at once (`Ferrite.Sound`: the board's
   `audio.rs`, the sim's unheard).
-- `crates/vm` — loader / checks (`link.rs`), heap + GC (`heap.rs`),
+- `crates/vm` — loader / checks (`link.rs`), small methods inlined at
+  load (`inline.rs`: faults reported at the module's offsets,
+  `Program::origin`), heap + GC (`heap.rs`),
   interpreter: threaded handlers (`tc.rs`, `become`) for the hot opcodes,
   `Vm::step` (`lib.rs`) for the rest and the reference semantics. `no_std` +
   alloc; must build for `armv7a-none-eabihf`. Feature `prof`: per-opcode
