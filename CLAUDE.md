@@ -65,6 +65,10 @@ Working branch: `main`.
   (ARGB, straight alpha). The VM keeps an `Image` object's pixels by its
   handle (`Vm::images`), dropped after the collection that frees it; a
   package's `res/` files are module resources (`Program::resource`).
+- `crates/audio` — sounds (`no_std`): a WAV decoded or a tone made at
+  the output's 48 kHz (`Pcm`: frames packed as I2S0 takes them), the
+  `Mixer` that plays several at once (`Ferrite.Sound`: the board's
+  `audio.rs`, the sim's unheard).
 - `crates/vm` — loader / checks (`link.rs`), heap + GC (`heap.rs`),
   interpreter: threaded handlers (`tc.rs`, `become`) for the hot opcodes,
   `Vm::step` (`lib.rs`) for the rest and the reference semantics. `no_std` +
@@ -137,12 +141,19 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   touches as messages to the window under the finger, in its coordinates:
   `display::touch`, the manager's hit test; `procs` keeps the windows'
   state for the VMs: kind, shown, insets),
-  `buttons.rs` (CPU0: the power and volume keys every 10 ms; power
+  `audio.rs` (the WM8758 on I2S0, up from boot playing silence; CPU0's
+  task fills each half of the DMA ring that has played from the
+  `ferrite_audio::Mixer`; a sound that starts, any core, is added at
+  once ahead of where the DMA reads: heard ~3 ms later; the volume,
+  `Settings.Volume`, the codec's; speakers while no jack is in),
+  `buttons.rs` (CPU0: the power and volume keys every 10 ms; volume:
+  the system's volume a step of 15, a beep; power
   a short press: standby, `display::set_asleep` (xl's: no frames, the
   other cores parked in `wfe`, `standby.rs`, CPU3 with the WiFi chip
   off; the GPU off; the HAL's `standby::enter` on CPU0 until the power
   key); held 2 s: off, + volume up a restart, + down fastboot; the
-  screen's timeout, `screen.timeout`; `POST /api/sleep`),
+  screen's timeout, `screen.timeout`, not while charging with
+  `screen.stay_awake`; `POST /api/sleep`),
   `battery.rs` (CPU0: the MAX17040 gauge on I2C3, the MAX8903's pins,
   every 2 s; the level every 5 minutes for a day: `Ferrite.Battery`),
   `clock.rs` (the wall clock: the RTC's at boot, an offset from the
@@ -212,7 +223,7 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   wants it has the focus (the focused view kept in sight above it:
   `View.RequestRectangle`, a ScrollView scrolls); keys with modifiers
   (`Input.Shift` / `Ctrl` / `Alt`), a terminal's bytes into keys:
-  `ferrite_wm::keys::Decoder` (the board's console); `Snackbar.fr`: Material's snackbar;
+  `ferrite_wm::keys::Decoder` (the board's console); `Snackbar.fr`: Material's snackbar; `Sound.fr`: sounds (SoundPool's);
   `Dialog.fr`: modal dialogs over a scrim (`Cancelable`,
   `CanceledOnTouchOutside`, `ShouldCancel`), the standard ones with an
   icon (`Dialog.Error` / `Info` / ..., `DialogIcon`); the system's

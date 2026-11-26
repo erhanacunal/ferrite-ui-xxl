@@ -1429,13 +1429,39 @@ opaque.
   (only the power key wakes it). Board: 31 minutes asleep, 99 % of it
   in `wfi` (40 wakes), 1000 -> 200 -> 1000 MHz; awake, the GPU drew
   again, the network joined in 2.5 s, the status bar's clock right.
+- 2026-11-26: sound (the user's next step). `crates/audio` (`no_std`):
+  WAV (PCM 8 to 32 bits, mono / stereo, any rate) decoded at 48 kHz
+  (linear between samples), tones (a sine faded in and out over 5 ms),
+  the `Mixer` (16 voices, each at its gain, looping or not, by owner:
+  a process's stop when it ends). The language: `Sound` (SoundPool's:
+  `Load` / `FromBytes` / `Tone`, `Play(volume, loop)` a stream id,
+  `Stop`, `IsPlaying`), the frames kept by the object's handle as an
+  image's pixels; `System::sound_play` / `sound_stop` / `sound_playing`.
+  The board (`audio.rs`, xl's way): the WM8758 up at boot (its 500 ms
+  VMID charge, the pop then), the DMA looping a ring of two 85 ms halves
+  from then on; CPU0's task fills each half that has played from the
+  mixer (`pdma0`'s interrupt, the HAL's async `wait_events`); a sound
+  that starts is added at once into what the ring holds ahead of the
+  DMA (128 frames past where it reads to the next half's end), so it
+  isn't two halves late. The volume (`Settings.Volume`, saved, 50):
+  the codec's (1 to 100 is -48 to 0 dB, 0 mutes); the volume keys step
+  it by 15ths with a 40 ms beep, every process told
+  (`Input.VolumeChanged`): the status bar shows it two seconds,
+  Settings has a Sound section (the volume's slider follows the keys).
+  Speakers while no jack is in (looked at each half). Standby silences
+  the ring first. `screen.stay_awake` (on): the screen's timeout doesn't
+  put the board to sleep while charging (it had, with the WiFi off: no
+  firmware could be sent). `examples/sounds`: a piano of tones, a bell
+  and a drum (WAVs at 22 kHz), a chord looping (stereo 44.1 kHz), the
+  app's own volume. Board: all heard at once, at once, with headphones
+  and without; the keys' volume and the app's both work.
 
 ## Next steps
 
 1. Views next: a scroll frame's rest (the GPU's 1.8 ms of 4: the tiles
    with text or edges in them still change); text input's rest (the
-   selection's handles; an IME's composing text); audio, the volume
-   keys its global volume. The display side:
+   selection's handles; an IME's composing text); (done: sound, the
+   volume keys). The display side:
    the triangle count (~1.3 us each, CPU + GP + PP: small round shapes
    as cached coverage, like glyphs); (done: layers and `ClipPath`s on the GPU,
    inside one another too). Later
