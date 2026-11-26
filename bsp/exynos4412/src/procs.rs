@@ -23,12 +23,16 @@
 //! them. The display task says which are on the screen ([`set_shown`]: the
 //! others' frames are held) and what the status bar covers of the apps
 //! ([`set_insets`]). A message without a pid goes to the app in front.
+//! While the recent apps show, the apps' processes are frozen
+//! ([`set_frozen`]): no slices, no messages taken, no timers, no frames
+//! (the cards show their last pictures); they go on where they were when
+//! the recent apps close (Android's apps behind Overview are paused).
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use core::task::Waker;
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -162,6 +166,8 @@ struct Mailbox {
     shown: bool,
     /// `shown` or its insets changed: its task hasn't taken it ([`take`])
     changed: bool,
+    /// it doesn't run ([`set_frozen`])
+    frozen: bool,
 }
 
 /// A window: a process that has shown a frame, its newest one.
@@ -223,7 +229,7 @@ impl Shared {
         let t = self
             .boxes
             .iter()
-            .filter(|b| b.at == at && b.waiting)
+            .filter(|b| b.at == at && b.waiting && !b.frozen)
             .map(|b| {
                 if b.msgs.is_empty() && !b.changed {
                     b.wake_at
@@ -272,6 +278,7 @@ pub fn run(app: &str) -> Option<u32> {
         kind: window::APP,
         shown: true,
         changed: false,
+        frozen: false,
     });
     s.procs.push(Info {
         pid,
@@ -319,6 +326,37 @@ pub fn set_shown(on: &[u32]) {
         changed(&s, cores);
     }
     wake.into_iter().for_each(Waker::wake);
+}
+
+/// The display's: the apps (the windows of kind `APP`: not the status
+/// bar, not the launcher's home) frozen (`on`: the recent apps show) or
+/// going on again.
+pub fn set_frozen(on: bool) {
+    if FROZEN.swap(on, Ordering::AcqRel) == on {
+        return;
+    }
+    let mut wake = Vec::new();
+    {
+        let mut s = SHARED.lock();
+        let mut cores = 0u32;
+        for b in s.boxes.iter_mut() {
+            let frozen = on && b.frame.is_some() && b.kind == window::APP;
+            if frozen != b.frozen {
+                b.frozen = frozen;
+                cores |= 1 << b.at;
+                wake.extend(b.waker.take());
+            }
+        }
+        changed(&s, cores);
+    }
+    wake.into_iter().for_each(Waker::wake);
+}
+
+static FROZEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether process `pid` is frozen ([`set_frozen`]): its task waits.
+pub fn frozen(pid: u32) -> bool {
+    FROZEN.load(Ordering::Acquire) && SHARED.lock().mailbox(pid).is_some_and(|b| b.frozen)
 }
 
 /// The display's: the status bar covers `top` pixels of the apps' top.
@@ -478,7 +516,7 @@ pub fn poll_wake(pid: u32, waker: &Waker) -> bool {
     let mut s = SHARED.lock();
     let killed = s.procs.iter().any(|p| p.pid == pid && p.kill);
     match s.mailbox(pid) {
-        Some(b) if !killed && b.msgs.is_empty() && !b.changed => {
+        Some(b) if !killed && (b.frozen || b.msgs.is_empty() && !b.changed) => {
             match &mut b.waker {
                 Some(w) => w.clone_from(waker),
                 None => b.waker = Some(waker.clone()),

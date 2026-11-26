@@ -171,6 +171,9 @@ struct Proc {
     scratch: Scratch,
     shown: bool,
     inset: i32,
+    /// it doesn't run: an app while the recent apps show (the board's
+    /// `procs::set_frozen`)
+    frozen: bool,
 }
 
 /// A process that has ended: (pid, app, result).
@@ -294,6 +297,7 @@ impl Sim {
             scratch: Scratch::default(),
             shown: true,
             inset: 0,
+            frozen: false,
         });
         Ok(())
     }
@@ -377,7 +381,7 @@ impl Sim {
                 self.frame();
                 self.next_vsync = self.now + FRAME_US;
             }
-            let wake = self.procs.iter().map(|p| p.wake).min().unwrap_or(u64::MAX);
+            let wake = self.procs.iter().filter(|p| !p.frozen).map(|p| p.wake).min().unwrap_or(u64::MAX);
             let next = wake.max(self.now + 1).min(self.next_vsync);
             if next > end {
                 self.now = end;
@@ -405,7 +409,7 @@ impl Sim {
     fn run_due(&mut self) {
         for _ in 0..64 {
             let due: Vec<usize> = (0..self.procs.len())
-                .filter(|&i| self.procs[i].wake <= self.now || !self.procs[i].mail.is_empty())
+                .filter(|&i| !self.procs[i].frozen && (self.procs[i].wake <= self.now || !self.procs[i].mail.is_empty()))
                 .collect();
             if due.is_empty() {
                 return;
@@ -548,7 +552,10 @@ impl Sim {
         let scene = self.wm.scene(self.now);
         let inset = self.wm.inset_top();
         let seen: Vec<u32> = scene.pids().collect();
+        let recents = self.wm.recents();
         for p in &mut self.procs {
+            // the apps frozen while the recent apps show
+            p.frozen = recents && p.window && p.kind == window::APP;
             // its window on the screen or not, and what covers its top
             let shown = !p.window || seen.contains(&p.pid);
             if shown != p.shown {
@@ -585,6 +592,11 @@ impl Sim {
     }
 
     /// The screen as last composed: `WIDTH` x `HEIGHT`, XRGB.
+    /// The instructions process `pid` has run (0: no such process).
+    pub fn steps(&self, pid: u32) -> u64 {
+        self.procs.iter().find(|p| p.pid == pid).map_or(0, |p| p.vm.steps)
+    }
+
     pub fn screen(&self) -> &[u32] {
         &self.screen
     }

@@ -229,6 +229,18 @@ async fn process_task(mut p: Proc, mct: Mct, at: usize) {
     let result = loop {
         let tagged = RUNNING.load(Ordering::Relaxed) > 1;
         p.vm.now = t / COUNTS_PER_US;
+        // frozen while the recent apps show: until it goes on (or is killed)
+        if procs::frozen(p.pid) {
+            if procs::progress(p.pid, p.vm.steps) {
+                break String::from("killed");
+            }
+            procs::wait(p.pid, Some(u64::MAX));
+            wake(p.pid, u64::MAX).await;
+            procs::wait(p.pid, None);
+            used = 0;
+            t = mct.count();
+            continue;
+        }
         let mail = procs::take(p.pid, &mut seen);
         if let Some((shown, top)) = mail.state {
             // its window on the screen or not, and what covers its top

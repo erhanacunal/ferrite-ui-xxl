@@ -796,14 +796,16 @@ pub async fn task(mut d: Display) {
         let windows = procs::windows();
         live.clear();
         live.extend(windows.iter().map(|w| (w.pid, w.kind)));
-        let (scene, inset, closed) = {
+        let (scene, inset, closed, recents) = {
             let mut wm = WM.lock();
             // (the software player composes a frame in ~250 ms)
             wm.can_scale = d.gpu.is_some() && GPU.load(Ordering::Relaxed);
             wm.sync(&live);
             let scene = wm.scene(Instant::now().as_micros());
-            (scene, wm.inset_top(), wm.take_closed())
+            (scene, wm.inset_top(), wm.take_closed(), wm.recents())
         };
+        // the apps frozen while the recent apps show
+        procs::set_frozen(recents);
         // apps closed in the recent apps: their processes end
         for pid in closed {
             procs::kill(Some(pid));

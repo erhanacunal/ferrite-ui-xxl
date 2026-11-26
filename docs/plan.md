@@ -1468,8 +1468,11 @@ opaque.
    for speed: inlining small methods (constructors and accessors that only
    move fields), a generational collector.
 2. (Done: interpolation, `StringBuilder`, packed `byte[]`.)
-   The recent apps: while they show, the apps freeze (their processes
-   get no slices, no frames, no timers: the cards show their last
-   pictures; Android's apps behind Overview are paused too), and go on
-   when one is chosen or the recent apps close.
+   (Done 2026-11-26: the recent apps freeze the apps: `procs::set_frozen`
+   from the display task while `wm.recents()`, a frozen process's task
+   waits without taking its mail or its timers, the cards show their last
+   pictures; they go on when one is chosen or the recent apps close. The
+   sim the same; the `switching` test: a second in the recent apps, the
+   screen and the animation's instruction count the same. Board: the
+   status bar went on, the animation stood still, then went on.)
 3. Multicast delegates / events.

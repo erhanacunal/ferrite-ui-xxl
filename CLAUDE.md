@@ -102,7 +102,8 @@ Working branch: `main`.
   two apps)
   into the image; `main.rs`'s `BoardSystem` is `Ferrite.System`
   (`Vm::system`: the apps, start, front, home, recents); `main.rs` runs apps as processes (`procs.rs`: a task each
-  on CPU1-2's executors, mailboxes for their loopers; CPU0 keys/restarts),
+  on CPU1-2's executors, mailboxes for their loopers; CPU0 keys/restarts;
+  the apps frozen while the recent apps show: `set_frozen`),
   `display.rs` (CPU0: the panel; a surface per window, two buffers of the
   window's size and the player's `Retained`; the window manager `WM`'s
   scene each frame (each vsync while a transition runs): each layer's

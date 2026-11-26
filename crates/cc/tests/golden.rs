@@ -170,6 +170,13 @@ fn launcher_two_apps_switching() {
     g.step(&s, "7-recents", &[]);
     let cards: Vec<u32> = s.scene().layers.iter().filter(|l| l.scale < 1.0).map(|l| l.pid).collect();
     assert_eq!(cards, [s.pid(VIEWS).unwrap(), s.pid(ANIMATION).unwrap()]);
+    // the apps frozen meanwhile: the animation's card the same a second
+    // later, its process run not one instruction more
+    let still = sim::hash(s.screen());
+    let steps = s.steps(s.pid(ANIMATION).unwrap());
+    s.run_for(SECOND);
+    assert_eq!(sim::hash(s.screen()), still);
+    assert_eq!(s.steps(s.pid(ANIMATION).unwrap()), steps);
 
     // the animation's card (in front, in the middle) swiped up: it ends
     let (cx, cy) = (WIDTH / 2, HEIGHT / 2);
