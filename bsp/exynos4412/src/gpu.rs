@@ -54,7 +54,9 @@
 //! tiles that changed), whose texture gfx then draws as the layer's
 //! picture (`Player::play_layers`, gfx's `List::layers_to_play`). A
 //! CLIP_PATH's picture the same (`Player::play_clips`), its frame's last
-//! draw the path's coverage, blended "destination in" (`Tex::Cut`).
+//! draw the path's coverage, blended "destination in" (`Tex::Cut`). The
+//! layers and CLIP_PATHs inside one of those are played before it, into
+//! buffers of their own (`Player::play_parts`).
 //!
 //! [`start`] brings the GPU up (the heap mapped: the framebuffers, textures
 //! and atlas are heap memory; the clock raised to 400 MHz) and runs a
@@ -71,7 +73,7 @@ use exynos_4412_rs::drivers::max77686::{self, Max77686};
 use exynos_4412_rs::drivers::timer::Mct;
 use exynos_4412_rs::gpu::{self, Area, Blend, Gpu, Shaders, Target};
 use exynos_4412_rs::{heap, mmu};
-use ferrite_gfx::{Baked, Draw, Fill, Hash, IRect, Image, List, Scratch, alpha};
+use ferrite_gfx::{Baked, Draw, Fill, Hash, IRect, Image, List, Of, Scratch, alpha};
 
 use crate::out::say;
 use crate::shaders::{UI_FLAT, UI_SOLID};
@@ -954,12 +956,28 @@ impl Player {
     /// this returns), a buffer of the surface `kept` is of.
     pub fn play(&mut self, list: &List, fb: &Framebuffer, kept: &mut Retained) -> Result<(), Fail> {
         self.swap(kept);
-        let (w, h) = (fb.width(), fb.height());
-        let result = self
-            .play_layers(list)
-            .and_then(|()| self.play_clips(list, w, h))
-            .and_then(|()| self.play_kept(list, fb));
-        // the layers' buffers gfx no longer draws; the clips' as spares
+        let of = Of::Frame {
+            width: fb.width(),
+            height: fb.height(),
+        };
+        let result = self.play_parts(list, of).and_then(|()| self.play_kept(list, fb));
+        self.tidy();
+        self.swap(kept);
+        result
+    }
+
+    /// The pictures `of` (the frame, or a picture of it) draws that the
+    /// GPU plays first: its layers and CLIP_PATHs that changed, each into
+    /// a buffer of its own, those in each before it (with its own
+    /// `Retained`).
+    fn play_parts(&mut self, list: &List, of: Of<'_>) -> Result<(), Fail> {
+        self.play_layers(list, of)?;
+        self.play_clips(list, of)
+    }
+
+    /// After a frame (of the `Retained` swapped in): the layers' buffers
+    /// gfx no longer draws dropped, the clips' kept as spares.
+    fn tidy(&mut self) {
         let sc = &self.scratch;
         self.layers.retain(|id, _| sc.holds_layer(*id));
         let mut k = 0;
@@ -975,17 +993,15 @@ impl Player {
         if self.spare.len() > 4 {
             self.spare.drain(..self.spare.len() - 4);
         }
-        self.swap(kept);
-        result
     }
 
-    /// The CLIP_PATHs of `list` (a `w` x `h` frame) whose pictures gfx
-    /// hasn't (gfx's [`List::clips_to_play`]), each played into a buffer
+    /// The CLIP_PATHs of `of` whose pictures gfx hasn't (gfx's
+    /// [`List::clips_to_play`]), each played into a buffer
     /// of its own (a spare one of its size, else new), cut to the path's
     /// coverage by the frame's last draw ([`Tex::Cut`]), then given to
     /// gfx as the picture, as a layer's is.
-    fn play_clips(&mut self, list: &List, w: usize, h: usize) -> Result<(), Fail> {
-        for mut c in list.clips_to_play(w, h, &mut self.scratch) {
+    fn play_clips(&mut self, list: &List, of: Of<'_>) -> Result<(), Fail> {
+        for mut c in list.clips_to_play(of, &mut self.scratch) {
             let r = c.rect;
             let (cw, ch) = ((r.x1 - r.x0) as usize, (r.y1 - r.y0) as usize);
             let (bw, bh) = (cw.next_multiple_of(TILE), ch.next_multiple_of(TILE));
@@ -1009,11 +1025,16 @@ impl Player {
                 x1: cw as i32,
                 y1: ch as i32,
             };
-            self.cut_by = Some((box_, core::mem::take(&mut c.cov)));
+            let cov = core::mem::take(&mut c.cov);
             self.swap(&mut buf.kept);
-            let result = self.play_into(dest, 0, &mut |sc, f| list.render_clip(&c, sc, f));
-            self.swap(&mut buf.kept);
+            // (the pictures in it first; its frame's last draw the cut)
+            let result = self.play_parts(list, Of::Clip(&c)).and_then(|()| {
+                self.cut_by = Some((box_, cov));
+                self.play_into(dest, 0, &mut |sc, f| list.render_clip(&c, sc, f))
+            });
             self.cut_by = None;
+            self.tidy();
+            self.swap(&mut buf.kept);
             let stride = buf.stride;
             if let Err(e) = result {
                 self.spare.push(buf);
@@ -1042,8 +1063,8 @@ impl Player {
     /// each played into its own buffer, then given to gfx as the picture
     /// the frame draws: a texture of that buffer, of a new number (what it
     /// shows changed).
-    fn play_layers(&mut self, list: &List) -> Result<(), Fail> {
-        for l in list.layers_to_play(&mut self.scratch) {
+    fn play_layers(&mut self, list: &List, of: Of<'_>) -> Result<(), Fail> {
+        for l in list.layers_to_play(of, &mut self.scratch) {
             let (w, h) = (l.width as usize, l.height as usize);
             let (bw, bh) = (w.next_multiple_of(TILE), h.next_multiple_of(TILE));
             let mut layer = match self.layers.remove(&l.id) {
@@ -1058,7 +1079,11 @@ impl Player {
                 read: false,
             };
             self.swap(&mut layer.kept);
-            let result = self.play_into(dest, 0, &mut |sc, f| list.render_layer(&l, sc, f));
+            // (the pictures in it first)
+            let result = self
+                .play_parts(list, Of::Layer(&l))
+                .and_then(|()| self.play_into(dest, 0, &mut |sc, f| list.render_layer(&l, sc, f)));
+            self.tidy();
             self.swap(&mut layer.kept);
             let at = layer.texels.addr();
             let stride = layer.stride;

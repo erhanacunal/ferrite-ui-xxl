@@ -128,7 +128,8 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   `&damage=0` renders every tile every frame; a layer that changed is
   played into a buffer of its own, `play_layers`, a ClipPath's picture
   too, `play_clips`: cut by its coverage, the HAL's
-  `Blend::DestinationIn`),
+  `Blend::DestinationIn`; those inside one of these first, into their
+  own, `play_parts`, gfx's `Of`),
   `shaders.rs` (generated from `shaders/*.vert|frag` by the HAL's
   `tools/shaderc` in WSL: `shaderc.py -o src/shaders.rs shaders/ui_flat.vert
   shaders/ui_solid.vert`, then the header by hand; `ui_flat` is xl's,

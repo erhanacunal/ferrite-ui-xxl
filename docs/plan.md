@@ -1173,6 +1173,18 @@ opaque.
   frame, every vsync shown; a still test (stripes and text in a star, an
   even-odd ring, a turned circle): GPU against software within 8 (714
   pixels over 2: the turned text and edges).
+- 2026-11-26: pictures in pictures on the GPU too. gfx's
+  `layers_to_play` / `clips_to_play` look in `Of` the frame, a layer or a
+  CLIP_PATH's picture (`List::start`: its list, state, depth, where its
+  draws go; the walk for layers skips what a CLIP_PATH cuts: those are in
+  its picture), and the player plays those of each picture before it
+  (`play_parts`, recursively, each with its own `Retained`). gfx test
+  `pictures_in_pictures_are_the_players_too` (a stand-in player: a layer
+  in a layer, a CLIP_PATH in a layer, both in a CLIP_PATH; each asked
+  for where it is, the picture the software player's exactly). Board,
+  `examples/layers` (the count a layer of its own in the group, a badge
+  of stripes cut to a circle in it): 20 layers and 10 clips played a
+  second, 0.2 ms of the frame's render, GPU and software alike.
 - 2026-11-26: Settings: Battery (Android's). `battery.rs` (CPU0's
   `keys_task`): the MAX17040 gauge on I2C3 and the MAX8903's pins read
   every 2 s into atomics, the level sampled every 5 minutes (a day kept,
@@ -1398,8 +1410,8 @@ opaque.
    board's buttons as keys: the HAL has no driver for them yet; the
    selection's handles; an IME's composing text). The display side:
    the triangle count (~1.3 us each, CPU + GP + PP: small round shapes
-   as cached coverage, like glyphs); a layer or `ClipPath` inside another (in
-   the other's picture, played in software). Later
+   as cached coverage, like glyphs); (done: layers and `ClipPath`s on the GPU,
+   inside one another too). Later
    for speed: inlining small methods (constructors and accessors that only
    move fields), a generational collector.
 2. (Done: interpolation, `StringBuilder`, packed `byte[]`.)

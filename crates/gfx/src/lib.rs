@@ -746,16 +746,20 @@ impl List {
     }
 
     /// The layers a player that plays them itself (a GPU's) has to play
-    /// before it renders this frame: those it reaches whose picture `sc`
-    /// keeps isn't the player's for what they are now. From now on `sc`
-    /// draws the pictures the player gives ([`set_layer`](Self::set_layer))
+    /// before it renders `of` (the frame, or a picture it plays): those
+    /// it reaches, not in another layer's or a CLIP_PATH's picture (they
+    /// are in that one's `of`), whose picture `sc` (`of`'s own) keeps
+    /// isn't the player's for what they are now. From now on `sc` draws
+    /// the pictures the player gives ([`set_layer`](Self::set_layer))
     /// while their layers stay the same; one not given is played in
-    /// software as before (and a layer under another one is always: it is
-    /// in the other's picture).
-    pub fn layers_to_play(&self, sc: &mut Scratch) -> Vec<PlayLayer> {
+    /// software as before.
+    pub fn layers_to_play(&self, of: Of<'_>, sc: &mut Scratch) -> Vec<PlayLayer> {
         sc.elsewhere = true;
+        let Some((list, _, depth, ..)) = self.start(of) else {
+            return Vec::new();
+        };
         let mut all = Vec::new();
-        layers_under(self, self, 0, &mut all);
+        layers_under(self, list, depth, &mut all);
         all.dedup_by_key(|l| l.id);
         all.retain(|l| {
             let Some(n) = self.nodes.get(&l.id) else {
@@ -773,24 +777,36 @@ impl List {
     }
 
     /// The CLIP_PATHs a player that plays them itself (a GPU's) has to
-    /// play before it renders this `w` x `h` frame: those whose picture
-    /// `sc` keeps isn't the player's for what is under them now (found by
-    /// a run that only follows the state). From now on `sc` draws the
-    /// pictures the player gives ([`set_clip`](Self::set_clip)); one not
-    /// given is played in software (and so is one in another's picture,
-    /// or in a layer's).
-    pub fn clips_to_play(&self, w: usize, h: usize, sc: &mut Scratch) -> Vec<PlayClip> {
+    /// play before it renders `of` (the frame, or a picture it plays):
+    /// those not in another's picture (or a layer's: they are in that
+    /// one's `of`) whose picture `sc` (`of`'s own) keeps isn't the
+    /// player's for what is under them now (found by a run that only
+    /// follows the state). From now on `sc` draws the pictures the player
+    /// gives ([`set_clip`](Self::set_clip)); one not given is played in
+    /// software.
+    pub fn clips_to_play(&self, of: Of<'_>, sc: &mut Scratch) -> Vec<PlayClip> {
         sc.elsewhere = true;
         if !self.clip_paths && !self.nodes.values().any(|n| n.list.clip_paths) {
             return Vec::new();
         }
-        let st = State {
-            clip: IRect {
-                x0: 0,
-                y0: 0,
-                x1: w.min(i32::MAX as usize) as i32,
-                y1: h.min(i32::MAX as usize) as i32,
-            },
+        let Some((list, st, depth, ..)) = self.start(of) else {
+            return Vec::new();
+        };
+        sc.stack.clear();
+        sc.dry = true;
+        list.run(self, st, depth, sc, &mut |_: Draw<'_>| {});
+        sc.dry = false;
+        sc.stack.clear();
+        core::mem::take(&mut sc.to_play)
+    }
+
+    /// What `of` plays: its list, the state it starts in, its depth, and
+    /// how far its draws are moved (a CLIP_PATH's box to (0, 0)). None: a
+    /// layer no longer in the frame.
+    #[allow(clippy::type_complexity)]
+    fn start<'c>(&'c self, of: Of<'c>) -> Option<(&'c List, State<'c>, usize, i32, i32)> {
+        let whole = |x1: i32, y1: i32| State {
+            clip: IRect { x0: 0, y0: 0, x1, y1 },
             turned: Turned::default(),
             paint: Paint::default(),
             shader: None,
@@ -798,45 +814,60 @@ impl List {
             inv: Some(Matrix::IDENTITY),
             alpha: 255,
         };
+        match of {
+            Of::Frame { width, height } => {
+                let side = |v: usize| v.min(i32::MAX as usize) as i32;
+                Some((self, whole(side(width), side(height)), 0, 0, 0))
+            }
+            Of::Layer(l) => {
+                let n = self.nodes.get(&l.id)?;
+                Some((&n.list, whole(n.width, n.height), l.depth + 1, 0, 0))
+            }
+            Of::Clip(c) => {
+                let st = State {
+                    clip: c.rect,
+                    turned: Turned::default(),
+                    paint: c.paint,
+                    shader: c.shader.as_ref().map(|([x0, y0, x1, y1], stops)| Gradient {
+                        x0: *x0,
+                        y0: *y0,
+                        x1: *x1,
+                        y1: *y1,
+                        stops,
+                    }),
+                    m: c.m,
+                    inv: if c.m.is_finite() { c.m.invert() } else { None },
+                    alpha: c.alpha,
+                };
+                Some((&c.ops, st, c.depth + 1, -c.rect.x0, -c.rect.y0))
+            }
+        }
+    }
+
+    /// A picture `of` plays (a layer's, a CLIP_PATH's) as a frame of its
+    /// own, its box at (0, 0), into `f`; `sc` its own (what it keeps of
+    /// shapes and of the pictures in it; not the frame's).
+    fn render_of(&self, of: Of<'_>, sc: &mut Scratch, f: &mut dyn FnMut(Draw<'_>)) {
+        let Some((list, st, depth, dx, dy)) = self.start(of) else {
+            return;
+        };
         sc.stack.clear();
-        sc.dry = true;
-        self.run(self, st, 0, sc, &mut |_: Draw<'_>| {});
-        sc.dry = false;
-        sc.stack.clear();
-        core::mem::take(&mut sc.to_play)
+        sc.baked = None;
+        sc.cache.begin();
+        sc.frame += 1;
+        let mut g = |d: Draw<'_>| f(d.moved(dx, dy));
+        list.run(self, st, depth, sc, &mut g);
+        sc.cache.store();
+        let frame = sc.frame;
+        sc.layers.retain(|_, l| l.used == frame);
+        sc.clips.retain(|_, l| l.used == frame);
     }
 
     /// What is under CLIP_PATH `c` as a frame of its own, `c.rect`'s
     /// corner at (0, 0) (for the player to draw into a picture of its
     /// size, from clear, then times `c.cov`), into `f`; `sc` its own.
     pub fn render_clip(&self, c: &PlayClip, sc: &mut Scratch, mut f: impl FnMut(Draw<'_>)) {
-        sc.stack.clear();
-        sc.baked = None;
-        sc.cache.begin();
-        sc.frame += 1;
-        sc.elsewhere = false;
-        let st = State {
-            clip: c.rect,
-            turned: Turned::default(),
-            paint: c.paint,
-            shader: c.shader.as_ref().map(|([x0, y0, x1, y1], stops)| Gradient {
-                x0: *x0,
-                y0: *y0,
-                x1: *x1,
-                y1: *y1,
-                stops,
-            }),
-            m: c.m,
-            inv: if c.m.is_finite() { c.m.invert() } else { None },
-            alpha: c.alpha,
-        };
-        let (x0, y0) = (c.rect.x0, c.rect.y0);
-        let mut g = |d: Draw<'_>| f(d.moved(-x0, -y0));
-        c.ops.run(self, st, c.depth + 1, sc, &mut g);
-        sc.cache.store();
-        let frame = sc.frame;
-        sc.layers.retain(|_, l| l.used == frame);
-        sc.clips.retain(|_, l| l.used == frame);
+        self.render_of(Of::Clip(c), sc, &mut f);
     }
 
     /// The player's picture of CLIP_PATH `c` (its pixels its own: an
@@ -861,33 +892,7 @@ impl List {
     /// size, from clear), into `f`; `sc` the layer's own (what it keeps
     /// of shapes; not the frame's).
     pub fn render_layer(&self, l: &PlayLayer, sc: &mut Scratch, mut f: impl FnMut(Draw<'_>)) {
-        let Some(n) = self.nodes.get(&l.id) else {
-            return;
-        };
-        sc.stack.clear();
-        sc.baked = None;
-        sc.cache.begin();
-        sc.frame += 1;
-        sc.elsewhere = false;
-        let st = State {
-            clip: IRect {
-                x0: 0,
-                y0: 0,
-                x1: n.width,
-                y1: n.height,
-            },
-            turned: Turned::default(),
-            paint: Paint::default(),
-            shader: None,
-            m: Matrix::IDENTITY,
-            inv: Some(Matrix::IDENTITY),
-            alpha: 255,
-        };
-        n.list.run(self, st, l.depth + 1, sc, &mut f);
-        sc.cache.store();
-        let frame = sc.frame;
-        sc.layers.retain(|_, l| l.used == frame);
-        sc.clips.retain(|_, l| l.used == frame);
+        self.render_of(Of::Layer(l), sc, &mut f);
     }
 
     /// The player's picture of layer `l` as it is now (its pixels its own:
@@ -1483,7 +1488,17 @@ fn layers_under(root: &List, list: &List, depth: usize, out: &mut Vec<PlayLayer>
     if depth >= NODE_DEPTH {
         return;
     }
-    for op in list.ops() {
+    let mut ops = list.ops();
+    // (saved by this list, not restored)
+    let mut saves = 0usize;
+    while let Some(op) = ops.next() {
+        match op {
+            Op::Save => saves += 1,
+            Op::Restore => saves = saves.saturating_sub(1),
+            // (what it cuts is in its picture)
+            Op::ClipPath { .. } => ops.at = list.clip_end(ops.at, list.words.len(), saves > 0),
+            _ => {}
+        }
         if let Op::Node(id) = op
             && let Some(n) = root.nodes.get(&id)
         {
@@ -1681,6 +1696,7 @@ fn clip_layer<'a>(
         let mut ops = List::new();
         ops.words = list.words[range.0..range.1].to_vec();
         ops.images = list.images.clone();
+        ops.clip_paths = list.clip_paths;
         sc.to_play.push(PlayClip {
             key,
             rect,
@@ -2707,6 +2723,16 @@ pub struct PlayClip {
     images: Vec<Arc<Image>>,
 }
 
+/// What a player that plays layers and CLIP_PATHs itself looks in for
+/// those to play ([`List::layers_to_play`], [`List::clips_to_play`]): the
+/// frame, or one of those pictures (the ones in it, for its own frame).
+#[derive(Clone, Copy, Debug)]
+pub enum Of<'c> {
+    Frame { width: usize, height: usize },
+    Layer(&'c PlayLayer),
+    Clip(&'c PlayClip),
+}
+
 /// A layer for the player to play ([`List::layers_to_play`]): node `id`,
 /// its box's size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3567,7 +3593,7 @@ mod tests {
         let mut sc = Scratch::default();
         let mut own = Scratch::default();
         for k in 0..2 {
-            let to_play = l.clips_to_play(w, h, &mut sc);
+            let to_play = l.clips_to_play(Of::Frame { width: w, height: h }, &mut sc);
             assert_eq!(to_play.len(), 1 - k, "frame {k}");
             for c in &to_play {
                 assert_eq!((c.rect.x0, c.rect.x1, c.rect.y0, c.rect.y1), (30, 90, 20, 80));
@@ -3598,7 +3624,115 @@ mod tests {
         l.play_with(&mut Surface::new(&mut px, w, h, w).unwrap(), &mut sc);
         assert!(px == play_list(&l, w, h));
         // (its picture, pixels here, does for a player too)
-        assert_eq!(l.clips_to_play(w, h, &mut sc).len(), 0);
+        assert_eq!(l.clips_to_play(Of::Frame { width: w, height: h }, &mut sc).len(), 0);
+    }
+
+    /// A picture played in software the way a player of its own would:
+    /// `render`'s draws over black and over white, its alpha times `cov`.
+    fn soft_picture(
+        w: usize,
+        h: usize,
+        render: impl FnOnce(&mut dyn FnMut(Draw<'_>)),
+        cov: Option<&[u8]>,
+    ) -> Image {
+        let mut black = vec![0u32; w * h];
+        let mut white = vec![0x00ff_ffffu32; w * h];
+        {
+            let mut sb = Surface::new(&mut black, w, h, w).unwrap();
+            let mut sw = Surface::new(&mut white, w, h, w).unwrap();
+            let none = |_| None;
+            render(&mut |d: Draw<'_>| {
+                draw_soft(&mut sb, d, &none);
+                draw_soft(&mut sw, d, &none);
+            });
+        }
+        Image::new(w as u32, h as u32, unblend(&black, &white, cov))
+    }
+
+    /// A player that plays the layers and CLIP_PATHs of `of` itself, those
+    /// in each first (its own `Scratch`), as the GPU's does; what it was
+    /// asked for into `log` (depth, what, id or box).
+    fn stand_in(f: &List, of: Of<'_>, sc: &mut Scratch, log: &mut Vec<(usize, &'static str, i32)>, d: usize) {
+        for l in f.layers_to_play(of, sc) {
+            log.push((d, "layer", l.id as i32));
+            let mut own = Scratch::default();
+            stand_in(f, Of::Layer(&l), &mut own, log, d + 1);
+            let (w, h) = (l.width as usize, l.height as usize);
+            let image = soft_picture(w, h, |g| f.render_layer(&l, &mut own, g), None);
+            f.set_layer(&l, sc, Arc::new(image));
+        }
+        for c in f.clips_to_play(of, sc) {
+            log.push((d, "clip", c.rect.x0));
+            let mut own = Scratch::default();
+            stand_in(f, Of::Clip(&c), &mut own, log, d + 1);
+            let (w, h) = ((c.rect.x1 - c.rect.x0) as usize, (c.rect.y1 - c.rect.y0) as usize);
+            let image = soft_picture(w, h, |g| f.render_clip(&c, &mut own, g), Some(&c.cov));
+            f.set_clip(&c, sc, Arc::new(image));
+        }
+    }
+
+    #[test]
+    fn pictures_in_pictures_are_the_players_too() {
+        let (w, h) = (100, 60);
+        let (big, bigp) = circle_path(70.0, 30.0, 25.0);
+        let (small, smallp) = circle_path(80.0, 30.0, 10.0);
+        let (inner, innerp) = circle_path(20.0, 20.0, 12.0);
+        let mut f = List::new();
+        f.clear(0xff10_2030);
+        f.node(1);
+        f.save();
+        f.clip_path(false, &big, &bigp);
+        f.fill_rect(0, 0, 100, 60, 0xffff_0000);
+        f.save();
+        f.clip_path(false, &small, &smallp);
+        f.fill_rect(0, 0, 100, 60, 0xff00_ff00);
+        f.restore();
+        f.node(3);
+        f.restore();
+        // a layer: a layer in it, a CLIP_PATH in it
+        let mut one = List::new();
+        one.fill_rect(0, 0, 30, 30, 0xff00_00ff);
+        one.node(2);
+        one.save();
+        one.clip_path(false, &inner, &innerp);
+        one.fill_rect(0, 0, 40, 40, 0x80ff_ff00);
+        one.restore();
+        let mut two = List::new();
+        two.fill_rect(0, 0, 16, 16, 0x80ff_00ff);
+        let mut three = List::new();
+        three.fill_rect(0, 0, 10, 10, 0xff00_ffff);
+        let layer = |l: List, x, y, s| {
+            let mut n = Node::new(Arc::new(l), x, y, s, s, true);
+            n.layer = true;
+            n
+        };
+        f.set_nodes(BTreeMap::from([
+            (1, layer(one, 5, 5, 40)),
+            (2, layer(two, 4, 4, 16)),
+            (3, layer(three, 60, 40, 10)),
+        ]));
+        let mut sc = Scratch::default();
+        let mut log = Vec::new();
+        stand_in(&f, Of::Frame { width: w, height: h }, &mut sc, &mut log, 0);
+        // each part where it is: the frame's (not those in a picture), and
+        // in each picture its own
+        assert_eq!(
+            log,
+            [
+                (0, "layer", 1),
+                (1, "layer", 2),
+                (1, "clip", 8),
+                (0, "clip", 45),
+                (1, "layer", 3),
+                (1, "clip", 70),
+            ]
+        );
+        let mut px = vec![0u32; w * h];
+        f.play_with(&mut Surface::new(&mut px, w, h, w).unwrap(), &mut sc);
+        assert!(px == play_list(&f, w, h));
+        // the green in the small circle, the layer in the big one
+        assert_eq!(px[30 * w + 80], 0x00ff00);
+        assert_eq!(px[45 * w + 65], 0x00ffff);
     }
 
     #[test]
@@ -4597,7 +4731,7 @@ mod tests {
         for (k, c) in [child.clone(), child.clone(), Arc::new(List::new())].into_iter().enumerate() {
             let mut f = frame.clone();
             f.set_nodes(tree(true, 255, &c));
-            let to_play = f.layers_to_play(&mut sc);
+            let to_play = f.layers_to_play(Of::Frame { width: 12, height: 10 }, &mut sc);
             assert_eq!(to_play.len(), if k == 1 { 0 } else { 1 }, "frame {k}");
             for l in &to_play {
                 assert_eq!((l.id, l.width, l.height), (1, 8, 8));
@@ -4633,6 +4767,6 @@ mod tests {
         // the software play's picture isn't the player's: played again
         let mut f = frame.clone();
         f.set_nodes(tree(true, 255, &child));
-        assert_eq!(f.layers_to_play(&mut sc).len(), 1);
+        assert_eq!(f.layers_to_play(Of::Frame { width: 12, height: 10 }, &mut sc).len(), 1);
     }
 }

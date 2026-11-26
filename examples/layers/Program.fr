@@ -7,17 +7,44 @@ using Ferrite;
 // shows through the one over it) and each frame draws one image; off,
 // every shape is drawn on its own, faded on its own. Key q (or a message
 // 0) quits. A count in it ticks: the picture is played again (on the
-// board's GPU, into a buffer of its own) each time it changes.
+// board's GPU, into a buffer of its own) each time it changes. The count
+// is a layer of its own, and a badge's stripes move cut to a circle (a
+// ClipPath): pictures in the picture, each played first, into its own.
+class Badge : View {
+    Paint paint = new Paint();
+    public int Phase;
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(96, 96);
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        Path round = new Path();
+        round.AddCircle(48, 48, 46, Path.CW);
+        canvas.Save();
+        canvas.ClipPath(round);
+        for (int i = -1; i < 7; i++) {
+            if (i % 2 == 0) { paint.Color = 0xfffdd835; } else { paint.Color = 0xff6d4c41; }
+            float x = i * 16 + Phase % 32;
+            canvas.DrawRect(x, 0, x + 16, 96, paint);
+        }
+        canvas.Restore();
+    }
+}
+
 class Program {
     Window window;
     Stack group;
     TextView state;
     TextView count;
+    Badge badge;
     int ticks;
 
     void Tick() {
         ticks++;
         count.Text = $"{ticks / 10}.{ticks % 10} s";
+        badge.Phase = ticks * 4;
+        badge.Invalidate();
         Looper.PostDelayed(100, Tick);
     }
 
@@ -34,6 +61,8 @@ class Program {
 
     void Main() {
         count = new TextView("0.0 s", size: 28, color: 0xffffeb3b);
+        count.Layer = true;
+        badge = new Badge();
         View[] parts = new View[] {
             // (its size)
             new Container(width: 360, height: 360),
@@ -44,7 +73,8 @@ class Program {
                 child: new TextView("One picture", size: 36)),
             new Positioned(left: 20, top: 304,
                 child: new TextView("fades and turns as one", size: 24, color: 0xffb0bec5)),
-            new Positioned(left: 250, top: 200, child: count)
+            new Positioned(left: 250, top: 200, child: count),
+            new Positioned(left: 250, top: 90, child: badge)
         };
         group = new Stack(children: parts);
         group.Layer = true;
