@@ -123,6 +123,8 @@ Working branch: `main`.
   touches as messages to the window under the finger, in its coordinates:
   `display::touch`, the manager's hit test; `procs` keeps the windows'
   state for the VMs: kind, shown, insets),
+  `battery.rs` (CPU0: the MAX17040 gauge on I2C3, the MAX8903's pins,
+  every 2 s; the level every 5 minutes for a day: `Ferrite.Battery`),
   `clock.rs` (the wall clock: the RTC's at boot, an offset from the
   MCT any core reads, set by hand or by `net`'s SNTP, written back to
   the RTC by CPU0),
@@ -202,8 +204,8 @@ Working branch: `main`.
   installs the new one.
 - `examples/` — programs. `examples/settings`: the system's Settings app
   (Android's tablet layout: sections on the left, a section's preferences
-  on the right: Network & internet, Display, Date & time, Apps, Storage,
-  About tablet; golden tests `settings`, `apps`).
+  on the right: Network & internet, Display, Date & time, Apps, Battery,
+  Storage, About tablet; golden tests `settings`, `apps`).
 
 ## Commands
 

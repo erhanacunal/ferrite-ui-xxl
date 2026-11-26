@@ -39,6 +39,7 @@ mod shaders;
 mod storage;
 mod touch;
 mod version;
+mod battery;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -348,6 +349,7 @@ impl ferrite_vm::System for BoardSystem {
             "time.source" => Some(String::from(clock::source())),
             "time.synced" => clock::synced().map(|s| s.to_string()),
             // the device (Settings' About)
+            k if k.starts_with("battery.") => battery::info(k),
             "device.model" => Some(String::from("Exynos 4412 tablet")),
             "device.cpu" => Some(String::from("Samsung Exynos 4412, 4 × Cortex-A9")),
             "device.mhz" => Some((cpufreq::arm_hz() / 1_000_000).to_string()),
@@ -469,6 +471,7 @@ async fn keys_task() {
         keys();
         settings::service();
         clock::service();
+        battery::service();
         if let Some(mode) = procs::restart_requested() {
             restart(mode);
         }

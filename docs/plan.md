@@ -1055,6 +1055,17 @@ opaque.
   by their translation) and `Insert`. The frame clock was the panel's
   vsync already (`Vm::vsync`). Left: a faded group as one layer, a clip
   that turns (both in gfx and the GPU player).
+- 2026-11-26: Settings: Battery (Android's). `battery.rs` (CPU0's
+  `keys_task`): the MAX17040 gauge on I2C3 and the MAX8903's pins read
+  every 2 s into atomics, the level sampled every 5 minutes (a day kept,
+  in RAM: it starts again at boot). `Device` keys `battery.level` / `mv`
+  / `status` / `interval` / `history`; `lib/Battery.fr` (Android's
+  BatteryManager: Level, Millivolts, Status, History, MinutesLeft at the
+  last hour's pace). Settings: the level, what it does or how long it
+  lasts, the last 24 hours as bars (green while charging), the status
+  bar's percentage (`battery.percent`, kept), voltage, charger. The
+  status bar: a battery icon (a bolt while charging, red under 15 %),
+  the level as a number. On the board: 53 %, charging, 3.95 V.
 - 2026-11-26: Settings, section 6: About tablet (Android's). `Device`
   keys `device.model` / `cpu` / `mhz` (`cpufreq::arm_hz`) / `gpu` /
   `firmware` (`version::get`) / `uptime`, `memory.total` (the DRAM) /

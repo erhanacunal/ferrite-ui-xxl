@@ -1,0 +1,80 @@
+namespace Ferrite;
+
+// The battery (Android's BatteryManager): its level, the charger, the
+// last day's levels. Any app may read it; -1 / Unknown without a gauge
+// (or without a system: a run on the host without one).
+//
+//     if (Battery.Status == Battery.Charging) { ... Battery.Level ... }
+public class Battery {
+    public static int Unknown => 0;
+    public static int Discharging => 1;
+    public static int Charging => 2;
+    // plugged in, not charging: full
+    public static int Full => 3;
+    // the charger stopped (its timer ran out)
+    public static int Fault => 4;
+
+    // 0 .. 100 (%), -1 unknown
+    public static int Level => Device.InfoInt("battery.level", -1);
+
+    // the battery's voltage (mV), -1 unknown
+    public static int Millivolts => Device.InfoInt("battery.mv", -1);
+
+    public static int Status {
+        get {
+            string s = Device.Info("battery.status");
+            if (s == "discharging") { return Discharging; }
+            if (s == "charging") { return Charging; }
+            if (s == "full") { return Full; }
+            if (s == "fault") { return Fault; }
+            return Unknown;
+        }
+    }
+
+    public static bool IsPlugged => Status == Charging || Status == Full;
+
+    // minutes between the history's samples
+    public static int SampleMinutes => Device.InfoInt("battery.interval", 5);
+
+    // the levels, oldest first, a sample every SampleMinutes (a day at
+    // most); `charging` (as long, or null) gets whether it charged
+    public static int[] History(bool[] charging = null) {
+        string s = Device.Info("battery.history");
+        if (s == null || s.Length == 0) { return new int[0]; }
+        string[] parts = s.Split(',');
+        int[] levels = new int[parts.Length];
+        for (int i = 0; i < parts.Length; i++) {
+            string p = parts[i];
+            bool plus = p.EndsWith("+");
+            if (plus) { p = p.Substring(0, p.Length - 1); }
+            levels[i] = int.Parse(p);
+            if (charging != null && i < charging.Length) { charging[i] = plus; }
+        }
+        return levels;
+    }
+
+    // how many samples History has (to size `charging`)
+    public static int HistoryLength() {
+        string s = Device.Info("battery.history");
+        if (s == null || s.Length == 0) { return 0; }
+        return s.Split(',').Length;
+    }
+
+    // minutes left on the battery at the last hour's pace (-1: plugged in,
+    // unknown, or not falling)
+    public static int MinutesLeft() {
+        if (Status != Discharging) { return -1; }
+        int n = HistoryLength();
+        bool[] charging = new bool[n];
+        int[] h = History(charging);
+        int every = SampleMinutes;
+        // the samples on the battery, the last hour's at most
+        int first = n - 1;
+        while (first > 0 && n - first <= 60 / every && !charging[first - 1]) { first--; }
+        if (first >= n - 1) { return -1; }
+        int drop = h[first] - h[n - 1];
+        if (drop <= 0) { return -1; }
+        int level = Level >= 0 ? Level : h[n - 1];
+        return level * (n - 1 - first) * every / drop;
+    }
+}

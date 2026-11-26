@@ -36,6 +36,9 @@ const NONE: u8 = u8::MAX;
 pub static TIME_AUTO: AtomicBool = AtomicBool::new(true);
 static ZONE: AtomicI32 = AtomicI32::new(0);
 static HOUR_24: AtomicBool = AtomicBool::new(true);
+/// The status bar shows the battery's level as a number
+/// (`battery.percent`).
+static BATTERY_PERCENT: AtomicBool = AtomicBool::new(true);
 
 /// The DNS servers chosen (`net.dns`: none, the network's).
 static DNS: SpinLock<Vec<[u8; 4]>> = SpinLock::new(Vec::new());
@@ -67,6 +70,7 @@ pub fn load() {
             "gpu" => display::GPU.store(v.trim() != "off", Ordering::Relaxed),
             "time.auto" => TIME_AUTO.store(v.trim() != "off", Ordering::Relaxed),
             "time.24h" => HOUR_24.store(v.trim() != "off", Ordering::Relaxed),
+            "battery.percent" => BATTERY_PERCENT.store(v.trim() != "off", Ordering::Relaxed),
             "time.zone" => {
                 if let Some(z) = v.trim().parse::<i32>().ok().filter(|z| zone_ok(*z)) {
                     ZONE.store(z, Ordering::Relaxed);
@@ -162,6 +166,7 @@ pub fn get(key: &str) -> Option<String> {
         "gpu.available" => String::from(if gpu_available() { "yes" } else { "no" }),
         "time.auto" => on_off(TIME_AUTO.load(Ordering::Relaxed)),
         "time.24h" => on_off(HOUR_24.load(Ordering::Relaxed)),
+        "battery.percent" => on_off(BATTERY_PERCENT.load(Ordering::Relaxed)),
         "time.zone" => ZONE.load(Ordering::Relaxed).to_string(),
         "net.dns" => dns_text(&DNS.lock()),
         _ => return None,
@@ -211,6 +216,15 @@ pub fn set(key: &str, value: &str) -> bool {
                 return false;
             };
             if HOUR_24.swap(on, Ordering::Relaxed) != on {
+                changed();
+            }
+            true
+        }
+        "battery.percent" => {
+            let Some(on) = switch(value) else {
+                return false;
+            };
+            if BATTERY_PERCENT.swap(on, Ordering::Relaxed) != on {
                 changed();
             }
             true
@@ -274,13 +288,14 @@ pub fn service() {
     {
         DIRTY.store(false, Ordering::Release);
         let text = format!(
-            "brightness={}\ngpu={}\ntime.auto={}\ntime.zone={}\ntime.24h={}\nnet.dns={}\n",
+            "brightness={}\ngpu={}\ntime.auto={}\ntime.zone={}\ntime.24h={}\nnet.dns={}\nbattery.percent={}\n",
             BRIGHTNESS.load(Ordering::Relaxed),
             on_off(display::GPU.load(Ordering::Relaxed)),
             on_off(TIME_AUTO.load(Ordering::Relaxed)),
             ZONE.load(Ordering::Relaxed),
             on_off(HOUR_24.load(Ordering::Relaxed)),
             dns_text(&DNS.lock()),
+            on_off(BATTERY_PERCENT.load(Ordering::Relaxed)),
         );
         if let Err(e) = storage::write(storage::DIR, FILE, text.as_bytes()) {
             say!("settings: not saved: {e}");

@@ -1755,7 +1755,15 @@ impl ferrite_vm::System for FakeSystem {
         SYSTEM_CALLS.lock().unwrap().1 += 1;
     }
     fn info(&self, key: &str) -> Option<String> {
-        (key == "wifi.channel").then(|| "11".into())
+        Some(match key {
+            "wifi.channel" => "11".into(),
+            // charged to 90, then 3 points in the last 15 minutes
+            "battery.level" => "84".into(),
+            "battery.mv" => "3912".into(),
+            "battery.status" => "discharging".into(),
+            "battery.history" => "60+,75+,90+,90,89,88,87".into(),
+            _ => return None,
+        })
     }
     fn setting(&self, key: &str) -> Option<String> {
         (key == "brightness").then(|| SETTING.lock().unwrap().clone())
@@ -1935,6 +1943,35 @@ fn package_manager() {
         ["com.a is part of the system true an app can't remove itself", "2 0 true 0 false"]
     );
     assert_eq!(run("com.app", 0, change).1, Err(Fault::PermissionDenied));
+}
+
+#[test]
+fn battery() {
+    let fw = framework();
+    let src = r#"class Program { void Main() {
+        bool[] c = new bool[Battery.HistoryLength()];
+        int[] h = Battery.History(c);
+        Debug.Log($"{Battery.Level} {Battery.Millivolts} {Battery.Status == Battery.Discharging} {Battery.IsPlugged}");
+        Debug.Log($"{h.Length} {h[0]} {c[0]} {h[3]} {c[3]} {Battery.SampleMinutes} {Battery.MinutesLeft()}");
+    } }"#;
+    let run = |system: bool| {
+        let app = build_pkg("com.app", src, std::slice::from_ref(&fw), 0, &[]).unwrap();
+        let mut vm = Vm::new(load(vec![fw.clone(), app]).unwrap(), Limits::default());
+        if system {
+            vm.system = Some(&FAKE_SYSTEM);
+        }
+        let mut host = Rec::default();
+        let r = vm.run_main(&mut host).map_err(|f| f.fault);
+        (host.log, r)
+    };
+    let (log, r) = run(true);
+    r.unwrap();
+    // 3 points in 15 minutes: 84 more in 420
+    assert_eq!(log, ["84 3912 true false", "7 60 true 90 false 5 420"]);
+    // without a system: unknown, no history (h[0] then throws)
+    let (log, r) = run(false);
+    assert!(matches!(r, Err(Fault::Thrown(_))), "{r:?}");
+    assert_eq!(log, ["-1 -1 false false"]);
 }
 
 /// `app_files`' store: (app, name) -> bytes.

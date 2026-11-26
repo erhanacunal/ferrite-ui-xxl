@@ -83,7 +83,10 @@ impl Golden {
     fn step(&mut self, s: &Sim, name: &str, apps: &[&str]) {
         self.check(&format!("{name}.screen"), s.screen(), WIDTH as usize, HEIGHT as usize);
         for app in apps {
-            let pid = s.pid(app).unwrap_or_else(|| panic!("{name}: {app} doesn't run"));
+            let pid = s.pid(app).unwrap_or_else(|| {
+                let last = &s.log[s.log.len().saturating_sub(6)..];
+                panic!("{name}: {app} doesn't run: {last:#?}")
+            });
             let (px, w, h) = s.window(pid).unwrap_or_else(|| panic!("{name}: {app} has no window"));
             let short = app.rsplit('.').next().unwrap();
             self.check(&format!("{name}.{short}"), px, w, h);
@@ -551,10 +554,17 @@ fn settings() {
     s.tap(800, 170);
     s.run_for(2 * SECOND);
     g.step(&s, "15-automatic", &[SETTINGS]);
-    // About: the device, its software and hardware
-    s.tap(220, 667);
+    // Battery: the level, the last day; the status bar's percentage off
+    s.tap(220, 572);
     s.run_for(SECOND);
-    g.step(&s, "16-about", &[SETTINGS]);
+    g.step(&s, "16-battery", &[SETTINGS]);
+    s.tap(1183, 587);
+    s.run_for(2 * SECOND);
+    g.step(&s, "17-no-percentage", &[SETTINGS]);
+    // About: the device, its software and hardware
+    s.tap(220, 762);
+    s.run_for(SECOND);
+    g.step(&s, "18-about", &[SETTINGS]);
     g.finish();
 }
 
@@ -577,7 +587,7 @@ fn apps() {
     s.run_for(SECOND);
     g.step(&s, "1-list", &[SETTINGS]);
     // the storage, the apps by size
-    s.tap(220, 572);
+    s.tap(220, 667);
     s.run_for(SECOND);
     g.step(&s, "1a-storage", &[SETTINGS]);
     s.tap(700, 370);

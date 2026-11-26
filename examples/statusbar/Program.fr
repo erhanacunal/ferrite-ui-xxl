@@ -5,9 +5,10 @@ using Ferrite;
 // The status bar: an app like any other, its window a strip along the
 // screen's top, over the app in front (package.toml: window = "statusbar",
 // with the permission `windows`). Home and Recents (System, the permission
-// `apps`): the home screen, the recent apps; the time (Ferrite.Clock: the
-// device's zone, 12 or 24 hours, looked at every second); a touch
-// elsewhere on it is its own (counted, to show it).
+// `apps`): the home screen, the recent apps; the battery (Ferrite.Battery:
+// an icon, the level as a number if Settings.BatteryPercent) and the time
+// (Ferrite.Clock: the device's zone, 12 or 24 hours), looked at every
+// second; a touch elsewhere on it is its own (counted, to show it).
 class Bar : Container {
     public Action Tapped;
 
@@ -19,13 +20,73 @@ class Bar : Container {
     }
 }
 
+// The battery: a body filled as far as its level (red under 15 %), a
+// cap; a bolt over it while it charges. Nothing when there is no gauge.
+class BatteryIcon : View {
+    Paint paint = new Paint();
+    int level = -1;
+    bool charging;
+
+    public void Set(int level, bool charging) {
+        if (level == this.level && charging == this.charging) { return; }
+        this.level = level;
+        this.charging = charging;
+        Invalidate();
+    }
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(int.Max(minWidth, 28), int.Max(minHeight, 24));
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        if (level < 0) { return; }
+        float top = Height / 2.0 - 6.5;
+        float w = 24;
+        paint.Style = Paint.Stroke;
+        paint.StrokeWidth = 1.5;
+        paint.Color = 0xffeceff1;
+        canvas.DrawRoundRect(0.75, top, w - 0.75, top + 13, 3, 3, paint);
+        paint.Style = Paint.Fill;
+        canvas.DrawRoundRect(w + 0.5, top + 4, w + 3, top + 9, 1, 1, paint);
+        paint.Color = level < 15 && !charging ? 0xffef5350 : charging ? 0xff66bb6a : 0xffeceff1;
+        float full = w - 6;
+        canvas.DrawRoundRect(3, top + 2.5, 3 + full * level / 100.0, top + 10.5, 1.5, 1.5, paint);
+        if (charging) {
+            // a bolt: two triangles
+            Path bolt = new Path();
+            float cx = w / 2;
+            float cy = top + 6.5;
+            bolt.MoveTo(cx + 1.5, cy - 6);
+            bolt.LineTo(cx - 3.5, cy + 1);
+            bolt.LineTo(cx - 0.5, cy + 1);
+            bolt.LineTo(cx - 1.5, cy + 6);
+            bolt.LineTo(cx + 3.5, cy - 1);
+            bolt.LineTo(cx + 0.5, cy - 1);
+            bolt.Close();
+            paint.Color = 0xff0b1014;
+            paint.Style = Paint.Stroke;
+            paint.StrokeWidth = 2;
+            canvas.DrawPath(bolt, paint);
+            paint.Style = Paint.Fill;
+            paint.Color = 0xffffffff;
+            canvas.DrawPath(bolt, paint);
+        }
+    }
+}
+
 class Program {
     Window window;
     TextView clock;
     TextView taps;
+    TextView percent;
+    BatteryIcon battery;
     int count;
 
     void Tick() {
+        int level = Battery.Level;
+        battery.Set(level, Battery.Status == Battery.Charging);
+        string p = level >= 0 && Settings.GetBool(Settings.BatteryPercent) ? level + "%" : "";
+        if (percent.Text != p) { percent.Text = p; }
         string now = DateTime.Now.TimeText(Clock.Is24Hour);
         if (clock.Text != now) { clock.Text = now; }
         Looper.PostDelayed(1000 - Clock.Fraction(), Tick);
@@ -39,6 +100,8 @@ class Program {
     void Main() {
         clock = new TextView(size: 20, color: 0xffeceff1);
         taps = new TextView(size: 20, color: 0xff90a4ae);
+        percent = new TextView(size: 20, color: 0xffeceff1);
+        battery = new BatteryIcon();
         TextView home = new TextView("Home", size: 20, color: 0xffeceff1);
         home.OnClick = v => System.Home();
         TextView recents = new TextView("Recents", size: 20, color: 0xffeceff1);
@@ -49,6 +112,7 @@ class Program {
             recents,
             new Spacer(),
             taps,
+            new Row(spacing: 4, children: new View[] { percent, battery }),
             clock,
         }));
         bar.Tapped = Tap;

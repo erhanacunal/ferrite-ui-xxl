@@ -18,6 +18,8 @@ public class Settings {
     // the DNS servers: "auto" (the network's) or up to three IPv4
     // addresses ("4.2.2.5, 8.8.8.8")
     public static string Dns => "net.dns";
+    // the status bar shows the battery's level as a number ("on" / "off")
+    public static string BatteryPercent => "battery.percent";
 
     // setting `key`'s value, or null if there is no such setting
     public static extern string Get(string key);

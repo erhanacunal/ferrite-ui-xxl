@@ -39,6 +39,24 @@ const SLICE: u64 = 1 << 20;
 const INSETS: i32 = -6;
 /// `Ferrite.Input.Notice`: for the user, the text; arg its kind.
 const NOTICE: i32 = -7;
+/// The sim's battery: its level now.
+const SIM_BATTERY: u32 = 76;
+
+/// A day of samples every 5 minutes: charging up to full, then on the
+/// battery for 8 hours down to [`SIM_BATTERY`].
+fn sim_battery_history() -> String {
+    let mut out: Vec<String> = Vec::new();
+    for i in 0..192 {
+        // 16 h: from 35 % charging (2 hours to full), then full
+        let level = (35 + i * 65 / 24).min(100);
+        out.push(format!("{level}+"));
+    }
+    for i in 0..96 {
+        out.push(format!("{}", 100 - (i * (100 - SIM_BATTERY) / 95)));
+    }
+    out.join(",")
+}
+
 /// The sim's USERDATA (KiB): its size, what is used besides the
 /// packages and their files (the journal, others'), the system's files.
 const SIM_STORAGE_KB: u64 = 4 * 1024 * 1024;
@@ -195,6 +213,7 @@ impl Sim {
             s.zone = SIM_ZONE;
             s.hour24 = true;
             s.dns = "auto".into();
+            s.battery_percent = true;
         });
         Sim {
             now: 0,
@@ -623,6 +642,8 @@ struct SystemView {
     hour24: bool,
     /// `Settings.Dns` ("auto" or addresses)
     dns: String,
+    /// `Settings.BatteryPercent`
+    battery_percent: bool,
     running: Vec<(u32, String)>,
     next_pid: u32,
     asks: Vec<Ask>,
@@ -758,6 +779,13 @@ impl ferrite_vm::System for SimSystem {
                     (SIM_STORAGE_KB - SIM_USED_KB - apps / 1024).to_string()
                 }
                 "storage.system" => SIM_SYSTEM_KB.to_string(),
+                // a battery going down a point every 20 minutes since it
+                // was unplugged, full, 8 hours ago
+                "battery.level" => SIM_BATTERY.to_string(),
+                "battery.mv" => "3870".into(),
+                "battery.status" => "discharging".into(),
+                "battery.interval" => "5".into(),
+                "battery.history" => sim_battery_history(),
                 "device.model" => "Ferrite sim".into(),
                 "device.cpu" => "The host's".into(),
                 "device.mhz" => "1000".into(),
@@ -779,6 +807,7 @@ impl ferrite_vm::System for SimSystem {
             "gpu.available" => Some("no".into()),
             "time.auto" => Some(on_off(system_view(|s| s.time_auto))),
             "time.24h" => Some(on_off(system_view(|s| s.hour24))),
+            "battery.percent" => Some(on_off(system_view(|s| s.battery_percent))),
             "time.zone" => Some(system_view(|s| s.zone).to_string()),
             "net.dns" => Some(system_view(|s| s.dns.clone())),
             _ => None,
@@ -825,6 +854,10 @@ impl ferrite_vm::System for SimSystem {
             }
             ("time.24h", v @ ("on" | "off")) => {
                 system_view(|s| s.hour24 = v == "on");
+                true
+            }
+            ("battery.percent", v @ ("on" | "off")) => {
+                system_view(|s| s.battery_percent = v == "on");
                 true
             }
             ("time.zone", v) => match v.parse::<i32>() {

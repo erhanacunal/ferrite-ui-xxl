@@ -219,6 +219,10 @@ carry no state).
   `Uninstall(id)` (null, or why not: a system package, one another
   requires; an update goes back to the image's), `ClearData(id)`,
   `ForceStop(id)` (how many processes), never on the caller itself.
+  The battery (`Battery`, Android's BatteryManager): `Level`,
+  `Millivolts`, `Status` (`Discharging`, `Charging`, `Full`, `Fault`,
+  `Unknown`), `IsPlugged`, `History(charging)` (a sample every
+  `SampleMinutes`, a day), `MinutesLeft()`.
   The device: `Device.Model`, `Cpu`, `CpuMhz`, `Gpu`, `Firmware`,
   `Uptime` (seconds), `MemoryTotal` / `MemoryHeap` / `MemoryUsed` (KiB).
   The storage's size and what is free: `Device.StorageTotal` /

@@ -17,7 +17,8 @@ using Ferrite;
 // the apps and the system's packages, an app's info: open, force stop,
 // uninstall, its storage, permissions, what it requires), Storage (what
 // is used, by what: the PackageManager's apps and their data, Device's
-// numbers), About (the device, its software, hardware, network, the
+// numbers), Battery (Ferrite.Battery: the level, the last day's, the
+// status bar's percentage), About (the device, its software, hardware, network, the
 // licenses).
 
 // The colors (Material 3's dark scheme).
@@ -37,6 +38,11 @@ class C {
     public static int Apps => 0xff78d9ec;
     public static int Storage => 0xffc58af9;
     public static int About => 0xff938f99;
+    public static int Battery => 0xff81c995;
+    public static int Charge => 0xff81c995;
+    public static int Drain => 0xffd0bcff;
+    public static int Low => 0xfff28b82;
+    public static int Grid => 0xff49454f;
     // the storage's parts
     public static int AppsPart => 0xff8ab4f8;
     public static int DataPart => 0xff81c995;
@@ -52,6 +58,7 @@ class Glyph {
     public static int Apps => 3;
     public static int Storage => 4;
     public static int About => 5;
+    public static int Battery => 6;
 }
 
 // A section's icon: a disc of its color, a glyph on it (`size`: the
@@ -117,6 +124,7 @@ class Icon : View {
         if (glyph == Glyph.Apps) { Grid(canvas, cx, cy, r, ink); }
         if (glyph == Glyph.Storage) { Shelves(canvas, cx, cy, r, ink); }
         if (glyph == Glyph.About) { Info(canvas, cx, cy, r, ink); }
+        if (glyph == Glyph.Battery) { Cell(canvas, cx, cy, r, ink); }
         if (locked) { Lock(canvas, cx + r * 0.55, cy + r * 0.45, r * 0.42, ink); }
     }
 
@@ -157,6 +165,19 @@ class Icon : View {
         canvas.DrawCircle(cx, cy, r * 0.85, paint);
         canvas.DrawLine(cx, cy, cx, cy - r * 0.55, paint);
         canvas.DrawLine(cx, cy, cx + r * 0.4, cy + r * 0.2, paint);
+    }
+
+    // an upright battery, two thirds full
+    void Cell(Canvas canvas, float cx, float cy, float r, int ink) {
+        float w = r * 0.9;
+        float h = r * 1.6;
+        paint.Color = ink;
+        paint.Style = Paint.Stroke;
+        paint.StrokeWidth = r * 0.14;
+        canvas.DrawRoundRect(cx - w / 2, cy - h / 2 + r * 0.15, cx + w / 2, cy + h / 2, r * 0.15, r * 0.15, paint);
+        paint.Style = Paint.Fill;
+        canvas.DrawRect(cx - w * 0.22, cy - h / 2 - r * 0.05, cx + w * 0.22, cy - h / 2 + r * 0.15, paint);
+        canvas.DrawRect(cx - w / 2, cy - h * 0.1, cx + w / 2, cy + h / 2, paint);
     }
 
     // an "i": a dot over a bar
@@ -345,6 +366,59 @@ class UsageBar : View {
             if (end - sum * Width < 0.5) { continue; }
             paint.Color = colors[i];
             canvas.DrawRoundRect(0, 0, end > Height ? end : (float)Height, Height, r, r, paint);
+        }
+    }
+}
+
+// The battery's last day (Android's battery usage chart): a bar per
+// sample, as high as the level, green while charging; lines at 0, 50 and
+// 100 %, the hours under it.
+class BatteryGraph : View {
+    Paint paint = new Paint();
+    int[] levels = new int[0];
+    bool[] charging = new bool[0];
+    int every = 5;
+
+    public void Set(int[] levels, bool[] charging, int every) {
+        this.levels = levels;
+        this.charging = charging;
+        this.every = every;
+        Invalidate();
+    }
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(maxWidth < View.Unbounded ? maxWidth : 600, 220);
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        float left = 0;
+        float right = Width - 56;
+        float top = 8;
+        float bottom = Height - 36;
+        paint.Style = Paint.Fill;
+        for (int i = 0; i <= 2; i++) {
+            float y = bottom - (bottom - top) * i / 2;
+            paint.Color = C.Grid;
+            canvas.DrawRect(left, y - 0.5, right, y + 0.5, paint);
+            canvas.DrawText((int)right + 10, (int)y + 6, (i * 50) + "%", 16, C.Summary);
+        }
+        // a day across, the newest at the right
+        int slots = 24 * 60 / every;
+        float w = (right - left) / slots;
+        int n = levels.Length;
+        for (int i = 0; i < n; i++) {
+            float x = right - (n - i) * w;
+            if (x < left) { continue; }
+            float y = bottom - (bottom - top) * levels[i] / 100;
+            paint.Color = charging[i] ? C.Charge : levels[i] < 15 ? C.Low : C.Drain;
+            canvas.DrawRect(x, y, x + w + 0.35, bottom, paint);
+        }
+        string[] marks = new string[] { "24 h ago", "18 h", "12 h", "6 h", "Now" };
+        for (int i = 0; i < 5; i++) {
+            float x = left + (right - left) * i / 4;
+            int tw = Screen.TextWidth(marks[i], 16);
+            int at = i == 0 ? (int)x : i == 4 ? (int)x - tw : (int)x - tw / 2;
+            canvas.DrawText(at, (int)bottom + 26, marks[i], 16, C.Summary);
         }
     }
 }
@@ -844,6 +918,65 @@ class Program {
         return appsPage;
     }
 
+    // --- Battery ---
+
+    Section battery;
+
+    string BatteryState() {
+        int s = Battery.Status;
+        if (s == Battery.Charging) { return "Charging"; }
+        if (s == Battery.Full) { return "Charged"; }
+        if (s == Battery.Fault) { return "Not charging: the charger stopped"; }
+        int left = Battery.MinutesLeft();
+        if (left >= 0) {
+            if (left >= 120) { return $"About {(left + 30) / 60} h left"; }
+            return left >= 60 ? $"About 1 h {left % 60} min left" : $"About {left} min left";
+        }
+        return s == Battery.Discharging ? "On the battery" : "Unknown";
+    }
+
+    string BatterySummary() {
+        int level = Battery.Level;
+        if (level < 0) { return "No battery gauge"; }
+        return $"{level}%, {BatteryState().ToLower()}";
+    }
+
+    View BatteryPage() {
+        TextView level = new TextView("", size: 44, color: C.Title);
+        TextView state = Summary("");
+        TextView volts = Summary("");
+        TextView charger = Summary("");
+        BatteryGraph graph = new BatteryGraph();
+        battery.Refresh = () => {
+            int l = Battery.Level;
+            level.Text = l < 0 ? "—" : l + "%";
+            state.Text = l < 0 ? "The battery's gauge doesn't answer" : BatteryState();
+            battery.SummaryView.Text = BatterySummary();
+            int mv = Battery.Millivolts;
+            int centi = mv % 1000 / 10;
+            volts.Text = mv < 0 ? "Unknown" : $"{mv / 1000}.{(centi < 10 ? "0" : "")}{centi} V";
+            int s = Battery.Status;
+            charger.Text = s == Battery.Discharging ? "Not plugged in" : s == Battery.Charging ? "Plugged in, charging"
+                : s == Battery.Full ? "Plugged in, full" : s == Battery.Fault ? "Its timer ran out" : "Unknown";
+            bool[] charging = new bool[Battery.HistoryLength()];
+            graph.Set(Battery.History(charging), charging, Battery.SampleMinutes);
+        };
+        battery.Refresh();
+        Switch percent = new Switch(value: Settings.GetBool(Settings.BatteryPercent), color: C.Accent);
+        percent.OnChanged = on => Settings.SetBool(Settings.BatteryPercent, on);
+        return new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
+            new Padding(new Column(spacing: 4, crossAxis: CrossAxis.Start, children: new View[] { level, state }),
+                left: 16, top: 8),
+            Category("Last 24 hours"),
+            new Padding(graph, left: 16, top: 8, bottom: 8),
+            Category("Status bar"),
+            SwitchPref("Battery percentage", Summary("Show the level in the status bar"), percent),
+            Category("Details"),
+            InfoPref("Voltage", volts),
+            InfoPref("Charger", charger)
+        });
+    }
+
     // --- About ---
 
     Section about;
@@ -1298,12 +1431,14 @@ class Program {
         time = new Section("Date & time", TimeSummary(), Glyph.Clock, C.Time, DateTimePage);
         apps = new Section("Apps", "Installed apps, their storage", Glyph.Apps, C.Apps, AppsSection);
         storage = new Section("Storage", StorageSummary(), Glyph.Storage, C.Storage, StorageSection);
+        battery = new Section("Battery", BatterySummary(), Glyph.Battery, C.Battery, BatteryPage);
         about = new Section("About tablet", Known(Device.Model), Glyph.About, C.About, AboutPage);
         sections = new Section[] {
             network,
             new Section("Display", "Brightness, rendering", Glyph.Display, C.Display, Display),
             time,
             apps,
+            battery,
             storage,
             about
         };
