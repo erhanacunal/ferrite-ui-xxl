@@ -5060,3 +5060,61 @@ fn small_methods_inlined() {
     }
     assert!(left.iter().all(|n| n == "Print"), "{left:?}");
 }
+
+/// Class hierarchy analysis once the program is whole (`Vm::new`): a
+/// virtual or interface call that can reach one method only becomes a
+/// direct one (and is inlined); one with two targets stays virtual.
+#[test]
+fn single_targets_devirtualized() {
+    let src = "
+        interface IShape { int Area(); }
+        class Square : IShape {
+            public int S;
+            public Square(int s) { S = s; }
+            public int Area() { return S * S; }
+        }
+        abstract class Animal {
+            public abstract int Legs();
+            public virtual int Eyes() { return 2; }
+        }
+        class Dog : Animal { public override int Legs() { return 4; } }
+        class Base { public virtual int K() { return 1; } }
+        class Derived : Base { public override int K() { return 2; } }
+        class Program {
+            void Main() {
+                IShape s = new Square(3);
+                Debug.Print(s.Area());
+                Animal a = new Dog();
+                Debug.Print(a.Legs() + a.Eyes());
+                Base b = new Derived();
+                Debug.Print(b.K());
+                b = new Base();
+                Debug.Print(b.K());
+                Animal z = null;
+                try { z.Legs(); } catch (NullReferenceException e) { Debug.Print(-1); }
+                IShape n = null;
+                try { n.Area(); } catch (NullReferenceException e) { Debug.Print(-2); }
+            }
+        }";
+    let fw = framework();
+    let app = build_app(src, std::slice::from_ref(&fw)).unwrap();
+    let (host, r, vm) = run_both(vec![fw, app], Limits::default());
+    r.unwrap();
+    assert_eq!(host.out, [9, 6, 2, 1, -1, -2]);
+    let mi = (0..vm.prog.methods.len())
+        .rfind(|&i| vm.prog.method_names[i] == "Main")
+        .unwrap();
+    let code = &vm.prog.methods[mi].code;
+    let mut calls = Vec::new();
+    let mut pc = 0;
+    while pc < code.len() {
+        if matches!(code[pc], op::CALL | op::CALL_VIRT | op::CALL_IFACE) {
+            let callee = u16::from_le_bytes([code[pc + 1], code[pc + 2]]);
+            let name = &vm.prog.method_names[callee as usize];
+            calls.push(format!("{} {name}", op::info(code[pc]).unwrap().1));
+        }
+        pc += op::len(code, pc).unwrap();
+    }
+    let user: Vec<_> = calls.iter().filter(|c| !c.ends_with(" Print")).collect();
+    assert_eq!(user, ["call.virt K", "call.virt K"], "{calls:?}");
+}

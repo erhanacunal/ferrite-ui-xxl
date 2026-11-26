@@ -1489,6 +1489,15 @@ opaque.
   23.3, `new Node(i, null)` 281 -> 205; `frame` (a call kept) 119 ns;
   bench 1565 ms with the new `frame` section (~1450 without it; was
   ~1630).
+- 2026-11-26: class hierarchy analysis (RyuJIT's / NativeAOT's
+  devirtualization): once the program is whole (`Vm::new`), a
+  `call.virt` / `call.iface` that can reach one method only on the
+  classes that can be made becomes a `call` of it (same length) and the
+  methods are inlined again. Framework + bench: 12 of 64 virtual sites,
+  11 of 11 interface sites. Apps ~0.3% fewer instructions (the UI's hot
+  virtual calls, `Measure` / `Draw` / `OnTouch`, have many overrides: an
+  inline cache would be for those); bench on the host: `interface` 8.8 to
+  2.2 ns, `delegate` (one lambda) 11.2 to 1.8 ns.
 
 ## Next steps
 
@@ -1498,9 +1507,9 @@ opaque.
    the triangle count (~1.3 us each, CPU + GP + PP: small round shapes
    as cached coverage, like glyphs); (done: layers and `ClipPath`s on the GPU,
    inside one another too). Later
-   for speed: a generational collector (done: small methods inlined at
-   load); virtual calls to methods nothing overrides could be inlined too
-   (a guard on the receiver's class).
+   for speed: a generational collector, an inline cache for the virtual
+   calls with several targets (done: small methods inlined at load, calls
+   that reach one method made direct).
 2. (Done: interpolation, `StringBuilder`, packed `byte[]`.)
    (Done 2026-11-26: the recent apps freeze the apps: `procs::set_frozen`
    from the display task while `wm.recents()`, a frozen process's task

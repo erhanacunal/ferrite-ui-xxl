@@ -71,7 +71,9 @@ Working branch: `main`.
   `audio.rs`, the sim's unheard).
 - `crates/vm` — loader / checks (`link.rs`), small methods inlined at
   load (`inline.rs`: faults reported at the module's offsets,
-  `Program::origin`), heap + GC (`heap.rs`),
+  `Program::origin`; `Program::finish` at `Vm::new`: virtual / interface
+  calls that reach one method made direct, class hierarchy analysis),
+  heap + GC (`heap.rs`),
   interpreter: threaded handlers (`tc.rs`, `become`) for the hot opcodes,
   `Vm::step` (`lib.rs`) for the rest and the reference semantics. `no_std` +
   alloc; must build for `armv7a-none-eabihf`. Feature `prof`: per-opcode

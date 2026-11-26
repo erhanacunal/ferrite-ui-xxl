@@ -687,7 +687,9 @@ impl Prof {
 }
 
 impl Vm {
-    pub fn new(prog: Program, limits: Limits) -> Vm {
+    pub fn new(mut prog: Program, limits: Limits) -> Vm {
+        // whole now: calls that reach one method become direct
+        prog.finish();
         Vm {
             prog,
             heap: Heap::new(limits.heap_initial_words, limits.heap_limit_words),

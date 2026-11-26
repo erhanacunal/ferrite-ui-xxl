@@ -26,14 +26,19 @@
 //! `Program::origin` gives faults the module's offsets (the call's for
 //! anything in a site), as `fr dis` shows them.
 //!
+//! Once the program is whole (`Program::finish`, at `Vm::new`), class
+//! hierarchy analysis: a `call.virt` / `call.iface` that can reach one
+//! method only becomes a `call` of it, and the methods are inlined again.
+//!
 //! Only existing instructions come out, and the rewritten method passes
 //! `check_code` again (else it stays as it was): the VM's safety doesn't
 //! depend on this pass.
 
+use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
-use ferrite_format::module::flags;
+use ferrite_format::module::{class_flags, flags};
 use ferrite_format::op::{self, Fmt};
 
 use crate::link::{Program, check_code};
@@ -484,12 +489,14 @@ fn rewrite(p: &mut Program, bodies: &mut [State], mi: u32) {
     let mut fixups: Vec<usize> = Vec::new();
     for x in &items {
         let (Item::Keep(pc) | Item::Site(pc, _)) = *x;
-        let (old, new) = (pc as u32, out.len() as u32);
-        starts.push((old, new));
-        let site = matches!(x, Item::Site(..));
+        let new = out.len() as u32;
+        starts.push((pc as u32, new));
+        // a method rewritten before: through its origins
+        let (old, inlined) = p.origin_at(mi, pc as u32);
+        let site = inlined || matches!(x, Item::Site(..));
         let shifted = origins
             .last()
-            .is_none_or(|&(n, o, s)| s || new - n as u32 != old - o as u32);
+            .is_none_or(|&(n, o, s)| s || new as i64 - n as i64 != old as i64 - o as i64);
         if site || shifted {
             origins.push((new as u16, old as u16, site));
         }
@@ -568,19 +575,110 @@ fn emit(site: &[Ins], out: &mut Vec<u8>) {
     }
 }
 
+/// `call.virt` / `call.iface` that can reach one method only, as `call`s
+/// of it (the same length: nothing moves). True if any changed.
+fn devirtualize(p: &mut Program) -> bool {
+    // the classes objects can be of (`new` makes only these; the VM's
+    // exceptions are some)
+    let concrete: Vec<u32> = (0..p.classes.len() as u32)
+        .filter(|&c| {
+            let k = &p.classes[c as usize];
+            !k.is(class_flags::ABSTRACT) && !k.is(class_flags::INTERFACE)
+        })
+        .collect();
+    let mut known: BTreeMap<(u8, u32), Option<u32>> = BTreeMap::new();
+    let mut changed = false;
+    for mi in 0..p.methods.len() {
+        let mut code = p.methods[mi].code.clone();
+        let mut pc = 0;
+        let mut any = false;
+        while pc < code.len() {
+            let o = code[pc];
+            if o == op::CALL_VIRT || o == op::CALL_IFACE {
+                let callee = u16::from_le_bytes([code[pc + 1], code[pc + 2]]) as u32;
+                let t = *known
+                    .entry((o, callee))
+                    .or_insert_with(|| only_target(p, &concrete, o, callee));
+                if let Some(t) = t.filter(|&t| t <= u16::MAX as u32) {
+                    code[pc] = op::CALL;
+                    code[pc + 1..pc + 3].copy_from_slice(&(t as u16).to_le_bytes());
+                    any = true;
+                }
+            }
+            pc += op::len(&code, pc).unwrap_or(1);
+        }
+        if any {
+            let old = core::mem::replace(&mut p.methods[mi].code, code);
+            if check_code(p, mi as u32).is_err() {
+                debug_assert!(false, "devirtualizing broke method {mi}");
+                p.methods[mi].code = old;
+            } else {
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// The one method a `call.virt` / `call.iface` (`o`) of `callee` can
+/// reach on an object of one of the `concrete` classes, if one.
+fn only_target(p: &Program, concrete: &[u32], o: u8, callee: u32) -> Option<u32> {
+    let m = &p.methods[callee as usize];
+    let slot = p.vslots[callee as usize] as usize;
+    let mut found = None;
+    for &c in concrete {
+        let cls = &p.classes[c as usize];
+        let t = if o == op::CALL_VIRT {
+            if !p.is_instance(c, m.class) {
+                continue;
+            }
+            *cls.vtable.get(slot)?
+        } else {
+            match cls.itable.binary_search_by_key(&callee, |e| e.0) {
+                Ok(k) => cls.itable[k].1,
+                Err(_) => continue,
+            }
+        };
+        match found {
+            None => found = Some(t),
+            Some(f) if f == t => {}
+            Some(_) => return None,
+        }
+    }
+    let t = found?;
+    let d = &p.methods[t as usize];
+    let iface = p.classes[d.class as usize].is(class_flags::INTERFACE);
+    (!d.is(flags::ABSTRACT) && !iface && d.params.len() == m.params.len()).then_some(t)
+}
+
 impl Program {
     /// The module's offset of what is at `pc` in method `mi` (its code as
     /// inlining rewrote it): an instruction of an inlined body is its
     /// call's.
     pub fn origin(&self, mi: u32, pc: u32) -> u32 {
+        self.origin_at(mi, pc).0
+    }
+
+    /// `origin`, and whether `pc` is in an inlined body.
+    fn origin_at(&self, mi: u32, pc: u32) -> (u32, bool) {
         let Some(o) = self.origins.get(mi as usize).filter(|o| !o.is_empty()) else {
-            return pc;
+            return (pc, false);
         };
         let i = o.partition_point(|&(n, _, _)| n as u32 <= pc);
         match i.checked_sub(1).map(|i| o[i]) {
-            Some((_, old, true)) => old as u32,
-            Some((new, old, false)) => old as u32 + (pc - new as u32),
-            None => pc,
+            Some((_, old, true)) => (old as u32, true),
+            Some((new, old, false)) => (old as u32 + (pc - new as u32), false),
+            None => (pc, false),
+        }
+    }
+
+    /// The program is whole (nothing loads after it: `Vm::new`). Class
+    /// hierarchy analysis: a virtual or interface call that can reach one
+    /// method only (one override among the classes that can be made, one
+    /// implementation) becomes a direct call, and is inlined if small.
+    pub fn finish(&mut self) {
+        if devirtualize(self) {
+            inline_calls(self, 0);
         }
     }
 }

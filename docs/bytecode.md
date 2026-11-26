@@ -161,7 +161,15 @@ first thing that touches the receiver faults on null anyway (a `getf` /
 handlers are moved; the rewritten method is checked again (else it stays
 as it was). Faults are reported at the module's offsets
 (`Program::origin`; the call's for anything inlined), as `fr dis` shows
-them. Virtual and interface calls aren't inlined.
+them.
+
+Once the program is whole (`Vm::new`: no module loads after the app),
+class hierarchy analysis (`Program::finish`): a `call.virt` that reaches
+one method on every class that can be made (concrete, an instance of the
+method's class: one override, or none) or a `call.iface` whose interface
+method has one implementation among them becomes a `call` of that method
+(the same length; the receiver's null check is the call's), and the
+methods are inlined again (offsets kept through the first rewrite's).
 
 ## Load-time checks
 
