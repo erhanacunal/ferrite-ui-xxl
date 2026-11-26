@@ -1498,6 +1498,10 @@ opaque.
   virtual calls, `Measure` / `Draw` / `OnTouch`, have many overrides: an
   inline cache would be for those); bench on the host: `interface` 8.8 to
   2.2 ns, `delegate` (one lambda) 11.2 to 1.8 ns.
+  Board at 1400 MHz: `interface` 128.8 -> 21.8 ns, `delegate` 158.3 ->
+  34.6; bench 1565 -> 1321 ms. The cost: a process loads ~8 ms slower
+  (the second inlining pass over every method; 76-83 -> 86-95 ms at
+  1000 MHz): the framework's could be done once, at its install.
 
 ## Next steps
 
