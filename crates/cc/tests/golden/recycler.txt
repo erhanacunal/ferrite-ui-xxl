@@ -5,5 +5,6 @@
 5-removed.screen 25d1d939105012e7
 6-end.screen b1d2fd54727474d8
 7-stretched.screen b2e67656b3341c5b
-8-start.screen 22547b6c846cdbd6
-9-tapped-again.screen 52fb9cd9efa59f95
+7a-flung-from-stretch.screen f9a7e1216447d605
+8-start.screen c6187243aeca6cce
+9-tapped-again.screen 8bde639ac9fc39a5

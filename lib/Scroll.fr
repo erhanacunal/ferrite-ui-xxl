@@ -299,16 +299,17 @@ public abstract class Scroller : Wrapper {
         return true;
     }
 
-    // Scrolls on at `pixelsPerSecond` (of Position), slowing down.
+    // Scrolls on at `pixelsPerSecond` (of Position), slowing down (a
+    // stretch past an end meanwhile springs back as it does).
     public void Fling(float pixelsPerSecond) {
         velocity = pixelsPerSecond;
         position = Position;
         flinging = true;
-        springing = false;
-        Go(false);
+        if (over != 0 && !springing) { overVelocity = 0; }
+        Go(over != 0);
     }
 
-    // a fling or a spring: a step each frame from now
+    // a fling or a spring (or both): a step each frame from now
     private void Go(bool spring) {
         springing = spring;
         stamp = Looper.Millis();

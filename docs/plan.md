@@ -1595,13 +1595,26 @@ opaque.
   a fling's frame 1.7 k (0.9 k: the rows that come in bound and recorded
   again). Not yet: a grid, items' animations, smooth scrolling to an
   item, binding ahead while idle (Android's GapWorker).
+- 2026-11-27: RecyclerView on the board (1000 MHz, flung at 6000 px/s
+  and back by messages). First run: the list 4.9-5.2 ms a frame against
+  the ScrollView's 3.7-4.4, gfx's shapes made again every frame (3 GPU
+  draws kept of 34; CPU0's samples: `tess::clip`, `fill_convex`). A
+  count of gfx's cache on the board showed the misses' matrix scaled
+  1.007 down: a `Scroller` bug, ScrollView's before it. A fling started
+  (`Fling()`, as `fr send` does) while a stretch sprang back stopped the
+  spring and left the stretch on for good, so every shape was scaled.
+  Now the stretch springs back during the fling (`Step` runs both);
+  golden `recycler` 7a. Again, away from the ends: the list 3.43 ms a
+  frame (render tris 204 us, gfx's cache 0 misses, 29 draws kept of 39),
+  the ScrollView 3.76-4.03 ms (365-554 us); the GPU the same (~2.0 ms,
+  ~2250 tiles): the list walks the 8 rows in sight, the ScrollView all
+  41.
 
 ## Next steps
 
-1. Views next: RecyclerView on the board (`examples/list` flung: a
-   frame's time against `examples/scroll`), then a grid, smooth
-   scrolling to an item, items' animations; Settings' long lists on it
-   (done: `Scroller`, RecyclerView); a node whose box is outside the
+1. Views next: RecyclerView's grid, smooth scrolling to an item,
+   items' animations; Settings' long lists on it (done: `Scroller`,
+   RecyclerView, measured on the board); a node whose box is outside the
    clip skipped in gfx's walk; (done: sound, the volume keys; the selection's handles; an
    IME's composing text). The display side:
    the triangle count (~1.3 us each, CPU + GP + PP: small round shapes

@@ -299,8 +299,13 @@ fn a_recycler_view_of_ten_thousand_rows() {
     }
     s.run_for(sim::FRAME_US);
     g.step(&s, "7-stretched", &[]);
+    // let go, and flung back while it springs: the stretch goes all the
+    // same (rows drawn as before, nothing scaled)
     s.touch(-4, 900, 300);
-    s.run_for(SECOND);
+    s.run_for(50_000);
+    s.send(Some(pid), 1, -3000, None);
+    s.run_for(2 * SECOND);
+    g.step(&s, "7a-flung-from-stretch", &[]);
     // back to the start: the new row first
     s.send(Some(pid), 2, 0, None);
     s.settle(SECOND);
