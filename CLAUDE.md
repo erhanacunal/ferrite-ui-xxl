@@ -96,7 +96,7 @@ Working branch: `main`.
   inputs give the same pixels. `tests/golden.rs` drives it (launcher, two
   apps, switching, the recent apps, a close) against hashes of the screen
   and the windows in `tests/golden/<test>.txt` (`switching`, `scroll`,
-  `errors`, `dialogs`, `freecell`, `settings`, `apps`); a
+  `recycler`, `errors`, `dialogs`, `freecell`, `settings`, `apps`); a
   difference writes the pictures into `target/golden/<test>/`,
   `FERRITE_BLESS=1` takes new ones (look first).
   `fr sim` shows it in a window (`minifb`; mouse = finger, keys to the
@@ -218,7 +218,13 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   `Switch`, `Slider`, `ProgressBar`, `Divider`, `ImageView.fr`, `Canvas.fr`,
   `Scroll.fr`: `Scroller` (the touch, fling, Android 12's stretch past an
   end, a fading thumb; a subclass moves its content: `MoveBy`,
-  `Position`) and `ScrollView` on it, `Animation.fr`: `Animator`, Flutter's curves, `Spring`
+  `Position`) and `ScrollView` on it, `Recycler.fr`: `RecyclerView`
+  (Android's, with a LinearLayoutManager: views only for the items in
+  sight, an `Adapter`'s `Create` / `Bind`, recycled by `ViewType`, moved
+  without a layout asked for: `ViewGroup.AttachChild` / `DetachChild`;
+  where it is an item and its edge; `Notify*` keep the first item where
+  it is; `ItemAdapter` of lambdas; `examples/list`, golden `recycler`),
+  `Animation.fr`: `Animator`, Flutter's curves, `Spring`
   (Android's SpringAnimation; a `Button`'s ripple and
   `ViewGroup.AnimateChanges` are in `Widgets.fr` / `ViewGroup.fr`)
   (a view's `TranslationX` / `Scale` / `Rotation` / `Alpha` and `FadeTo` /

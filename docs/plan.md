@@ -1571,17 +1571,38 @@ opaque.
   class (`MoveBy`, `Position`, `Scrollable`; `PlaceThumb`, `Shown`), the
   ScrollView on it: the golden tests' pictures the same (`apps`: the
   framework's size, 149 -> 150 KB).
+- 2026-11-27: RecyclerView (`lib/Recycler.fr`, Android's with a
+  LinearLayoutManager). An `Adapter` (`Count`, `ViewType`, `Create`,
+  `Bind`, `NotifyChanged` / `ItemChanged` / `Inserted` / `Removed`;
+  `ItemAdapter` of lambdas); the list on a `Scroller` keeps views only
+  for the items in sight, one after the other along the axis. A scroll
+  moves them (`MoveTo`: nothing recorded), puts aside those wholly out
+  of the room by type (up to the most ever shown, and four) and binds
+  one to each item that comes in (bound and laid out before it is
+  attached: `ViewGroup.AttachChild` / `DetachChild`, Android's
+  attachViewToParent, ask no layout of the views above). Where it is is
+  an item and its edge, not an offset (items of any size, measured when
+  they show); a fling counts from the pixels it has moved in all; the
+  thumb from the shown items' size times `Count` (exact at the end). A
+  change of the data binds what shows again at the next layout, the
+  first item staying where it is (one inserted or removed before it
+  moves the index, not the picture). `examples/list`: 10,000 rows whose
+  names and counts are the app's; golden `recycler`: dragged, flung far
+  (8 views made in all), a row's button, a row removed above it, one
+  inserted out of sight (the screen the same), the end stretched, the
+  start, the tapped row again with its count. Host, instructions: the
+  list's start 87.5 k (the 41-row ScrollView of `examples/scroll` 134 k),
+  a fling's frame 1.7 k (0.9 k: the rows that come in bound and recorded
+  again). Not yet: a grid, items' animations, smooth scrolling to an
+  item, binding ahead while idle (Android's GapWorker).
 
 ## Next steps
 
-1. Views next: RecyclerView (`lib/Recycler.fr`: an `Adapter` (Count,
-   ViewType, Create, Bind, Notify...), the views of the items in sight on
-   a `Scroller`, moved (`MoveTo`, nothing recorded), recycled by type,
-   an anchor (first item, its edge) instead of an offset, the thumb from
-   the items' average size; `ScrollToPosition`; `examples/list` of 10,000
-   items, golden `recycler`, measured against a ScrollView) (done:
-   `Scroller`); a node whose box is outside the clip skipped in gfx's
-   walk; (done: sound, the volume keys; the selection's handles; an
+1. Views next: RecyclerView on the board (`examples/list` flung: a
+   frame's time against `examples/scroll`), then a grid, smooth
+   scrolling to an item, items' animations; Settings' long lists on it
+   (done: `Scroller`, RecyclerView); a node whose box is outside the
+   clip skipped in gfx's walk; (done: sound, the volume keys; the selection's handles; an
    IME's composing text). The display side:
    the triangle count (~1.3 us each, CPU + GP + PP: small round shapes
    as cached coverage, like glyphs); (done: layers and `ClipPath`s on the GPU,

@@ -84,6 +84,39 @@ public class ViewGroup : View {
         }
     }
 
+    // Android's attachViewToParent: the child at `index` with no layout
+    // asked for and nothing recorded again but this group's list (who
+    // attaches it lays it out and places it: a RecyclerView's items).
+    public void AttachChild(int index, View child) {
+        index = View.Clamp(index, 0, count);
+        if (count == children.Length) {
+            View[] more = new View[count * 2];
+            for (int i = 0; i < count; i++) { more[i] = children[i]; }
+            children = more;
+        }
+        for (int i = count; i > index; i--) { children[i] = children[i - 1]; }
+        children[index] = child;
+        count++;
+        child.Parent = this;
+        Invalidate();
+    }
+
+    // Android's detachViewFromParent: the child goes, no layout asked for
+    // (its view and what it recorded stay, to be attached again).
+    public void DetachChild(View child) {
+        for (int i = 0; i < count; i++) {
+            if (children[i] == child) {
+                for (int k = i; k < count - 1; k++) { children[k] = children[k + 1]; }
+                count--;
+                children[count] = null;
+                child.Parent = null;
+                if (touched == child) { touched = null; }
+                Invalidate();
+                return;
+            }
+        }
+    }
+
     public void RemoveAll() {
         if (AnimateChanges && Window != null) {
             View[] all = new View[count];

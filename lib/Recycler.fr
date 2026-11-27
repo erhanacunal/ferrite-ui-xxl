@@ -1,0 +1,505 @@
+namespace Ferrite;
+
+// What a RecyclerView shows (Android's RecyclerView.Adapter): Count
+// items, each a view of its ViewType made by Create and given its item's
+// data by Bind (again and again: a view that scrolls out is bound to the
+// item that scrolls in). A change of the data is told with Notify*: the
+// list binds what it shows again at its next layout.
+public abstract class Adapter {
+    // the list it is shown by (RecyclerView.Adapter sets it)
+    public RecyclerView Owner { get; set; }
+
+    public abstract int Count { get; }
+
+    // The kind of view item `position` needs (views are recycled by it).
+    public virtual int ViewType(int position) {
+        return 0;
+    }
+
+    // A new view of `type` (Android's onCreateViewHolder).
+    public abstract View Create(int type);
+
+    // `view` (of the item's ViewType) shows item `position` (Android's
+    // onBindViewHolder): what it shows set, as the view's own properties.
+    public abstract void Bind(View view, int position);
+
+    // anything may have changed
+    public void NotifyChanged() {
+        if (Owner != null) { Owner.DataChanged(-1, 0, 0); }
+    }
+
+    // item `position` shows something else
+    public void NotifyItemChanged(int position) {
+        if (Owner != null) { Owner.DataChanged(position, 1, 0); }
+    }
+
+    // `count` items came at `position` (those from there on after them)
+    public void NotifyInserted(int position, int count = 1) {
+        if (Owner != null) { Owner.DataChanged(position, count, 1); }
+    }
+
+    // `count` items from `position` went
+    public void NotifyRemoved(int position, int count = 1) {
+        if (Owner != null) { Owner.DataChanged(position, count, 2); }
+    }
+}
+
+public delegate View ItemCreator(int type);
+public delegate void ItemBinder(View view, int position);
+
+// An Adapter of lambdas: `count` items of one type.
+public class ItemAdapter : Adapter {
+    private int count;
+    private ItemCreator create;
+    private ItemBinder bind;
+
+    public ItemAdapter(int count, ItemCreator create, ItemBinder bind) {
+        this.count = count;
+        this.create = create;
+        this.bind = bind;
+    }
+
+    public override int Count => count;
+
+    // Now `count` items, all of them shown again.
+    public void SetCount(int count) {
+        this.count = count;
+        NotifyChanged();
+    }
+
+    // `n` items more, at `position` (the data has them).
+    public void Inserted(int position, int n = 1) {
+        count += n;
+        NotifyInserted(position, n);
+    }
+
+    // `n` items fewer, from `position` (the data has them no more).
+    public void Removed(int position, int n = 1) {
+        count -= n;
+        NotifyRemoved(position, n);
+    }
+
+    public override View Create(int type) {
+        return create(type);
+    }
+
+    public override void Bind(View view, int position) {
+        bind(view, position);
+    }
+}
+
+// A list of any length (Android's RecyclerView with a
+// LinearLayoutManager): views only for the items in sight, one after the
+// other along the axis (`spacing` between them), as wide as the list
+// (`horizontal`: as tall). Scrolling moves them (their boxes: nothing is
+// drawn again); one that leaves the room is put aside by its ViewType and
+// bound to an item that comes in, so a scroll makes no views and records
+// only what Bind changed. The touch, the fling, the stretch past an end
+// and the thumb are the Scroller's.
+//
+// Where it is is an item and its edge (the first view's start), not an
+// offset: items needn't be one size and aren't measured until they show.
+// The thumb is from the size of those shown, times Count. It takes the
+// room it is given along the axis (in a Column: Expanded); with no limit
+// there, the screen's at most.
+public class RecyclerView : Scroller {
+    private ViewGroup items;
+    private Adapter adapter;
+    private int spacing;
+    // the views shown, in order: item `first` on; their types
+    private View[] shown = new View[16];
+    private int[] types = new int[16];
+    private int showing;
+    private int first;
+    // where the first view goes when none shows
+    private int anchor;
+    // how far it has scrolled, all told (a fling counts from it)
+    private int travelled;
+    // the most views shown at once (views put aside are kept up to it)
+    private int most;
+    // views put aside: their types, and those of each
+    private int[] poolTypes = new int[4];
+    private View[][] pool = new View[4][];
+    private int[] pooled = new int[4];
+    private int kinds;
+    // the data changed: everything shown is bound again at the layout
+    private bool changed;
+    // ScrollToPosition's item (-1: none)
+    private int jump = -1;
+
+    // called after it scrolled: the first item in sight
+    public ScrollHandler OnScroll { get; set; }
+
+    public RecyclerView(Adapter adapter = null, bool horizontal = false, int spacing = 0)
+        : base(new ViewGroup(), horizontal) {
+        items = (ViewGroup)Content;
+        this.spacing = spacing;
+        Adapter = adapter;
+    }
+
+    public Adapter Adapter {
+        get { return adapter; }
+        set {
+            if (adapter != null) { adapter.Owner = null; }
+            adapter = value;
+            if (adapter != null) { adapter.Owner = this; }
+            // (another adapter's views aren't this one's)
+            RecycleAll();
+            kinds = 0;
+            first = 0;
+            anchor = 0;
+            changed = true;
+            RequestLayout();
+        }
+    }
+
+    private int ItemCount => adapter == null ? 0 : adapter.Count;
+
+    public override int Position => travelled;
+
+    public override bool Scrollable {
+        get {
+            if (showing == 0) { return false; }
+            return first > 0 || first + showing < ItemCount || Start(shown[0]) < 0 || End(shown[showing - 1]) > Room;
+        }
+    }
+
+    // the first item in sight (-1: none)
+    public int FirstVisible {
+        get {
+            for (int i = 0; i < showing; i++) {
+                if (End(shown[i]) > 0) { return first + i; }
+            }
+            return -1;
+        }
+    }
+
+    // the views shown: how many, and the one of item `position` (null:
+    // not shown)
+    public int ShownCount => showing;
+
+    public View ViewOf(int position) {
+        if (position < first || position >= first + showing) { return null; }
+        return shown[position - first];
+    }
+
+    // Shows item `position` at the start (as near as the end allows).
+    public void ScrollToPosition(int position) {
+        StopFling();
+        jump = position;
+        RequestLayout();
+    }
+
+    // Adapter.Notify*: `what` 0 changed, 1 inserted, 2 removed (`position`
+    // -1: anything); the item that shows first stays where it is.
+    public void DataChanged(int position, int n, int what) {
+        if (what == 1 && position >= 0 && (position < first || (position == first && first > 0))) {
+            first += n;
+        } else if (what == 2 && position >= 0 && position < first) {
+            first = position + n <= first ? first - n : position;
+        }
+        changed = true;
+        RequestLayout();
+    }
+
+    private int Start(View v) {
+        return Horizontal ? v.Left : v.Top;
+    }
+
+    private int Size(View v) {
+        return Horizontal ? v.Width : v.Height;
+    }
+
+    private int End(View v) {
+        return Start(v) + Size(v);
+    }
+
+    private void Put(View v, int at) {
+        if (Horizontal) {
+            v.MoveTo(at, 0);
+        } else {
+            v.MoveTo(0, at);
+        }
+    }
+
+    // as wide as the list (horizontal: as tall), as long as it likes
+    private void Measure(View v) {
+        if (Horizontal) {
+            v.Layout(0, View.Unbounded, Height, Height);
+        } else {
+            v.Layout(Width, Width, 0, View.Unbounded);
+        }
+    }
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        int w = maxWidth < View.Unbounded ? maxWidth : minWidth;
+        int h = maxHeight < View.Unbounded ? maxHeight : minHeight;
+        bool open = Horizontal ? maxWidth >= View.Unbounded : maxHeight >= View.Unbounded;
+        if (open) {
+            if (Horizontal) { w = Screen.Width(); } else { h = Screen.Height(); }
+        }
+        SetSize(w, h);
+        items.Layout(Width, Width, Height, Height);
+        items.MoveTo(0, 0);
+        Arrange();
+        if (open && showing > 0 && first == 0 && first + showing == ItemCount) {
+            // all of it shows: as long as it is
+            int all = End(shown[showing - 1]) - Start(shown[0]);
+            if (Horizontal) { SetSize(all, h); } else { SetSize(w, all); }
+            items.Layout(Width, Width, Height, Height);
+        }
+        Thumb();
+    }
+
+    // The views for the room from where the first one is: bound again if
+    // the data changed, laid out again, one after the other, the room
+    // filled, the ends kept.
+    private void Arrange() {
+        int at = showing > 0 ? Start(shown[0]) : anchor;
+        if (jump >= 0) {
+            first = jump;
+            at = 0;
+            jump = -1;
+            changed = true;
+        }
+        if (changed) {
+            changed = false;
+            RecycleAll();
+        } else {
+            for (int i = 0; i < showing; i++) { Measure(shown[i]); }
+        }
+        int n = ItemCount;
+        first = View.Clamp(first, 0, int.Max(0, n - 1));
+        anchor = at;
+        for (int i = 0; i < showing; i++) {
+            Put(shown[i], at);
+            at = End(shown[i]) + spacing;
+        }
+        // the end in, the start in
+        FillEnd(Room);
+        if (showing > 0 && first + showing == n && End(shown[showing - 1]) < Room) {
+            Shift(End(shown[showing - 1]) - Room);
+        }
+        if (showing > 0 && first == 0 && Start(shown[0]) > 0) {
+            MoveAll(-Start(shown[0]));
+            FillEnd(Room);
+        }
+        RecycleOut();
+    }
+
+    public override int MoveBy(int delta) {
+        int room = Room;
+        if (showing == 0 || room <= 0) { return delta; }
+        int rest = delta;
+        while (rest != 0) {
+            int step = rest > 0 ? int.Min(rest, room) : int.Max(rest, -room);
+            int done = Shift(step);
+            rest -= done;
+            travelled += done;
+            if (done != step) { break; }
+        }
+        if (rest != delta) {
+            Shown();
+            Thumb();
+            if (OnScroll != null) { OnScroll(FirstVisible); }
+        }
+        return rest;
+    }
+
+    // Moves the views by `d` (> 0: towards the end), as far as there are
+    // items: how far.
+    private int Shift(int d) {
+        if (showing == 0) { return 0; }
+        int can;
+        if (d > 0) {
+            FillEnd(Room + d);
+            can = d;
+            if (first + showing == ItemCount) { can = View.Clamp(End(shown[showing - 1]) - Room, 0, d); }
+            MoveAll(-can);
+            RecycleOut();
+            return can;
+        }
+        FillStart(d);
+        can = -d;
+        if (first == 0) { can = View.Clamp(-Start(shown[0]), 0, -d); }
+        MoveAll(can);
+        RecycleOut();
+        return -can;
+    }
+
+    private void MoveAll(int by) {
+        if (by == 0) { return; }
+        for (int i = 0; i < showing; i++) { Put(shown[i], Start(shown[i]) + by); }
+    }
+
+    // views after the last till `to` is reached (or the items end)
+    private void FillEnd(int to) {
+        int n = ItemCount;
+        while (first + showing < n && (showing == 0 || End(shown[showing - 1]) < to)) {
+            int at = showing == 0 ? anchor : End(shown[showing - 1]) + spacing;
+            int position = first + showing;
+            int type = adapter.ViewType(position);
+            View v = Obtain(position, type);
+            Put(v, at);
+            Keep(showing, v, type);
+            items.AttachChild(items.ChildCount, v);
+        }
+    }
+
+    // views before the first till `to` is reached (or the items start)
+    private void FillStart(int to) {
+        while (showing > 0 && first > 0 && Start(shown[0]) > to) {
+            int position = first - 1;
+            int type = adapter.ViewType(position);
+            View v = Obtain(position, type);
+            Put(v, Start(shown[0]) - spacing - Size(v));
+            Keep(0, v, type);
+            first--;
+            items.AttachChild(0, v);
+        }
+    }
+
+    // the views wholly out of the room put aside (one stays)
+    private void RecycleOut() {
+        while (showing > 1 && End(shown[0]) <= 0) {
+            Recycle(shown[0], types[0]);
+            for (int i = 1; i < showing; i++) {
+                shown[i - 1] = shown[i];
+                types[i - 1] = types[i];
+            }
+            showing--;
+            shown[showing] = null;
+            first++;
+        }
+        int room = Room;
+        while (showing > 1 && Start(shown[showing - 1]) >= room) {
+            showing--;
+            Recycle(shown[showing], types[showing]);
+            shown[showing] = null;
+        }
+    }
+
+    private void RecycleAll() {
+        for (int i = 0; i < showing; i++) {
+            Recycle(shown[i], types[i]);
+            shown[i] = null;
+        }
+        showing = 0;
+    }
+
+    // `v` of `type` shown at `index`
+    private void Keep(int index, View v, int type) {
+        if (showing == shown.Length) {
+            View[] more = new View[showing * 2];
+            int[] moreTypes = new int[showing * 2];
+            for (int i = 0; i < showing; i++) {
+                more[i] = shown[i];
+                moreTypes[i] = types[i];
+            }
+            shown = more;
+            types = moreTypes;
+        }
+        for (int i = showing; i > index; i--) {
+            shown[i] = shown[i - 1];
+            types[i] = types[i - 1];
+        }
+        shown[index] = v;
+        types[index] = type;
+        showing++;
+        if (showing > most) { most = showing; }
+    }
+
+    // A view for item `position` of `type`: one put aside, else a new
+    // one; bound and laid out (before it is attached: its changes ask
+    // nothing of the views above).
+    private View Obtain(int position, int type) {
+        View v = null;
+        int k = Kind(type);
+        if (k >= 0 && pooled[k] > 0) {
+            pooled[k]--;
+            v = pool[k][pooled[k]];
+            pool[k][pooled[k]] = null;
+        }
+        if (v == null) { v = adapter.Create(type); }
+        adapter.Bind(v, position);
+        Measure(v);
+        return v;
+    }
+
+    private void Recycle(View v, int type) {
+        if (v.Focused) { v.ClearFocus(); }
+        items.DetachChild(v);
+        int k = Kind(type);
+        if (k < 0) {
+            if (kinds == poolTypes.Length) {
+                int[] t = new int[kinds * 2];
+                View[][] p = new View[kinds * 2][];
+                int[] c = new int[kinds * 2];
+                for (int i = 0; i < kinds; i++) {
+                    t[i] = poolTypes[i];
+                    p[i] = pool[i];
+                    c[i] = pooled[i];
+                }
+                poolTypes = t;
+                pool = p;
+                pooled = c;
+            }
+            k = kinds;
+            kinds++;
+            poolTypes[k] = type;
+            pool[k] = new View[8];
+            pooled[k] = 0;
+        }
+        // (kept up to the most ever shown, and a few)
+        if (pooled[k] >= most + 4) { return; }
+        if (pooled[k] == pool[k].Length) {
+            View[] more = new View[pooled[k] * 2];
+            for (int i = 0; i < pooled[k]; i++) { more[i] = pool[k][i]; }
+            pool[k] = more;
+        }
+        pool[k][pooled[k]] = v;
+        pooled[k]++;
+    }
+
+    private int Kind(int type) {
+        for (int k = 0; k < kinds; k++) {
+            if (poolTypes[k] == type) { return k; }
+        }
+        return -1;
+    }
+
+    // the thumb: the items shown's size on average for each item
+    private void Thumb() {
+        int n = ItemCount;
+        if (showing == 0 || n == 0) {
+            PlaceThumb(0, 0);
+            return;
+        }
+        int from = Start(shown[0]);
+        int to = End(shown[showing - 1]);
+        float each = (float)(to - from + spacing) / showing;
+        int limit = (int)(each * n) - spacing - Room;
+        int offset = (int)(each * first) - from;
+        if (first + showing == n) {
+            // at the end: as it is
+            offset = limit - (to - Room);
+        }
+        PlaceThumb(View.Clamp(offset, 0, int.Max(limit, 0)), limit);
+    }
+
+    // the rectangle in sight: scrolled the least that shows it
+    public override void ChildRectangle(View child, int left, int top, int width, int height) {
+        if (child == items) {
+            int at = Horizontal ? left : top;
+            int len = Horizontal ? width : height;
+            int d = 0;
+            if (at + len > Room) { d = at + len - Room; }
+            if (at - d < 0) { d = at; }
+            if (d != 0) {
+                StopFling();
+                MoveBy(d);
+            }
+        }
+        base.ChildRectangle(child, left, top, width, height);
+    }
+}

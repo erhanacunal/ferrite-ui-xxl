@@ -2,7 +2,8 @@
 //! (`ferrite_cc::sim`) boots the status bar and the launcher, starts two
 //! apps from the launcher, switches between them, shows the recent apps
 //! and closes one there (`switching`); a list stretched past its ends and
-//! its thumb (`scroll`). At each step a hash of the screen's pixels and of
+//! its thumb (`scroll`); a RecyclerView of ten thousand rows flung,
+//! tapped, changed (`recycler`). At each step a hash of the screen's pixels and of
 //! the windows' is compared with `tests/golden/<test>.txt`.
 //!
 //! A difference fails the test and writes the pictures (BMP) into
@@ -248,6 +249,66 @@ fn scroll_stretches_and_shows_its_thumb() {
     s.run_for(SECOND);
     g.step(&s, "9-flung-rest", &[]);
     let _ = s.pid(SCROLL).expect("it runs");
+    g.finish();
+}
+
+#[test]
+fn a_recycler_view_of_ten_thousand_rows() {
+    const LIST: &str = "com.example.list";
+    let packages = Dirs::examples(&["statusbar", "launcher", "list"]).unwrap();
+    let mut s = Sim::new(Box::new(packages));
+    s.wm.open = ferrite_wm::Anim::None;
+    s.boot(&[LIST]).unwrap();
+    s.settle(SECOND);
+    let mut g = Golden::new_in("recycler");
+    g.step(&s, "1-top", &[]);
+    // a slow drag up: it scrolls, rows come in at the bottom
+    s.drag((900, 700), (900, 300), 30);
+    s.run_for(2 * SECOND);
+    g.step(&s, "2-dragged", &[]);
+    // flung hard, three times: far down, the views the same few
+    for _ in 0..3 {
+        s.drag((900, 750), (900, 250), 4);
+        s.run_for(SECOND / 2);
+    }
+    s.run_for(3 * SECOND);
+    g.step(&s, "3-flung", &[]);
+    // a row's button (the second row's, on the right)
+    s.tap(1204, 370);
+    s.run_for(SECOND);
+    g.step(&s, "4-tapped", &[]);
+    // the row above it (index 80, "Row 81") removed: the tapped one moves
+    // up into its place
+    let pid = s.pid(LIST).expect("it runs");
+    s.send(Some(pid), 3, 80, None);
+    s.settle(SECOND);
+    g.step(&s, "5-removed", &[]);
+    // a row put at the start, out of sight: what shows stays where it is
+    let removed = sim::hash(s.screen());
+    s.send(Some(pid), 4, 0, None);
+    s.settle(SECOND);
+    assert_eq!(sim::hash(s.screen()), removed);
+    // the last row, and pulled on past it: it stretches
+    s.send(Some(pid), 2, 9999, None);
+    s.settle(SECOND);
+    g.step(&s, "6-end", &[]);
+    s.touch(-2, 900, 600);
+    for y in (300..=580).rev().step_by(20) {
+        s.run_for(sim::FRAME_US);
+        s.touch(-3, 900, y);
+    }
+    s.run_for(sim::FRAME_US);
+    g.step(&s, "7-stretched", &[]);
+    s.touch(-4, 900, 300);
+    s.run_for(SECOND);
+    // back to the start: the new row first
+    s.send(Some(pid), 2, 0, None);
+    s.settle(SECOND);
+    g.step(&s, "8-start", &[]);
+    // the tapped row again (index 81 now), bound from the app's count
+    s.send(Some(pid), 2, 81, None);
+    s.settle(SECOND);
+    g.step(&s, "9-tapped-again", &[]);
     g.finish();
 }
 

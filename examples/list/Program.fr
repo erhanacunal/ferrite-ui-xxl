@@ -1,0 +1,135 @@
+namespace ListDemo;
+
+using Ferrite;
+
+// Ten thousand rows in a RecyclerView: views only for the rows in sight,
+// bound again to the rows that scroll in (each row's name and count are
+// the app's, not the view's; the status line counts the views made). Drag
+// it, fling it, tap a row's button. Key q (or a message) quits; a message
+// `what` 1 flings the list at `arg` pixels a second (`fr send --what 1
+// --arg 3000`), `what` 2 shows row `arg` (from 0), `what` 3 removes it,
+// `what` 4 puts a new row there.
+class Row : Container {
+    public int Item;
+    public TextView Title;
+    public TextView Count;
+
+    public Row(Program app) : base(radius: 12, padding: 16) {
+        Title = new TextView("", size: 30);
+        Count = new TextView("0", size: 28, color: 0xffb0bec5);
+        Add(new Ferrite.Row(spacing: 16, children: new View[] {
+            Title,
+            new Spacer(),
+            Count,
+            new Button("+ 1", v => app.Tap(this), size: 26)
+        }));
+    }
+}
+
+class Program {
+    Window window;
+    RecyclerView list;
+    ItemAdapter adapter;
+    TextView status;
+    // the rows: each one's name (a number) and taps
+    int[] names;
+    int[] taps;
+    int rows;
+    int total;
+    int made;
+
+    public void Tap(Row row) {
+        taps[row.Item]++;
+        total++;
+        row.Count.Text = "" + taps[row.Item];
+        Status();
+    }
+
+    void Status() {
+        status.Text = $"{total} taps, {made} views";
+    }
+
+    View Create(int type) {
+        made++;
+        Status();
+        return new Row(this);
+    }
+
+    void Bind(View view, int position) {
+        Row row = (Row)view;
+        row.Item = position;
+        row.Color = names[position] % 2 == 1 ? 0xff1c262b : 0xff222e34;
+        row.Title.Text = "Row " + names[position];
+        row.Count.Text = "" + taps[position];
+    }
+
+    void Remove(int at) {
+        if (at < 0 || at >= rows) { return; }
+        for (int i = at; i < rows - 1; i++) {
+            names[i] = names[i + 1];
+            taps[i] = taps[i + 1];
+        }
+        rows--;
+        adapter.Removed(at);
+    }
+
+    void Insert(int at) {
+        if (at < 0 || at > rows) { return; }
+        if (rows == names.Length) {
+            int[] n = new int[rows * 2];
+            int[] t = new int[rows * 2];
+            for (int i = 0; i < rows; i++) {
+                n[i] = names[i];
+                t[i] = taps[i];
+            }
+            names = n;
+            taps = t;
+        }
+        int most = 0;
+        for (int i = 0; i < rows; i++) { most = int.Max(most, names[i]); }
+        for (int i = rows; i > at; i--) {
+            names[i] = names[i - 1];
+            taps[i] = taps[i - 1];
+        }
+        names[at] = most + 1;
+        taps[at] = 0;
+        rows++;
+        adapter.Inserted(at);
+    }
+
+    void On(int what, int arg, string text) {
+        if (what == 1) {
+            list.Fling(arg);
+        } else if (what == 2) {
+            list.ScrollToPosition(arg);
+        } else if (what == 3) {
+            Remove(arg);
+        } else if (what == 4) {
+            Insert(arg);
+        } else if (what == 0 || (Input.IsKey(what) && arg == 'q')) {
+            Looper.Quit();
+        }
+    }
+
+    void Main() {
+        rows = 10000;
+        names = new int[rows];
+        taps = new int[rows];
+        for (int i = 0; i < rows; i++) { names[i] = i + 1; }
+        status = new TextView("0 taps", color: 0xffb0bec5);
+        adapter = new ItemAdapter(rows, Create, Bind);
+        list = new RecyclerView(adapter, spacing: 12);
+        window = new Window(new Container(
+            color: 0xff11171a,
+            padding: 24,
+            child: new Column(
+                crossAxis: CrossAxis.Stretch,
+                spacing: 16,
+                children: new View[] {
+                    new TextView("List", size: 48),
+                    status,
+                    new Expanded(list)
+                })));
+        window.Handler = On;
+    }
+}
