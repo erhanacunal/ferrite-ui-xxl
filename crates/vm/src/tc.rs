@@ -46,7 +46,8 @@ type Handler = fn(&mut Vm, *const u8, *mut u32, u32);
 /// `budget`: instructions at most (at least 1).
 pub(crate) fn run(vm: &mut Vm, budget: u32) -> Exit {
     let f = *vm.frames.last().unwrap();
-    vm.code = vm.prog.methods[f.method as usize].code.as_ptr();
+    // SAFETY: a frame's method (checked when it was called)
+    vm.code = unsafe { vm.prog.methods.sealed(f.method as usize) }.code.as_ptr();
     // SAFETY: the frame's pc is an instruction start in its code, its
     // registers are reserved (`Vm::reserve`).
     let (pc, r) = unsafe {
@@ -269,7 +270,8 @@ macro_rules! leave {
             unsafe { *$vm.regs.as_mut_ptr().add(f.ret_to as usize) = v };
         }
         let c = *$vm.frames.last().unwrap();
-        $vm.code = $vm.prog.methods[c.method as usize].code.as_ptr();
+        // SAFETY: a frame's method (checked when it was called)
+        $vm.code = unsafe { $vm.prog.methods.sealed(c.method as usize) }.code.as_ptr();
         // SAFETY: the caller's pc is past its call, an instruction start (a
         // call isn't last); its registers are still reserved.
         let (pc, r) = unsafe {
@@ -584,7 +586,7 @@ fn call<const KIND: u8>(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
     let method = u16_at!(pc, 1);
     let (dst, argc) = (byte!(pc, 3), byte!(pc, 4));
     // SAFETY: a checked method index (`link::check_code`)
-    let m = unsafe { vm.prog.methods.get_unchecked(method) };
+    let m = unsafe { vm.prog.methods.sealed(method) };
     // the receiver (an instance method's first argument)
     let recv = if argc > 0 { op_reg!(r, pc, 5) } else { 0 };
     let callee = if KIND == op::CALL {
@@ -599,7 +601,7 @@ fn call<const KIND: u8>(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
             .and_then(|c| vm.prog.classes.get(c as usize))
             .and_then(|cls| {
                 if KIND == op::CALL_VIRT {
-                    cls.vtable.get(vm.prog.vslots[method] as usize).copied()
+                    cls.vtable.get(m.vslot as usize).copied()
                 } else {
                     cls.itable
                         .binary_search_by_key(&(method as u32), |&(m, _)| m)
@@ -607,14 +609,15 @@ fn call<const KIND: u8>(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
                         .map(|i| cls.itable[i].1)
                 }
             })
-            .filter(|&t| vm.prog.methods[t as usize].params.len() == argc);
+            // SAFETY: from a vtable / itable (the linker's)
+            .filter(|&t| unsafe { vm.prog.methods.sealed(t as usize) }.params.len() == argc);
         match target {
             Some(t) => t as usize,
             None => slow!(vm, pc, r, n),
         }
     };
     // SAFETY: checked, or from a vtable / itable (the linker's)
-    let cm = unsafe { vm.prog.methods.get_unchecked(callee) };
+    let cm = unsafe { vm.prog.methods.sealed(callee) };
     if cm.is(flags::NATIVE) {
         slow!(vm, pc, r, n);
     }
@@ -625,7 +628,7 @@ fn call<const KIND: u8>(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
     // SAFETY: a frame runs; `r` points into `regs`.
     let top = unsafe { vm.frames.last_mut().unwrap_unchecked() };
     let base = unsafe { r.offset_from(vm.regs.as_ptr()) as usize };
-    let caller_regs = unsafe { vm.prog.methods.get_unchecked(top.method as usize).regs };
+    let caller_regs = unsafe { vm.prog.methods.sealed(top.method as usize).regs };
     let callee_base = base + caller_regs as usize;
     if depth >= vm.limits.max_frames || callee_base + callee_regs > vm.limits.max_regs {
         slow!(vm, pc, r, n);

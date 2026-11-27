@@ -12,7 +12,7 @@
 //!
 //! | Request | Does |
 //! |---|---|
-//! | `GET /api/status` | JSON: the firmware's version, the processes (running ones, the last ended ones: pid, app, instructions, result), the apps' windows (`apps`: pids, the one in front last) |
+//! | `GET /api/status` | JSON: the firmware's version, the processes (running ones, the last ended ones: pid, app, instructions, result), the apps' windows (`apps`: pids, the one in front last), the heap (`heap`: used, peak, size, KB) |
 //! | `GET /api/screen[?scale=<n>]` | what the panel shows, a BMP (every `n`th pixel each way; no frame played meanwhile) |
 //! | `POST /api/gpu?on=0\|1[&damage=0\|1]` | frames by the GPU or in software; `damage=0`: every tile rendered every frame |
 //! | `POST /api/sample?us=<n>` | CPU0 sampled every `n` µs from now (`sampler`; 0: stopped) |
@@ -1549,14 +1549,18 @@ fn status_json() -> String {
         .iter()
         .map(|p| p.to_string())
         .collect();
+    let heap = exynos_4412_rs::heap::stats();
     format!(
-        "{{\"version\": \"{}\", \"processes\": [{}], \"apps\": [{}], \"touch\": {}, \"dropped\": {}, \"log\": {}}}",
+        "{{\"version\": \"{}\", \"processes\": [{}], \"apps\": [{}], \"touch\": {}, \"dropped\": {}, \"log\": {}, \"heap\": {{\"used_kb\": {}, \"peak_kb\": {}, \"size_kb\": {}}}}}",
         crate::version::get(),
         list.join(", "),
         apps.join(", "),
         crate::touch::stats_json(),
         procs::DROPPED.load(core::sync::atomic::Ordering::Relaxed),
-        out::position()
+        out::position(),
+        heap.used / 1024,
+        heap.peak / 1024,
+        heap.size / 1024,
     )
 }
 

@@ -12,7 +12,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use ferrite_format::Module;
-use ferrite_vm::{Native, Natives, PackageInfo, Program};
+use exynos_4412_rs::smp::SpinLock;
+use ferrite_vm::{Bases, Native, Natives, PackageInfo, Program};
 
 use crate::storage;
 
@@ -214,12 +215,17 @@ pub fn modules(id: &str, extra: Option<(&str, &[u8])>) -> Result<Vec<Module>, St
     modules_from(id, extra, false)
 }
 
-/// Package `id`'s program: its modules (the installed ones first), linked;
-/// if they don't link, the image's ones where it has them (an installed
-/// framework older than the image's system apps).
+/// The framework linked once, every process's program on it (shared, read
+/// only: `ferrite_vm::Base`); made again when another framework is used.
+static BASES: SpinLock<Bases> = SpinLock::new(Bases::new());
+
+/// Package `id`'s program: its modules (the installed ones first), linked
+/// on the framework's base; if they don't link, the image's ones where it
+/// has them (an installed framework older than the image's system apps).
 pub fn program(id: &str) -> Result<Program, String> {
-    modules(id, None).and_then(link).or_else(|e| {
-        let p = modules_from(id, None, true).and_then(link).map_err(|_| e.clone())?;
+    let on_base = |mods: Vec<Module>| BASES.lock().link(mods, &mut Board);
+    modules(id, None).and_then(on_base).or_else(|e| {
+        let p = modules_from(id, None, true).and_then(on_base).map_err(|_| e.clone())?;
         crate::out::say!("{e}: the image's modules instead");
         Ok(p)
     })

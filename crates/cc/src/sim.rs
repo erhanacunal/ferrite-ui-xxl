@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use ferrite_format::{Module, window};
 use ferrite_gfx::{List, Picture, Scratch, Surface};
-use ferrite_vm::{Fault, FaultAt, Heap, Host, Limits, Native, Natives, PackageInfo, Program, Slice, Vm};
+use ferrite_vm::{Bases, Fault, FaultAt, Heap, Host, Limits, Native, Natives, PackageInfo, Slice, Vm};
 use ferrite_wm::{Anim, Manager, Scene};
 
 use crate::package::{Libraries, build_package, requires_ids};
@@ -189,6 +189,8 @@ pub struct Sim {
     /// for the user, to the app in front at the next frame
     notices: Vec<String>,
     packages: Box<dyn Packages>,
+    /// the framework linked once, every process on it (the board's)
+    bases: Bases,
     last_pid: u32,
     next_vsync: u64,
     scene: Scene,
@@ -231,6 +233,7 @@ impl Sim {
             ended: Vec::new(),
             notices: Vec::new(),
             packages,
+            bases: Bases::default(),
             last_pid: 0,
             next_vsync: 0,
             scene: Scene::default(),
@@ -268,12 +271,8 @@ impl Sim {
 
     fn spawn(&mut self, pid: u32, id: &str) -> Result<(), String> {
         self.last_pid = self.last_pid.max(pid);
-        let mut prog = Program::new();
-        for m in self.packages.modules(id)? {
-            let mid = m.str(m.name).to_string();
-            prog.load(m, &mut Console::default())
-                .map_err(|e| format!("load {mid}: {e:?}"))?;
-        }
+        let mods = self.packages.modules(id)?;
+        let prog = self.bases.link(mods, &mut Console::default())?;
         let mut vm = Vm::new(prog, Limits::default());
         vm.pid = pid;
         vm.send = Some(send_message);

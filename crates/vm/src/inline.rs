@@ -30,18 +30,27 @@
 //! hierarchy analysis: a `call.virt` / `call.iface` that can reach one
 //! method only becomes a `call` of it, and the methods are inlined again.
 //!
+//! A shared base (`Base::new`, the framework) has had that done against its
+//! own classes, what each call reached kept (`finish_base`). A program on
+//! it (`finish`) asks again only the calls whose classes it extends; the
+//! base methods where one now reaches something else, and those they were
+//! inlined into, go back to their code as loaded in the program's own
+//! copies and are done again. Before that, a body inlined from a base
+//! method is the method as loaded (`Program::body_source`): the same as
+//! in a program of its own.
+//!
 //! Only existing instructions come out, and the rewritten method passes
 //! `check_code` again (else it stays as it was): the VM's safety doesn't
 //! depend on this pass.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
 use ferrite_format::module::{class_flags, flags};
 use ferrite_format::op::{self, Fmt};
 
-use crate::link::{Program, check_code};
+use crate::link::{Base, Program, check_code};
 
 /// Instructions an inlined body may have (its checks included).
 const MAX_BODY: usize = 8;
@@ -72,6 +81,8 @@ struct Body {
     ret: Option<u8>,
     /// a method of an instance: the call checks its receiver
     instance: bool,
+    /// the methods whose code it is (the method, those inlined in it)
+    from: Vec<u32>,
 }
 
 #[derive(Clone)]
@@ -85,8 +96,14 @@ enum State {
 
 /// Inline the calls of methods `from..` (a module just loaded and checked).
 pub(crate) fn inline_calls(p: &mut Program, from: u32) {
+    let list: Vec<u32> = (from..p.methods.len() as u32).collect();
+    inline_methods(p, &list);
+}
+
+/// Inline the calls of the methods in `list`.
+fn inline_methods(p: &mut Program, list: &[u32]) {
     let mut bodies = vec![State::Unknown; p.methods.len()];
-    for mi in from..p.methods.len() as u32 {
+    for &mi in list {
         rewrite(p, &mut bodies, mi);
     }
 }
@@ -180,7 +197,7 @@ fn body(p: &Program, bodies: &mut [State], mi: u32, depth: u32) -> Option<Rc<Bod
 }
 
 fn make_body(p: &Program, bodies: &mut [State], mi: u32, depth: u32) -> Option<Body> {
-    let m = &p.methods[mi as usize];
+    let m = p.body_source(mi);
     if m.is(flags::NATIVE) || m.is(flags::ABSTRACT) || !m.handlers.is_empty() || depth >= MAX_DEPTH
     {
         return None;
@@ -191,6 +208,7 @@ fn make_body(p: &Program, bodies: &mut [State], mi: u32, depth: u32) -> Option<B
     let mut written = vec![false; m.regs as usize];
     written[..params].fill(true);
     let mut ins: Vec<Ins> = Vec::new();
+    let mut from = vec![mi];
     let mut pc = 0;
     loop {
         if ins.len() > MAX_BODY {
@@ -216,6 +234,7 @@ fn make_body(p: &Program, bodies: &mut [State], mi: u32, depth: u32) -> Option<B
                     temps,
                     ret,
                     instance,
+                    from,
                 });
             }
             // a check (an inlined body's, in a method rewritten before)
@@ -271,6 +290,7 @@ fn make_body(p: &Program, bodies: &mut [State], mi: u32, depth: u32) -> Option<B
                     })
                 };
                 instantiate(&b, &c[5..], c[3], &mut fresh, &mut ins)?;
+                from.extend_from_slice(&b.from);
             }
             None => ins.push(Ins::Code(c.to_vec())),
         }
@@ -418,6 +438,8 @@ fn rewrite(p: &mut Program, bodies: &mut [State], mi: u32) {
     let mut extra: Vec<bool> = Vec::new();
     let regs = m.regs as usize;
     let mut items: Vec<Item> = Vec::new();
+    // the methods whose code goes in
+    let mut sources: Vec<u32> = Vec::new();
     let mut pc = 0;
     while pc < code.len() {
         let c = at(pc);
@@ -442,7 +464,10 @@ fn rewrite(p: &mut Program, bodies: &mut [State], mi: u32) {
             };
             let mut site = Vec::new();
             match instantiate(&b, &c[5..], c[3], &mut fresh, &mut site) {
-                Some(()) => item = Item::Site(pc, site),
+                Some(()) => {
+                    item = Item::Site(pc, site);
+                    sources.extend_from_slice(&b.from);
+                }
                 None => extra.truncate(saved),
             }
         }
@@ -531,7 +556,8 @@ fn rewrite(p: &mut Program, bodies: &mut [State], mi: u32) {
         h.target = new_pc(h.target);
     }
     def.regs += extra.len() as u16;
-    def.ref_regs.resize((def.regs as usize).div_ceil(8), 0);
+    let words = (def.regs as usize).div_ceil(8);
+    def.ref_regs.resize(words, 0);
     for (i, &r) in extra.iter().enumerate() {
         let reg = regs + i;
         if r {
@@ -547,7 +573,13 @@ fn rewrite(p: &mut Program, bodies: &mut [State], mi: u32) {
         p.methods[mi as usize] = old;
         return;
     }
-    p.origins[mi as usize] = origins;
+    p.methods[mi as usize].origins = origins;
+    if let Some(inlined) = &mut p.inlined {
+        let to = inlined.entry(mi).or_default();
+        to.extend(sources);
+        to.sort_unstable();
+        to.dedup();
+    }
 }
 
 /// Where the branch target of the instruction at `pc` is, from `pc`.
@@ -575,20 +607,45 @@ fn emit(site: &[Ins], out: &mut Vec<u8>) {
     }
 }
 
-/// `call.virt` / `call.iface` that can reach one method only, as `call`s
-/// of it (the same length: nothing moves). True if any changed.
-fn devirtualize(p: &mut Program) -> bool {
-    // the classes objects can be of (`new` makes only these; the VM's
-    // exceptions are some)
-    let concrete: Vec<u32> = (0..p.classes.len() as u32)
+/// The classes objects can be of (`new` makes only these; the VM's
+/// exceptions are some).
+fn concrete(p: &Program) -> Vec<u32> {
+    (0..p.classes.len() as u32)
         .filter(|&c| {
             let k = &p.classes[c as usize];
             !k.is(class_flags::ABSTRACT) && !k.is(class_flags::INTERFACE)
         })
-        .collect();
-    let mut known: BTreeMap<(u8, u32), Option<u32>> = BTreeMap::new();
+        .collect()
+}
+
+/// The `call.virt` / `call.iface`s (op, method) in `code`.
+fn virtual_calls(code: &[u8]) -> Vec<(u8, u32)> {
+    let mut out = Vec::new();
+    let mut pc = 0;
+    while pc < code.len() {
+        let o = code[pc];
+        if o == op::CALL_VIRT || o == op::CALL_IFACE {
+            out.push((o, u16::from_le_bytes([code[pc + 1], code[pc + 2]]) as u32));
+        }
+        pc += op::len(code, pc).unwrap_or(1);
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// In the methods of `list`, `call.virt` / `call.iface` that can reach one
+/// method only, as `call`s of it (the same length: nothing moves); `known`
+/// the answers so far. True if any changed.
+fn devirtualize(
+    p: &mut Program,
+    list: &[u32],
+    known: &mut BTreeMap<(u8, u32), Option<u32>>,
+) -> bool {
+    let concrete = concrete(p);
     let mut changed = false;
-    for mi in 0..p.methods.len() {
+    for &mi in list {
+        let mi = mi as usize;
         let mut code = p.methods[mi].code.clone();
         let mut pc = 0;
         let mut any = false;
@@ -624,7 +681,7 @@ fn devirtualize(p: &mut Program) -> bool {
 /// reach on an object of one of the `concrete` classes, if one.
 fn only_target(p: &Program, concrete: &[u32], o: u8, callee: u32) -> Option<u32> {
     let m = &p.methods[callee as usize];
-    let slot = p.vslots[callee as usize] as usize;
+    let slot = m.vslot as usize;
     let mut found = None;
     for &c in concrete {
         let cls = &p.classes[c as usize];
@@ -661,7 +718,10 @@ impl Program {
 
     /// `origin`, and whether `pc` is in an inlined body.
     fn origin_at(&self, mi: u32, pc: u32) -> (u32, bool) {
-        let Some(o) = self.origins.get(mi as usize).filter(|o| !o.is_empty()) else {
+        let Some(o) = (self.methods.get(mi as usize))
+            .map(|m| &m.origins)
+            .filter(|o| !o.is_empty())
+        else {
             return (pc, false);
         };
         let i = o.partition_point(|&(n, _, _)| n as u32 <= pc);
@@ -675,10 +735,118 @@ impl Program {
     /// The program is whole (nothing loads after it: `Vm::new`). Class
     /// hierarchy analysis: a virtual or interface call that can reach one
     /// method only (one override among the classes that can be made, one
-    /// implementation) becomes a direct call, and is inlined if small.
+    /// implementation) becomes a direct call, and is inlined if small. On
+    /// a base: only its own methods, and the base's that its classes
+    /// change (copied).
     pub fn finish(&mut self) {
-        if devirtualize(self) {
-            inline_calls(self, 0);
+        if self.finished {
+            return;
+        }
+        // (on a base whose analysis changed calls, the program as a whole
+        // has changed: inlined again, as one of its own would be)
+        let (list, changed) = match self.base.clone() {
+            None => ((0..self.methods.len() as u32).collect(), false),
+            Some(base) => {
+                let mut list = redo_base(self, &base);
+                list.extend(self.methods.shared() as u32..self.methods.len() as u32);
+                (list, !base.pristine.is_empty())
+            }
+        };
+        self.finished = true;
+        if devirtualize(self, &list, &mut BTreeMap::new()) || changed {
+            inline_methods(self, &list);
         }
     }
+}
+
+/// What a base keeps of its class hierarchy analysis: what each virtual /
+/// interface call reached, which calls each method has, what was inlined
+/// where after it.
+pub(crate) type Analysis = (
+    BTreeMap<(u8, u32), Option<u32>>,
+    BTreeMap<u32, Vec<(u8, u32)>>,
+    BTreeMap<u32, Vec<u32>>,
+);
+
+/// `Program::finish` of a base, remembering what it assumed.
+pub(crate) fn finish_base(p: &mut Program) -> Analysis {
+    let all: Vec<u32> = (0..p.methods.len() as u32).collect();
+    let mut uses = BTreeMap::new();
+    for &mi in &all {
+        let calls = virtual_calls(&p.methods[mi as usize].code);
+        if !calls.is_empty() {
+            uses.insert(mi, calls);
+        }
+    }
+    let concrete = concrete(p);
+    let mut sites = BTreeMap::new();
+    for calls in uses.values() {
+        for &(o, callee) in calls {
+            sites
+                .entry((o, callee))
+                .or_insert_with(|| only_target(p, &concrete, o, callee));
+        }
+    }
+    p.inlined = Some(BTreeMap::new());
+    let mut known = sites.clone();
+    if devirtualize(p, &all, &mut known) {
+        inline_methods(p, &all);
+    }
+    p.finished = true;
+    let inlined = p.inlined.take().unwrap_or_default();
+    (sites, uses, inlined)
+}
+
+/// The base methods program `p`'s classes change (a call in them, or in a
+/// body inlined into them, now reaches another method or one where it
+/// reached none), each back to its code as loaded in `p`'s own copy.
+fn redo_base(p: &mut Program, base: &Base) -> Vec<u32> {
+    let shared = p.classes.shared() as u32;
+    // the base's classes and interfaces the program's classes extend
+    let mut below: BTreeSet<u32> = BTreeSet::new();
+    for c in shared..p.classes.len() as u32 {
+        let k = &p.classes[c as usize];
+        if k.is(class_flags::ABSTRACT) || k.is(class_flags::INTERFACE) {
+            continue;
+        }
+        below.extend(k.interfaces.iter().copied().filter(|&i| i < shared));
+        let mut s = k.super_class;
+        while s < shared {
+            below.insert(s);
+            s = p.classes[s as usize].super_class;
+        }
+    }
+    if below.is_empty() {
+        return Vec::new();
+    }
+    let concrete = concrete(p);
+    let changed: BTreeSet<(u8, u32)> = (base.sites.iter())
+        .filter(|((_, callee), _)| below.contains(&p.methods[*callee as usize].class))
+        .filter(|&(&(o, callee), &was)| only_target(p, &concrete, o, callee) != was)
+        .map(|(&k, _)| k)
+        .collect();
+    if changed.is_empty() {
+        return Vec::new();
+    }
+    let mut redo: BTreeSet<u32> = (base.uses.iter())
+        .filter(|(_, calls)| calls.iter().any(|k| changed.contains(k)))
+        .map(|(&m, _)| m)
+        .collect();
+    // and what they were inlined into
+    loop {
+        let more: Vec<u32> = (base.inlined.iter())
+            .filter(|(m, from)| !redo.contains(m) && from.iter().any(|f| redo.contains(f)))
+            .map(|(&m, _)| m)
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        redo.extend(more);
+    }
+    for &m in &redo {
+        if let Some(loaded) = base.pristine.get(&m) {
+            p.methods[m as usize] = loaded.clone();
+        }
+    }
+    redo.into_iter().collect()
 }

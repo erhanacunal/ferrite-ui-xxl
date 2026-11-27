@@ -6,7 +6,7 @@ use ferrite_format::Module;
 use ferrite_format::op;
 use ferrite_format::permissions;
 use ferrite_vm::{
-    Fault, FaultAt, Heap, Host, Limits, LoadError, Native, Natives, PackageInfo, Program, Slice, Vm,
+    Base, Fault, FaultAt, Heap, Host, Limits, LoadError, Native, Natives, PackageInfo, Program, Slice, Vm,
 };
 
 /// The framework the tests compile against: the real one (`lib/`), plus a
@@ -147,9 +147,23 @@ fn load(modules: Vec<Module>) -> Result<Program, LoadError> {
 fn run_both(modules: Vec<Module>, limits: Limits) -> (Rec, Result<(), FaultAt>, Vm) {
     let bytes: Vec<Vec<u8>> = modules.iter().map(|m| m.write()).collect();
     // `slice`: run in `resume`s of that many instructions
-    let go = |threaded: bool, slice: Option<u64>| {
+    // the libraries as a shared base (as the board's processes have the
+    // framework), the app on it
+    let (libs, app) = bytes.split_at(bytes.len() - 1);
+    let base = {
         let mut prog = Program::new();
-        for b in &bytes {
+        for b in libs {
+            prog.load(Module::read(b).unwrap(), &mut Rec::default())
+                .unwrap();
+        }
+        Base::new(prog)
+    };
+    let go_on = |base: Option<&std::sync::Arc<Base>>, threaded: bool, slice: Option<u64>| {
+        let (mut prog, mods) = match base {
+            Some(b) => (Program::on(b), app),
+            None => (Program::new(), &bytes[..]),
+        };
+        for b in mods {
             prog.load(Module::read(b).unwrap(), &mut Rec::default())
                 .unwrap();
         }
@@ -171,11 +185,13 @@ fn run_both(modules: Vec<Module>, limits: Limits) -> (Rec, Result<(), FaultAt>, 
         };
         (host, r, vm)
     };
+    let go = |threaded: bool, slice: Option<u64>| go_on(None, threaded, slice);
     let (h0, r0, v0) = go(false, None);
     let (h1, r1, v1) = go(true, None);
     let (h2, r2, v2) = go(true, Some(37));
     let (h3, r3, v3) = go(false, Some(37));
-    for (h, r, v) in [(&h1, &r1, &v1), (&h2, &r2, &v2), (&h3, &r3, &v3)] {
+    let (h4, r4, v4) = go_on(Some(&base), true, None);
+    for (h, r, v) in [(&h1, &r1, &v1), (&h2, &r2, &v2), (&h3, &r3, &v3), (&h4, &r4, &v4)] {
         assert_eq!((&h0.out, &h0.log), (&h.out, &h.log), "output");
         assert_eq!(&r0, r, "fault");
         assert_eq!(v0.steps, v.steps, "instructions");
@@ -1746,6 +1762,88 @@ fn null_conditional_index_and_coalescing_assignment() {
     assert!(e.contains("`??=` assigns what can be null"), "{e}");
     let e = error("class Program { void Main() { int a = 0; int b = a?[0] ?? 1; } }");
     assert!(e.contains("it is never null"), "{e}");
+}
+
+/// A shared base (the libraries linked once, `Base`): class hierarchy
+/// analysis ran on its own classes. A program on it whose classes change
+/// what a base call reaches gets its own copies of the methods with such
+/// calls (and those they were inlined into), done again; the rest stays
+/// shared.
+#[test]
+fn programs_on_a_shared_base() {
+    let fw = framework();
+    let lib = build_lib(
+        "namespace Lib;
+        public class Shape {
+            public virtual int Area() { return 1; }
+        }
+        public abstract class Op {
+            public abstract int Apply(int x);
+        }
+        public class Use {
+            // one Area among the base's classes: a direct call, inlined
+            public static int Twice(Shape s) { return s.Area() * 2; }
+            public static int Quad(Shape s) { return Twice(s) * 2; }
+            // no Apply among them: stays virtual
+            public static int Run(Op o) { return o.Apply(20); }
+            public static int Other() { return 7; }
+        }",
+        std::slice::from_ref(&fw),
+        "test.lib",
+    );
+    let app = "using Lib;
+        class Square : Shape { public override int Area() { return 5; } }
+        class Inc : Op { public override int Apply(int x) { return x + 1; } }
+        class Program {
+            void Main() {
+                Debug.Print(Use.Twice(new Shape()));
+                Debug.Print(Use.Twice(new Square()));
+                Debug.Print(Use.Quad(new Square()));
+                Debug.Print(Use.Run(new Inc()));
+                Debug.Print(Use.Other());
+            }
+        }";
+    let (out, r, _) = exec_with(vec![fw.clone(), lib.clone()], app, Limits::default());
+    r.unwrap();
+    assert_eq!(out, vec![2, 10, 20, 21, 7]);
+
+    let base = {
+        let p = load(vec![fw.clone(), lib.clone()]).unwrap();
+        Base::new(p)
+    };
+    let app = build_app(app, &[fw, lib]).unwrap();
+    let on = |src: Module| {
+        let mut p = Program::on(&base);
+        p.load(Module::read(&src.write()).unwrap(), &mut Rec::default())
+            .unwrap();
+        Vm::new(p, Limits::default())
+    };
+    let vm = on(app.clone());
+    let m = |name: &str| {
+        let c = vm.prog.class("Lib.Use").unwrap();
+        vm.prog.find_method(c, name).unwrap() as usize
+    };
+    assert!(m("Twice") < vm.prog.methods.shared(), "a base method");
+    // Twice (its Area now reaches two), Quad (Twice was inlined in it), Run
+    // (Apply now reaches one): copies; Other and the rest: shared
+    assert_eq!(vm.prog.methods.copied(), 3);
+    assert_eq!(vm.prog.classes.copied(), 0);
+    let mut vm = vm;
+    let mut host = Rec::default();
+    vm.run_main(&mut host).unwrap();
+    assert_eq!(host.out, vec![2, 10, 20, 21, 7]);
+    // a program that extends nothing of the base's copies nothing
+    let plain = build_app(
+        "class Program { void Main() { Debug.Print(1); } }",
+        &[framework()],
+    )
+    .unwrap();
+    let base_fw = Base::new(load(vec![framework()]).unwrap());
+    let mut p = Program::on(&base_fw);
+    p.load(Module::read(&plain.write()).unwrap(), &mut Rec::default())
+        .unwrap();
+    let vm = Vm::new(p, Limits::default());
+    assert_eq!(vm.prog.methods.copied(), 0);
 }
 
 /// A library's event: its own handlers and an app's in one list (each
@@ -5385,13 +5483,13 @@ fn small_methods_inlined() {
     assert_eq!(host.out, [123, 210, 12, 4, -1, -2, -3, -4]);
     let f = r.unwrap_err();
     assert_eq!(f.fault, Fault::NullReference);
-    assert_eq!(vm.prog.method_names[f.method as usize], "Main");
+    assert_eq!(vm.prog.methods[f.method as usize].name, "Main");
     assert_eq!(f.pc, z_a);
 
     // Main's calls left: the framework's natives, the virtual one and the
     // constructors' `new`s aren't calls any more
     let mi = (0..vm.prog.methods.len())
-        .rfind(|&i| vm.prog.method_names[i] == "Main")
+        .rfind(|&i| vm.prog.methods[i].name == "Main")
         .unwrap();
     let m = &vm.prog.methods[mi];
     let mut left = Vec::new();
@@ -5399,7 +5497,7 @@ fn small_methods_inlined() {
     while pc < m.code.len() {
         if m.code[pc] == op::CALL {
             let callee = u16::from_le_bytes([m.code[pc + 1], m.code[pc + 2]]);
-            left.push(vm.prog.method_names[callee as usize].clone());
+            left.push(vm.prog.methods[callee as usize].name.clone());
         }
         pc += op::len(&m.code, pc).unwrap();
     }
@@ -5447,7 +5545,7 @@ fn single_targets_devirtualized() {
     r.unwrap();
     assert_eq!(host.out, [9, 6, 2, 1, -1, -2]);
     let mi = (0..vm.prog.methods.len())
-        .rfind(|&i| vm.prog.method_names[i] == "Main")
+        .rfind(|&i| vm.prog.methods[i].name == "Main")
         .unwrap();
     let code = &vm.prog.methods[mi].code;
     let mut calls = Vec::new();
@@ -5455,7 +5553,7 @@ fn single_targets_devirtualized() {
     while pc < code.len() {
         if matches!(code[pc], op::CALL | op::CALL_VIRT | op::CALL_IFACE) {
             let callee = u16::from_le_bytes([code[pc + 1], code[pc + 2]]);
-            let name = &vm.prog.method_names[callee as usize];
+            let name = &vm.prog.methods[callee as usize].name;
             calls.push(format!("{} {name}", op::info(code[pc]).unwrap().1));
         }
         pc += op::len(code, pc).unwrap();

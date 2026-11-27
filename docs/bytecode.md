@@ -172,6 +172,17 @@ method has one implementation among them becomes a `call` of that method
 (the same length; the receiver's null check is the call's), and the
 methods are inlined again (offsets kept through the first rewrite's).
 
+The framework is linked once and shared by every process (`Base`): its
+analysis is done against its own classes, and what each `call.virt` /
+`call.iface` reached is kept, with what was inlined where. A process's
+program (`Program::on`) adds its modules after it (the global indices go
+on from the base's); at `finish` only the calls whose classes the app
+extends are asked again, and the base methods where one now reaches
+another method (or one where it reached none), and those they were
+inlined into, are taken as loaded into the process's own copies and done
+again. The result is the program a process of its own would have had:
+the lang tests run each program both ways and compare.
+
 ## Load-time checks
 
 Every instruction decodes, register operands are inside the frame, branch

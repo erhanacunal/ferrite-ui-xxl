@@ -22,6 +22,7 @@ use ferrite_format::op::{self, Fmt};
 use ferrite_format::{Kind, MethodDef, Module, TypeRef, permissions, window};
 
 use crate::heap::{Layout, Refs};
+use crate::table::Table;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadError {
@@ -82,6 +83,7 @@ pub enum LoadError {
 }
 
 /// A class after layout.
+#[derive(Clone)]
 pub struct Class {
     /// full name
     pub name: String,
@@ -112,22 +114,42 @@ impl Class {
     }
 }
 
-/// Everything loaded: the classes and methods of all modules, linked.
+/// A method after linking: its definition (code rewritten to global
+/// indices; `class` global) and what the program knows of it.
+#[derive(Clone)]
+pub struct Method {
+    pub def: MethodDef,
+    pub name: String,
+    /// the host's implementation of a native one
+    pub native: Native,
+    /// its vtable slot (NONE when not virtual)
+    pub vslot: u32,
+    /// rewritten by inlining: where its offsets were in the module
+    /// (`Program::origin`); empty for the others
+    pub origins: Vec<(u16, u16, bool)>,
+}
+
+impl core::ops::Deref for Method {
+    type Target = MethodDef;
+    fn deref(&self) -> &MethodDef {
+        &self.def
+    }
+}
+
+impl core::ops::DerefMut for Method {
+    fn deref_mut(&mut self) -> &mut MethodDef {
+        &mut self.def
+    }
+}
+
+/// Everything loaded: the classes and methods of all modules, linked. On a
+/// `Base` (`Program::on`) its tables start with the base's, shared.
 #[derive(Default)]
 pub struct Program {
-    pub classes: Vec<Class>,
-    /// code rewritten to global indices; `class` is global
-    pub methods: Vec<MethodDef>,
-    pub method_names: Vec<String>,
-    /// per method: the host's implementation of a native one
-    pub natives: Vec<Native>,
-    /// per method: its vtable slot (NONE when not virtual)
-    pub vslots: Vec<u32>,
-    /// per method rewritten by inlining: where its offsets were in the
-    /// module (`Program::origin`); empty for the others
-    pub origins: Vec<Vec<(u16, u16, bool)>>,
+    pub classes: Table<Class>,
+    pub methods: Table<Method>,
     /// string literals (`sconst` operands), UTF-8
-    pub literals: Vec<Vec<u8>>,
+    pub literals: Table<Vec<u8>>,
     /// the app's `Program` class, NONE until an app is loaded
     pub entry: u32,
     /// the loaded modules, in load order
@@ -136,7 +158,135 @@ pub struct Program {
     pub permissions: u32,
     /// the app's window (`ferrite_format::window`)
     pub window: u16,
+    /// classes by name: its own (the base's are in the base)
     by_name: BTreeMap<String, u32>,
+    pub(crate) base: Option<Arc<Base>>,
+    /// `finish` has run (its inlining reads the base's methods as they are)
+    pub(crate) finished: bool,
+    /// while a base is made: per method, the methods whose code was
+    /// inlined into it after class hierarchy analysis
+    pub(crate) inlined: Option<BTreeMap<u32, Vec<u32>>>,
+}
+
+/// Modules linked once and shared by the programs made on it (the
+/// framework, for every process): read only. Class hierarchy analysis ran
+/// on its own classes; what it assumed is kept, so a program that adds
+/// classes changes (in its own copies) only the methods whose calls those
+/// classes give another answer (`Program::finish`).
+pub struct Base {
+    pub(crate) methods: Arc<[Method]>,
+    pub(crate) classes: Arc<[Class]>,
+    pub(crate) literals: Arc<[Vec<u8>]>,
+    pub(crate) names: BTreeMap<String, u32>,
+    pub(crate) packages: Vec<Package>,
+    /// per `call.virt` / `call.iface` (op, method) of its code: the one
+    /// method it reaches among the base's classes (None: several or none)
+    pub(crate) sites: BTreeMap<(u8, u32), Option<u32>>,
+    /// per method with such calls (as loaded): theirs
+    pub(crate) uses: BTreeMap<u32, Vec<(u8, u32)>>,
+    /// per method: the methods inlined into it after the analysis
+    pub(crate) inlined: BTreeMap<u32, Vec<u32>>,
+    /// as loaded, the methods the analysis (and the inlining after it)
+    /// changed
+    pub(crate) pristine: BTreeMap<u32, Method>,
+}
+
+impl Base {
+    /// `prog` (libraries only: no app, no base under it) as a base:
+    /// class hierarchy analysis on its classes, then read only.
+    pub fn new(mut prog: Program) -> Arc<Base> {
+        assert!(prog.base.is_none() && prog.entry == NONE, "a base is libraries only");
+        let loaded: Vec<Method> = prog.methods.iter().cloned().collect();
+        let (sites, uses, inlined) = crate::inline::finish_base(&mut prog);
+        let pristine = loaded
+            .into_iter()
+            .enumerate()
+            .filter(|(i, m)| {
+                let now = &prog.methods[*i];
+                now.code != m.code || now.regs != m.regs
+            })
+            .map(|(i, m)| (i as u32, m))
+            .collect();
+        Arc::new(Base {
+            methods: prog.methods.into_base(),
+            classes: prog.classes.into_base(),
+            literals: prog.literals.into_base(),
+            names: prog.by_name,
+            packages: prog.packages,
+            sites,
+            uses,
+            inlined,
+            pristine,
+        })
+    }
+
+    /// Its methods and classes.
+    pub fn counts(&self) -> (usize, usize) {
+        (self.methods.len(), self.classes.len())
+    }
+
+    /// Its packages' ids, in load order.
+    pub fn package_ids(&self) -> impl Iterator<Item = &str> {
+        self.packages.iter().map(|p| p.id.as_str())
+    }
+}
+
+/// The base the programs of a host are made on: their first module's (the
+/// framework's), made when first asked for and again when that module
+/// changes (a program made before keeps the one it has).
+#[derive(Default)]
+pub struct Bases {
+    /// (the module's hash, its base)
+    kept: Option<(u64, Arc<Base>)>,
+}
+
+impl Bases {
+    pub const fn new() -> Bases {
+        Bases { kept: None }
+    }
+
+    /// The program of `mods` (dependencies first, the framework the first
+    /// of them): on the first one's base, the others its own. Errors
+    /// `load <id>: <why>`.
+    pub fn link(&mut self, mods: Vec<Module>, natives: &mut impl Natives) -> Result<Program, String> {
+        let mut mods = mods.into_iter();
+        let first = mods.next().ok_or("no modules")?;
+        let id = |m: &Module| m.str(m.name).to_string();
+        let key = fnv(&first.write());
+        let base = match &self.kept {
+            Some((k, b)) if *k == key => b.clone(),
+            _ => {
+                let name = id(&first);
+                let mut p = Program::new();
+                p.load(first, natives)
+                    .map_err(|e| alloc::format!("load {name}: {e:?}"))?;
+                let b = Base::new(p);
+                self.kept = Some((key, b.clone()));
+                b
+            }
+        };
+        let mut prog = Program::on(&base);
+        for m in mods {
+            let name = id(&m);
+            prog.load(m, natives)
+                .map_err(|e| alloc::format!("load {name}: {e:?}"))?;
+        }
+        Ok(prog)
+    }
+
+    /// The base kept.
+    pub fn base(&self) -> Option<&Arc<Base>> {
+        self.kept.as_ref().map(|k| &k.1)
+    }
+}
+
+/// FNV-1a, 64 bits.
+fn fnv(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 /// A loaded module's package.
@@ -192,6 +342,35 @@ impl Program {
         }
     }
 
+    /// A program starting with `base`'s modules (shared, not copied).
+    pub fn on(base: &Arc<Base>) -> Program {
+        Program {
+            classes: Table::on(&base.classes),
+            methods: Table::on(&base.methods),
+            literals: Table::on(&base.literals),
+            packages: base.packages.clone(),
+            base: Some(base.clone()),
+            ..Program::new()
+        }
+    }
+
+    /// The base it is on.
+    pub fn base(&self) -> Option<&Arc<Base>> {
+        self.base.as_ref()
+    }
+
+    /// Method `mi` as an inlined body takes it: before `finish`, a base
+    /// method as it was loaded (what a program of its own would have
+    /// inlined then).
+    pub(crate) fn body_source(&self, mi: u32) -> &Method {
+        if !self.finished
+            && let Some(m) = self.base.as_ref().and_then(|b| b.pristine.get(&mi))
+        {
+            return m;
+        }
+        &self.methods[mi as usize]
+    }
+
     /// Load one module (its imports must already be loaded). On error the
     /// program is left as it was.
     pub fn load(&mut self, module: Module, natives: &mut impl Natives) -> Result<(), LoadError> {
@@ -199,16 +378,15 @@ impl Program {
         let (entry, perms, win) = (self.entry, self.permissions, self.window);
         let r = self.link(module, natives);
         if r.is_err() {
-            for c in self.classes.drain(nc..) {
-                self.by_name.remove(&c.name);
+            for c in nc..self.classes.len() {
+                let name = self.classes[c].name.clone();
+                self.by_name.remove(&name);
             }
+            self.classes.truncate(nc);
             self.methods.truncate(nm);
-            self.method_names.truncate(nm);
-            self.natives.truncate(nm);
-            self.vslots.truncate(nm);
-            self.origins.truncate(nm);
             self.literals.truncate(nl);
-            for c in &mut self.classes {
+            // (methods join only the module's own classes)
+            for c in self.classes.own_mut() {
                 c.methods.retain(|&(_, m)| (m as usize) < nm);
             }
             self.entry = entry;
@@ -230,7 +408,10 @@ impl Program {
 
     /// Class by full name.
     pub fn class(&self, name: &str) -> Option<u32> {
-        self.by_name.get(name).copied()
+        self.by_name
+            .get(name)
+            .or_else(|| self.base.as_ref()?.names.get(name))
+            .copied()
     }
 
     /// Method `name` of `class` or its superclasses.
@@ -344,7 +525,7 @@ impl Program {
         // own classes, after their superclasses
         for (i, c) in m.classes.iter().enumerate() {
             let name = m.str(c.name).to_string();
-            if self.by_name.contains_key(&name) {
+            if self.class(&name).is_some() {
                 return Err(LoadError::DuplicateClass(name));
             }
             let super_ok = c.super_class == NONE
@@ -494,11 +675,13 @@ impl Program {
                     h.class = map_class(h.class).ok_or(bad.clone())?;
                 }
             }
-            self.method_names.push(m.str(d.name).to_string());
-            self.natives.push(Native::default());
-            self.vslots.push(NONE);
-            self.origins.push(Vec::new());
-            self.methods.push(def);
+            self.methods.push(Method {
+                def,
+                name: m.str(d.name).to_string(),
+                native: Native::default(),
+                vslot: NONE,
+                origins: Vec::new(),
+            });
         }
         for c in base_c..base_c + own_c as u32 {
             self.build_tables(c)?;
@@ -537,7 +720,7 @@ impl Program {
         alloc::format!(
             "{}.{}",
             self.classes[c as usize].name,
-            self.method_names[m as usize]
+            self.methods[m as usize].name
         )
     }
 
@@ -567,20 +750,20 @@ impl Program {
             if !self.methods[m as usize].is(flags::VIRTUAL) {
                 continue;
             }
-            let name = &self.method_names[m as usize];
+            let name = &self.methods[m as usize].name;
             match vt
                 .iter()
-                .position(|&x| self.method_names[x as usize] == *name)
+                .position(|&x| self.methods[x as usize].name == *name)
             {
                 Some(slot) => {
                     if !self.same_signature(m, vt[slot]) {
                         return Err(LoadError::SignatureMismatch(self.method_path(m)));
                     }
                     vt[slot] = m;
-                    self.vslots[m as usize] = slot as u32;
+                    self.methods[m as usize].vslot = slot as u32;
                 }
                 None => {
-                    self.vslots[m as usize] = vt.len() as u32;
+                    self.methods[m as usize].vslot = vt.len() as u32;
                     vt.push(m);
                 }
             }
@@ -594,7 +777,7 @@ impl Program {
             let name = alloc::format!(
                 "{}.{}",
                 self.classes[c as usize].name,
-                self.method_names[m as usize]
+                self.methods[m as usize].name
             );
             return Err(LoadError::Unimplemented(name));
         }
@@ -604,7 +787,7 @@ impl Program {
                 let by_slot = vt
                     .iter()
                     .copied()
-                    .find(|&x| self.method_names[x as usize] == *name);
+                    .find(|&x| self.methods[x as usize].name == *name);
                 let found = by_slot.or_else(|| self.find_method(c, name));
                 let usable = |x: u32| {
                     let d = &self.methods[x as usize];
@@ -660,9 +843,9 @@ impl Program {
                 return Err(LoadError::BadMethod { method: gi });
             }
             let class = &self.classes[m.class as usize].name;
-            let name = &self.method_names[gi as usize];
+            let name = &m.name;
             // the VM's own natives first (string methods, parsers)
-            self.natives[gi as usize] = match crate::intrinsics::resolve(class, name, m) {
+            let native = match crate::intrinsics::resolve(class, name, m) {
                 Some(Ok(id)) if !instance => Native {
                     id,
                     permission: crate::intrinsics::permission(id),
@@ -672,6 +855,7 @@ impl Program {
                     .resolve(class, name)
                     .ok_or_else(|| LoadError::MissingNative(alloc::format!("{class}.{name}")))?,
             };
+            self.methods[gi as usize].native = native;
             Ok(())
         } else {
             check_code(self, gi)

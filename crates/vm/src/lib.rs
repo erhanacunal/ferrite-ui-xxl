@@ -12,6 +12,7 @@ extern crate alloc;
 
 pub mod heap;
 mod inline;
+pub mod table;
 mod intrinsics;
 pub mod link;
 mod tc;
@@ -22,7 +23,8 @@ use ferrite_format::module::{NONE, flags};
 use ferrite_format::op;
 
 pub use heap::Heap;
-pub use link::{LoadError, Native, Natives, Package, Program};
+pub use link::{Base, Bases, LoadError, Method, Native, Natives, Package, Program};
+pub use table::Table;
 
 /// Class ids of the built-in heap objects (outside the program's classes).
 pub mod builtin {
@@ -709,6 +711,7 @@ impl Vm {
     pub fn new(mut prog: Program, limits: Limits) -> Vm {
         // whole now: calls that reach one method become direct
         prog.finish();
+        prog.methods.seal();
         Vm {
             prog,
             heap: Heap::new(limits.heap_initial_words, limits.heap_limit_words),
@@ -803,7 +806,7 @@ impl Vm {
             self.prog
                 .class(name)
                 .and_then(|c| self.prog.find_method(c, "Invoke"))
-                .map_or(NONE, |m| self.prog.vslots[m as usize])
+                .map_or(NONE, |m| self.prog.methods[m as usize].vslot)
         };
         self.invoke_slot = slot(ACTION);
         self.handler_slot = slot(HANDLER);
@@ -1213,7 +1216,7 @@ impl Vm {
         let result = if args.len() != m.params.len() {
             Err(Fault::BadAccess)
         } else if m.is(flags::NATIVE) {
-            let n = self.prog.natives[mi as usize];
+            let n = self.prog.methods[mi as usize].native;
             if n.permission & !self.prog.permissions != 0 {
                 Err(Fault::PermissionDenied)
             } else if n.id & intrinsics::BIT != 0 {
@@ -1332,7 +1335,7 @@ impl Vm {
             Some(d) => alloc::format!(
                 " in {}.{} at {}",
                 self.prog.classes[d.class as usize].name,
-                self.prog.method_names[f.method as usize],
+                self.prog.methods[f.method as usize].name,
                 f.pc
             ),
             None => String::new(),
@@ -1855,7 +1858,8 @@ impl Vm {
         let f = *self.frames.last().unwrap();
         let base = f.base as usize;
         let pc = f.pc as usize;
-        let method = &self.prog.methods[f.method as usize];
+        // SAFETY: a frame's method (checked when it was called)
+        let method = unsafe { self.prog.methods.sealed(f.method as usize) };
         let frame_regs = method.regs as usize;
         let code = &method.code;
         let o = code[pc];
@@ -2063,9 +2067,9 @@ impl Vm {
                     self.literals.resize(self.prog.literals.len(), 0);
                 }
                 if self.literals[lit] == 0 {
-                    let bytes = core::mem::take(&mut self.prog.literals[lit]);
+                    // (a copy: the program's literals are shared)
+                    let bytes = self.prog.literals[lit].clone();
                     let h = self.new_string(&bytes);
-                    self.prog.literals[lit] = bytes;
                     self.literals[lit] = h?;
                 }
                 self.regs[d] = self.literals[lit];
@@ -2134,7 +2138,7 @@ impl Vm {
                             .ok_or(Fault::BadAccess)?;
                         let target = if o == op::CALL_VIRT {
                             cls.vtable
-                                .get(self.prog.vslots[method as usize] as usize)
+                                .get(self.prog.methods[method as usize].vslot as usize)
                                 .copied()
                         } else {
                             cls.itable
@@ -2152,7 +2156,7 @@ impl Vm {
                 let cm = &self.prog.methods[callee as usize];
                 self.frames.last_mut().unwrap().pc = next as u32;
                 if cm.is(flags::NATIVE) {
-                    let n = self.prog.natives[callee as usize];
+                    let n = self.prog.methods[callee as usize].native;
                     if n.permission & !self.prog.permissions != 0 {
                         return Err(Fault::PermissionDenied);
                     }

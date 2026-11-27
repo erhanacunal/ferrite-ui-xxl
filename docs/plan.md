@@ -1663,6 +1663,31 @@ opaque.
   each bind: now `-=` / `+=` of a handler it keeps. Golden: the same
   pixels but `apps`' sizes.
 
+- 2026-11-27: the framework linked once, shared by every process
+  (Android's zygote, without the fork). Before, each process read, linked,
+  analysed and inlined the whole framework into a `Program` of its own
+  (189 classes, 1288 methods: ~0.5 MB on the board each). Now a `Base`
+  (`link.rs`) holds them read only behind an `Arc`; a process's
+  `Program::on(base)` keeps its tables as `Table`s (`table.rs`: the
+  base's entries, then its own; one it changes is copied for it).
+  Class hierarchy analysis is done once on the base's classes, keeping
+  what each virtual / interface call reached, which methods have which,
+  and what was inlined where; an app's `finish` asks again only the calls
+  whose classes it extends, and redoes, in its own copies, the base
+  methods where the answer changed and those they were inlined into:
+  0 to 7 of the 1288 for the examples. The lang tests run every program
+  on a base too and compare output, fault, instruction count and heap
+  (one difference found: the base's methods inlined as loaded, not as
+  analysed: `Program::body_source`); `programs_on_a_shared_base` checks
+  the copies. The board (`apps::program`, `Bases` behind a lock, made
+  again when the framework module changes) and the sim (the golden tests:
+  the same pixels) use it. Measured on the board (`/api/status`'s new
+  `heap`): with the bar, the launcher and six apps 88.4 MB -> 84.9 MB of
+  heap, ~0.5 MB a process. The interpreter reads a method through
+  `Table::seal`'s pointers (set at `Vm::new`); the bench at 1000 MHz is
+  ~1 % slower overall (1820 -> 1839 ms; `frame` 167 -> 181 ns, `string+`
+  898 -> 943 ns, the rest the same).
+
 ## Next steps
 
 1. Views next: RecyclerView's grid, smooth scrolling to an item,
@@ -1686,4 +1711,5 @@ opaque.
    screen and the animation's instruction count the same. Board: the
    status bar went on, the animation stood still, then went on.)
 3. (Done 2026-11-27: multicast delegates, events, `?.` / `?[` / `??` /
-   `??=`, `a?.b = v`, the framework's handlers as events.)
+   `??=`, `a?.b = v`, the framework's handlers as events;
+   the framework shared by the processes: `Base`.)

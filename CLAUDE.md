@@ -73,6 +73,16 @@ Working branch: `main`.
   load (`inline.rs`: faults reported at the module's offsets,
   `Program::origin`; `Program::finish` at `Vm::new`: virtual / interface
   calls that reach one method made direct, class hierarchy analysis),
+  the framework shared: `Base` (linked once, its analysis done on its
+  own classes and what each call reached kept; read only, an `Arc`),
+  `Program::on(base)` a process's program on it: its tables
+  (`table.rs`, `Table`: the base's entries, then its own; a base entry
+  changed is copied, `get_mut`), `finish` asks again only the calls
+  whose classes the app extends and redoes those base methods (and
+  those they were inlined into) in its own copies; `Bases` keeps the
+  one base of a host (the board's `apps::program`, the sim), made again
+  when the framework module changes; `Table::seal` at `Vm::new`: a
+  method by one read in the interpreter,
   heap + GC (`heap.rs`; a collection also when the looper is idle 51 ms
   with the heap over half full, `Vm::idle`, Flutter's `NotifyIdle`),
   interpreter: threaded handlers (`tc.rs`, `become`) for the hot opcodes,
