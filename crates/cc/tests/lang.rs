@@ -215,7 +215,7 @@ fn plain(vm: &Vm, f: Fault) -> Fault {
     let name = vm
         .heap
         .class_of(h)
-        .and_then(|c| vm.prog.classes.get(c as usize))
+        .and_then(|c| vm.prog().classes.get(c as usize))
         .map(|c| c.name.as_str());
     match name {
         Some("Ferrite.NullReferenceException") => Fault::NullReference,
@@ -652,7 +652,7 @@ fn app_extends_a_library_class() {
     r.unwrap();
     assert_eq!(out, vec![51, 9, 7, 7]);
     assert_eq!(
-        vm.prog
+        vm.prog()
             .packages
             .iter()
             .map(|p| p.id.as_str())
@@ -1820,14 +1820,14 @@ fn programs_on_a_shared_base() {
     };
     let vm = on(app.clone());
     let m = |name: &str| {
-        let c = vm.prog.class("Lib.Use").unwrap();
-        vm.prog.find_method(c, name).unwrap() as usize
+        let c = vm.prog().class("Lib.Use").unwrap();
+        vm.prog().find_method(c, name).unwrap() as usize
     };
-    assert!(m("Twice") < vm.prog.methods.shared(), "a base method");
+    assert!(m("Twice") < vm.prog().methods.shared(), "a base method");
     // Twice (its Area now reaches two), Quad (Twice was inlined in it), Run
     // (Apply now reaches one): copies; Other and the rest: shared
-    assert_eq!(vm.prog.methods.copied(), 3);
-    assert_eq!(vm.prog.classes.copied(), 0);
+    assert_eq!(vm.prog().methods.copied(), 3);
+    assert_eq!(vm.prog().classes.copied(), 0);
     let mut vm = vm;
     let mut host = Rec::default();
     vm.run_main(&mut host).unwrap();
@@ -1843,7 +1843,7 @@ fn programs_on_a_shared_base() {
     p.load(Module::read(&plain.write()).unwrap(), &mut Rec::default())
         .unwrap();
     let vm = Vm::new(p, Limits::default());
-    assert_eq!(vm.prog.methods.copied(), 0);
+    assert_eq!(vm.prog().methods.copied(), 0);
 }
 
 /// A library's event: its own handlers and an app's in one list (each
@@ -5483,21 +5483,21 @@ fn small_methods_inlined() {
     assert_eq!(host.out, [123, 210, 12, 4, -1, -2, -3, -4]);
     let f = r.unwrap_err();
     assert_eq!(f.fault, Fault::NullReference);
-    assert_eq!(vm.prog.methods[f.method as usize].name, "Main");
+    assert_eq!(vm.prog().methods[f.method as usize].name, "Main");
     assert_eq!(f.pc, z_a);
 
     // Main's calls left: the framework's natives, the virtual one and the
     // constructors' `new`s aren't calls any more
-    let mi = (0..vm.prog.methods.len())
-        .rfind(|&i| vm.prog.methods[i].name == "Main")
+    let mi = (0..vm.prog().methods.len())
+        .rfind(|&i| vm.prog().methods[i].name == "Main")
         .unwrap();
-    let m = &vm.prog.methods[mi];
+    let m = &vm.prog().methods[mi];
     let mut left = Vec::new();
     let mut pc = 0;
     while pc < m.code.len() {
         if m.code[pc] == op::CALL {
             let callee = u16::from_le_bytes([m.code[pc + 1], m.code[pc + 2]]);
-            left.push(vm.prog.methods[callee as usize].name.clone());
+            left.push(vm.prog().methods[callee as usize].name.clone());
         }
         pc += op::len(&m.code, pc).unwrap();
     }
@@ -5544,16 +5544,16 @@ fn single_targets_devirtualized() {
     let (host, r, vm) = run_both(vec![fw, app], Limits::default());
     r.unwrap();
     assert_eq!(host.out, [9, 6, 2, 1, -1, -2]);
-    let mi = (0..vm.prog.methods.len())
-        .rfind(|&i| vm.prog.methods[i].name == "Main")
+    let mi = (0..vm.prog().methods.len())
+        .rfind(|&i| vm.prog().methods[i].name == "Main")
         .unwrap();
-    let code = &vm.prog.methods[mi].code;
+    let code = &vm.prog().methods[mi].code;
     let mut calls = Vec::new();
     let mut pc = 0;
     while pc < code.len() {
         if matches!(code[pc], op::CALL | op::CALL_VIRT | op::CALL_IFACE) {
             let callee = u16::from_le_bytes([code[pc + 1], code[pc + 2]]);
-            let name = &vm.prog.methods[callee as usize].name;
+            let name = &vm.prog().methods[callee as usize].name;
             calls.push(format!("{} {name}", op::info(code[pc]).unwrap().1));
         }
         pc += op::len(code, pc).unwrap();

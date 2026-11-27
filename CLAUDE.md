@@ -82,7 +82,8 @@ Working branch: `main`.
   those they were inlined into) in its own copies; `Bases` keeps the
   one base of a host (the board's `apps::program`, the sim), made again
   when the framework module changes; `Table::seal` at `Vm::new`: a
-  method by one read in the interpreter,
+  method by one read in the interpreter, its calls by `Vm::rt` (`Rt`:
+  code, registers, flags; `Vm::prog()` read only after `new`),
   heap + GC (`heap.rs`; a collection also when the looper is idle 51 ms
   with the heap over half full, `Vm::idle`, Flutter's `NotifyIdle`),
   interpreter: threaded handlers (`tc.rs`, `become`; `Dispatch`: an

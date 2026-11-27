@@ -567,7 +567,7 @@ fn spawn(pid: u32, app: &str, mct: Mct) -> Result<Proc, String> {
     vm.system = Some(&SYSTEM);
     vm.files = Some(&FILES);
     // its window: of its kind's size
-    let kind = vm.prog.window;
+    let kind = vm.prog().window;
     let (w, h) = display::window_size(kind);
     vm.screen = (w as u32, h as u32);
     procs::set_kind(pid, kind);

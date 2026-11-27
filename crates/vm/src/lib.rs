@@ -525,6 +525,9 @@ struct Frame {
     method: u32,
     pc: u32,
     base: u32,
+    /// past its registers (`base` + the method's register count): where a
+    /// frame it calls starts
+    end: u32,
     /// where its result goes in `regs` (the caller's `dst`), or `NO_RET`
     ret_to: u32,
 }
@@ -533,8 +536,29 @@ struct Frame {
 /// `invoke`, a call with `NO_REG`).
 const NO_RET: u32 = u32::MAX;
 
+/// What a call and a return need of a method, in one place (`Vm::rt`,
+/// by method index): ART's `ArtMethod` entry point, beside the `Method`'s
+/// 100-odd bytes. Made at `Vm::new`, when the program is whole and no
+/// longer changes (`Vm::prog` is read only).
+#[derive(Clone, Copy)]
+pub(crate) struct Rt {
+    /// its code (empty for a native)
+    pub(crate) code: *const u8,
+    pub(crate) regs: u16,
+    pub(crate) flags: u16,
+}
+
+impl Rt {
+    #[inline(always)]
+    pub(crate) fn is(&self, flag: u16) -> bool {
+        self.flags & flag != 0
+    }
+}
+
 pub struct Vm {
-    pub prog: Program,
+    prog: Program,
+    /// per method, what the interpreter's calls read (`Rt`)
+    rt: Vec<Rt>,
     pub heap: Heap,
     regs: Vec<u32>,
     frames: Vec<Frame>,
@@ -711,14 +735,31 @@ impl Prof {
 }
 
 impl Vm {
+    /// The program it runs: fixed from `new` on (the interpreter keeps
+    /// places in it, `Rt`, `Table::seal`).
+    pub fn prog(&self) -> &Program {
+        &self.prog
+    }
+
     pub fn new(mut prog: Program, limits: Limits) -> Vm {
         // whole now: calls that reach one method become direct
         prog.finish();
         prog.methods.seal();
+        let rt = prog
+            .methods
+            .iter()
+            .map(|m| Rt {
+                code: m.code.as_ptr(),
+                regs: m.regs,
+                flags: m.flags,
+            })
+            .collect();
         Vm {
             prog,
+            rt,
             heap: Heap::new(limits.heap_initial_words, limits.heap_limit_words),
             regs: Vec::new(),
+            // `tc`'s call writes frames up to it in place
             frames: Vec::with_capacity(limits.max_frames),
             at: 0,
             thrown_at: (NONE, 0),
@@ -1213,9 +1254,7 @@ impl Vm {
     /// completion.
     pub fn invoke<H: Host>(&mut self, host: &mut H, mi: u32, args: &[u32]) -> Result<u32, FaultAt> {
         let depth = self.frames.len();
-        let base = self.frames.last().map_or(0, |f| {
-            f.base as usize + self.prog.methods[f.method as usize].regs as usize
-        });
+        let base = self.frames.last().map_or(0, |f| f.end as usize);
         let m = &self.prog.methods[mi as usize];
         let result = if args.len() != m.params.len() {
             Err(Fault::BadAccess)
@@ -1396,6 +1435,7 @@ impl Vm {
             method: mi,
             pc: 0,
             base: base as u32,
+            end: (base + n) as u32,
             ret_to,
         });
     }

@@ -279,7 +279,7 @@ impl Sim {
         vm.system = Some(&SIM_SYSTEM);
         vm.files = Some(&crate::files::HOST_FILES);
         vm.now = self.now;
-        let kind = vm.prog.window;
+        let kind = vm.prog().window;
         let (w, h) = self.wm.size(kind);
         vm.screen = (w as u32, h as u32);
         vm.start().map_err(|f| fault_text(&vm, f))?;

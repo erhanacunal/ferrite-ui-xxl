@@ -48,7 +48,7 @@ type Handler = fn(&mut Vm, *const u8, *mut u32, u32);
 pub(crate) fn run(vm: &mut Vm, budget: u32) -> Exit {
     let f = *vm.frames.last().unwrap();
     // SAFETY: a frame's method (checked when it was called)
-    vm.code = unsafe { vm.prog.methods.sealed(f.method as usize) }.code.as_ptr();
+    vm.code = unsafe { rt(vm, f.method as usize) }.code;
     // SAFETY: the frame's pc is an instruction start in its code, its
     // registers are reserved (`Vm::reserve`).
     let (pc, r) = unsafe {
@@ -69,6 +69,15 @@ fn dispatch(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
 }
 
 // --- Building blocks ---
+
+/// Method `i`'s `Rt`.
+///
+/// # Safety
+/// `i` is a method index (checked at load, or a vtable's / a frame's).
+#[inline(always)]
+unsafe fn rt(vm: &Vm, i: usize) -> &Rt {
+    unsafe { vm.rt.get_unchecked(i) }
+}
 
 /// Run the instruction at `$pc` (`$n`: the budget left).
 macro_rules! next {
@@ -270,9 +279,10 @@ macro_rules! leave {
             // still reserved.
             unsafe { *$vm.regs.as_mut_ptr().add(f.ret_to as usize) = v };
         }
-        let c = *$vm.frames.last().unwrap();
+        // SAFETY: not the `depth`'s frame: one is under it
+        let c = unsafe { *$vm.frames.last().unwrap_unchecked() };
         // SAFETY: a frame's method (checked when it was called)
-        $vm.code = unsafe { $vm.prog.methods.sealed(c.method as usize) }.code.as_ptr();
+        $vm.code = unsafe { rt($vm, c.method as usize) }.code;
         // SAFETY: the caller's pc is past its call, an instruction start (a
         // call isn't last); its registers are still reserved.
         let (pc, r) = unsafe {
@@ -635,12 +645,11 @@ impl Dispatch {
 fn call<const KIND: u8>(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
     let method = u16_at!(pc, 1);
     let (dst, argc) = (byte!(pc, 3), byte!(pc, 4));
-    // SAFETY: a checked method index (`link::check_code`)
-    let m = unsafe { vm.prog.methods.sealed(method) };
     // the receiver (an instance method's first argument)
     let recv = if argc > 0 { op_reg!(r, pc, 5) } else { 0 };
     let callee = if KIND == op::CALL {
-        if !m.is(flags::STATIC) && recv == 0 {
+        // SAFETY: a checked method index (`link::check_code`)
+        if !unsafe { rt(vm, method) }.is(flags::STATIC) && recv == 0 {
             slow!(vm, pc, r, n);
         }
         method
@@ -654,13 +663,15 @@ fn call<const KIND: u8>(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
         if e.class == class && e.method == method as u16 {
             e.target as usize
         } else {
+            // SAFETY: a checked method index (`link::check_code`)
+            let vslot = unsafe { vm.prog.methods.sealed(method) }.vslot;
             let target = vm
                 .prog
                 .classes
                 .get(class as usize)
                 .and_then(|cls| {
                     if KIND == op::CALL_VIRT {
-                        cls.vtable.get(m.vslot as usize).copied()
+                        cls.vtable.get(vslot as usize).copied()
                     } else {
                         cls.itable
                             .binary_search_by_key(&(method as u32), |&(m, _)| m)
@@ -680,25 +691,25 @@ fn call<const KIND: u8>(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
         }
     };
     // SAFETY: checked, or from a vtable / itable (the linker's)
-    let cm = unsafe { vm.prog.methods.sealed(callee) };
+    let cm = *unsafe { rt(vm, callee) };
     if cm.is(flags::NATIVE) {
         slow!(vm, pc, r, n);
     }
     let callee_regs = cm.regs as usize;
-    let code = cm.code.as_ptr();
+    let code = cm.code;
     let depth = vm.frames.len();
     let next_pc = offset(vm, pc) + 5 + argc as u32;
     // SAFETY: a frame runs; `r` points into `regs`.
     let top = unsafe { vm.frames.last_mut().unwrap_unchecked() };
     let base = unsafe { r.offset_from(vm.regs.as_ptr()) as usize };
-    let caller_regs = unsafe { vm.prog.methods.sealed(top.method as usize).regs };
-    let callee_base = base + caller_regs as usize;
-    if depth >= vm.limits.max_frames || callee_base + callee_regs > vm.limits.max_regs {
+    let callee_base = top.end as usize;
+    let need = callee_base + callee_regs;
+    if depth >= vm.limits.max_frames || need > vm.limits.max_regs {
         slow!(vm, pc, r, n);
     }
     top.pc = next_pc;
-    if vm.regs.len() < callee_base + callee_regs {
-        grow_regs(vm, callee_base + callee_regs);
+    if vm.regs.len() < need {
+        grow_regs(vm, need);
     }
     // arguments in, the rest zeroed (references null); plain loops, as a
     // frame is a few registers (volatile: not turned into memmove / memset
@@ -719,12 +730,17 @@ fn call<const KIND: u8>(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
     } else {
         (base + dst) as u32
     };
-    vm.frames.push(Frame {
-        method: callee as u32,
-        pc: 0,
-        base: callee_base as u32,
-        ret_to,
-    });
+    // SAFETY: `frames` holds `max_frames` (`Vm::new`), more than `depth`.
+    unsafe {
+        vm.frames.as_mut_ptr().add(depth).write(Frame {
+            method: callee as u32,
+            pc: 0,
+            base: callee_base as u32,
+            end: need as u32,
+            ret_to,
+        });
+        vm.frames.set_len(depth + 1);
+    }
     vm.code = code;
     // SAFETY: reserved above.
     let r = unsafe { vm.regs.as_mut_ptr().add(callee_base) };

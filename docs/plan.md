@@ -1700,6 +1700,27 @@ opaque.
   interpreter's mispredicted jumps into each target's code. A line per
   site by its address (read while the class is), two classes a line:
   one class 213 ns, but three in turn 79 (three misses in four): dropped.
+- 2026-11-27: a cheaper frame. `tc`'s call and return read a method
+  through `Vm::rt` (`Rt`: its code, register count and flags, 8 bytes a
+  method, made at `Vm::new`; ART's `ArtMethod` entry point) instead of
+  `Table::sealed` (a bounds check, a pointer, then fields of the
+  116-byte `Method`, three times a call); a frame keeps where its
+  registers end (`Frame::end`: the callee's base without its caller's
+  method); the frame written in place (`frames` holds `max_frames`).
+  `Vm::prog` is read only from `Vm::new` on (`Vm::prog()`), so those
+  places stay. Board at 1000 MHz: `frame` 180 -> 160-168 ns, `virtual`
+  192 -> 174-181 (the same code in two builds: 8 ns apart, steady
+  within a build; functions aligned to 32 bytes didn't change it), the
+  rest the same; it takes back what the shared base cost. Tried: the
+  `max_regs` check only when `regs` grows: 6 ns slower, dropped.
+  Measured for what's next (the golden tests, 53.8 M instructions):
+  492 K frames (9 a thousand instructions, ~5 % of the time at 120
+  cycles each), 55 K of them virtual or interface calls, ~6 K of those
+  to a small body (empty `OnDraw` / `DrawChildren`, `ChildRectangle`):
+  guarded inlining of a site's usual target isn't worth it yet. The
+  direct calls to small bodies that branch are (`Math.Abs`, `Int.Max`,
+  `View.Clamp`, `ChildAt`, `get_TranslationX` / `Y`, `Flex.Length` /
+  `Across`, `DrawChild`, ...: ~110 K, a fifth).
 
 ## Next steps
 
@@ -1714,9 +1735,10 @@ opaque.
    for speed: (done: small methods inlined at load, calls that reach one
    method made direct, an inline cache for the rest (small gain);
    collections while idle; a generational collector measured, no gain
-   while the apps allocate this little). What a call costs now is its
-   frame (~180 ns at 1000 MHz): fewer of them (guarded inlining of a
-   site's usual target) or a cheaper push.
+   while the apps allocate this little; a cheaper frame, ~165 ns at
+   1000 MHz). Fewer frames: small bodies that branch inlined (a fifth
+   of the frames); guarded inlining only when virtual calls to small
+   bodies are many.
 2. (Done: interpolation, `StringBuilder`, packed `byte[]`.)
    (Done 2026-11-26: the recent apps freeze the apps: `procs::set_frozen`
    from the display task while `wm.recents()`, a frozen process's task
