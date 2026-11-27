@@ -1645,6 +1645,12 @@ opaque.
   target, so `-= obj.M` takes out what `+= obj.M` put in. `event`
   fields: other classes only `+=` / `-=` (`field_flags::EVENT` in the
   module). Golden `apps`: the sizes only. 3 lang tests (96).
+- 2026-11-27: `?.` and `??`, in the compiler only. A postfix chain with
+  a `?.` is a `NullCond`, the object before each `?.` a `NullCheck`
+  (`jeqi` to the chain's one null label: the rest skipped, the result
+  null); `??` jumps over its right side when the left isn't null, and
+  takes a primitive `?.` chain's give-out as null (`s?.Length ?? 0`, as
+  there are no nullable value types). 97 lang tests.
 
 ## Next steps
 
@@ -1668,6 +1674,6 @@ opaque.
    sim the same; the `switching` test: a second in the recent apps, the
    screen and the animation's instruction count the same. Board: the
    status bar went on, the animation stood still, then went on.)
-3. (Done 2026-11-27: multicast delegates, events.) Next for the
-   language: `?.` (`OnChanged?.Invoke(x)`), the framework's handlers as
-   events where several listeners make sense.
+3. (Done 2026-11-27: multicast delegates, events, `?.` / `??`.) Next
+   for the language: `?[` / `??=`; the framework's handlers as events
+   where several listeners make sense.

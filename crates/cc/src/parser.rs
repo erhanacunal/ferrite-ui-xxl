@@ -802,7 +802,7 @@ impl Parser {
     }
 
     fn cond(&mut self) -> R<Expr> {
-        let c = self.binary(0)?;
+        let c = self.coalesce()?;
         if !self.is("?") {
             return Ok(c);
         }
@@ -813,6 +813,22 @@ impl Parser {
         let b = self.cond()?;
         Ok(Expr {
             kind: ExprKind::Cond(Box::new(c), Box::new(a), Box::new(b)),
+            pos,
+        })
+    }
+
+    /// `a ?? b`: under `||`, over `?:`, from the right (`a ?? b ?? c` is
+    /// `a ?? (b ?? c)`).
+    fn coalesce(&mut self) -> R<Expr> {
+        let a = self.binary(0)?;
+        if !self.is("??") {
+            return Ok(a);
+        }
+        let pos = self.pos();
+        self.bump();
+        let b = self.coalesce()?;
+        Ok(Expr {
+            kind: ExprKind::Coalesce(Box::new(a), Box::new(b)),
             pos,
         })
     }
@@ -896,10 +912,27 @@ impl Parser {
     }
 
     fn postfix(&mut self) -> R<Expr> {
+        let start = self.pos();
         let mut e = self.primary()?;
+        // a `?.` in the chain: the whole of it is a `NullCond`
+        let mut cond = false;
         loop {
             let pos = self.pos();
-            if self.eat(".") {
+            if self.eat("?.") {
+                cond = true;
+                let name = self.ident()?;
+                let at = e.pos;
+                e = Expr {
+                    kind: ExprKind::Field(
+                        Box::new(Expr {
+                            kind: ExprKind::NullCheck(Box::new(e)),
+                            pos: at,
+                        }),
+                        name,
+                    ),
+                    pos,
+                };
+            } else if self.eat(".") {
                 let name = self.ident()?;
                 e = Expr {
                     kind: ExprKind::Field(Box::new(e), name),
@@ -925,6 +958,11 @@ impl Parser {
                     kind: ExprKind::IncDec(Box::new(e), d, false),
                     pos,
                 };
+            } else if cond {
+                return Ok(Expr {
+                    kind: ExprKind::NullCond(Box::new(e)),
+                    pos: start,
+                });
             } else {
                 return Ok(e);
             }

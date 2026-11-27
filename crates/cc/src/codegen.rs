@@ -1983,6 +1983,15 @@ impl<'a> Gen<'a> {
                 fx.emit_ri(op::CONST, r, 0);
                 self.bind_local(fx, name, ty, r, *pos)?;
             }
+            // `a?.M();`: whatever the call returns is dropped
+            Stmt::Expr(Expr {
+                kind: ExprKind::NullCond(chain),
+                ..
+            }) if matches!(chain.kind, ExprKind::Call(..)) => {
+                let (v, null) = self.null_chain(fx, chain)?;
+                fx.release(v);
+                fx.bind(null);
+            }
             Stmt::Expr(e) => {
                 if !matches!(
                     e.kind,
@@ -2594,6 +2603,44 @@ impl<'a> Gen<'a> {
                 Ok(Val::temp(ty, r))
             }
             ExprKind::Assign(target, op_, value) => self.assign(fx, target, *op_, value, pos),
+            ExprKind::NullCond(chain) => {
+                let (v, null) = self.null_chain(fx, chain)?;
+                if v.ty == Ty::Void {
+                    fx.bind(null);
+                    return Ok(v);
+                }
+                if !v.ty.is_ref() {
+                    return Err(Diag::new(
+                        pos,
+                        format!(
+                            "a `?.` gives null when an object in it is null: a `{}` can't be (`?? value` gives one)",
+                            self.ty_name(v.ty)
+                        ),
+                    ));
+                }
+                let v = fx.copy_to_temp(v, pos)?;
+                let end = fx.label();
+                fx.jump(op::JMP, None, end);
+                fx.bind(null);
+                fx.emit_ri(op::CONST, v.reg, 0);
+                fx.bind(end);
+                Ok(v)
+            }
+            ExprKind::NullCheck(o) => {
+                let Some(&null) = fx.null_exits.last() else {
+                    return Err(Diag::new(pos, "`?.` outside its chain"));
+                };
+                let v = self.expr(fx, o)?;
+                if !v.ty.is_ref() || v.ty == Ty::Null {
+                    return Err(Diag::new(
+                        pos,
+                        format!("`?.` on a `{}`: it is never null", self.ty_name(v.ty)),
+                    ));
+                }
+                fx.jump_rk(op::JEQI, v.reg, 0, null);
+                Ok(v)
+            }
+            ExprKind::Coalesce(a, b) => self.coalesce(fx, a, b, pos),
             ExprKind::IncDec(target, d, prefix) => self.inc_dec(fx, target, *d, *prefix, pos),
             ExprKind::Base => Err(Diag::new(pos, "`base` is used only as `base.Method(...)`")),
             ExprKind::Lambda(_) => Err(Diag::new(
@@ -4046,6 +4093,68 @@ impl<'a> Gen<'a> {
         self.call_with(fx, dispatch, mi, &vals, pos)
     }
 
+    /// The value of a `?.` chain and the label its null objects jump to
+    /// (not bound yet).
+    fn null_chain(&mut self, fx: &mut Fx, chain: &Expr) -> R<(Val, usize)> {
+        let null = fx.label();
+        fx.null_exits.push(null);
+        let v = self.expr(fx, chain);
+        fx.null_exits.pop();
+        Ok((v?, null))
+    }
+
+    /// `a ?? b`: `a` when it isn't null, else `b`. `a` may be a `?.` chain
+    /// of a primitive type (`s?.Length ?? 0`): `b` when it gave out.
+    fn coalesce(&mut self, fx: &mut Fx, a: &Expr, b: &Expr, pos: Pos) -> R<Val> {
+        let (va, null) = match &a.kind {
+            ExprKind::NullCond(chain) => {
+                let (v, null) = self.null_chain(fx, chain)?;
+                (v, Some(null))
+            }
+            _ => (self.expr(fx, a)?, None),
+        };
+        if va.ty == Ty::Void {
+            return Err(Diag::new(a.pos, "this has no value (`void`)"));
+        }
+        if !va.ty.is_ref() && null.is_none() {
+            return Err(Diag::new(
+                pos,
+                format!(
+                    "`??` takes something that can be null on its left, not a `{}`",
+                    self.ty_name(va.ty)
+                ),
+            ));
+        }
+        let r = fx.temp(va.ty.is_ref(), pos)?;
+        fx.mov(r, va.reg);
+        fx.release(va);
+        let end = fx.label();
+        if va.ty.is_ref() {
+            fx.jump_rk(op::JNEI, r, 0, end);
+        } else {
+            fx.jump(op::JMP, None, end);
+        }
+        if let Some(null) = null {
+            fx.bind(null);
+        }
+        let (vb, ty) = if va.ty == Ty::Null {
+            let vb = self.expr(fx, b)?;
+            (vb, vb.ty)
+        } else {
+            (self.expr_as(fx, b, va.ty)?, va.ty)
+        };
+        if vb.ty == Ty::Void {
+            return Err(Diag::new(b.pos, "this has no value (`void`)"));
+        }
+        if !vb.ty.is_ref() && ty == Ty::Null {
+            return Err(Diag::new(b.pos, "`null ?? ` a value that can't be null"));
+        }
+        fx.mov(r, vb.reg);
+        fx.release(vb);
+        fx.bind(end);
+        Ok(Val::temp(ty, r))
+    }
+
     /// The current value at `p`.
     fn load(&mut self, fx: &mut Fx, p: &Place, pos: Pos) -> R<Val> {
         Ok(match *p {
@@ -4491,6 +4600,9 @@ struct Fx {
     ctor: Option<(usize, usize)>,
     /// the register holding `this`
     this_reg: u8,
+    /// where the `?.` chains being compiled go when an object is null,
+    /// innermost last
+    null_exits: Vec<usize>,
 }
 
 impl Fx {
@@ -4514,6 +4626,7 @@ impl Fx {
             last: usize::MAX,
             ctor: None,
             this_reg: 0,
+            null_exits: vec![],
         }
     }
 
@@ -4822,8 +4935,10 @@ fn writes_locals(e: &Expr) -> bool {
         | ExprKind::Is(a, _)
         | ExprKind::As(a, _)
         | ExprKind::Named(_, a)
+        | ExprKind::NullCond(a)
+        | ExprKind::NullCheck(a)
         | ExprKind::Cast(_, a) => writes_locals(a),
-        ExprKind::Index(a, b) => writes_locals(a) || writes_locals(b),
+        ExprKind::Index(a, b) | ExprKind::Coalesce(a, b) => writes_locals(a) || writes_locals(b),
         ExprKind::NewArray { len, init, .. } => {
             len.as_deref().is_some_and(writes_locals) || init.iter().flatten().any(writes_locals)
         }
@@ -4970,8 +5085,13 @@ impl Capture {
             | ExprKind::As(a, _)
             | ExprKind::Cast(_, a)
             | ExprKind::Named(_, a)
+            | ExprKind::NullCond(a)
+            | ExprKind::NullCheck(a)
             | ExprKind::IncDec(a, _, _) => self.expr(a),
-            ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) | ExprKind::Assign(a, _, b) => {
+            ExprKind::Index(a, b)
+            | ExprKind::Binary(_, a, b)
+            | ExprKind::Assign(a, _, b)
+            | ExprKind::Coalesce(a, b) => {
                 self.expr(a);
                 self.expr(b);
             }

@@ -245,6 +245,13 @@ pub enum ExprKind {
     Index(Box<Expr>, Box<Expr>),
     /// `(a, b) => e`, `x => { ... }`
     Lambda(Box<Lambda>),
+    /// a postfix chain with a `?.` in it (`a?.b.C()`): null as soon as an
+    /// object checked in it (`NullCheck`) is null, the rest not evaluated
+    NullCond(Box<Expr>),
+    /// the object before a `?.` (inside a `NullCond`)
+    NullCheck(Box<Expr>),
+    /// `a ?? b`: `a` unless it is null (or its `?.` chain gave out), else `b`
+    Coalesce(Box<Expr>, Box<Expr>),
     /// `new T[n]` (elements of type `T`; `new int[n][]`: `int[]`) or
     /// `new T[] { a, b }`
     NewArray {

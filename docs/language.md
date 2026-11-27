@@ -195,7 +195,7 @@ carry no state).
   type; `==` on delegates is by reference. No VM change.
 - **Events:** `public event Changed OnChanged;` is a delegate field that
   another class (a subclass too) only `+=` / `-=`s; its own class reads,
-  assigns and calls it (`if (OnChanged != null) OnChanged(x);`). The
+  assigns and calls it (`OnChanged?.Invoke(x);`). The
   module keeps the flag (`field_flags::EVENT`), so a library's events are
   events in an app.
 - **The looper:** an app's `Main()` may return with work posted, which
@@ -622,6 +622,16 @@ carry no state).
   `== !=` on objects and arrays (identity), on strings (contents), `&& || !`
   (short-circuit), `?:`, field access chains, `a[i]`, `new C(args)`,
   `new T[n]`.
+- **Null-conditional and coalescing:** `a?.b`, `a?.M(args)`, chains
+  (`a?.b?.C().d`): as C#, when an object before a `?.` is null the whole
+  chain is null and the rest of it (arguments too) isn't evaluated. With
+  no nullable value types the chain's value must be a reference (`p?.x`
+  of an `int` is an error) unless `??` follows it: `s?.Length ?? 0`. As
+  a statement anything goes (`OnChanged?.Invoke(x);`, a result dropped).
+  `a ?? b`: `a` unless it's null (or its chain gave out), else `b`,
+  evaluated only then; `b` must be assignable to `a`'s type; under `||`,
+  over `?:`, from the right (`a ?? b ?? c`). Not yet: `?[`, `??=`,
+  assigning through `?.`.
 - **Memory:** garbage collected (precise mark-compact, per process). No
   `free`.
 - **Exceptions** (C#'s, `examples/errors`): `throw e;` (an `Exception`:

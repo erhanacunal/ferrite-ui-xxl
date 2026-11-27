@@ -1566,6 +1566,83 @@ fn events() {
     }
 }
 
+#[test]
+fn null_conditional_and_coalescing() {
+    let out = run("
+        delegate void Changed(int v);
+        class Node {
+            public int v;
+            public Node next;
+            public string name;
+            public event Changed OnChanged;
+            public Node(int v) { this.v = v; }
+            public Node Next() { Debug.Print(100 + v); return next; }
+            public void Set(int x) { v = x; OnChanged?.Invoke(x); }
+            public int Get() { return v; }
+        }
+        class Program {
+            int Side(int k) { Debug.Print(k); return k; }
+            void Main() {
+                Node a = new Node(1);
+                a.next = new Node(2);
+                Node n = null;
+                Debug.Print(a?.next?.v ?? -1);
+                Debug.Print(a.next?.next?.v ?? -2);
+                Debug.Print(n?.next.next.v ?? -3);      // the rest of the chain isn't evaluated
+                Debug.Print(n?.Get() ?? Side(9));
+                Debug.Print(a?.Get() ?? Side(8));       // `??`'s right only when needed
+                Debug.Print(a?.Next()?.Next() == null ? 1 : 0);
+                n?.Set(Side(77));                        // nor the arguments
+                a?.Get();                                // a statement: the result dropped
+                a.Set(5);
+                a.OnChanged += v => Debug.Print(v * 10);
+                a.Set(6);
+                Debug.Print((n?.name)?.Length ?? 0);
+                a.name = \"xy\";
+                Debug.Print(a?.name.Length ?? 0);
+                Node c = n ?? a;
+                Debug.Print(c.v);
+                Node d = n ?? n ?? new Node(42);        // from the right
+                Debug.Print(d.v);
+                Debug.Print(a?.next != null ? 1 : 0);
+                Debug.Print(n?.next == null ? 1 : 0);
+                Action f = null;
+                (f ?? (() => Debug.Print(3)))();
+            }
+        }");
+    assert_eq!(
+        out,
+        vec![2, -2, -3, 9, 9, 1, 101, 102, 1, 60, 0, 2, 6, 42, 1, 1, 3]
+    );
+    let cases: &[(&str, &str)] = &[
+        (
+            "class P { public int x; } class Program { void Main() { P p = null; int y = p?.x; } }",
+            "a `int` can't be",
+        ),
+        (
+            "class Program { void Main() { int a = 1; int b = a ?? 2; } }",
+            "`??` takes something that can be null",
+        ),
+        (
+            "class Program { void Main() { int a = 1; int b = a?.Foo; } }",
+            "it is never null",
+        ),
+        (
+            "class P { public int x; } class Program { void Main() { P p = null; p?.x = 1; } }",
+            "can't assign",
+        ),
+        (
+            "class P { } class Q { } class Program { void Main() { P p = null; P r = p ?? new Q(); } }",
+            "expected",
+        ),
+    ];
+    for (src, want) in cases {
+        let e = error(src);
+        assert!(e.contains(want), "{src}
+  expected `{want}`, got: {e}");
+    }
+}
+
 /// A library's event: its own handlers and an app's in one list (each
 /// module's multicast class), the event flag kept in the module.
 #[test]
