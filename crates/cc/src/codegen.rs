@@ -1983,11 +1983,11 @@ impl<'a> Gen<'a> {
                 fx.emit_ri(op::CONST, r, 0);
                 self.bind_local(fx, name, ty, r, *pos)?;
             }
-            // `a?.M();`: whatever the call returns is dropped
+            // `a?.M();`, `a?.b = v;`: whatever it gives is dropped
             Stmt::Expr(Expr {
                 kind: ExprKind::NullCond(chain),
                 ..
-            }) if matches!(chain.kind, ExprKind::Call(..)) => {
+            }) if matches!(chain.kind, ExprKind::Call(..) | ExprKind::Assign(..)) => {
                 let (v, null) = self.null_chain(fx, chain)?;
                 fx.release(v);
                 fx.bind(null);

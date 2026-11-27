@@ -1628,10 +1628,6 @@ fn null_conditional_and_coalescing() {
             "it is never null",
         ),
         (
-            "class P { public int x; } class Program { void Main() { P p = null; p?.x = 1; } }",
-            "can't assign",
-        ),
-        (
             "class P { } class Q { } class Program { void Main() { P p = null; P r = p ?? new Q(); } }",
             "expected",
         ),
@@ -1641,6 +1637,56 @@ fn null_conditional_and_coalescing() {
         assert!(e.contains(want), "{src}
   expected `{want}`, got: {e}");
     }
+}
+
+/// `a?.b = v` (C# 14): nothing of the assignment runs when `a` is null.
+#[test]
+fn null_conditional_assignment() {
+    let out = run("
+        class Box {
+            public int v;
+            public string s;
+            public int[] arr = new int[3];
+            public Box inner;
+            public event Action OnTap;
+            public void Tap() { OnTap?.Invoke(); }
+        }
+        class Program {
+            int Side(int k) { Debug.Print(k); return k; }
+            void Main() {
+                Box a = new Box();
+                Box n = null;
+                a?.v = 10;
+                n?.v = Side(99);               // not evaluated
+                Debug.Print(a.v);
+                a?.v += 5;
+                n?.v += Side(98);
+                Debug.Print(a.v);
+                a?.arr[1] = 7;
+                n?.arr[Side(97)] = 7;
+                Debug.Print(a.arr[1]);
+                a.inner = new Box();
+                a?.inner?.v = 3;
+                a?.inner.inner?.v = 4;         // inner.inner is null
+                Debug.Print(a.inner.v);
+                a?.OnTap += () => Debug.Print(55);
+                n?.OnTap += () => Debug.Print(56);
+                a.Tap();
+                string r = a?.s = \"x\";
+                Debug.Print(r == \"x\" ? 1 : 0);
+                string q = n?.s = \"y\";
+                Debug.Print(q == null ? 1 : 0);
+                int w = (a?.v = 1) ?? -1;
+                Debug.Print(w);
+                Debug.Print((n?.v = 1) ?? -1);
+            }
+        }");
+    assert_eq!(out, vec![10, 15, 7, 3, 55, 1, 1, 1, -1]);
+    let b = "class B { public int v; } class Program { void Main() { B b = null; ";
+    let e = error(&format!("{b} int x = b?.v = 1; }} }}"));
+    assert!(e.contains("a `int` can't be"), "{e}");
+    let e = error(&format!("{b} b?.v++; }} }}"));
+    assert!(e.contains("can be statements"), "{e}");
 }
 
 /// A library's event: its own handlers and an app's in one list (each

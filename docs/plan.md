@@ -1650,7 +1650,9 @@ opaque.
   (`jeqi` to the chain's one null label: the rest skipped, the result
   null); `??` jumps over its right side when the left isn't null, and
   takes a primitive `?.` chain's give-out as null (`s?.Length ?? 0`, as
-  there are no nullable value types). 97 lang tests.
+  there are no nullable value types). 97 lang tests. Then assigning
+  through one (C# 14's `a?.b = v`): the parser puts the assignment
+  inside the chain, so the null label skips it whole.
 
 ## Next steps
 

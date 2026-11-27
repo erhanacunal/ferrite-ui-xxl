@@ -795,6 +795,18 @@ impl Parser {
         };
         self.bump();
         let rhs = self.expr()?;
+        // `a?.b = v` (C# 14): the assignment is in the chain, so nothing of
+        // it (`v` neither) runs when `a` is null
+        if let ExprKind::NullCond(chain) = lhs.kind {
+            let at = lhs.pos;
+            return Ok(Expr {
+                kind: ExprKind::NullCond(Box::new(Expr {
+                    kind: ExprKind::Assign(chain, op, Box::new(rhs)),
+                    pos,
+                })),
+                pos: at,
+            });
+        }
         Ok(Expr {
             kind: ExprKind::Assign(Box::new(lhs), op, Box::new(rhs)),
             pos,

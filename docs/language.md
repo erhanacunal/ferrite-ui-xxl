@@ -630,8 +630,11 @@ carry no state).
   a statement anything goes (`OnChanged?.Invoke(x);`, a result dropped).
   `a ?? b`: `a` unless it's null (or its chain gave out), else `b`,
   evaluated only then; `b` must be assignable to `a`'s type; under `||`,
-  over `?:`, from the right (`a ?? b ?? c`). Not yet: `?[`, `??=`,
-  assigning through `?.`.
+  over `?:`, from the right (`a ?? b ?? c`). Assigning through a chain
+  (C# 14): `a?.b = v`, `a?.b.c[i] += v`, `a?.OnTap += h`: when an object
+  in it is null nothing of the assignment runs (`v`, the index neither);
+  its value is a `?.` chain's (`(a?.v = 1) ?? -1`); `++` / `--` aren't
+  allowed there, as in C#. Not yet: `?[`, `??=`.
 - **Memory:** garbage collected (precise mark-compact, per process). No
   `free`.
 - **Exceptions** (C#'s, `examples/errors`): `throw e;` (an `Exception`:
