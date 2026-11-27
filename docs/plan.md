@@ -1751,7 +1751,10 @@ opaque.
   checksum, the module's key, the firmware's version as the stamp (a
   `dev` build keeps none), the natives resolved again by name. The lang
   tests run every program on a base read back from its image (and
-  written again the same bytes); `base_image_checked`.
+  written again the same bytes); `base_image_checked`. Board at 1000
+  MHz, a boot that reads it: status bar 104 -> 70 ms, launcher 111 -> 62
+  (hello after them 35-40); the first boot of a firmware writes it
+  (166 / 172 ms, once).
 
 ## Next steps
 
