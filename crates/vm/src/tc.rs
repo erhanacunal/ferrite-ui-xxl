@@ -22,6 +22,7 @@
 //! before it's entered.
 
 use super::*;
+use alloc::boxed::Box;
 
 /// How `run` ended.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -578,6 +579,55 @@ fn prim_text(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
     next!(vm, unsafe { pc.add(3) }, r, n)
 }
 
+/// Where a `call.virt` / `call.iface` went, by the receiver's class and
+/// the method called: Smalltalk-80's method cache, direct-mapped, the
+/// process's (the code is shared and read only). A site with several
+/// targets keeps one entry per class it sees (a line per site, by its
+/// address, measured worse: a site's three classes in two ways missed
+/// three times in four). What it holds depends only on the program, fixed
+/// from `Vm::new` on: the vtable / itable entry, its parameter count
+/// checked once (a call's `argc` is its method's, `link::check_code`).
+/// Only found targets go in, and `Vm::step`'s lookup is the same, so a hit
+/// never differs from it.
+pub(crate) struct Dispatch(Box<[Entry; ENTRIES]>);
+
+const ENTRIES: usize = 256;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Entry {
+    /// receiver class (`u32::MAX`: empty; a builtin's class is never put in)
+    class: u32,
+    method: u16,
+    target: u16,
+}
+
+impl Dispatch {
+    pub(crate) fn new() -> Self {
+        let empty = Entry {
+            class: u32::MAX,
+            method: 0,
+            target: 0,
+        };
+        Dispatch(Box::new([empty; ENTRIES]))
+    }
+
+    #[inline(always)]
+    fn slot(class: u32, method: u32) -> usize {
+        ((class ^ (method << 7)).wrapping_mul(0x9E37_79B1) >> 24) as usize & (ENTRIES - 1)
+    }
+
+    /// Method indices and targets fit 16 bits (the instruction's operand,
+    /// `link`'s at most 65535 methods).
+    #[cold]
+    fn fill(&mut self, slot: usize, class: u32, method: usize, target: u32) {
+        self.0[slot] = Entry {
+            class,
+            method: method as u16,
+            target: target as u16,
+        };
+    }
+}
+
 /// CALL / CALL_VIRT / CALL_IFACE of a bytecode method: push its frame and
 /// continue in it. Natives, null receivers, failed lookups and overflow go
 /// to `step`.
@@ -595,25 +645,38 @@ fn call<const KIND: u8>(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
         }
         method
     } else {
-        let target = vm
-            .heap
-            .class_of(recv)
-            .and_then(|c| vm.prog.classes.get(c as usize))
-            .and_then(|cls| {
-                if KIND == op::CALL_VIRT {
-                    cls.vtable.get(m.vslot as usize).copied()
-                } else {
-                    cls.itable
-                        .binary_search_by_key(&(method as u32), |&(m, _)| m)
-                        .ok()
-                        .map(|i| cls.itable[i].1)
+        let Some(class) = vm.heap.class_of(recv) else {
+            slow!(vm, pc, r, n);
+        };
+        let slot = Dispatch::slot(class, method as u32);
+        // SAFETY: `slot` is masked to the table's size
+        let e = unsafe { vm.dispatch.0.get_unchecked(slot) };
+        if e.class == class && e.method == method as u16 {
+            e.target as usize
+        } else {
+            let target = vm
+                .prog
+                .classes
+                .get(class as usize)
+                .and_then(|cls| {
+                    if KIND == op::CALL_VIRT {
+                        cls.vtable.get(m.vslot as usize).copied()
+                    } else {
+                        cls.itable
+                            .binary_search_by_key(&(method as u32), |&(m, _)| m)
+                            .ok()
+                            .map(|i| cls.itable[i].1)
+                    }
+                })
+                // SAFETY: from a vtable / itable (the linker's)
+                .filter(|&t| unsafe { vm.prog.methods.sealed(t as usize) }.params.len() == argc);
+            match target {
+                Some(t) => {
+                    vm.dispatch.fill(slot, class, method, t);
+                    t as usize
                 }
-            })
-            // SAFETY: from a vtable / itable (the linker's)
-            .filter(|&t| unsafe { vm.prog.methods.sealed(t as usize) }.params.len() == argc);
-        match target {
-            Some(t) => t as usize,
-            None => slow!(vm, pc, r, n),
+                None => slow!(vm, pc, r, n),
+            }
         }
     };
     // SAFETY: checked, or from a vtable / itable (the linker's)

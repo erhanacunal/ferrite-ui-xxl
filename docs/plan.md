@@ -1686,6 +1686,20 @@ opaque.
   `Table::seal`'s pointers (set at `Vm::new`); the bench at 1000 MHz is
   ~1 % slower overall (1820 -> 1839 ms; `frame` 167 -> 181 ns, `string+`
   898 -> 943 ns, the rest the same).
+- 2026-11-27: an inline cache for `call.virt` / `call.iface`
+  (`tc::Dispatch`, Smalltalk-80's method cache): per process (the code
+  is shared, read only), 256 entries of (receiver class, method) ->
+  target, direct-mapped by a hash of the two, so a site with several
+  targets keeps one entry per class; filled on a miss by the lookup that
+  was there (the parameter count checked once), `Vm::step` unchanged.
+  Board at 1000 MHz: `virtual` 195.1 -> 192.1 ns, a call whose body is
+  `Kept`'s over a receiver of one class 217 -> 215, of three in turn
+  47 -> 42 ns over a direct one. Small: a vtable read was already cheap;
+  what is left is the frame (`frame` 180.8 ns), the receiver's class
+  through the handle table and, at a site with several targets, the
+  interpreter's mispredicted jumps into each target's code. A line per
+  site by its address (read while the class is), two classes a line:
+  one class 213 ns, but three in turn 79 (three misses in four): dropped.
 
 ## Next steps
 
@@ -1697,10 +1711,12 @@ opaque.
    the triangle count (~1.3 us each, CPU + GP + PP: small round shapes
    as cached coverage, like glyphs); (done: layers and `ClipPath`s on the GPU,
    inside one another too). Later
-   for speed: an inline cache for the virtual calls with several targets
-   (done: small methods inlined at load, calls that reach one method made
-   direct; collections while idle; a generational collector measured, no
-   gain while the apps allocate this little).
+   for speed: (done: small methods inlined at load, calls that reach one
+   method made direct, an inline cache for the rest (small gain);
+   collections while idle; a generational collector measured, no gain
+   while the apps allocate this little). What a call costs now is its
+   frame (~180 ns at 1000 MHz): fewer of them (guarded inlining of a
+   site's usual target) or a cheaper push.
 2. (Done: interpolation, `StringBuilder`, packed `byte[]`.)
    (Done 2026-11-26: the recent apps freeze the apps: `procs::set_frozen`
    from the display task while `wm.recents()`, a frozen process's task

@@ -85,7 +85,8 @@ Working branch: `main`.
   method by one read in the interpreter,
   heap + GC (`heap.rs`; a collection also when the looper is idle 51 ms
   with the heap over half full, `Vm::idle`, Flutter's `NotifyIdle`),
-  interpreter: threaded handlers (`tc.rs`, `become`) for the hot opcodes,
+  interpreter: threaded handlers (`tc.rs`, `become`; `Dispatch`: an
+  inline cache of `call.virt` / `call.iface` targets) for the hot opcodes,
   `Vm::step` (`lib.rs`) for the rest and the reference semantics. `no_std` +
   alloc; must build for `armv7a-none-eabihf`. Feature `prof`: per-opcode
   counts and time (`fr run --prof`, firmware `-Prof`).

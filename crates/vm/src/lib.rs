@@ -652,6 +652,9 @@ pub struct Vm {
     /// how `tc::run` ended, and the budget it left
     tc_exit: tc::Exit,
     tc_left: u32,
+    /// what `call.virt` / `call.iface` found, by receiver class and
+    /// method (`tc::Dispatch`)
+    dispatch: tc::Dispatch,
     /// per-opcode counts and time, when a clock is set
     #[cfg(feature = "prof")]
     pub prof: Prof,
@@ -767,6 +770,7 @@ impl Vm {
             code: core::ptr::null(),
             tc_exit: tc::Exit::Done,
             tc_left: 0,
+            dispatch: tc::Dispatch::new(),
             #[cfg(feature = "prof")]
             prof: Prof::new(),
         }
