@@ -98,8 +98,8 @@ public class TextField : View, InputConnection {
 
     public int Pad => 12;
 
-    public TextHandler OnChanged { get; set; }
-    public TextHandler OnSubmit { get; set; }
+    public event TextHandler OnChanged;
+    public event TextHandler OnSubmit;
 
     public string Text {
         get { return text; }

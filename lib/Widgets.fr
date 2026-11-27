@@ -250,7 +250,7 @@ public class Button : TextView {
         this.padding = padding;
         face = color;
         pressedFace = pressedColor;
-        OnClick = onClick;
+        OnClick += onClick;
         ring = new Paint();
         Ripple = true;
         RippleColor = 0x40ffffff;
@@ -497,7 +497,7 @@ public class Window {
             if (Input.HasShift(key)) { FocusPrevious(); } else { FocusNext(); }
             return;
         }
-        if (f != null && f.Enabled && (key == Input.KeyEnter || key == ' ') && (f.OnClick != null || f.Clickable)) {
+        if (f != null && f.Enabled && (key == Input.KeyEnter || key == ' ') && f.IsClickable) {
             f.PerformClick();
             return;
         }

@@ -129,7 +129,7 @@ public class RecyclerView : Scroller {
     private int jumpAt;
 
     // called after it scrolled: the first item in sight
-    public ScrollHandler OnScroll { get; set; }
+    public event ScrollHandler OnScroll;
 
     public RecyclerView(Adapter adapter = null, bool horizontal = false, int spacing = 0)
         : base(new ViewGroup(), horizontal) {

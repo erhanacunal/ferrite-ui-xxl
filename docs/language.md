@@ -197,7 +197,15 @@ carry no state).
   another class (a subclass too) only `+=` / `-=`s; its own class reads,
   assigns and calls it (`OnChanged?.Invoke(x);`). The
   module keeps the flag (`field_flags::EVENT`), so a library's events are
-  events in an app.
+  events in an app. The framework's handlers are events (`button.OnClick
+  += v => ...`): a view's `OnClick`, the controls' and `TextField`'s
+  `OnChanged` / `OnSubmit`, `OnScroll`, `GestureDetector`'s, an
+  `Animator`'s / `Spring`'s `OnUpdate` / `OnEnd`, a `Dialog`'s `OnCancel`
+  / `OnDismiss`, a `Snackbar`'s `OnDismissed`; a constructor's handler
+  parameters (`new Button("OK", onClick: ...)`) are the first. One
+  answer, not a listener, stays a property: `Dialog.ShouldCancel`,
+  `Window.Handler`. A recycled row changes its handler with `-=` then
+  `+=` of one it keeps (Settings' `NetRow`).
 - **The looper:** an app's `Main()` may return with work posted, which
   then runs one at a time on the app's thread: `Looper.Post(action)`,
   `Looper.PostDelayed(ms, action)` (an `Action`: a lambda or a method
@@ -319,11 +327,11 @@ carry no state).
   coordinates; `Canvas` has `Screen`'s drawing calls) and is drawn again
   only after `Invalidate()`: what it draws is recorded as its display list
   (a render node the VM keeps) and played each frame, cut to its box.
-  `Background` (a color), `Visible`, `OnClick` (a `ClickHandler`: `void
-  (View view)`; a view with one takes touches, is `Pressed` while a finger
+  `Background` (a color), `Visible`, `OnClick` (an event of
+  `ClickHandler`s: `void (View view)`; a view with one takes touches, is `Pressed` while a finger
   is on it and clicked when it lifts inside; `Clickable` makes a view take
-  them without one, and the tap calls the virtual `PerformClick()`, where
-  a control does its own), `OnTouch(action, x, y)` to handle touches
+  them without one, `IsClickable` is either, and the tap calls the
+  virtual `PerformClick()`, where a control does its own), `OnTouch(action, x, y)` to handle touches
   oneself. `ViewGroup`: `Add`, `AddAll(View[])`, `Remove`,
   `RemoveAll`, `ChildCount`, `ChildAt`, `Child` (the first); children are
   drawn in order over the group and a touch goes to the topmost one under

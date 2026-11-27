@@ -172,9 +172,9 @@ class Program {
         battery = new BatteryIcon();
         volume = new VolumeBar();
         TextView home = new TextView("Home", size: 20, color: 0xffeceff1);
-        home.OnClick = v => System.Home();
+        home.OnClick += v => System.Home();
         TextView recents = new TextView("Recents", size: 20, color: 0xffeceff1);
-        recents.OnClick = v => System.Recents();
+        recents.OnClick += v => System.Recents();
         Bar bar = new Bar(new Row(spacing: 24, children: new View[] {
             new TextView("Ferrite", size: 20, color: 0xff4fc3f7),
             home,

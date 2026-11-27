@@ -17,7 +17,7 @@ class Tile : View {
         this.id = id;
         this.label = label;
         this.color = color;
-        OnClick = v => System.Start(this.id);
+        OnClick += v => System.Start(this.id);
     }
 
     public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {

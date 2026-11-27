@@ -376,7 +376,7 @@ public class ScrollView : Scroller {
     private int limit;
 
     // called after every change of Offset
-    public ScrollHandler OnScroll { get; set; }
+    public event ScrollHandler OnScroll;
 
     public ScrollView(View child = null, bool horizontal = false) : base(child, horizontal) { }
 

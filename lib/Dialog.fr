@@ -60,9 +60,9 @@ public class Dialog {
     // asked before the user cancels it: false keeps it (null: yes)
     public CancelHandler ShouldCancel { get; set; }
     // it was canceled (by the user, or Cancel)
-    public DialogHandler OnCancel { get; set; }
+    public event DialogHandler OnCancel;
     // it has gone, however (a button, Dismiss, Cancel)
-    public DialogHandler OnDismiss { get; set; }
+    public event DialogHandler OnDismiss;
 
     public bool Showing => showing;
     // what it shows: the scrim and the card
@@ -176,7 +176,7 @@ public class Dialog {
     private Button Put(Button b, string text, DialogHandler onClick, int at) {
         if (b != null) {
             b.Text = text;
-            b.OnClick = v => Clicked(onClick);
+            b.OnClick += v => Clicked(onClick);
             return b;
         }
         b = new Button(text, v => Clicked(onClick), size: 22, padding: 12,

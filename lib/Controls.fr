@@ -17,7 +17,7 @@ public class CompoundButton : TextView {
     private int padding;
     private int accent;
 
-    public CheckHandler OnChanged { get; set; }
+    public event CheckHandler OnChanged;
 
     public bool Checked {
         get { return on; }
@@ -140,7 +140,7 @@ public class RadioGroup {
     private int count;
     private int chosen;
 
-    public SelectHandler OnChanged { get; set; }
+    public event SelectHandler OnChanged;
 
     public int Value {
         get { return chosen; }
@@ -278,7 +278,7 @@ public class Slider : View {
     private bool dragging;
     private int start;
 
-    public ValueHandler OnChanged { get; set; }
+    public event ValueHandler OnChanged;
 
     public float Value {
         get { return current; }

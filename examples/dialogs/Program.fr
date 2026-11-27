@@ -25,7 +25,7 @@ class Program {
     void Simple() {
         Dialog d = new Dialog(result, "About", "Ferrite: a C#-like language, a VM and native views on an Exynos 4412 tablet.");
         d.SetPositiveButton("OK", x => Said("About: OK"));
-        d.OnCancel = x => Said("About: canceled (outside or Escape)");
+        d.OnCancel += x => Said("About: canceled (outside or Escape)");
         d.Show();
     }
 
@@ -48,7 +48,7 @@ class Program {
     void NoOutside() {
         Dialog d = new Dialog(result, "Sign in", "A tap outside doesn't close this one; Escape does.");
         d.CanceledOnTouchOutside = false;
-        d.OnCancel = x => Said("Sign in: canceled by Escape");
+        d.OnCancel += x => Said("Sign in: canceled by Escape");
         d.SetPositiveButton("OK", x => Said("Sign in: OK"));
         d.Show();
     }

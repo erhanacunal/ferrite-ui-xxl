@@ -66,7 +66,7 @@ class Program {
                 Show(to);
                 status.Text = "Scale " + (int)(to * 100) + "% around " + (int)x + ", " + (int)y;
             });
-        detector.OnScaleStart = () => { before = scale; };
+        detector.OnScaleStart += () => { before = scale; };
         window = new Window(new Container(
             color: 0xff11171a,
             padding: 24,

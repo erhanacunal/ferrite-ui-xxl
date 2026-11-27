@@ -146,8 +146,8 @@ public class Animator {
     public Curve Curve { get; set; }
     public int Repeat { get; set; }
     public bool Reverse { get; set; }
-    public ValueHandler OnUpdate { get; set; }
-    public Action OnEnd { get; set; }
+    public event ValueHandler OnUpdate;
+    public event Action OnEnd;
 
     // started, and not yet at its end (or cancelled)
     public bool Running { get; private set; }
@@ -270,8 +270,8 @@ public class Spring {
     public float Target { get; set; }
     // near enough to end (as much as shows: half a pixel)
     public float Threshold { get; set; }
-    public ValueHandler OnUpdate { get; set; }
-    public Action OnEnd { get; set; }
+    public event ValueHandler OnUpdate;
+    public event Action OnEnd;
 
     public float Value { get; private set; }
     // a second

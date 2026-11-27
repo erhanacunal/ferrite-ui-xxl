@@ -118,7 +118,7 @@ class Program {
                     new ImageView(Image.Load("star.png"), fit: Fit.Cover, width: 160, height: 64),
                     taps
                 }));
-        card.OnClick = v => {
+        card.OnClick += v => {
             tapped++;
             taps.Text = tapped + (tapped == 1 ? " tap" : " taps");
         };

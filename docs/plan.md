@@ -1655,6 +1655,13 @@ opaque.
   inside the chain, so the null label skips it whole. `a?[i]` (a
   `NullCheck` under an `Index`) and `a ??= b` (`CoalesceAssign`: a load,
   `jnei` over the value and the store). 99 lang tests.
+- 2026-11-27: the framework's handlers as events (21: `OnClick`, the
+  controls', `TextField`'s, `OnScroll`, the gestures', the animations',
+  the dialogs' and the snackbar's); the apps `+=` them. Reading one from
+  outside is gone with it: `View.IsClickable` (Window's Enter / Space,
+  Settings' `Tile`). Settings' `NetRow` set or cleared its `OnClick` on
+  each bind: now `-=` / `+=` of a handler it keeps. Golden: the same
+  pixels but `apps`' sizes.
 
 ## Next steps
 
@@ -1679,5 +1686,4 @@ opaque.
    screen and the animation's instruction count the same. Board: the
    status bar went on, the animation stood still, then went on.)
 3. (Done 2026-11-27: multicast delegates, events, `?.` / `?[` / `??` /
-   `??=`, `a?.b = v`.) Next: the framework's handlers as events where
-   several listeners make sense.
+   `??=`, `a?.b = v`, the framework's handlers as events.)

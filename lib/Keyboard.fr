@@ -300,7 +300,7 @@ public class HoldKey : Button {
     public HoldKey(string label, Action tap, Action hold, int size, int color)
         : base(label, null, size: size, padding: 14, color: color, pressedColor: 0xff78909c) {
         this.hold = hold;
-        OnClick = v => {
+        OnClick += v => {
             if (!held) { tap(); }
         };
     }

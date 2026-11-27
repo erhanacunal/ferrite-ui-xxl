@@ -41,10 +41,12 @@ public class View {
     public Window Root { get; set; }
 
     // called when the view is tapped (a view with one takes touches)
-    public ClickHandler OnClick { get; set; }
+    public event ClickHandler OnClick;
     // it takes touches without an OnClick too: a control that acts on a
     // tap itself (PerformClick)
     public bool Clickable { get; set; }
+    // it takes taps: an OnClick or Clickable (Android's isClickable)
+    public bool IsClickable => OnClick != null || Clickable;
     // a finger is down on it
     public bool Pressed { get; private set; }
 
@@ -281,7 +283,7 @@ public class View {
         ValueHandler step, Action onEnd) {
         if (old != null) { old.Cancel(); }
         Animator a = new Animator(from, to, duration, step, curve == null ? Curves.FastOutSlowIn : curve);
-        a.OnEnd = onEnd;
+        a.OnEnd += onEnd;
         return a.Start();
     }
 
@@ -579,7 +581,7 @@ public class View {
     // finger is on it and clicked when the finger lifts inside it (not
     // when the touch is cancelled). Disabled: taken, nothing done.
     public virtual bool OnTouch(int action, int x, int y) {
-        if (OnClick == null && !Clickable) { return false; }
+        if (!IsClickable) { return false; }
         if (disabled) { return true; }
         bool inside = x >= 0 && y >= 0 && x < Width && y < Height;
         if (Input.IsDown(action)) {

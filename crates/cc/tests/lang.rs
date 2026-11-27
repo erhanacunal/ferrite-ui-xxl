@@ -4045,7 +4045,7 @@ fn views_record_once_and_take_touches() {
                 a = new Box(0xffff0000);
                 b = new Box(0xff00ff00);
                 around = new Padding(b, all: 3);
-                b.OnClick = v => {
+                b.OnClick += v => {
                     clicks++;
                     b.Recolor(0xff0000ff);
                 };
@@ -4366,7 +4366,7 @@ fn scroll_view_drags_and_flings() {
                 View[] tiles = new View[20];
                 for (int i = 0; i < tiles.Length; i++) {
                     tiles[i] = new Tile();
-                    tiles[i].OnClick = v => { clicks++; };
+                    tiles[i].OnClick += v => { clicks++; };
                 }
                 list = new ScrollView(new Column(children: tiles));
                 window = new Window(list);
@@ -4524,7 +4524,7 @@ fn controls_toggle_choose_and_slide() {
 
             void Main() {
                 box = new CheckBox("Box", onChanged: on => { changes++; });
-                box.OnClick = v => { clicks++; };
+                box.OnClick += v => { clicks++; };
                 group = new RadioGroup(1, v => { Debug.Print(100 + v); });
                 a = new RadioButton("A", group, 1);
                 b = new RadioButton("B", group, 2);
@@ -4661,14 +4661,14 @@ fn gesture_detector_taps_presses_and_scales() {
 
             void Main() {
                 box = new TextView("box");
-                box.OnClick = v => { clicks++; };
+                box.OnClick += v => { clicks++; };
                 g = new GestureDetector(box,
                     onTap: () => { taps++; },
                     onDoubleTap: () => { doubles++; Debug.Print(g.X); },
                     onLongPress: () => { longs++; },
                     onScale: (s, x, y) => { scale = s; fx = x; });
-                g.OnScaleStart = () => { starts++; };
-                g.OnScaleEnd = () => { ends++; };
+                g.OnScaleStart += () => { starts++; };
+                g.OnScaleEnd += () => { ends++; };
                 window = new Window(g);
                 Looper.PostDelayed(10, Next);
             }
@@ -5230,7 +5230,7 @@ fn animations_run_by_frames() {
 
             void Main() {
                 a = new Box();
-                a.OnClick = v => { clicks++; };
+                a.OnClick += v => { clicks++; };
                 window = new Window(new Align(a, -1, -1));
                 Looper.PostDelayed(50, Next);
             }

@@ -280,7 +280,7 @@ class Tile : Container {
 
     public override void OnDraw(Canvas canvas) {
         base.OnDraw(canvas);
-        if (Pressed && Enabled && OnClick != null) {
+        if (Pressed && Enabled && IsClickable) {
             shade.Color = C.Pressed;
             canvas.DrawRoundRect(0, 0, Width, Height, round, round, shade);
         }
@@ -411,7 +411,7 @@ class AppRow : Tile {
             Letter,
             new Expanded(new Column(spacing: 2, crossAxis: CrossAxis.Start, children: new View[] { Title, About }))
         }));
-        OnClick = v => app.ShowApp(Id);
+        OnClick += v => app.ShowApp(Id);
     }
 }
 
@@ -433,7 +433,7 @@ class SizeRow : Tile {
             new Expanded(new Column(spacing: 2, crossAxis: CrossAxis.Start, children: new View[] { Title, Parts })),
             Taken
         }));
-        OnClick = v => app.ShowAppOf(Id);
+        OnClick += v => app.ShowAppOf(Id);
     }
 }
 
@@ -445,9 +445,12 @@ class NetRow : Tile {
     TextView title;
     TextView why;
     string ssid;
+    // the tap's handler: on the row while its network can be joined
+    ClickHandler ask;
 
     public NetRow(Program app) : base(null) {
         this.app = app;
+        ask = v => app.AskPassword(ssid);
         signal = new Icon(Glyph.Wifi, C.Title, size: 40, bare: true);
         title = new TextView("", size: 24, color: C.Title);
         why = new TextView("", size: 18, color: C.Summary);
@@ -468,11 +471,8 @@ class NetRow : Tile {
         why.Text = can ? (n.Secure ? "Secured" : "Open")
             : n.Secure ? "Not supported (WPA2-Personal only)" : "Open networks aren't supported";
         why.TextColor = can ? C.Summary : C.Disabled;
-        if (can) {
-            OnClick = v => app.AskPassword(ssid);
-        } else {
-            OnClick = null;
-        }
+        OnClick -= ask;
+        if (can) { OnClick += ask; }
     }
 }
 
@@ -637,7 +637,7 @@ delegate string Formatter(int value);
 // − under it, from `min` to `max`, going round.
 class Spinner {
     public View View;
-    public SelectHandler OnChanged;
+    public event SelectHandler OnChanged;
     int value;
     int min;
     int max;
@@ -765,7 +765,7 @@ class Program {
             new Expanded(Texts(title, summary, sw.Enabled)),
             sw
         }));
-        if (sw.Enabled) { row.OnClick = v => { sw.Checked = !sw.Checked; }; }
+        if (sw.Enabled) { row.OnClick += v => { sw.Checked = !sw.Checked; }; }
         return row;
     }
 
@@ -851,7 +851,7 @@ class Program {
         TextField field = new TextField(hint: "4.2.2.5, 8.8.8.8", size: 24);
         if (chosen != "auto") { field.Text = chosen; }
         field.Enabled = chosen != "auto";
-        group.OnChanged = v => {
+        group.OnChanged += v => {
             field.Enabled = v == 1;
             if (v == 1) { field.RequestFocus(); }
         };
@@ -886,7 +886,7 @@ class Program {
         TextView scanning = Summary("");
         TextView dns = Summary("");
         Tile dnsRow = new Tile(Texts("DNS servers", dns));
-        dnsRow.OnClick = v => AskDns();
+        dnsRow.OnClick += v => AskDns();
         Column details = new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
             Category("Network details"),
             InfoPref("Signal strength", signal),
@@ -921,7 +921,7 @@ class Program {
             new Expanded(new Column(spacing: 2, crossAxis: CrossAxis.Start, children: new View[] { name, state })),
             forget
         }));
-        current.OnClick = v => {
+        current.OnClick += v => {
             if (Wifi.State == "failed" && Wifi.Ssid != null) { AskPassword(Wifi.Ssid); }
         };
         network.Refresh = () => {
@@ -1141,7 +1141,7 @@ class Program {
         };
         infoRefresh();
         TextView back = new TextView("‹  All apps", size: 20, color: C.Accent);
-        back.OnClick = v => ShowList();
+        back.OnClick += v => ShowList();
         string kind = !first.IsApp ? "Library" : first.Window == "app" ? "App"
             : first.Window == "statusbar" ? "Status bar" : "Home screen";
         return new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
@@ -1225,7 +1225,7 @@ class Program {
         };
         battery.Refresh();
         Switch percent = new Switch(value: Settings.GetBool(Settings.BatteryPercent), color: C.Accent);
-        percent.OnChanged = on => Settings.SetBool(Settings.BatteryPercent, on);
+        percent.OnChanged += on => Settings.SetBool(Settings.BatteryPercent, on);
         return new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
             new Padding(new Column(spacing: 4, crossAxis: CrossAxis.Start, children: new View[] { level, state }),
                 left: 16, top: 8),
@@ -1357,7 +1357,7 @@ class Program {
                 bar
             }))
         }));
-        if (open) { row.OnClick = v => ShowBySize(); }
+        if (open) { row.OnClick += v => ShowBySize(); }
         return row;
     }
 
@@ -1433,7 +1433,7 @@ class Program {
             }
         }
         TextView back = new TextView("‹  Storage", size: 20, color: C.Accent);
-        back.OnClick = v => ShowStorage();
+        back.OnClick += v => ShowStorage();
         PageRows rows = NewRows(storage.Title);
         rows.Add(new Padding(back, left: 16, bottom: 4));
         rows.Add(Category("Apps, by the storage they take"));
@@ -1486,7 +1486,7 @@ class Program {
             }));
         Dialog d = new Dialog(page, "Time zone", "", new SizedBox(height: 380, child: scroll))
             .SetNegativeButton("Cancel");
-        group.OnChanged = z => {
+        group.OnChanged += z => {
             Clock.Zone = z;
             changed();
             d.Dismiss();
@@ -1507,8 +1507,8 @@ class Program {
         Spinner year = new Spinner(now.Year, 2020, 2099, v => v.ToString());
         Spinner month = new Spinner(now.Month, 1, 12, v => DateTime.MonthName(v).Substring(0, 3));
         Spinner day = new Spinner(now.Day, 1, DateTime.DaysInMonth(now.Year, now.Month), v => v.ToString());
-        year.OnChanged = v => { day.Max = DateTime.DaysInMonth(v, month.Value); };
-        month.OnChanged = v => { day.Max = DateTime.DaysInMonth(year.Value, v); };
+        year.OnChanged += v => { day.Max = DateTime.DaysInMonth(v, month.Value); };
+        month.OnChanged += v => { day.Max = DateTime.DaysInMonth(year.Value, v); };
         View pickers = new Row(spacing: 40, mainAxis: MainAxis.Center, children: new View[] {
             day.View, month.View, year.View
         });
@@ -1581,17 +1581,17 @@ class Program {
             time.SummaryView.Text = TimeSummary();
         };
         Action changed = () => { time.Refresh(); };
-        autoSwitch.OnChanged = on => {
+        autoSwitch.OnChanged += on => {
             Clock.Automatic = on;
             changed();
         };
-        h24.OnChanged = on => {
+        h24.OnChanged += on => {
             Clock.Is24Hour = on;
             changed();
         };
-        dateRow.OnClick = v => AskDate(changed);
-        timeRow.OnClick = v => AskTime(changed);
-        zoneRow.OnClick = v => AskZone(changed);
+        dateRow.OnClick += v => AskDate(changed);
+        timeRow.OnClick += v => AskTime(changed);
+        zoneRow.OnClick += v => AskZone(changed);
         time.Refresh();
         return new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
             autoRow,
@@ -1622,7 +1622,7 @@ class Program {
                 color: C.Accent));
         }
         Dialog d = new Dialog(page, "Screen timeout", "", list).SetNegativeButton("Cancel");
-        group.OnChanged = t => {
+        group.OnChanged += t => {
             Settings.SetInt(Settings.ScreenTimeout, t);
             after.Text = TimeoutName(t);
             d.Dismiss();
@@ -1691,16 +1691,16 @@ class Program {
                 : "Frames are drawn in software, by the CPU";
         };
         tell();
-        gpu.OnChanged = on => {
+        gpu.OnChanged += on => {
             Settings.SetBool(Settings.Gpu, on);
             tell();
         };
 
         TextView after = Summary(TimeoutName(Settings.GetInt(Settings.ScreenTimeout, 0)));
         Tile timeoutRow = new Tile(Texts("Screen timeout", after));
-        timeoutRow.OnClick = v => AskTimeout(after);
+        timeoutRow.OnClick += v => AskTimeout(after);
         Switch awake = new Switch(value: Settings.GetBool(Settings.StayAwake, true), color: C.Accent);
-        awake.OnChanged = on => Settings.SetBool(Settings.StayAwake, on);
+        awake.OnChanged += on => Settings.SetBool(Settings.StayAwake, on);
         View awakeRow = SwitchPref("Stay awake while charging", Summary("The screen doesn't sleep by the timeout"), awake);
 
         return new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
@@ -1725,7 +1725,7 @@ class Program {
                 s.SummaryView
             }))
         }), radius: 36, padding: 20);
-        t.OnClick = v => Show(s);
+        t.OnClick += v => Show(s);
         return t;
     }
 

@@ -35,7 +35,7 @@ public class Snackbar {
     public int Duration { get; set; }
     // called once it is dismissed (its time up, Dismiss, its action,
     // another snackbar in its place)
-    public Action OnDismissed { get; set; }
+    public event Action OnDismissed;
 
     public bool Showing => showing;
     // what it shows
@@ -67,7 +67,7 @@ public class Snackbar {
     public Snackbar SetAction(string text, ClickHandler onClick) {
         if (action == null) {
             action = new TextView(text, size: 22, color: 0xff8c9eff);
-            action.OnClick = v => {
+            action.OnClick += v => {
                 if (onClick != null) { onClick(v); }
                 Dismiss();
             };
