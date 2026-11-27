@@ -259,7 +259,9 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
 - `examples/` — programs. `examples/settings`: the system's Settings app
   (Android's tablet layout: sections on the left, a section's preferences
   on the right: Network & internet, Display, Date & time, Apps, Battery,
-  Storage, About tablet; golden tests `settings`, `apps`).
+  Storage, About tablet; the pages with lists (networks, apps, apps by
+  size) a RecyclerView of `PageRows`: the page's views and recycled
+  rows; golden tests `settings`, `apps`).
 
 ## Commands
 

@@ -96,6 +96,17 @@ class Icon : View {
         }
     }
 
+    // its glyph's color (a bare one's), its disc's
+    public int Color {
+        get { return color; }
+        set {
+            if (color != value) {
+                color = value;
+                Invalidate();
+            }
+        }
+    }
+
     public Icon(int glyph, int color, int size = 40, bool bare = false) {
         this.glyph = glyph;
         this.color = color;
@@ -291,13 +302,177 @@ class Section {
     public Action Refresh;
     // called each time the section shows (its page made)
     public Action Shown;
+    // its page is a list: Make gives a RecyclerView, its title in it (not
+    // a few rows a ScrollView holds)
+    public bool List;
 
-    public Section(string title, string summary, int glyph, int color, Func make) {
+    public Section(string title, string summary, int glyph, int color, Func make, bool list = false) {
         Title = title;
         Summary = summary;
         Glyph = glyph;
         Color = color;
         Make = make;
+        List = list;
+    }
+}
+
+public delegate void RowBinder(View view, int kind, int item);
+
+// A page as Android's Settings has one (a PreferenceFragment's
+// RecyclerView): views that are what they are (a title, a preference:
+// each of a type of its own) and, among them, rows of a kind bound to an
+// item as they show (an app, a network: their views recycled).
+class PageRows : Adapter {
+    int[] kinds = new int[32];
+    int[] items = new int[32];
+    int n;
+    View[] views = new View[16];
+    int own;
+    ItemCreator create;
+    RowBinder bind;
+
+    public PageRows(ItemCreator create, RowBinder bind) {
+        this.create = create;
+        this.bind = bind;
+    }
+
+    public override int Count => n;
+
+    // the rows again from none (a view added before keeps its type)
+    public void Clear() {
+        n = 0;
+    }
+
+    // `view` as the next row
+    public void Add(View view) {
+        int k = -1;
+        for (int i = 0; i < own; i++) {
+            if (views[i] == view) { k = i; }
+        }
+        if (k < 0) {
+            if (own == views.Length) {
+                View[] more = new View[own * 2];
+                for (int i = 0; i < own; i++) { more[i] = views[i]; }
+                views = more;
+            }
+            views[own] = view;
+            k = own;
+            own++;
+        }
+        Push(-1 - k, 0);
+    }
+
+    // a row of `kind` (0 on) showing `item`
+    public void AddRow(int kind, int item) {
+        Push(kind, item);
+    }
+
+    void Push(int kind, int item) {
+        if (n == kinds.Length) {
+            int[] k = new int[n * 2];
+            int[] t = new int[n * 2];
+            for (int i = 0; i < n; i++) {
+                k[i] = kinds[i];
+                t[i] = items[i];
+            }
+            kinds = k;
+            items = t;
+        }
+        kinds[n] = kind;
+        items[n] = item;
+        n++;
+    }
+
+    public override int ViewType(int position) {
+        return kinds[position];
+    }
+
+    public override View Create(int type) {
+        return type < 0 ? views[-1 - type] : create(type);
+    }
+
+    public override void Bind(View view, int position) {
+        if (kinds[position] >= 0) { bind(view, kinds[position], items[position]); }
+    }
+}
+
+// An app's row in Apps: its icon, its name, what it is (a tap: its info).
+class AppRow : Tile {
+    public LetterIcon Letter;
+    public TextView Title;
+    public TextView About;
+    public string Id;
+
+    public AppRow(Program app) : base(null) {
+        Letter = new LetterIcon("?", "?");
+        Title = new TextView("", size: 24, color: C.Title);
+        About = new TextView("", size: 18, color: C.Summary);
+        Add(new Row(spacing: 20, children: new View[] {
+            Letter,
+            new Expanded(new Column(spacing: 2, crossAxis: CrossAxis.Start, children: new View[] { Title, About }))
+        }));
+        OnClick = v => app.ShowApp(Id);
+    }
+}
+
+// An app's row in Storage's apps by size: what it takes at its end.
+class SizeRow : Tile {
+    public LetterIcon Letter;
+    public TextView Title;
+    public TextView Parts;
+    public TextView Taken;
+    public string Id;
+
+    public SizeRow(Program app) : base(null) {
+        Letter = new LetterIcon("?", "?");
+        Title = new TextView("", size: 24, color: C.Title);
+        Parts = new TextView("", size: 18, color: C.Summary);
+        Taken = new TextView("", size: 18, color: C.Summary);
+        Add(new Row(spacing: 20, children: new View[] {
+            Letter,
+            new Expanded(new Column(spacing: 2, crossAxis: CrossAxis.Start, children: new View[] { Title, Parts })),
+            Taken
+        }));
+        OnClick = v => app.ShowAppOf(Id);
+    }
+}
+
+// A network's row in the list: its signal (a lock if it has a password),
+// its name; a tap asks for the password.
+class NetRow : Tile {
+    Program app;
+    Icon signal;
+    TextView title;
+    TextView why;
+    string ssid;
+
+    public NetRow(Program app) : base(null) {
+        this.app = app;
+        signal = new Icon(Glyph.Wifi, C.Title, size: 40, bare: true);
+        title = new TextView("", size: 24, color: C.Title);
+        why = new TextView("", size: 18, color: C.Summary);
+        Add(new Row(spacing: 20, children: new View[] {
+            signal,
+            new Expanded(new Column(spacing: 2, crossAxis: CrossAxis.Start, children: new View[] { title, why }))
+        }));
+    }
+
+    public void Set(WifiNetwork n) {
+        ssid = n.Ssid;
+        bool can = n.Supported;
+        signal.Color = can ? C.Title : C.Disabled;
+        signal.Level = n.Bars;
+        signal.Locked = n.Secure;
+        title.Text = n.Ssid;
+        title.TextColor = can ? C.Title : C.Disabled;
+        why.Text = can ? (n.Secure ? "Secured" : "Open")
+            : n.Secure ? "Not supported (WPA2-Personal only)" : "Open networks aren't supported";
+        why.TextColor = can ? C.Summary : C.Disabled;
+        if (can) {
+            OnClick = v => app.AskPassword(ssid);
+        } else {
+            OnClick = null;
+        }
     }
 }
 
@@ -310,13 +485,19 @@ class LetterIcon : View {
     int size;
 
     public LetterIcon(string label, string id, int size = 40) {
+        this.size = size;
+        Set(label, id);
+    }
+
+    // another app's (a recycled row's)
+    public void Set(string label, string id) {
         letter = label.Length > 0 ? label.Substring(0, 1).ToUpper() : "?";
         int[] colors = new int[] { 0xff8ab4f8, 0xff81c995, 0xfffdd663, 0xfff28b82, 0xffc58af9, 0xff78d9ec,
             0xfffcad70, 0xffff8bcb };
         int h = 0;
         for (int i = 0; i < id.Length; i++) { h = h * 31 + id[i]; }
         color = colors[(h % colors.Length + colors.Length) % colors.Length];
-        this.size = size;
+        Invalidate();
     }
 
     public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
@@ -522,6 +703,51 @@ class Program {
         return new Padding(new TextView(text, size: 18, color: C.Accent), left: 16, top: 24, bottom: 4);
     }
 
+    // a list page's rows, its title first (as a ScrollView's page has it)
+    PageRows NewRows(string title) {
+        PageRows rows = new PageRows(CreateRow, BindRow);
+        rows.Add(new Padding(Header(title), left: 16, bottom: 8));
+        return rows;
+    }
+
+    // the room after a page's last row
+    View PageEnd() {
+        return new SizedBox(height: 32);
+    }
+
+    // the kinds of the list pages' rows
+    public static int AppKind => 0;
+    public static int NetKind => 1;
+    public static int SizeKind => 2;
+
+    View CreateRow(int kind) {
+        if (kind == Program.AppKind) { return new AppRow(this); }
+        if (kind == Program.NetKind) { return new NetRow(this); }
+        return new SizeRow(this);
+    }
+
+    void BindRow(View view, int kind, int item) {
+        if (kind == Program.AppKind) {
+            AppRow r = (AppRow)view;
+            PackageInfo p = listed[item];
+            r.Id = p.Id;
+            r.Letter.Set(p.Label, p.Id);
+            r.Title.Text = p.Label;
+            r.About.Text = AppSummary(p);
+        } else if (kind == Program.NetKind) {
+            ((NetRow)view).Set(networks[item]);
+        } else {
+            SizeRow r = (SizeRow)view;
+            PackageInfo p = bySize[item];
+            r.Id = p.Id;
+            r.Letter.Set(p.Label, p.Id);
+            r.Title.Text = p.Label;
+            r.Parts.Text = p.IsInstalled ? $"app {KbText(Kb(p.Size))}, data {KbText(Kb(p.DataSize))}"
+                : $"data {KbText(Kb(p.DataSize))}";
+            r.Taken.Text = KbText(Kb(Taken(p)));
+        }
+    }
+
     // a title and a summary under it (none if null)
     View Texts(string title, TextView summary, bool enabled = true) {
         TextView t = new TextView(title, size: 24, color: enabled ? C.Title : C.Disabled);
@@ -577,25 +803,9 @@ class Program {
         return v == null ? none : v;
     }
 
-    // a network's row in the list: its signal (a lock if it has a
-    // password), its name; a tap asks for the password
-    View NetworkRow(WifiNetwork n) {
-        Icon icon = new Icon(Glyph.Wifi, n.Supported ? C.Title : C.Disabled, size: 40, bare: true);
-        icon.Level = n.Bars;
-        icon.Locked = n.Secure;
-        string why = n.Supported ? (n.Secure ? "Secured" : "Open")
-            : n.Secure ? "Not supported (WPA2-Personal only)" : "Open networks aren't supported";
-        Tile row = new Tile(new Row(spacing: 20, children: new View[] {
-            icon,
-            new Expanded(Texts(n.Ssid, Summary(why, n.Supported), n.Supported))
-        }));
-        if (n.Supported) { row.OnClick = v => AskPassword(n.Ssid); }
-        return row;
-    }
-
     // Android's password dialog: the network's name, the password (dots,
     // or shown), Cancel / Connect
-    void AskPassword(string ssid) {
+    public void AskPassword(string ssid) {
         TextField field = new TextField(hint: "Password", size: 24);
         field.Password = true;
         CheckBox show = new CheckBox("Show password", false, on => { field.Password = !on; }, size: 20,
@@ -688,13 +898,32 @@ class Program {
             Category("Remote access"),
             InfoPref("HTTP API", api)
         });
-        Column list = new Column(crossAxis: CrossAxis.Stretch);
-        string listed = "";
+        // the page: the networks' rows among the others
+        View wifi = Category("Wi-Fi");
+        View end = PageEnd();
+        View title = new Padding(Header(network.Title), left: 16, bottom: 8);
+        PageRows rows = new PageRows(CreateRow, BindRow);
+        RecyclerView page = new RecyclerView(rows);
+        string shownKey = "";
         Button refresh = new Button("Refresh", v => {
             if (Wifi.Scan()) { network.Refresh(); }
         }, size: 18, padding: 8, color: 0, pressedColor: C.Pressed);
         refresh.TextColor = C.Accent;
         refresh.RippleColor = 0x33d0bcff;
+        View available = new Row(children: new View[] {
+            new Expanded(Category("Available networks")),
+            new Padding(scanning, top: 16),
+            new Padding(refresh, top: 16)
+        });
+        // the saved network; a tap when it failed asks for the password again
+        Tile current = new Tile(new Row(spacing: 20, children: new View[] {
+            icon,
+            new Expanded(new Column(spacing: 2, crossAxis: CrossAxis.Start, children: new View[] { name, state })),
+            forget
+        }));
+        current.OnClick = v => {
+            if (Wifi.State == "failed" && Wifi.Ssid != null) { AskPassword(Wifi.Ssid); }
+        };
         network.Refresh = () => {
             bool can = Wifi.Available;
             string ssid = Wifi.Ssid;
@@ -722,45 +951,48 @@ class Program {
             WifiNetwork[] found = Wifi.Networks();
             string key = Or(ssid, "") + "|" + Wifi.Scans;
             foreach (WifiNetwork n in found) { key = key + "|" + n.Ssid + n.Bars; }
-            if (key != listed) {
-                listed = key;
-                list.RemoveAll();
+            if (key != shownKey) {
+                shownKey = key;
+                int k = 0;
                 foreach (WifiNetwork n in found) {
-                    if (n.Ssid != ssid) { list.Add(NetworkRow(n)); }
+                    if (n.Ssid != ssid) { k++; }
                 }
+                networks = new WifiNetwork[k];
+                k = 0;
+                foreach (WifiNetwork n in found) {
+                    if (n.Ssid != ssid) {
+                        networks[k] = n;
+                        k++;
+                    }
+                }
+                rows.Clear();
+                rows.Add(title);
+                rows.Add(wifi);
+                rows.Add(current);
+                rows.Add(dnsRow);
+                rows.Add(available);
+                for (int i = 0; i < networks.Length; i++) { rows.AddRow(Program.NetKind, i); }
+                rows.Add(details);
+                rows.Add(end);
+                rows.NotifyChanged();
             }
             dns.Text = DnsSummary();
             network.SummaryView.Text = NetworkSummary();
         };
-        // the saved network; a tap when it failed asks for the password again
-        Tile current = new Tile(new Row(spacing: 20, children: new View[] {
-            icon,
-            new Expanded(new Column(spacing: 2, crossAxis: CrossAxis.Start, children: new View[] { name, state })),
-            forget
-        }));
-        current.OnClick = v => {
-            if (Wifi.State == "failed" && Wifi.Ssid != null) { AskPassword(Wifi.Ssid); }
-        };
         network.Refresh();
-        return new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
-            Category("Wi-Fi"),
-            current,
-            dnsRow,
-            new Row(children: new View[] {
-                new Expanded(Category("Available networks")),
-                new Padding(scanning, top: 16),
-                new Padding(refresh, top: 16)
-            }),
-            list,
-            details
-        });
+        return page;
     }
+
+    // the networks listed (the network page's rows)
+    WifiNetwork[] networks = new WifiNetwork[0];
 
     // --- Apps ---
 
     Section apps;
     // the section's page: the list, or an app's info
-    Wrapper appsPage;
+    RecyclerView appsList;
+    // the apps listed, in the list's order
+    PackageInfo[] listed = new PackageInfo[0];
     // the app whose info shows (null: the list)
     string infoId;
     // its info's numbers read again
@@ -772,16 +1004,7 @@ class Program {
         return $"{where}, {PackageInfo.SizeText(p.Size + p.DataSize)}{running}";
     }
 
-    View AppRow(PackageInfo p) {
-        Tile row = new Tile(new Row(spacing: 20, children: new View[] {
-            new LetterIcon(p.Label, p.Id),
-            new Expanded(Texts(p.Label, Summary(AppSummary(p))))
-        }));
-        row.OnClick = v => ShowApp(p.Id);
-        return row;
-    }
-
-    View AppsList() {
+    PageRows AppsRows() {
         PackageInfo[] all = PackageManager.GetInstalledPackages();
         // by label (insertion: a few)
         for (int i = 1; i < all.Length; i++) {
@@ -793,42 +1016,55 @@ class Program {
             }
             all[j] = p;
         }
-        Column launchable = new Column(crossAxis: CrossAxis.Stretch);
-        Column system = new Column(crossAxis: CrossAxis.Stretch);
+        // the apps one can open, then the system's
+        listed = new PackageInfo[all.Length];
         int n = 0;
         foreach (PackageInfo p in all) {
             if (p.IsLaunchable) {
-                launchable.Add(AppRow(p));
+                listed[n] = p;
                 n++;
-            } else {
-                system.Add(AppRow(p));
+            }
+        }
+        int k = n;
+        foreach (PackageInfo p in all) {
+            if (!p.IsLaunchable) {
+                listed[k] = p;
+                k++;
             }
         }
         apps.SummaryView.Text = n == 1 ? "1 app" : $"{n} apps";
-        return new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
-            Category($"Apps ({n})"),
-            launchable,
-            Category("System"),
-            system
-        });
+        PageRows rows = NewRows(apps.Title);
+        rows.Add(Category($"Apps ({n})"));
+        for (int i = 0; i < n; i++) { rows.AddRow(Program.AppKind, i); }
+        rows.Add(Category("System"));
+        for (int i = n; i < listed.Length; i++) { rows.AddRow(Program.AppKind, i); }
+        rows.Add(PageEnd());
+        return rows;
     }
 
     void ShowList() {
         infoId = null;
         infoRefresh = null;
-        appsPage.RemoveAll();
-        appsPage.Add(AppsList());
+        appsList.Adapter = AppsRows();
     }
 
-    void ShowApp(string id) {
+    // the app's info, in Apps (from Storage's apps too)
+    public void ShowAppOf(string id) {
+        Show(apps);
+        ShowApp(id);
+    }
+
+    public void ShowApp(string id) {
         PackageInfo p = PackageManager.GetPackageInfo(id);
         if (p == null) {
             ShowList();
             return;
         }
         infoId = id;
-        appsPage.RemoveAll();
-        appsPage.Add(AppInfo(p));
+        PageRows rows = NewRows(apps.Title);
+        rows.Add(AppInfo(p));
+        rows.Add(PageEnd());
+        appsList.Adapter = rows;
     }
 
     // an action under the app's name: dimmed when it can't be done
@@ -936,12 +1172,12 @@ class Program {
     }
 
     View AppsSection() {
-        appsPage = new Wrapper();
+        appsList = new RecyclerView();
         apps.Refresh = () => {
             if (infoRefresh != null) { infoRefresh(); }
         };
         ShowList();
-        return appsPage;
+        return appsList;
     }
 
     // --- Battery ---
@@ -1075,7 +1311,9 @@ class Program {
 
     Section storage;
     // the section's page: the parts, or the apps by size
-    Wrapper storagePage;
+    RecyclerView storageList;
+    // the apps by size, the most first
+    PackageInfo[] bySize = new PackageInfo[0];
 
     // `kb` KiB as Android tells sizes
     string KbText(int kb) {
@@ -1125,12 +1363,14 @@ class Program {
 
     // Android's Storage: what is used of it, by what
     void ShowStorage() {
-        storagePage.RemoveAll();
+        PageRows rows = NewRows(storage.Title);
         int total = Device.InfoInt(Device.StorageTotal);
         int free = Device.InfoInt(Device.StorageFree);
         storage.SummaryView.Text = StorageSummary();
         if (total <= 0) {
-            storagePage.Add(new Padding(Summary("The device's storage can't be read."), left: 16, top: 8));
+            rows.Add(new Padding(Summary("The device's storage can't be read."), left: 16, top: 8));
+            rows.Add(PageEnd());
+            storageList.Adapter = rows;
             return;
         }
         int used = total - free;
@@ -1146,7 +1386,7 @@ class Program {
         UsageBar bar = new UsageBar(height: 16);
         bar.Set(new float[] { appsKb / all, dataKb / all, systemKb / all, otherKb / all },
             new int[] { C.AppsPart, C.DataPart, C.SystemPart, C.OtherPart });
-        storagePage.Add(new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
+        rows.Add(new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
             new Padding(new Column(spacing: 4, crossAxis: CrossAxis.Stretch, children: new View[] {
                 new TextView(KbText(used), size: 44, color: C.Title),
                 Summary($"used of {KbText(total)}"),
@@ -1162,6 +1402,8 @@ class Program {
                 + "system's journal and files no app owns. The system's own apps are in the firmware."),
                 left: 16, right: 16, top: 16)
         }));
+        rows.Add(PageEnd());
+        storageList.Adapter = rows;
     }
 
     // the apps that take storage, the most first (Android's Storage > Apps)
@@ -1177,37 +1419,33 @@ class Program {
             }
             all[j] = p;
         }
-        Column rows = new Column(crossAxis: CrossAxis.Stretch);
+        // those that take some
+        int k = 0;
         foreach (PackageInfo p in all) {
-            if (Taken(p) == 0) { continue; }
-            string id = p.Id;
-            string parts = p.IsInstalled ? $"app {KbText(Kb(p.Size))}, data {KbText(Kb(p.DataSize))}"
-                : $"data {KbText(Kb(p.DataSize))}";
-            Tile row = new Tile(new Row(spacing: 20, children: new View[] {
-                new LetterIcon(p.Label, id),
-                new Expanded(Texts(p.Label, Summary(parts))),
-                new TextView(KbText(Kb(Taken(p))), size: 18, color: C.Summary)
-            }));
-            row.OnClick = v => {
-                Show(apps);
-                ShowApp(id);
-            };
-            rows.Add(row);
+            if (Taken(p) > 0) { k++; }
+        }
+        bySize = new PackageInfo[k];
+        k = 0;
+        foreach (PackageInfo p in all) {
+            if (Taken(p) > 0) {
+                bySize[k] = p;
+                k++;
+            }
         }
         TextView back = new TextView("‹  Storage", size: 20, color: C.Accent);
         back.OnClick = v => ShowStorage();
-        storagePage.RemoveAll();
-        storagePage.Add(new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
-            new Padding(back, left: 16, bottom: 4),
-            Category("Apps, by the storage they take"),
-            rows
-        }));
+        PageRows rows = NewRows(storage.Title);
+        rows.Add(new Padding(back, left: 16, bottom: 4));
+        rows.Add(Category("Apps, by the storage they take"));
+        for (int i = 0; i < bySize.Length; i++) { rows.AddRow(Program.SizeKind, i); }
+        rows.Add(PageEnd());
+        storageList.Adapter = rows;
     }
 
     View StorageSection() {
-        storagePage = new Wrapper();
+        storageList = new RecyclerView();
         storage.Shown = ShowStorage;
-        return storagePage;
+        return storageList;
     }
 
     // --- Date & time ---
@@ -1239,12 +1477,13 @@ class Program {
 
     void AskZone(Action changed) {
         RadioGroup group = new RadioGroup(Clock.Zone);
-        Column list = new Column(crossAxis: CrossAxis.Stretch);
-        for (int i = 0; i < zones.Length; i++) {
-            list.Add(new RadioButton(ZoneName(zones[i]), group, zones[i], size: 22,
-                color: C.Accent));
-        }
-        ScrollView scroll = new ScrollView(list);
+        RecyclerView scroll = new RecyclerView(new ItemAdapter(zones.Length,
+            t => new RadioButton("", group, -100000, size: 22, color: C.Accent),
+            (v, i) => {
+                RadioButton b = (RadioButton)v;
+                b.Text = ZoneName(zones[i]);
+                b.Value = zones[i];
+            }));
         Dialog d = new Dialog(page, "Time zone", "", new SizedBox(height: 380, child: scroll))
             .SetNegativeButton("Cancel");
         group.OnChanged = z => {
@@ -1253,12 +1492,12 @@ class Program {
             d.Dismiss();
         };
         d.Show();
-        // the zone chosen in the middle, once the list has its size
+        // the zone chosen in the middle
         int at = 0;
         for (int i = 0; i < zones.Length; i++) {
             if (zones[i] == Clock.Zone) { at = i; }
         }
-        Looper.PostFrame(() => { scroll.Offset = int.Max(0, at * list.Height / zones.Length - 160); });
+        scroll.ScrollToPosition(at, 160);
     }
 
     // the date picked (Android's: day, month, year), set as the time
@@ -1490,12 +1729,14 @@ class Program {
         return t;
     }
 
-    void Show(Section s) {
+    public void Show(Section s) {
         if (shown == s) { return; }
         if (shown != null) { shown.Entry.Color = 0; }
         shown = s;
         s.Entry.Color = C.Chosen;
-        if (s.Page == null) {
+        if (s.Page == null && s.List) {
+            s.Page = s.Make();
+        } else if (s.Page == null) {
             s.Page = new ScrollView(new Padding(new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
                 new Padding(Header(s.Title), left: 16, bottom: 8),
                 s.Make()
@@ -1517,7 +1758,7 @@ class Program {
             Looper.Quit();
         }
         // the apps' list again (one shows the app's info: refreshed anyway)
-        if (Input.IsPackagesChanged(what) && appsPage != null && infoId == null) { ShowList(); }
+        if (Input.IsPackagesChanged(what) && appsList != null && infoId == null) { ShowList(); }
         if (Input.IsPackagesChanged(what) && shown == storage) { ShowStorage(); }
         if (Input.IsVolumeChanged(what)) {
             sound.SummaryView.Text = SoundSummary();
@@ -1526,11 +1767,11 @@ class Program {
     }
 
     void Main() {
-        network = new Section("Network & internet", NetworkSummary(), Glyph.Wifi, C.Network, Network);
+        network = new Section("Network & internet", NetworkSummary(), Glyph.Wifi, C.Network, Network, list: true);
         sound = new Section("Sound", SoundSummary(), Glyph.Sound, C.Sound, SoundPage);
         time = new Section("Date & time", TimeSummary(), Glyph.Clock, C.Time, DateTimePage);
-        apps = new Section("Apps", "Installed apps, their storage", Glyph.Apps, C.Apps, AppsSection);
-        storage = new Section("Storage", StorageSummary(), Glyph.Storage, C.Storage, StorageSection);
+        apps = new Section("Apps", "Installed apps, their storage", Glyph.Apps, C.Apps, AppsSection, list: true);
+        storage = new Section("Storage", StorageSummary(), Glyph.Storage, C.Storage, StorageSection, list: true);
         battery = new Section("Battery", BatterySummary(), Glyph.Battery, C.Battery, BatteryPage);
         about = new Section("About tablet", Known(Device.Model), Glyph.About, C.About, AboutPage);
         sections = new Section[] {

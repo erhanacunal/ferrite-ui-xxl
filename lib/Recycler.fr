@@ -124,8 +124,9 @@ public class RecyclerView : Scroller {
     private int kinds;
     // the data changed: everything shown is bound again at the layout
     private bool changed;
-    // ScrollToPosition's item (-1: none)
+    // ScrollToPosition's item (-1: none) and where it goes
     private int jump = -1;
+    private int jumpAt;
 
     // called after it scrolled: the first item in sight
     public ScrollHandler OnScroll { get; set; }
@@ -183,10 +184,12 @@ public class RecyclerView : Scroller {
         return shown[position - first];
     }
 
-    // Shows item `position` at the start (as near as the end allows).
-    public void ScrollToPosition(int position) {
+    // Shows item `position` at the start, or `offset` pixels from it (as
+    // near as the ends allow; Android's scrollToPositionWithOffset).
+    public void ScrollToPosition(int position, int offset = 0) {
         StopFling();
         jump = position;
+        jumpAt = offset;
         RequestLayout();
     }
 
@@ -222,9 +225,12 @@ public class RecyclerView : Scroller {
         }
     }
 
-    // as wide as the list (horizontal: as tall), as long as it likes
+    // as wide as the list (horizontal: as tall), as long as it likes; a
+    // view not Visible takes no room (as in a Column)
     private void Measure(View v) {
-        if (Horizontal) {
+        if (!v.Visible) {
+            v.Layout(0, 0, 0, 0);
+        } else if (Horizontal) {
             v.Layout(0, View.Unbounded, Height, Height);
         } else {
             v.Layout(Width, Width, 0, View.Unbounded);
@@ -258,7 +264,7 @@ public class RecyclerView : Scroller {
         int at = showing > 0 ? Start(shown[0]) : anchor;
         if (jump >= 0) {
             first = jump;
-            at = 0;
+            at = jumpAt;
             jump = -1;
             changed = true;
         }
@@ -275,8 +281,9 @@ public class RecyclerView : Scroller {
             Put(shown[i], at);
             at = End(shown[i]) + spacing;
         }
-        // the end in, the start in
+        // the room filled both ways, the end in, the start in
         FillEnd(Room);
+        FillStart(0);
         if (showing > 0 && first + showing == n && End(shown[showing - 1]) < Room) {
             Shift(End(shown[showing - 1]) - Room);
         }

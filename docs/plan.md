@@ -1609,12 +1609,25 @@ opaque.
   the ScrollView 3.76-4.03 ms (365-554 us); the GPU the same (~2.0 ms,
   ~2250 tiles): the list walks the 8 rows in sight, the ScrollView all
   41.
+- 2026-11-27: Settings' lists on RecyclerView, as Android's Settings
+  (a PreferenceFragment is a RecyclerView): Network & internet, Apps
+  (the list and an app's info) and Storage are a RecyclerView each,
+  their rows a `PageRows` adapter: the page's own views (title,
+  categories, preferences: a view type each, the same view back) and,
+  among them, the networks', apps' and apps-by-size rows (`NetRow`,
+  `AppRow`, `SizeRow`) bound to an item and recycled. The time zones'
+  dialog: RadioButtons recycled (`RadioButton.Value` settable), the
+  chosen one shown by `ScrollToPosition(at, 160)`. RecyclerView: an
+  offset for `ScrollToPosition` (Android's WithOffset), the room filled
+  before the first item too, a view not `Visible` takes no room. The
+  short pages stay ScrollViews. Golden `settings` the same pixels;
+  `apps` only the sizes.
 
 ## Next steps
 
 1. Views next: RecyclerView's grid, smooth scrolling to an item,
-   items' animations; Settings' long lists on it (done: `Scroller`,
-   RecyclerView, measured on the board); a node whose box is outside the
+   items' animations (done: `Scroller`, RecyclerView, measured on the
+   board, Settings' lists on it); a node whose box is outside the
    clip skipped in gfx's walk; (done: sound, the volume keys; the selection's handles; an
    IME's composing text). The display side:
    the triangle count (~1.3 us each, CPU + GP + PP: small round shapes

@@ -179,7 +179,14 @@ public class RadioButton : CompoundButton {
     private RadioGroup group;
     private int choice;
 
-    public int Value => choice;
+    // the choice it stands for (set: another one, as a recycled row's)
+    public int Value {
+        get { return choice; }
+        set {
+            choice = value;
+            Checked = group != null ? group.Value == choice : Checked;
+        }
+    }
 
     public RadioButton(string text = "", RadioGroup group = null, int value = 0, int size = 24, int padding = 8,
         int color = 0xff5c6bc0) : base(text, false, null, size, padding, color) {
