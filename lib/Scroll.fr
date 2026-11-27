@@ -32,33 +32,32 @@ public class ScrollThumb : View {
     }
 }
 
-// A child longer than the room there is, moved under a finger (Flutter's
-// SingleChildScrollView): the child is as wide as the view and as tall as
-// it likes (`horizontal`: as tall, and as wide as it likes), and shows
-// from Offset on. Scrolling moves the child's box: nothing is drawn again.
+// What scrolls under a finger along one axis (the part of Android's
+// ScrollView and RecyclerView that is the same: the touch, the fling,
+// the stretch past an end, the thumb). A subclass moves what it shows:
+// MoveBy, from Position; its content is its first child (Content), the
+// thumb is added after it.
 //
 // Touches, as Flutter's drag recognizer has them (monodrag.dart, through
 // ferrite-ui-xl's): a finger down goes to the views inside as ever; once
 // it has moved more than Gesture.TouchSlop along the axis the touch is the
-// scroll's (the view inside is told Input.Cancel: no tap) and the child
+// scroll's (the view inside is told Input.Cancel: no tap) and the content
 // follows the finger from there. A view inside that claims the touch
 // first (View.Claim: another ScrollView, on its own axis or the same)
-// keeps it. Lifted while moving, the finger flings the child on: its
+// keeps it. Lifted while moving, the finger flings the content on: its
 // velocity falls off to 1/e every 330 ms until it is under 20 pixels a
 // second or an end is reached; a touch stops a fling and scrolls at once.
 //
 // Past an end, Android's stretch (Android 12's EdgeEffect, Flutter's
 // StretchingOverscrollIndicator): a finger pulling on beyond it stretches
-// the child along the axis from that end (its ScaleY / ScaleX about its
+// the content along the axis from that end (its ScaleY / ScaleX about its
 // edge there: no drawing again), less the further it goes; let go, it
 // springs back. A fling that reaches an end stretches it as much as its
 // speed says, and back. The thumb (ScrollBar) shows while it scrolls and
-// fades 300 ms after: its length is the part shown, its place the offset.
-public class ScrollView : Wrapper {
+// fades 300 ms after (PlaceThumb: its length the part shown, its place
+// how far it is scrolled).
+public abstract class Scroller : Wrapper {
     private bool horizontal;
-    private int offset;
-    // the most Offset can be
-    private int limit;
     // a touch is followed; it scrolls; a view inside claimed it
     private bool tracking;
     private bool dragging;
@@ -85,15 +84,12 @@ public class ScrollView : Wrapper {
     private bool fadePosted;
     private Animator fade;
 
-    // how much a pull stretches the child at most (1 + this)
+    // how much a pull stretches the content at most (1 + this)
     public float MaxStretch { get; set; }
     // the spring back from a stretch: radians a second (critically damped)
     public float Spring { get; set; }
 
-    // called after every change of Offset
-    public ScrollHandler OnScroll { get; set; }
-
-    public ScrollView(View child = null, bool horizontal = false) : base(child) {
+    public Scroller(View content, bool horizontal) : base(content) {
         this.horizontal = horizontal;
         MaxStretch = 0.2;
         Spring = 14;
@@ -102,16 +98,18 @@ public class ScrollView : Wrapper {
         Add(thumb);
     }
 
-    // how far the child is scrolled: 0 .. MaxOffset
-    public int Offset {
-        get { return offset; }
-        set {
-            flinging = false;
-            MoveBy(value - offset);
-        }
-    }
+    // Scrolls by `delta` (pixels along the axis, > 0 towards the end) as
+    // far as there is: what was left over (0: all). Calls Shown when it
+    // moved.
+    public abstract int MoveBy(int delta);
 
-    public int MaxOffset => limit;
+    // where it is along the axis, in pixels (a fling counts from here)
+    public abstract int Position { get; }
+
+    // it can scroll (a drag starts only then)
+    public abstract bool Scrollable { get; }
+
+    public bool Horizontal => horizontal;
     public bool Flinging => flinging;
 
     // how far past an end (the finger's pixels): < 0 before the start
@@ -132,42 +130,26 @@ public class ScrollView : Wrapper {
     }
 
     // the room along the axis
-    private int Room => horizontal ? Width : Height;
+    public int Room => horizontal ? Width : Height;
 
-    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
-        View c = Child;
-        if (c == thumb || c == null || !c.Visible) {
-            SetSize(0, 0);
-            limit = 0;
-            offset = 0;
-            thumb.Layout(0, 0, 0, 0);
-            return;
+    // what scrolls: the first child (null: none)
+    public View Content {
+        get {
+            View c = Child;
+            if (c == thumb) { return null; }
+            return c;
         }
-        if (horizontal) {
-            c.Layout(0, View.Unbounded, minHeight, maxHeight);
-        } else {
-            c.Layout(minWidth, maxWidth, 0, View.Unbounded);
-        }
-        SetSize(c.Width, c.Height);
-        limit = int.Max(0, horizontal ? c.Width - Width : c.Height - Height);
-        offset = View.Clamp(offset, 0, limit);
-        Put();
     }
 
-    private void Put() {
-        View c = Child;
-        if (c == null || c == thumb) { return; }
-        if (horizontal) {
-            c.MoveTo(-offset, 0);
-        } else {
-            c.MoveTo(0, -offset);
-        }
-        PlaceThumb();
+    // A fling stops where it is.
+    public void StopFling() {
+        flinging = false;
     }
 
-    // the thumb: as long as the part shown is of the whole (48 px at
-    // least), as far along as the offset is
-    private void PlaceThumb() {
+    // The thumb for `offset` of `limit` (pixels along the axis; 0: none):
+    // as long as the part shown is of the whole (48 px at least), as far
+    // along as the offset is.
+    public void PlaceThumb(int offset, int limit) {
         int room = Room;
         if (limit <= 0 || room <= 0) {
             thumb.Layout(0, 0, 0, 0);
@@ -188,21 +170,8 @@ public class ScrollView : Wrapper {
         }
     }
 
-    // Scrolls by `delta` as far as there is: what was left over (0: all).
-    private int MoveBy(int delta) {
-        int to = View.Clamp(offset + delta, 0, limit);
-        int rest = offset + delta - to;
-        if (to != offset) {
-            offset = to;
-            Put();
-            Shown();
-            if (OnScroll != null) { OnScroll(offset); }
-        }
-        return rest;
-    }
-
-    // A finger's `delta` (of Offset): a stretch past an end is taken back
-    // first, the rest scrolls, what is left past an end stretches.
+    // A finger's `delta` (of Position): a stretch past an end is taken
+    // back first, the rest scrolls, what is left past an end stretches.
     private void Pull(int delta) {
         if (over != 0 && (over < 0) != (delta < 0)) {
             float back = over + delta;
@@ -220,8 +189,8 @@ public class ScrollView : Wrapper {
     // The stretch for `value` pixels past an end.
     private void SetOver(float value) {
         over = value;
-        View c = Child;
-        if (c == null || c == thumb) { return; }
+        View c = Content;
+        if (c == null) { return; }
         float s = 1;
         int room = Room;
         if (over != 0 && room > 0) {
@@ -237,8 +206,8 @@ public class ScrollView : Wrapper {
         }
     }
 
-    // The thumb shows; it fades once nothing has moved for 300 ms.
-    private void Shown() {
+    // It moved: the thumb shows; it fades once nothing has moved for 300 ms.
+    public void Shown() {
         if (!scrollBar) { return; }
         moved = Looper.Millis();
         if (fade != null) {
@@ -261,23 +230,6 @@ public class ScrollView : Wrapper {
             return;
         }
         fade = thumb.FadeTo(0, 250);
-    }
-
-    // the rectangle in sight: scrolled the least that shows it (its start,
-    // when it is longer than the view)
-    public override void ChildRectangle(View child, int left, int top, int width, int height) {
-        if (child != thumb) {
-            int at = horizontal ? child.Left + left : child.Top + top;
-            int len = horizontal ? width : height;
-            int d = 0;
-            if (at + len > Room) { d = at + len - Room; }
-            if (at - d < 0) { d = at; }
-            if (d != 0) {
-                flinging = false;
-                MoveBy(d);
-            }
-        }
-        base.ChildRectangle(child, left, top, width, height);
     }
 
     public override void OnClaimed(View by) {
@@ -319,7 +271,7 @@ public class ScrollView : Wrapper {
             }
             // (a view inside may claim it here)
             base.DispatchTouch(action, x, y);
-            if (!lost && limit > 0 && int.Abs(at - start) > Gesture.TouchSlop) {
+            if (!lost && Scrollable && int.Abs(at - start) > Gesture.TouchSlop) {
                 // the scroll starts where it is recognised
                 dragging = true;
                 last = at;
@@ -341,16 +293,16 @@ public class ScrollView : Wrapper {
         if (Input.IsUp(action)) {
             tracker.Estimate(now);
             float v = tracker.Fling(horizontal);
-            // (the child goes the finger's way: the offset the other)
+            // (the content goes the finger's way: the position the other)
             if (v != 0) { Fling(-v); }
         }
         return true;
     }
 
-    // Scrolls on at `pixelsPerSecond` (of Offset), slowing down.
+    // Scrolls on at `pixelsPerSecond` (of Position), slowing down.
     public void Fling(float pixelsPerSecond) {
         velocity = pixelsPerSecond;
-        position = offset;
+        position = Position;
         flinging = true;
         springing = false;
         Go(false);
@@ -377,7 +329,7 @@ public class ScrollView : Wrapper {
             position += velocity * 0.33 * (1 - k);
             velocity *= k;
             int to = (int)(position + (position < 0 ? -0.5 : 0.5));
-            if (MoveBy(to - offset) != 0) {
+            if (MoveBy(to - Position) != 0) {
                 // an end: the speed it had stretches it
                 flinging = false;
                 springing = true;
@@ -410,5 +362,94 @@ public class ScrollView : Wrapper {
         }
         posted = true;
         Looper.PostFrame(Step);
+    }
+}
+
+// A child longer than the room there is (Flutter's SingleChildScrollView,
+// on a Scroller): the child is as wide as the view and as tall as it
+// likes (`horizontal`: as tall, and as wide as it likes), and shows from
+// Offset on. Scrolling moves the child's box: nothing is drawn again.
+public class ScrollView : Scroller {
+    private int offset;
+    // the most Offset can be
+    private int limit;
+
+    // called after every change of Offset
+    public ScrollHandler OnScroll { get; set; }
+
+    public ScrollView(View child = null, bool horizontal = false) : base(child, horizontal) { }
+
+    // how far the child is scrolled: 0 .. MaxOffset
+    public int Offset {
+        get { return offset; }
+        set {
+            StopFling();
+            MoveBy(value - offset);
+        }
+    }
+
+    public int MaxOffset => limit;
+
+    public override int Position => offset;
+    public override bool Scrollable => limit > 0;
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        View c = Content;
+        if (c == null || !c.Visible) {
+            SetSize(0, 0);
+            limit = 0;
+            offset = 0;
+            PlaceThumb(0, 0);
+            return;
+        }
+        if (Horizontal) {
+            c.Layout(0, View.Unbounded, minHeight, maxHeight);
+        } else {
+            c.Layout(minWidth, maxWidth, 0, View.Unbounded);
+        }
+        SetSize(c.Width, c.Height);
+        limit = int.Max(0, Horizontal ? c.Width - Width : c.Height - Height);
+        offset = View.Clamp(offset, 0, limit);
+        Put();
+    }
+
+    private void Put() {
+        View c = Content;
+        if (c == null) { return; }
+        if (Horizontal) {
+            c.MoveTo(-offset, 0);
+        } else {
+            c.MoveTo(0, -offset);
+        }
+        PlaceThumb(offset, limit);
+    }
+
+    public override int MoveBy(int delta) {
+        int to = View.Clamp(offset + delta, 0, limit);
+        int rest = offset + delta - to;
+        if (to != offset) {
+            offset = to;
+            Put();
+            Shown();
+            if (OnScroll != null) { OnScroll(offset); }
+        }
+        return rest;
+    }
+
+    // the rectangle in sight: scrolled the least that shows it (its start,
+    // when it is longer than the view)
+    public override void ChildRectangle(View child, int left, int top, int width, int height) {
+        if (child == Content) {
+            int at = Horizontal ? child.Left + left : child.Top + top;
+            int len = Horizontal ? width : height;
+            int d = 0;
+            if (at + len > Room) { d = at + len - Room; }
+            if (at - d < 0) { d = at; }
+            if (d != 0) {
+                StopFling();
+                MoveBy(d);
+            }
+        }
+        base.ChildRectangle(child, left, top, width, height);
     }
 }

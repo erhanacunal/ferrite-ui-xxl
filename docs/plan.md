@@ -1555,11 +1555,33 @@ opaque.
   (the PPs, ~1.85 ms, and each strip's GP before its PPs). What is the
   CPU's alone: the list's render and draws (~0.65 ms) and the rest of
   the display's loop (~0.5 ms).
+- 2026-11-27: a scroll frame's rest, as Android has it. Android
+  (frameworks/base, Lollipop's HWUI; hardware/samsung exynos4's HWC)
+  doesn't shift pixels: a scroll moves RenderNodes (`View.scrollTo`, a
+  ListView's `offsetChildrenTopAndBottom` -> `RenderNode.offsetTopAndBottom`,
+  nothing recorded again), and the window's dirty rectangle is drawn again
+  every frame (`CanvasContext::draw`, `EGL_BUFFER_PRESERVED`); exynos4's
+  HWC gives the FIMD's windows only to YUV video, the UI is composed by
+  the GPU. A FIMD window scanning a band of the content (its address
+  moved) was dropped: beyond Android, a big change for power only (a
+  frame is ~4 ms of 16.7). What a long scroll costs is elsewhere: its
+  child records and lays out everything; Android's answer is
+  RecyclerView (views only for the items in sight, recycled). Step 1:
+  `Scroller`, ScrollView's touch, fling, stretch and thumb as a base
+  class (`MoveBy`, `Position`, `Scrollable`; `PlaceThumb`, `Shown`), the
+  ScrollView on it: the golden tests' pictures the same (`apps`: the
+  framework's size, 149 -> 150 KB).
 
 ## Next steps
 
-1. Views next: a scroll frame's rest (the GPU's 1.8 ms of 4: the tiles
-   with text or edges in them still change); (done: sound, the volume keys; the selection's handles; an
+1. Views next: RecyclerView (`lib/Recycler.fr`: an `Adapter` (Count,
+   ViewType, Create, Bind, Notify...), the views of the items in sight on
+   a `Scroller`, moved (`MoveTo`, nothing recorded), recycled by type,
+   an anchor (first item, its edge) instead of an offset, the thumb from
+   the items' average size; `ScrollToPosition`; `examples/list` of 10,000
+   items, golden `recycler`, measured against a ScrollView) (done:
+   `Scroller`); a node whose box is outside the clip skipped in gfx's
+   walk; (done: sound, the volume keys; the selection's handles; an
    IME's composing text). The display side:
    the triangle count (~1.3 us each, CPU + GP + PP: small round shapes
    as cached coverage, like glyphs); (done: layers and `ClipPath`s on the GPU,

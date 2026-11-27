@@ -216,8 +216,9 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   `TextView` (lines broken between words, `MaxLines`, `AlignX` /
   `AlignY`), `Button`, `Window`, `Controls.fr`: `CheckBox`, `RadioButton`,
   `Switch`, `Slider`, `ProgressBar`, `Divider`, `ImageView.fr`, `Canvas.fr`,
-  `Scroll.fr`: `ScrollView` (fling, Android 12's stretch past an end, a
-  fading thumb), `Animation.fr`: `Animator`, Flutter's curves, `Spring`
+  `Scroll.fr`: `Scroller` (the touch, fling, Android 12's stretch past an
+  end, a fading thumb; a subclass moves its content: `MoveBy`,
+  `Position`) and `ScrollView` on it, `Animation.fr`: `Animator`, Flutter's curves, `Spring`
   (Android's SpringAnimation; a `Button`'s ripple and
   `ViewGroup.AnimateChanges` are in `Widgets.fr` / `ViewGroup.fr`)
   (a view's `TranslationX` / `Scale` / `Rotation` / `Alpha` and `FadeTo` /
