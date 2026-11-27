@@ -128,7 +128,9 @@ Working branch: `main`.
   player, one for all windows: what it keeps from frame to frame is the
   surface's, `Retained`, swapped in for a play: a list as `ui_flat` quads, a glyph atlas, image textures, in
   strips of 1024 tiles; `Damage`: only the tiles whose draws changed are
-  rendered, so whatever changes a draw's pixels must change its number
+  rendered (as one GPU frame if their box is small, else in strips; a
+  frame the GPU's memory can't hold goes as halves, `rows`), so
+  whatever changes a draw's pixels must change its number
 (a tile wholly under an opaque plain fill, `Draw::Tris`'s `inside` or a
 FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   a kept draw's vertices and numbers, in its own place (an `Item`'s `off`

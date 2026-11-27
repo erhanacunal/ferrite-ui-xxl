@@ -1622,6 +1622,18 @@ opaque.
   before the first item too, a view not `Visible` takes no room. The
   short pages stay ScrollViews. Golden `settings` the same pixels;
   `apps` only the sizes.
+- 2026-11-27: FreeCell's cards going home by themselves stalled on the
+  board. A frame whose draws didn't fit a GPU frame's memory (the HAL's
+  4 MiB arena) failed (`OutOfMemory`) and was played whole in software
+  (~0.5 s; said once in the log, then not). It was the "one GPU frame of
+  the changed tiles" path: a card's place and where it goes are a few
+  tiles far apart, the box around them most of the screen, so the GP
+  took nearly every draw (16-50k vertices). Now that path is only for a
+  box of at most 1024 tiles, else strips; a frame the memory can't hold
+  goes as two (halves, and so on: `Player::rows`), the PPs' frame before
+  landed first (a failed frame took the other set's memory). The cards
+  going home: 274 frames in 10 s at 26 ms each to draw -> 527 at 8.4 ms,
+  none in software (nor FreeCell's deal, which failed too).
 
 ## Next steps
 

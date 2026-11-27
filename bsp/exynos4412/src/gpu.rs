@@ -469,6 +469,12 @@ impl Damage {
     }
 }
 
+/// A GPU frame's memory was too small for its draws (they fit in
+/// smaller ones).
+fn full(result: &Result<(), Fail>) -> bool {
+    matches!(result, Err(Fail::Gpu(gpu::Error::OutOfMemory)))
+}
+
 /// An image's premultiplied copy, lines padded to 64 bytes.
 struct Texture {
     /// keeps the image's memory, so its address (the key) is not reused
@@ -1245,25 +1251,27 @@ impl Player {
         let down = h.div_ceil(TILE);
         let all = across * down;
         let changed = self.damage.compare(address, self.clear);
-        let one = changed <= ONE_FRAME_TILES && changed < all;
-        if one && changed > 0 {
+        // (the GP goes through every draw in the box around them: a few
+        // tiles far apart, as a card's place and where it goes, are
+        // strips; a box the frame's memory can't hold too)
+        let mut one = false;
+        if changed > 0 && changed <= ONE_FRAME_TILES && changed < all {
             let (n, b) = self.damage.strip(0, down);
-            self.times.tiles += n as u64;
-            result = self.strip(w, 0, h, Some(b.map(|t| (t * TILE) as f32)));
+            if (b[2] - b[0]) * (b[3] - b[1]) <= ONE_FRAME_TILES {
+                one = true;
+                result = self.strip(w, 0, h, Some(b.map(|t| (t * TILE) as f32)));
+                if full(&result) {
+                    one = false;
+                    result = self.land();
+                } else {
+                    self.times.tiles += n as u64;
+                }
+            }
         }
         let strips = if one { 0 } else { h.div_ceil(lines) };
         for k in 0..strips {
             let y = k * lines;
-            let y1 = (y + lines).min(h);
-            // the tiles that aren't what the buffer holds
-            let count = across * (y1 - y).div_ceil(TILE);
-            let (n, b) = self.damage.strip(y / TILE, y1.div_ceil(TILE));
-            if n == 0 {
-                continue;
-            }
-            self.times.tiles += n as u64;
-            let part = (n < count).then(|| b.map(|t| (t * TILE) as f32));
-            result = self.strip(w, y, y1, part);
+            result = self.rows(w, y, (y + lines).min(h));
             if result.is_err() {
                 break;
             }
@@ -2233,6 +2241,36 @@ impl Player {
     /// (whole: the GPU clips them to the frame). `part`: only the tiles of
     /// `damage.keep` are rendered, all in this box of the strip (pixels),
     /// and only the triangles that reach it are sent.
+    /// The lines `y0..y1` (whole tiles, or to the bottom) as one GPU
+    /// frame of the tiles that aren't what the buffer holds; if the
+    /// frame's memory can't hold their draws, as two (halves, and so on).
+    fn rows(&mut self, w: usize, y0: usize, y1: usize) -> Result<(), Fail> {
+        let count = w.div_ceil(TILE) * (y1 - y0).div_ceil(TILE);
+        let (n, b) = self.damage.strip(y0 / TILE, y1.div_ceil(TILE));
+        if n == 0 {
+            return Ok(());
+        }
+        let part = (n < count).then(|| b.map(|t| (t * TILE) as f32));
+        let result = self.strip(w, y0, y1, part);
+        if full(&result) && y1 - y0 > TILE {
+            self.land()?;
+            let mid = y0 + ((y1 - y0) / TILE / 2).max(1) * TILE;
+            self.rows(w, y0, mid)?;
+            return self.rows(w, mid, y1);
+        }
+        self.times.tiles += n as u64;
+        result
+    }
+
+    /// The PPs' frame, if they run one, ended: its memory can be used
+    /// again (a frame that failed took the other's).
+    fn land(&mut self) -> Result<(), Fail> {
+        let t = self.gpu.finish().map_err(Fail::Gpu)?;
+        self.times.run_us += t.total_us;
+        self.times.pp_us += t.pps_us;
+        Ok(())
+    }
+
     fn strip(
         &mut self,
         w: usize,
