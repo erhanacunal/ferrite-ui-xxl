@@ -133,6 +133,8 @@ impl Parser {
                 m.is_override = true;
             } else if self.eat("abstract") {
                 m.is_abstract = true;
+            } else if self.eat("event") {
+                m.is_event = true;
             } else {
                 return Ok(m);
             }

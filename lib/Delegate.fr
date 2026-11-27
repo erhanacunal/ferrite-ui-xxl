@@ -1,0 +1,95 @@
+namespace Ferrite;
+
+// The base of every delegate type (C#'s System.Delegate): a multicast
+// delegate's invocation list. `d += f` is `Combine`, `d -= f` `Remove`; the
+// compiler makes the multicast object they fill (`multi`: a class of the
+// delegate's type whose `Invoke` calls each of the list in order and
+// returns the last one's result).
+public abstract class Delegate {
+    // what a multicast delegate calls, in order (null: a single one); never
+    // changed once made, so a call goes through the list as it was when it
+    // began, whatever its handlers add or remove
+    private Delegate[] list;
+
+    // Whether `other` is the same single delegate (what `-=` removes): the
+    // same object, or for a method group (`obj.M`) the same method on the
+    // same object.
+    public virtual bool Matches(Delegate other) {
+        return this == other;
+    }
+
+    // What it calls, in order (a single delegate: itself).
+    public Delegate[] GetInvocationList() {
+        Delegate[] of = Of(this);
+        Delegate[] copy = new Delegate[of.Length];
+        for (int i = 0; i < of.Length; i++) {
+            copy[i] = of[i];
+        }
+        return copy;
+    }
+
+    private static Delegate[] Of(Delegate d) {
+        if (d.list != null) {
+            return d.list;
+        }
+        return new Delegate[] { d };
+    }
+
+    // `a`'s delegates, then `b`'s (`multi`: an empty multicast delegate of
+    // their type; null and a single one are as they are).
+    public static Delegate Combine(Delegate a, Delegate b, Delegate multi) {
+        if (a == null) {
+            return b;
+        }
+        if (b == null) {
+            return a;
+        }
+        Delegate[] x = Of(a);
+        Delegate[] y = Of(b);
+        Delegate[] l = new Delegate[x.Length + y.Length];
+        for (int i = 0; i < x.Length; i++) {
+            l[i] = x[i];
+        }
+        for (int i = 0; i < y.Length; i++) {
+            l[x.Length + i] = y[i];
+        }
+        multi.list = l;
+        return multi;
+    }
+
+    // `a` without the last run of `b`'s delegates in it (as C#; `a` itself
+    // when there is none, null when nothing is left).
+    public static Delegate Remove(Delegate a, Delegate b, Delegate multi) {
+        if (a == null || b == null) {
+            return a;
+        }
+        Delegate[] x = Of(a);
+        Delegate[] y = Of(b);
+        for (int i = x.Length - y.Length; i >= 0; i--) {
+            int j = 0;
+            while (j < y.Length && x[i + j].Matches(y[j])) {
+                j++;
+            }
+            if (j < y.Length) {
+                continue;
+            }
+            int n = x.Length - y.Length;
+            if (n == 0) {
+                return null;
+            }
+            if (n == 1) {
+                return i == 0 ? x[y.Length] : x[0];
+            }
+            Delegate[] l = new Delegate[n];
+            for (int k = 0; k < i; k++) {
+                l[k] = x[k];
+            }
+            for (int k = i + y.Length; k < x.Length; k++) {
+                l[k - y.Length] = x[k];
+            }
+            multi.list = l;
+            return multi;
+        }
+        return a;
+    }
+}

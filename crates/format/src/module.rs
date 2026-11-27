@@ -149,6 +149,8 @@ pub struct Require {
 /// Field flags.
 pub mod field_flags {
     pub const PRIVATE: u8 = 1 << 0;
+    /// `event`: other classes only `+=` / `-=` it (the compiler's)
+    pub const EVENT: u8 = 1 << 1;
 }
 
 /// Kind of a value: what a register, field, parameter or return holds.

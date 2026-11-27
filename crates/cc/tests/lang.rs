@@ -1449,6 +1449,162 @@ fn delegate_errors() {
     }
 }
 
+#[test]
+fn multicast_delegates() {
+    let out = run("
+        delegate int Op(int a);
+        class Calc {
+            public int k;
+            public int Add(int a) { Debug.Print(a + k); return a + k; }
+            public static int Neg(int a) { Debug.Print(-a); return -a; }
+        }
+        class Program {
+            Op field;
+            void Main() {
+                Calc c = new Calc(); c.k = 10;
+                Calc e = new Calc(); e.k = 20;
+                Op f = null;
+                f += c.Add;
+                f += Calc.Neg;
+                f += e.Add;
+                f += a => a * 100;
+                Debug.Print(f(1));                       // each in order, the last's result
+                f -= c.Add;                              // the same method on the same object
+                Debug.Print(f(2));
+                f -= Calc.Neg;
+                f -= e.Add;
+                Debug.Print(f(3));                       // one left: itself
+                Debug.Print(f.GetInvocationList().Length);
+                f -= c.Add;                              // not in it: as it was
+                Debug.Print(f(4));
+                // removes the last occurrence; nothing left is null
+                Action x = () => Debug.Print(7);
+                Action y = () => Debug.Print(8);
+                Action z = x;
+                z += y; z += x;
+                z -= x;
+                z();
+                z -= y; z -= x;
+                Debug.Print(z == null ? 1 : 0);
+                // a list removes as a run of it
+                Action xy = x; xy += y;
+                Action all = xy; all += xy; all += x;
+                all -= xy;
+                all();
+                // on fields and elements; a handler changing the list during
+                // a call doesn't change that call
+                field += a => a + 1;
+                field += a => { field += b => b * 1000; return a + 2; };
+                Debug.Print(field(1));
+                Debug.Print(field.GetInvocationList().Length);
+                Op[] ops = new Op[1];
+                ops[0] += Calc.Neg;
+                ops[0] += c.Add;
+                Debug.Print(ops[0](5));
+            }
+        }");
+    assert_eq!(
+        out,
+        vec![
+            11, -1, 21, 100, // f(1)
+            -2, 22, 200, // f(2)
+            300, 1, 400, // f(3), one, f(4)
+            7, 8, 1, // z
+            7, 8, 7, // all
+            3, 3, // field
+            -5, 15, 15, // ops
+        ]
+    );
+}
+
+#[test]
+fn events() {
+    let out = run("
+        delegate void Changed(int v);
+        class Model {
+            public event Changed OnChanged;
+            public void Set(int x) { if (OnChanged != null) OnChanged(x); }
+            public void Clear() { OnChanged = null; }
+        }
+        class Program {
+            int total;
+            void Add(int v) { total += v; }
+            void Main() {
+                Model m = new Model();
+                m.OnChanged += Add;
+                m.OnChanged += v => Debug.Print(v);
+                m.Set(5);
+                m.OnChanged -= Add;
+                m.Set(7);
+                m.Clear();
+                m.Set(9);
+                Debug.Print(total);
+            }
+        }");
+    assert_eq!(out, vec![5, 7, 5]);
+    let cases: &[(&str, &str)] = &[
+        (
+            "class M { public event Action E; } class Program { void Main() { M m = new M(); m.E(); } }",
+            "only `+=` / `-=` here",
+        ),
+        (
+            "class M { public event Action E; } class Program { void Main() { M m = new M(); m.E = null; } }",
+            "only `+=` / `-=` here",
+        ),
+        (
+            "class M { public event Action E; } class N : M { void F() { E(); } } class Program { void Main() { } }",
+            "only `+=` / `-=` here",
+        ),
+        (
+            "class M { public event int E; } class Program { void Main() { } }",
+            "an event's type is a delegate",
+        ),
+    ];
+    for (src, want) in cases {
+        let e = error(src);
+        assert!(e.contains(want), "{src}\n  expected `{want}`, got: {e}");
+    }
+}
+
+/// A library's event: its own handlers and an app's in one list (each
+/// module's multicast class), the event flag kept in the module.
+#[test]
+fn events_across_packages() {
+    let fw = framework();
+    let lib = build_lib(
+        "namespace Lib;
+        public delegate void Tick(int n);
+        public class Ticker {
+            public event Tick OnTick;
+            public Ticker() { OnTick += n => Debug.Print(n); }
+            public void Fire(int n) { OnTick(n); }
+        }",
+        std::slice::from_ref(&fw),
+        "test.lib",
+    );
+    let app = "using Lib;
+        class Program {
+            void Twice(int n) { Debug.Print(n * 2); }
+            void Main() {
+                Ticker c = new Ticker();
+                c.OnTick += Twice;
+                c.OnTick += n => Debug.Print(n * 3);
+                c.Fire(1);
+                c.OnTick -= Twice;
+                c.Fire(2);
+            }
+        }";
+    let (out, r, _) = exec_with(vec![fw.clone(), lib.clone()], app, Limits::default());
+    r.unwrap();
+    assert_eq!(out, vec![1, 2, 3, 2, 6]);
+    let e = build_app(
+        "using Lib; class Program { void Main() { Ticker c = new Ticker(); c.OnTick(1); } }",
+        &[fw, lib],
+    )
+    .unwrap_err();
+    assert!(e.contains("is an event"), "{e}");
+}
+
 /// Lambdas survive collections: environments and delegate objects are
 /// ordinary heap objects.
 #[test]

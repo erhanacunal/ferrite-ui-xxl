@@ -1635,6 +1635,17 @@ opaque.
   going home: 274 frames in 10 s at 26 ms each to draw -> 527 at 8.4 ms,
   none in software (nor FreeCell's deal, which failed too).
 
+- 2026-11-27: multicast delegates and events, without a VM change.
+  Every delegate type derives from `Ferrite.Delegate` (`lib/Delegate.fr`:
+  the invocation list, `Combine` / `Remove` as C#'s, `Matches`); `d += f`
+  / `d -= f` call them with a new object of the module's multicast class
+  of that type (`Outer<multiN>`, made by the compiler: its `Invoke` runs
+  the list in a loop, the last result returned). A method group's class
+  is one per (delegate type, method), with a `Matches` of class and
+  target, so `-= obj.M` takes out what `+= obj.M` put in. `event`
+  fields: other classes only `+=` / `-=` (`field_flags::EVENT` in the
+  module). Golden `apps`: the sizes only. 3 lang tests (96).
+
 ## Next steps
 
 1. Views next: RecyclerView's grid, smooth scrolling to an item,
@@ -1657,4 +1668,6 @@ opaque.
    sim the same; the `switching` test: a second in the recent apps, the
    screen and the animation's instruction count the same. Board: the
    status bar went on, the animation stood still, then went on.)
-3. Multicast delegates / events.
+3. (Done 2026-11-27: multicast delegates, events.) Next for the
+   language: `?.` (`OnChanged?.Invoke(x)`), the framework's handlers as
+   events where several listeners make sense.

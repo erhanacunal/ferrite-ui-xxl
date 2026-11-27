@@ -56,6 +56,8 @@ struct FieldInfo {
     /// the class declaring it
     owner: usize,
     private: bool,
+    /// `event`: outside its class only `+=` / `-=`
+    event: bool,
 }
 
 /// A parameter's default: a constant of its type.
@@ -182,6 +184,8 @@ impl<'a> Options<'a> {
 
 /// Namespace every file sees without a `using` (like `java.lang`).
 pub const CORE_NAMESPACE: &str = "Ferrite";
+/// The base of every delegate type (`lib/Delegate.fr`).
+const DELEGATE: &str = "Ferrite.Delegate";
 
 pub struct Gen<'a> {
     /// own class declarations and the scope (file) of each
@@ -213,6 +217,14 @@ pub struct Gen<'a> {
     pending: HashMap<usize, MethodDef>,
     /// synthetic classes made so far (for unique names)
     synth: usize,
+    /// a delegate type's multicast class in this module (`+=`), by type
+    multis: HashMap<usize, usize>,
+    /// a method group's class, by (delegate type, method): one per pair, so
+    /// `-= obj.M` finds what `+= obj.M` added
+    groups: HashMap<(usize, usize), usize>,
+    /// the target of a `+=` / `-=` being compiled: an event of another
+    /// class may be named there
+    event_ok: Option<Pos>,
 }
 
 pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
@@ -238,6 +250,9 @@ pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
         captured: HashSet::new(),
         pending: HashMap::new(),
         synth: 0,
+        multis: HashMap::new(),
+        groups: HashMap::new(),
+        event_ok: None,
     };
     for u in units {
         let s = g.scopes.len();
@@ -818,6 +833,7 @@ impl<'a> Gen<'a> {
                     ty: ty_of(self, f.ty)?,
                     owner: id,
                     private: f.flags & field_flags::PRIVATE != 0,
+                    event: f.flags & field_flags::EVENT != 0,
                 });
             }
             let interfaces = c
@@ -943,6 +959,11 @@ impl<'a> Gen<'a> {
                     self.classes[first + d].interfaces.push(bc);
                 }
             }
+            // every delegate type derives from `Ferrite.Delegate` (its
+            // invocation list), when there is one
+            if decl.is_delegate {
+                self.classes[first + d].base = self.by_name.get(DELEGATE).copied();
+            }
         }
         // base-first order of the own classes (library bases are done)
         let mut state = vec![0u8; self.decls.len()]; // 0 new, 1 visiting, 2 done
@@ -1030,11 +1051,15 @@ impl<'a> Gen<'a> {
                 if ty == Ty::Void {
                     return Err(Diag::new(f.pos, "a field can't be `void`"));
                 }
+                if f.mods.is_event && !matches!(ty, Ty::Class(d) if self.classes[d].is_delegate) {
+                    return Err(Diag::new(f.pos, "an event's type is a delegate"));
+                }
                 fields.push(FieldInfo {
                     name: f.name.clone(),
                     ty,
                     owner: c,
                     private: f.mods.is_private,
+                    event: f.mods.is_event,
                 });
             }
             self.classes[c].fields = fields;
@@ -1393,17 +1418,21 @@ impl<'a> Gen<'a> {
             Some(b) => self.class_local(b),
             None => NONE,
         };
-        let own: Vec<(String, Ty, bool)> = self.classes[c]
+        let own: Vec<(String, Ty, u8)> = self.classes[c]
             .fields
             .iter()
             .filter(|f| f.owner == c)
-            .map(|f| (f.name.clone(), f.ty, f.private))
+            .map(|f| {
+                let flags = if f.private { field_flags::PRIVATE } else { 0 }
+                    | if f.event { field_flags::EVENT } else { 0 };
+                (f.name.clone(), f.ty, flags)
+            })
             .collect();
         let fields = own
             .into_iter()
-            .map(|(n, ty, private)| FieldDef {
+            .map(|(n, ty, flags)| FieldDef {
                 name: self.intern(&n),
-                flags: if private { field_flags::PRIVATE } else { 0 },
+                flags,
                 ty: self.type_ref(ty),
             })
             .collect();
@@ -1905,6 +1934,7 @@ impl<'a> Gen<'a> {
             ty,
             owner: c,
             private: false,
+            event: false,
         });
     }
 
@@ -2694,6 +2724,15 @@ impl<'a> Gen<'a> {
         };
         if f.private && f.owner != fx.class {
             return Err(Diag::new(pos, format!("field `{name}` is private")));
+        }
+        if f.event && f.owner != fx.class && self.event_ok != Some(pos) {
+            return Err(Diag::new(
+                pos,
+                format!(
+                    "`{name}` is an event of `{}`: only `+=` / `-=` here",
+                    self.classes[f.owner].name
+                ),
+            ));
         }
         let (ty, owner) = (f.ty, f.owner);
         Ok((ty, self.field_ref(owner, name)?))
@@ -3614,10 +3653,15 @@ impl<'a> Gen<'a> {
 
     /// The `Invoke` override of a synthetic delegate class.
     fn synthetic_invoke(&mut self, lc: usize, pt: &[Ty], rt: Ty, pos: Pos) -> usize {
+        self.synthetic_method(lc, "Invoke", pt, rt, pos)
+    }
+
+    /// A virtual instance method of a synthetic class (an override).
+    fn synthetic_method(&mut self, lc: usize, name: &str, pt: &[Ty], rt: Ty, pos: Pos) -> usize {
         let mi = self.methods.len();
         self.methods.push(MethodInfo {
             class: lc,
-            name: "Invoke".into(),
+            name: name.into(),
             params: pt.to_vec(),
             names: vec![],
             defaults: vec![],
@@ -3632,7 +3676,7 @@ impl<'a> Gen<'a> {
             own: Some(self.own_methods.len() as u32),
         });
         self.own_methods.push(mi);
-        self.classes[lc].methods.insert("Invoke".into(), mi);
+        self.classes[lc].methods.insert(name.into(), mi);
         mi
     }
 
@@ -3728,36 +3772,14 @@ impl<'a> Gen<'a> {
                 ),
             ));
         }
-        let lc = self.synthetic_class("method", fx.class, Some(d));
-        if let Some(t) = target {
-            self.add_field(lc, "target", t.ty);
-        }
-        let mi = self.synthetic_invoke(lc, &pt, rt, pos);
-        // Invoke: call `m` with the stored target and the arguments
-        let def_base = self.method_header(mi);
-        let mut ix = Fx::new(fx.class, true, rt);
-        ix.alloc(true, pos)?;
-        let regs: Vec<u8> = pt
-            .iter()
-            .map(|t| ix.alloc(t.is_ref(), pos))
-            .collect::<R<_>>()?;
-        let recv = match target {
-            Some(_) => {
-                let r = ix.alloc(true, pos)?;
-                let f = self.field_ref(lc, "target")?;
-                ix.emit_rrf(op::GETF, r, 0, f);
-                Some(r)
+        let lc = match self.groups.get(&(d, m)) {
+            Some(&lc) => lc,
+            None => {
+                let lc = self.group_class(fx, d, m, pos)?;
+                self.groups.insert((d, m), lc);
+                lc
             }
-            None => None,
         };
-        let v = self.invoke(&mut ix, m, recv, &regs, false, pos)?;
-        if rt == Ty::Void {
-            ix.emit(&[op::RET_VOID]);
-        } else {
-            ix.emit(&[op::RET, v.reg]);
-        }
-        let def = self.finish(ix, def_base)?;
-        self.pending.insert(mi, def);
         let r = fx.temp(true, pos)?;
         let cop = self.class_operand(lc, pos)?;
         fx.emit_rc(op::NEW, r, cop);
@@ -3767,6 +3789,143 @@ impl<'a> Gen<'a> {
             fx.release(t);
         }
         Ok(Val::temp(Ty::Class(d), r))
+    }
+
+    /// The class of method group `m` as a delegate `d`: its `Invoke` calls
+    /// `m` on the stored target (an instance method's), its `Matches` is
+    /// true for another of the same class and target.
+    fn group_class(&mut self, fx: &Fx, d: usize, m: usize, pos: Pos) -> R<usize> {
+        let inv = self.invoke_of(d);
+        let (pt, rt) = (self.methods[inv].params.clone(), self.methods[inv].ret);
+        let lc = self.synthetic_class("method", fx.class, Some(d));
+        let has_target = !self.methods[m].is_static;
+        if has_target {
+            self.add_field(lc, "target", Ty::Class(self.methods[m].class));
+        }
+        let mi = self.synthetic_invoke(lc, &pt, rt, pos);
+        let def_base = self.method_header(mi);
+        let mut ix = Fx::new(fx.class, true, rt);
+        ix.alloc(true, pos)?;
+        let regs: Vec<u8> = pt
+            .iter()
+            .map(|t| ix.alloc(t.is_ref(), pos))
+            .collect::<R<_>>()?;
+        let recv = if has_target {
+            let r = ix.alloc(true, pos)?;
+            let f = self.field_ref(lc, "target")?;
+            ix.emit_rrf(op::GETF, r, 0, f);
+            Some(r)
+        } else {
+            None
+        };
+        let v = self.invoke(&mut ix, m, recv, &regs, false, pos)?;
+        if rt == Ty::Void {
+            ix.emit(&[op::RET_VOID]);
+        } else {
+            ix.emit(&[op::RET, v.reg]);
+        }
+        let def = self.finish(ix, def_base)?;
+        self.pending.insert(mi, def);
+        // Matches(other): `other is lc && other.target == target`
+        if let Some(&base) = self.by_name.get(DELEGATE) {
+            let mi = self.synthetic_method(lc, "Matches", &[Ty::Class(base)], Ty::Bool, pos);
+            let def_base = self.method_header(mi);
+            let mut ix = Fx::new(fx.class, true, Ty::Bool);
+            ix.alloc(true, pos)?; // r0: this
+            let other = ix.alloc(true, pos)?;
+            let r = ix.alloc(false, pos)?;
+            let cop = self.class_operand(lc, pos)?;
+            ix.emit_rrc(op::IS, r, other, cop);
+            if has_target {
+                let no = ix.label();
+                ix.jump(op::JZ, Some(r), no);
+                let (a, b) = (ix.alloc(true, pos)?, ix.alloc(true, pos)?);
+                let f = self.field_ref(lc, "target")?;
+                ix.emit_rrf(op::GETF, a, 0, f);
+                ix.emit_rrf(op::GETF, b, other, f);
+                ix.emit(&[op::EQ, r, a, b]);
+                ix.bind(no);
+            }
+            ix.emit(&[op::RET, r]);
+            let def = self.finish(ix, def_base)?;
+            self.pending.insert(mi, def);
+        }
+        Ok(lc)
+    }
+
+    /// This module's multicast class of delegate type `d`: its `Invoke`
+    /// calls each of the invocation list (`Ferrite.Delegate`'s `list`) in
+    /// order, the last one's result its own.
+    fn multi_class(&mut self, fx: &Fx, d: usize, pos: Pos) -> R<usize> {
+        if let Some(&mc) = self.multis.get(&d) {
+            return Ok(mc);
+        }
+        let Some(&base) = self.by_name.get(DELEGATE) else {
+            return Err(Diag::new(
+                pos,
+                format!("`+=` / `-=` on a delegate need `{DELEGATE}`"),
+            ));
+        };
+        let inv = self.invoke_of(d);
+        let (pt, rt) = (self.methods[inv].params.clone(), self.methods[inv].ret);
+        let mc = self.synthetic_class("multi", fx.class, Some(d));
+        self.multis.insert(d, mc);
+        let mi = self.synthetic_invoke(mc, &pt, rt, pos);
+        let def_base = self.method_header(mi);
+        let mut ix = Fx::new(fx.class, true, rt);
+        ix.alloc(true, pos)?; // r0: this
+        let regs: Vec<u8> = pt
+            .iter()
+            .map(|t| ix.alloc(t.is_ref(), pos))
+            .collect::<R<_>>()?;
+        let list = ix.alloc(true, pos)?;
+        let f = self.field_ref(base, "list")?;
+        ix.emit_rrf(op::GETF, list, 0, f);
+        let last = ix.alloc(false, pos)?;
+        ix.emit(&[op::ALEN, last, list]);
+        ix.emit_rrk(op::ADDI, last, last, -1);
+        let i = ix.alloc(false, pos)?;
+        ix.emit_ri(op::CONST, i, 0);
+        let each = ix.alloc(true, pos)?;
+        let (top, test) = (ix.label(), ix.label());
+        ix.jump(op::JMP, None, test);
+        ix.bind(top);
+        ix.emit(&[op::AGET, each, list, i]);
+        let v = self.invoke(&mut ix, inv, Some(each), &regs, false, pos)?;
+        ix.release(v);
+        ix.emit_rrk(op::ADDI, i, i, 1);
+        ix.bind(test);
+        ix.jump_rr(op::JLT, i, last, top);
+        ix.emit(&[op::AGET, each, list, last]);
+        let v = self.invoke(&mut ix, inv, Some(each), &regs, false, pos)?;
+        if rt == Ty::Void {
+            ix.emit(&[op::RET_VOID]);
+        } else {
+            ix.emit(&[op::RET, v.reg]);
+        }
+        let def = self.finish(ix, def_base)?;
+        self.pending.insert(mi, def);
+        Ok(mc)
+    }
+
+    /// `cur += v` (`add`) / `cur -= v` on delegates of type `d`:
+    /// `Delegate.Combine` / `Remove` into a new multicast object.
+    fn combine(&mut self, fx: &mut Fx, d: usize, add: bool, cur: Val, v: Val, pos: Pos) -> R<Val> {
+        let mc = self.multi_class(fx, d, pos)?;
+        let base = self.by_name[DELEGATE];
+        let name = if add { "Combine" } else { "Remove" };
+        let m = self
+            .lookup_method(base, name)
+            .ok_or_else(|| Diag::new(pos, format!("`{DELEGATE}` has no `{name}`")))?;
+        let multi = fx.temp(true, pos)?;
+        let cop = self.class_operand(mc, pos)?;
+        fx.emit_rc(op::NEW, multi, cop);
+        let vals = [cur, v, Val::temp(Ty::Class(base), multi)];
+        let r = self.call_with(fx, op::CALL, m, &vals, pos)?;
+        Ok(Val {
+            ty: Ty::Class(d),
+            ..r
+        })
     }
 
     /// Member `name` of evaluated object `o`: a field or an instance property.
@@ -3958,7 +4117,12 @@ impl<'a> Gen<'a> {
         value: &Expr,
         pos: Pos,
     ) -> R<Val> {
-        let p = self.place(fx, target, Some(value))?;
+        if matches!(o, Some(BinOp::Add | BinOp::Sub)) {
+            self.event_ok = Some(target.pos);
+        }
+        let p = self.place(fx, target, Some(value));
+        self.event_ok = None;
+        let p = p?;
         let ty = p.ty();
         if let (Place::Local(l), None) = (p, o) {
             self.value_to(fx, value, l.reg, l.ty)?;
@@ -3966,6 +4130,16 @@ impl<'a> Gen<'a> {
         }
         let v = match o {
             None => self.expr_as(fx, value, ty)?,
+            // `d += f` / `d -= f`: a multicast delegate
+            Some(o @ (BinOp::Add | BinOp::Sub))
+                if matches!(ty, Ty::Class(d) if self.classes[d].is_delegate) =>
+            {
+                let Ty::Class(d) = ty else { unreachable!() };
+                let cur = self.load(fx, &p, pos)?;
+                let cur = fx.stabilize(cur, value, pos)?;
+                let v = self.expr_as(fx, value, ty)?;
+                self.combine(fx, d, o == BinOp::Add, cur, v, pos)?
+            }
             Some(o) => {
                 let cur = self.load(fx, &p, pos)?;
                 let cur = fx.stabilize(cur, value, pos)?;

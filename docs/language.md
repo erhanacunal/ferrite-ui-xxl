@@ -178,8 +178,26 @@ carry no state).
   b`, `x => { ... }`, `() => ...`, typed `(int a) => ...`) or a method group
   (`Calc.Mul`, `obj.Add`, `Twice`; same parameter and return types), where a
   delegate type is expected: variables, fields, arguments, returns, array
-  elements (not `var`). `f(args)` calls it (a null one faults). No
-  multicast (`+=`) yet.
+  elements (not `var`). `f(args)` calls it (a null one faults).
+- **Multicast delegates:** as C#, `d += f` adds `f`'s delegates after
+  `d`'s, `d -= f` takes out the last run of them (none: `d` as it was;
+  nothing left: null), on any place of a delegate type (a lambda or a
+  method group on the right too). A call runs each in order and returns
+  the last one's result; the list it runs is the one it began with (a
+  handler that adds or removes changes the next call). Every delegate
+  type derives from `Ferrite.Delegate` (`lib/Delegate.fr`): its
+  invocation list, `GetInvocationList()`, `Combine` / `Remove` (what `+=`
+  / `-=` call), `Matches` (what `-=` compares: the same object, or the
+  same method on the same object for a method group; two lambdas are
+  never the same, nor one method group made in two packages). The
+  compiler makes the multicast class (`Outer<multiN>`, a module's own,
+  one per delegate type) and one class per method group and delegate
+  type; `==` on delegates is by reference. No VM change.
+- **Events:** `public event Changed OnChanged;` is a delegate field that
+  another class (a subclass too) only `+=` / `-=`s; its own class reads,
+  assigns and calls it (`if (OnChanged != null) OnChanged(x);`). The
+  module keeps the flag (`field_flags::EVENT`), so a library's events are
+  events in an app.
 - **The looper:** an app's `Main()` may return with work posted, which
   then runs one at a time on the app's thread: `Looper.Post(action)`,
   `Looper.PostDelayed(ms, action)` (an `Action`: a lambda or a method

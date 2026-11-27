@@ -25,6 +25,8 @@ pub struct Mods {
     pub is_virtual: bool,
     pub is_override: bool,
     pub is_abstract: bool,
+    /// `event`: a delegate field others only `+=` / `-=`
+    pub is_event: bool,
 }
 
 #[derive(Debug)]

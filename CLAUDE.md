@@ -207,7 +207,8 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   it; `Input.PackagesChanged` to every process), `Clock.fr`
   (`Clock`: the wall clock, `System::wall_offset_us`, the zone, 24-hour;
   `DateTime`: dates in the language),
-  `Exception.fr`
+  `Delegate.fr` (every delegate type's base: the invocation list of a
+  multicast one, `+=` / `-=`; `event` fields), `Exception.fr`
   (exceptions: a method's `handlers` and `throw`; `Vm::catch` unwinds, the
   VM's faults thrown as these classes; the compiler's `try_stmt`, `leave`
   copies a `finally` onto `return` / `break` / `continue`); `$"..."` is the compiler's (lexer:

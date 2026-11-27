@@ -19,7 +19,8 @@ id string + minimum version). Then the tables:
 - **field refs:** (class, name) of every field the code reads or writes.
 - **classes:** full name, superclass (an earlier own class, an imported one,
   or `NONE`), flags (`INTERFACE`, `ABSTRACT`, `DELEGATE`), interfaces (implemented; an
-  interface: extended), own fields (name, flags (`PRIVATE`), type).
+  interface: extended), own fields (name, flags (`PRIVATE`, `EVENT`: the compiler's, only `+=` / `-=` from
+  other classes), type).
 - **methods:** class, name, flags (`STATIC`, `NATIVE`, `CTOR`, `PRIVATE`,
   `VIRTUAL` = has a vtable slot, `ABSTRACT` = no code),
   return type, parameter types (an instance method's first is the receiver),
