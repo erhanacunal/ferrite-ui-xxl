@@ -70,7 +70,8 @@ Working branch: `main`.
   `Mixer` that plays several at once (`Ferrite.Sound`: the board's
   `audio.rs`, the sim's unheard).
 - `crates/vm` — loader / checks (`link.rs`), small methods inlined at
-  load (`inline.rs`: faults reported at the module's offsets,
+  load (`inline.rs`: straight or branching forward, up to 10
+  instructions; faults reported at the module's offsets,
   `Program::origin`; `Program::finish` at `Vm::new`: virtual / interface
   calls that reach one method made direct, class hierarchy analysis),
   the framework shared: `Base` (linked once, its analysis done on its

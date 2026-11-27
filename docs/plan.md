@@ -1721,6 +1721,21 @@ opaque.
   direct calls to small bodies that branch are (`Math.Abs`, `Int.Max`,
   `View.Clamp`, `ChildAt`, `get_TranslationX` / `Y`, `Flex.Length` /
   `Across`, `DrawChild`, ...: ~110 K, a fifth).
+- 2026-11-27: small bodies that branch inlined (`inline.rs`): forward
+  branches only (a loop isn't), a return before the end a `mov` into
+  the call's destination and a `jmp` past the site, a register read only
+  where it is written on every way there (what is written is met at each
+  branch's target), `alen` / `aget` allowed, a body up to 10
+  instructions (was 8, straight). A site's branches are labels until
+  it is emitted; the null checks a site drops are worked out up to the
+  first label. Golden tests: 492 K -> 331 K frames (6.2 a thousand
+  instructions), instructions 53.78 -> 53.61 M, the pixels the same.
+  Board at 1000 MHz: `branch` (the body `frame` had) 168 -> 49 ns; bench
+  2.03 -> 1.90 s (`frame` kept: a longer body the same way). Loading:
+  the apps on the base the same (34-36 ms), the base made at boot and a
+  process that redoes base methods ~12 ms longer (status bar 92 -> 104
+  ms, launcher 98 -> 111): the framework's could be done once, at its
+  install.
 
 ## Next steps
 
@@ -1736,9 +1751,10 @@ opaque.
    method made direct, an inline cache for the rest (small gain);
    collections while idle; a generational collector measured, no gain
    while the apps allocate this little; a cheaper frame, ~165 ns at
-   1000 MHz). Fewer frames: small bodies that branch inlined (a fifth
-   of the frames); guarded inlining only when virtual calls to small
-   bodies are many.
+   1000 MHz; small bodies that branch inlined, a third fewer frames).
+   Guarded inlining only when virtual calls to small bodies are many;
+   the inlining of the base done once (at the framework's install)
+   rather than at every boot and in processes that redo it.
 2. (Done: interpolation, `StringBuilder`, packed `byte[]`.)
    (Done 2026-11-26: the recent apps freeze the apps: `procs::set_frozen`
    from the display task while `wm.recents()`, a frozen process's task

@@ -4,15 +4,17 @@
 //! `a + b`)
 //! is replaced in the caller by that body, its registers the caller's.
 //!
-//! A body qualifies when it is straight-line: `mov`, `const`, `sconst`,
-//! `getf`, `putf`, `new`, arithmetic, comparisons, conversions and calls
-//! (a direct call to a body that qualifies is inlined in it, others are
-//! kept), then its one `ret` /
-//! `ret.void` at the end; no handlers; its parameters never written, every
-//! other register written before it is read; at most `MAX_BODY`
+//! A body qualifies when it is `mov`, `const`, `sconst`, `getf`, `putf`,
+//! `new`, `alen`, `aget`, arithmetic, comparisons, conversions, calls (a
+//! direct call to a body that qualifies is inlined in it, others are
+//! kept), branches forward only (no loop; what follows a jump or a return
+//! is a branch's target) and returns, the last instruction one; no
+//! handlers; its parameters never written, every other register written
+//! before it is read on every way there; at most `MAX_BODY`
 //! instructions. Its parameters become the call's argument registers, the
-//! result the call's destination (directly when the last instruction
-//! writes it, else by a `mov`), the other registers new ones of the
+//! result the call's destination (directly when a straight body's last
+//! instruction writes it, else by a `mov`; a return before the end: that
+//! `mov` and a `jmp` past the body), the other registers new ones of the
 //! caller's, of the same kind (`regs` and `ref_regs` grow; sites share
 //! them).
 //!
@@ -53,7 +55,7 @@ use ferrite_format::op::{self, Fmt};
 use crate::link::{Base, Program, check_code};
 
 /// Instructions an inlined body may have (its checks included).
-const MAX_BODY: usize = 8;
+const MAX_BODY: usize = 10;
 /// Bodies inlined in bodies, at most this deep.
 const MAX_DEPTH: u32 = 3;
 /// Registers a method may have (`NO_REG` is none).
@@ -68,6 +70,20 @@ enum Ins {
     Code(Vec<u8>),
     /// a `NullReferenceException` if the register is null
     Check(u8),
+    /// a branch as it is encoded, to the label (its target written when
+    /// the site is emitted)
+    Jump(Vec<u8>, u32),
+    /// where jumps to it go
+    Label(u32),
+    /// a return before the body's end (a body's own; a site has none)
+    Ret(Option<u8>),
+}
+
+impl Ins {
+    /// Does it run (a label doesn't)?
+    fn runs(&self) -> bool {
+        !matches!(self, Ins::Label(_))
+    }
 }
 
 /// What a call to a method can be replaced with, in its own registers:
@@ -83,6 +99,8 @@ struct Body {
     instance: bool,
     /// the methods whose code it is (the method, those inlined in it)
     from: Vec<u32>,
+    /// its labels are `0..labels`
+    labels: u32,
 }
 
 #[derive(Clone)]
@@ -129,6 +147,9 @@ fn operands(c: &[u8]) -> (Option<usize>, core::ops::Range<usize>) {
         o => match op::info(o).map(|i| i.0) {
             Some(Fmt::RRR) => (Some(1), 2..4),
             Some(Fmt::RR | Fmt::RRF | Fmt::RRK) => (Some(1), 2..3),
+            // branches
+            Some(Fmt::RL | Fmt::RKL) => (None, 1..2),
+            Some(Fmt::RRL) => (None, 1..3),
             _ => (None, 0..0),
         },
     }
@@ -205,26 +226,54 @@ fn make_body(p: &Program, bodies: &mut [State], mi: u32, depth: u32) -> Option<B
     let params = m.params.len();
     let code = &m.code;
     let mut temps: Vec<bool> = (params..m.regs as usize).map(|r| m.is_ref_reg(r)).collect();
-    let mut written = vec![false; m.regs as usize];
-    written[..params].fill(true);
+    // the registers written on every way here (None: no way comes here,
+    // after a jump or a return)
+    let mut written = Some(vec![false; m.regs as usize]);
+    if let Some(w) = &mut written {
+        w[..params].fill(true);
+    }
+    // the targets of branches not reached yet: their labels, and what is
+    // written on every jump there
+    let mut pending: BTreeMap<usize, (u32, Vec<bool>)> = BTreeMap::new();
+    let mut labels = 0;
     let mut ins: Vec<Ins> = Vec::new();
     let mut from = vec![mi];
     let mut pc = 0;
+    let size = |ins: &[Ins]| ins.iter().filter(|x| x.runs()).count();
+    let read = |r: u8, written: &[bool]| written.get(r as usize) == Some(&true);
     loop {
-        if ins.len() > MAX_BODY {
+        if size(&ins) > MAX_BODY {
             return None;
         }
+        if let Some((l, there)) = pending.remove(&pc) {
+            written = Some(match written {
+                Some(here) => here.iter().zip(&there).map(|(a, b)| *a && *b).collect(),
+                None => there,
+            });
+            ins.push(Ins::Label(l));
+        }
+        // a target inside what was passed (a check's `throw`), or code no
+        // way comes to
+        if pending.keys().next().is_some_and(|&t| t < pc) {
+            return None;
+        }
+        let w = written.as_mut()?;
         let o = *code.get(pc)?;
         let len = op::len(code, pc)?;
         let c = &code[pc..pc + len];
-        let read = |r: u8, written: &[bool]| written.get(r as usize) == Some(&true);
         match o {
             op::RET | op::RET_VOID => {
-                if pc + len != code.len() || ins.len() > MAX_BODY {
+                let ret = (o == op::RET).then(|| c[1]);
+                if ret.is_some_and(|r| !read(r, w)) {
                     return None;
                 }
-                let ret = (o == op::RET).then(|| c[1]);
-                if ret.is_some_and(|r| !read(r, &written)) {
+                if pc + len < code.len() {
+                    ins.push(Ins::Ret(ret));
+                    written = None;
+                    pc += len;
+                    continue;
+                }
+                if !pending.is_empty() || size(&ins) > MAX_BODY {
                     return None;
                 }
                 let instance = !m.is(flags::STATIC);
@@ -235,6 +284,7 @@ fn make_body(p: &Program, bodies: &mut [State], mi: u32, depth: u32) -> Option<B
                     ret,
                     instance,
                     from,
+                    labels,
                 });
             }
             // a check (an inlined body's, in a method rewritten before)
@@ -243,11 +293,39 @@ fn make_body(p: &Program, bodies: &mut [State], mi: u32, depth: u32) -> Option<B
                     && u16::from_le_bytes([c[4], c[5]]) as usize == pc + CHECK_LEN
                     && code.get(pc + 6..pc + CHECK_LEN) == Some(&[op::THROW, c[1]][..]) =>
             {
-                if !read(c[1], &written) {
+                if !read(c[1], w) {
                     return None;
                 }
                 ins.push(Ins::Check(c[1]));
                 pc += CHECK_LEN;
+                continue;
+            }
+            _ if let Some(at) = branch(code, pc) => {
+                if !uses(c).iter().all(|&r| read(r, w)) {
+                    return None;
+                }
+                let t = u16::from_le_bytes([c[at], c[at + 1]]) as usize;
+                if t <= pc {
+                    return None;
+                }
+                let l = match pending.get_mut(&t) {
+                    Some((l, there)) => {
+                        for (a, b) in there.iter_mut().zip(w.iter()) {
+                            *a &= *b;
+                        }
+                        *l
+                    }
+                    None => {
+                        pending.insert(t, (labels, w.clone()));
+                        labels += 1;
+                        labels - 1
+                    }
+                };
+                ins.push(Ins::Jump(c.to_vec(), l));
+                if o == op::JMP {
+                    written = None;
+                }
+                pc += len;
                 continue;
             }
             op::MOV
@@ -256,13 +334,15 @@ fn make_body(p: &Program, bodies: &mut [State], mi: u32, depth: u32) -> Option<B
             | op::GETF
             | op::PUTF
             | op::NEW
+            | op::ALEN
+            | op::AGET
             | op::CALL
             | op::CALL_VIRT
             | op::CALL_IFACE => {}
             o if alu(o) => {}
             _ => return None,
         }
-        if !uses(c).iter().all(|&r| read(r, &written)) {
+        if !uses(c).iter().all(|&r| read(r, w)) {
             return None;
         }
         let d = def(c);
@@ -289,29 +369,32 @@ fn make_body(p: &Program, bodies: &mut [State], mi: u32, depth: u32) -> Option<B
                         n as u8
                     })
                 };
-                instantiate(&b, &c[5..], c[3], &mut fresh, &mut ins)?;
+                instantiate(&b, &c[5..], c[3], &mut fresh, &mut labels, &mut ins)?;
                 from.extend_from_slice(&b.from);
             }
             None => ins.push(Ins::Code(c.to_vec())),
         }
-        if let Some(d) = d {
-            written[d as usize] = true;
+        if let (Some(d), Some(w)) = (d, written.as_mut()) {
+            w[d as usize] = true;
         }
         pc += len;
     }
 }
 
 /// `b` as a call with `args` and `dst` (`NO_REG`: none) runs it, onto
-/// `out`; `fresh(is_ref)` gives a register for a temporary.
+/// `out`; `fresh(is_ref)` gives a register for a temporary, `labels` the
+/// next free label (the body's are moved past those taken).
 fn instantiate(
     b: &Body,
     args: &[u8],
     dst: u8,
     fresh: &mut impl FnMut(bool) -> Option<u8>,
+    labels: &mut u32,
     out: &mut Vec<Ins>,
 ) -> Option<()> {
-    // the result straight into `dst` when only the last instruction
-    // writes it (nothing after reads an argument `dst` may be)
+    // the result straight into `dst` when only the last instruction of a
+    // straight body writes it (nothing after reads an argument `dst` may
+    // be)
     let direct = match (b.ret, b.ins.last()) {
         (Some(t), Some(Ins::Code(last))) if dst != op::NO_REG && t as usize >= b.params => {
             def(last) == Some(t)
@@ -320,10 +403,16 @@ fn instantiate(
                         !uses(c).contains(&t) && (def(c) != Some(t) || i + 1 == b.ins.len())
                     }
                     Ins::Check(r) => *r != t,
+                    Ins::Jump(..) | Ins::Label(_) | Ins::Ret(_) => false,
                 })
         }
         _ => false,
     };
+    let first = *labels;
+    // past the body: where its returns before the end go
+    let end = first + b.labels;
+    *labels = end + 1;
+    let mut to_end = false;
     let mut map: Vec<u8> = args.to_vec();
     for (i, &kind) in b.temps.iter().enumerate() {
         let r = b.params + i;
@@ -337,16 +426,31 @@ fn instantiate(
         out.push(Ins::Check(args[0]));
     }
     for x in &b.ins {
-        out.push(match x {
+        let y = match x {
             Ins::Code(c) => Ins::Code(remap(c, &map)),
             Ins::Check(r) => Ins::Check(map[*r as usize]),
-        });
+            Ins::Jump(c, l) => Ins::Jump(remap(c, &map), first + l),
+            Ins::Label(l) => Ins::Label(first + l),
+            Ins::Ret(r) => {
+                if let Some(r) = r
+                    && dst != op::NO_REG
+                {
+                    out.push(Ins::Code(vec![op::MOV, dst, map[*r as usize]]));
+                }
+                to_end = true;
+                Ins::Jump(vec![op::JMP, 0, 0], end)
+            }
+        };
+        out.push(y);
     }
     if let Some(r) = b.ret
         && dst != op::NO_REG
         && !direct
     {
         out.push(Ins::Code(vec![op::MOV, dst, map[r as usize]]));
+    }
+    if to_end {
+        out.push(Ins::Label(end));
     }
     Some(())
 }
@@ -377,6 +481,9 @@ fn drop_checks(p: &Program, ins: &mut Vec<Ins>, mut known: Vec<u8>, after: &[Ins
                     }
                 }
             }
+            // reached from elsewhere too
+            Ins::Label(_) => known.clear(),
+            Ins::Jump(..) | Ins::Ret(_) => {}
         }
         i += 1;
     }
@@ -389,6 +496,7 @@ fn faults_next<'a>(p: &Program, rest: impl Iterator<Item = &'a Ins>, r: u8) -> b
         match x {
             Ins::Check(x) if *x == r => return true,
             Ins::Check(_) => {}
+            Ins::Jump(..) | Ins::Label(_) | Ins::Ret(_) => return false,
             Ins::Code(c) => {
                 if checks(p, c) == Some(r) {
                     return true;
@@ -463,7 +571,7 @@ fn rewrite(p: &mut Program, bodies: &mut [State], mi: u32) {
                 }
             };
             let mut site = Vec::new();
-            match instantiate(&b, &c[5..], c[3], &mut fresh, &mut site) {
+            match instantiate(&b, &c[5..], c[3], &mut fresh, &mut 0, &mut site) {
                 Some(()) => {
                     item = Item::Site(pc, site);
                     sources.extend_from_slice(&b.from);
@@ -593,11 +701,31 @@ fn branch(code: &[u8], pc: usize) -> Option<usize> {
     }
 }
 
-/// The site's instructions as code (a check: `jnei r, 0, +8; throw r`).
+/// The site's instructions as code (a check: `jnei r, 0, +8; throw r`),
+/// its branches to where their labels are.
 fn emit(site: &[Ins], out: &mut Vec<u8>) {
+    let mut at = BTreeMap::new();
+    let mut n = out.len();
+    for x in site {
+        match x {
+            Ins::Code(c) | Ins::Jump(c, _) => n += c.len(),
+            Ins::Check(_) => n += CHECK_LEN,
+            Ins::Label(l) => {
+                at.insert(*l, n);
+            }
+            Ins::Ret(_) => debug_assert!(false, "a return in a site"),
+        }
+    }
     for x in site {
         match x {
             Ins::Code(c) => out.extend_from_slice(c),
+            Ins::Jump(c, l) => {
+                let t = out.len() + branch(c, 0).unwrap_or(0);
+                out.extend_from_slice(c);
+                // past 64 KiB the method isn't rewritten (`rewrite`)
+                out[t..t + 2].copy_from_slice(&(at[l] as u16).to_le_bytes());
+            }
+            Ins::Label(_) | Ins::Ret(_) => {}
             Ins::Check(r) => {
                 let to = (out.len() + CHECK_LEN) as u16;
                 let [lo, hi] = to.to_le_bytes();

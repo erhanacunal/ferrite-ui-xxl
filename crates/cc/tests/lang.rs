@@ -5561,3 +5561,95 @@ fn single_targets_devirtualized() {
     let user: Vec<_> = calls.iter().filter(|c| !c.ends_with(" Print")).collect();
     assert_eq!(user, ["call.virt K", "call.virt K"], "{calls:?}");
 }
+
+/// Small bodies that branch forward are inlined too: a return before the
+/// end leaves the site, a register written on one way only isn't read, a
+/// fault (null, an index) is still the call's, and a loop isn't inlined.
+#[test]
+fn branching_bodies_inlined() {
+    let src = "
+        class Box {
+            public int V;
+            public int[] Items;
+            public Box(int v) { V = v; Items = new int[3]; }
+            public int Sign() { if (V < 0) { return -1; } if (V > 0) { return 1; } return 0; }
+            public int Pick(bool first, int a, int b) { return first ? a : b; }
+            public void Bump() { if (V > 10) { return; } V = V + 1; }
+            public int Item(int i) { return Items[i]; }
+            public int Loop(int n) { int s = 0; for (int i = 0; i < n; i++) { s += i; } return s; }
+        }
+        class Program {
+            static int Max(int a, int b) { if (a > b) { return a; } return b; }
+            static int Clamp(int x, int lo, int hi) {
+                if (x < lo) { return lo; }
+                if (x > hi) { return hi; }
+                return x;
+            }
+            static int Max3(int a, int b, int c) { return Max(Max(a, b), c); }
+            void Main() {
+                int x = 0;
+                for (int i = 0; i < 5; i++) { x = Max(x, i); }
+                Debug.Print(x);
+                Debug.Print(Clamp(-5, 0, 10) * 100 + Clamp(50, 0, 10) * 10 + Clamp(7, 0, 10));
+                Debug.Print(Max3(3, 9, 5));
+                Box b = new Box(-3);
+                Debug.Print(b.Sign());
+                b.V = 12;
+                b.Bump();
+                Debug.Print(b.V);
+                b.V = 2;
+                b.Bump();
+                Debug.Print(b.V);
+                Debug.Print(b.Sign());
+                Debug.Print(b.Pick(true, 7, 8) * 10 + b.Pick(false, 7, 8));
+                b.Items[1] = 42;
+                Debug.Print(b.Item(1));
+                Debug.Print(b.Loop(4));
+                try { Debug.Print(b.Item(5)); } catch (IndexOutOfRangeException e) { Debug.Print(-1); }
+                Box z = null;
+                try { Debug.Print(z.Sign()); } catch (NullReferenceException e) { Debug.Print(-2); }
+                try { z.Bump(); } catch (NullReferenceException e) { Debug.Print(-3); }
+                Debug.Print(z.Item(0));
+            }
+        }";
+    let fw = framework();
+    let app = build_app(src, std::slice::from_ref(&fw)).unwrap();
+    // the module's offset of Main's last call before `Print`: `z.Item(0)`
+    let d = (app.methods.iter())
+        .find(|d| app.str(d.name) == "Main")
+        .unwrap();
+    let mut calls = Vec::new();
+    let mut pc = 0;
+    while pc < d.code.len() {
+        if d.code[pc] == op::CALL {
+            calls.push(pc as u32);
+        }
+        pc += op::len(&d.code, pc).unwrap();
+    }
+    let z_item = calls[calls.len() - 2];
+
+    let (host, r, vm) = run_both(vec![fw, app], Limits::default());
+    assert_eq!(host.out, [4, 107, 9, -1, 12, 3, 1, 78, 42, 6, -1, -2, -3]);
+    let f = r.unwrap_err();
+    assert_eq!(f.fault, Fault::NullReference);
+    assert_eq!(vm.prog().methods[f.method as usize].name, "Main");
+    assert_eq!(f.pc, z_item);
+
+    // Main's calls left: the natives, the constructor (`newarr`) and the
+    // loop
+    let mi = (0..vm.prog().methods.len())
+        .rfind(|&i| vm.prog().methods[i].name == "Main")
+        .unwrap();
+    let m = &vm.prog().methods[mi];
+    let mut left = Vec::new();
+    let mut pc = 0;
+    while pc < m.code.len() {
+        if m.code[pc] == op::CALL {
+            let callee = u16::from_le_bytes([m.code[pc + 1], m.code[pc + 2]]);
+            left.push(vm.prog().methods[callee as usize].name.clone());
+        }
+        pc += op::len(&m.code, pc).unwrap();
+    }
+    left.retain(|n| n != "Print");
+    assert_eq!(left, [".ctor", "Loop"], "{left:?}");
+}

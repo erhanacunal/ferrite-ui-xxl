@@ -2,9 +2,9 @@ namespace Bench;
 
 // Times the VM's basic operations: each section runs N passes of one
 // operation inside the same counting loop, and prints its time per pass
-// in ns with the empty loop's time subtracted. `static`, `call`,
-// `interface` and `delegate` are inlined at load (small methods; the last
-// two reach one method only), `frame` is a call that isn't. Runs on
+// in ns with the empty loop's time subtracted. `static`, `branch`,
+// `call`, `interface` and `delegate` are inlined at load (small methods;
+// the last two reach one method only), `frame` is a call that isn't. Runs on
 // the host (`fr run examples/bench`) and the board (`exynos4412.ps1 -App
 // examples\bench`).
 
@@ -36,8 +36,14 @@ class Program {
     int empty = 0;
 
     static int Add(int a, int b) { return a + b; }
-    // not inlined (it branches): what a call's frame costs
-    static int Kept(int a, int b) { if (b < 0) { return a; } return a + b; }
+    // inlined (a small body that branches)
+    static int Branch(int a, int b) { if (b < 0) { return a; } return a + b; }
+    // not inlined (too long a body; the way taken is Branch's): what a
+    // call's frame costs
+    static int Kept(int a, int b) {
+        if (b < 0) { return ((a * 3 + b) * 5 - a) * 7 + b * 11 - (a ^ b); }
+        return a + b;
+    }
 
     void Report(string name, int n, int start) {
         int us = Debug.Micros() - start;
@@ -72,6 +78,10 @@ class Program {
         t = Debug.Micros();
         for (int i = 0; i < n; i++) { x = Add(x, i); }
         Report("static", n, t);
+
+        t = Debug.Micros();
+        for (int i = 0; i < n; i++) { x = Branch(x, i); }
+        Report("branch", n, t);
 
         t = Debug.Micros();
         for (int i = 0; i < n; i++) { x = Kept(x, i); }
