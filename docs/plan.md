@@ -1662,7 +1662,6 @@ opaque.
   Settings' `Tile`). Settings' `NetRow` set or cleared its `OnClick` on
   each bind: now `-=` / `+=` of a handler it keeps. Golden: the same
   pixels but `apps`' sizes.
-
 - 2026-11-27: the framework linked once, shared by every process
   (Android's zygote, without the fork). Before, each process read, linked,
   analysed and inlined the whole framework into a `Program` of its own
