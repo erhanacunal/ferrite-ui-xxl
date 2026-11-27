@@ -1652,7 +1652,9 @@ opaque.
   takes a primitive `?.` chain's give-out as null (`s?.Length ?? 0`, as
   there are no nullable value types). 97 lang tests. Then assigning
   through one (C# 14's `a?.b = v`): the parser puts the assignment
-  inside the chain, so the null label skips it whole.
+  inside the chain, so the null label skips it whole. `a?[i]` (a
+  `NullCheck` under an `Index`) and `a ??= b` (`CoalesceAssign`: a load,
+  `jnei` over the value and the store). 99 lang tests.
 
 ## Next steps
 
@@ -1676,6 +1678,6 @@ opaque.
    sim the same; the `switching` test: a second in the recent apps, the
    screen and the animation's instruction count the same. Board: the
    status bar went on, the animation stood still, then went on.)
-3. (Done 2026-11-27: multicast delegates, events, `?.` / `??`.) Next
-   for the language: `?[` / `??=`; the framework's handlers as events
-   where several listeners make sense.
+3. (Done 2026-11-27: multicast delegates, events, `?.` / `?[` / `??` /
+   `??=`, `a?.b = v`.) Next: the framework's handlers as events where
+   several listeners make sense.

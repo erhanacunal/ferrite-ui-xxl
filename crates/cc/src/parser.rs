@@ -785,6 +785,10 @@ impl Parser {
     pub fn expr(&mut self) -> R<Expr> {
         let lhs = self.cond()?;
         let pos = self.pos();
+        if self.eat("??=") {
+            let rhs = self.expr()?;
+            return Ok(self.in_chain(lhs, pos, |l| ExprKind::CoalesceAssign(l, Box::new(rhs))));
+        }
         let op = match self.peek() {
             Tok::Sym("=") => None,
             Tok::Sym(s) => match compound(s) {
@@ -795,22 +799,26 @@ impl Parser {
         };
         self.bump();
         let rhs = self.expr()?;
-        // `a?.b = v` (C# 14): the assignment is in the chain, so nothing of
-        // it (`v` neither) runs when `a` is null
+        Ok(self.in_chain(lhs, pos, |l| ExprKind::Assign(l, op, Box::new(rhs))))
+    }
+
+    /// An assignment `make(target)` at `pos`; to a `?.` chain (`a?.b = v`,
+    /// C# 14) it goes inside the chain, so nothing of it (`v` neither)
+    /// runs when `a` is null.
+    fn in_chain(&self, lhs: Expr, pos: Pos, make: impl FnOnce(Box<Expr>) -> ExprKind) -> Expr {
         if let ExprKind::NullCond(chain) = lhs.kind {
-            let at = lhs.pos;
-            return Ok(Expr {
+            return Expr {
                 kind: ExprKind::NullCond(Box::new(Expr {
-                    kind: ExprKind::Assign(chain, op, Box::new(rhs)),
+                    kind: make(chain),
                     pos,
                 })),
-                pos: at,
-            });
+                pos: lhs.pos,
+            };
         }
-        Ok(Expr {
-            kind: ExprKind::Assign(Box::new(lhs), op, Box::new(rhs)),
+        Expr {
+            kind: make(Box::new(lhs)),
             pos,
-        })
+        }
     }
 
     fn cond(&mut self) -> R<Expr> {
@@ -941,6 +949,21 @@ impl Parser {
                             pos: at,
                         }),
                         name,
+                    ),
+                    pos,
+                };
+            } else if self.eat("?[") {
+                cond = true;
+                let i = self.expr()?;
+                self.expect("]")?;
+                let at = e.pos;
+                e = Expr {
+                    kind: ExprKind::Index(
+                        Box::new(Expr {
+                            kind: ExprKind::NullCheck(Box::new(e)),
+                            pos: at,
+                        }),
+                        Box::new(i),
                     ),
                     pos,
                 };

@@ -1987,7 +1987,11 @@ impl<'a> Gen<'a> {
             Stmt::Expr(Expr {
                 kind: ExprKind::NullCond(chain),
                 ..
-            }) if matches!(chain.kind, ExprKind::Call(..) | ExprKind::Assign(..)) => {
+            }) if matches!(
+                chain.kind,
+                ExprKind::Call(..) | ExprKind::Assign(..) | ExprKind::CoalesceAssign(..)
+            ) =>
+            {
                 let (v, null) = self.null_chain(fx, chain)?;
                 fx.release(v);
                 fx.bind(null);
@@ -1996,6 +2000,7 @@ impl<'a> Gen<'a> {
                 if !matches!(
                     e.kind,
                     ExprKind::Assign(..)
+                        | ExprKind::CoalesceAssign(..)
                         | ExprKind::Call(..)
                         | ExprKind::IncDec(..)
                         | ExprKind::New(..)
@@ -2641,6 +2646,31 @@ impl<'a> Gen<'a> {
                 Ok(v)
             }
             ExprKind::Coalesce(a, b) => self.coalesce(fx, a, b, pos),
+            ExprKind::CoalesceAssign(target, value) => {
+                let p = self.place(fx, target, Some(value))?;
+                let ty = p.ty();
+                if !ty.is_ref() {
+                    return Err(Diag::new(
+                        pos,
+                        format!(
+                            "`??=` assigns what can be null, not a `{}`",
+                            self.ty_name(ty)
+                        ),
+                    ));
+                }
+                let cur = self.load(fx, &p, pos)?;
+                let r = fx.temp(true, pos)?;
+                fx.mov(r, cur.reg);
+                fx.release(cur);
+                let end = fx.label();
+                fx.jump_rk(op::JNEI, r, 0, end);
+                let v = self.expr_as(fx, value, ty)?;
+                fx.mov(r, v.reg);
+                fx.release(v);
+                self.store(fx, p, r, pos)?;
+                fx.bind(end);
+                Ok(Val::temp(ty, r))
+            }
             ExprKind::IncDec(target, d, prefix) => self.inc_dec(fx, target, *d, *prefix, pos),
             ExprKind::Base => Err(Diag::new(pos, "`base` is used only as `base.Method(...)`")),
             ExprKind::Lambda(_) => Err(Diag::new(
@@ -4929,7 +4959,7 @@ impl Fx {
 /// Could evaluating `e` assign a local? (`=`, `op=`, `++`, `--` anywhere)
 fn writes_locals(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::Assign(..) | ExprKind::IncDec(..) => true,
+        ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::CoalesceAssign(..) => true,
         ExprKind::Field(a, _)
         | ExprKind::Unary(_, a)
         | ExprKind::Is(a, _)
@@ -5091,6 +5121,7 @@ impl Capture {
             ExprKind::Index(a, b)
             | ExprKind::Binary(_, a, b)
             | ExprKind::Assign(a, _, b)
+            | ExprKind::CoalesceAssign(a, b)
             | ExprKind::Coalesce(a, b) => {
                 self.expr(a);
                 self.expr(b);

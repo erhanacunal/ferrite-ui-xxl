@@ -252,6 +252,8 @@ pub enum ExprKind {
     NullCheck(Box<Expr>),
     /// `a ?? b`: `a` unless it is null (or its `?.` chain gave out), else `b`
     Coalesce(Box<Expr>, Box<Expr>),
+    /// `a ??= b`: `b` into `a` (evaluated then) when `a` is null
+    CoalesceAssign(Box<Expr>, Box<Expr>),
     /// `new T[n]` (elements of type `T`; `new int[n][]`: `int[]`) or
     /// `new T[] { a, b }`
     NewArray {

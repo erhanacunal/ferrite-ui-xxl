@@ -634,7 +634,11 @@ carry no state).
   (C# 14): `a?.b = v`, `a?.b.c[i] += v`, `a?.OnTap += h`: when an object
   in it is null nothing of the assignment runs (`v`, the index neither);
   its value is a `?.` chain's (`(a?.v = 1) ?? -1`); `++` / `--` aren't
-  allowed there, as in C#. Not yet: `?[`, `??=`.
+  allowed there, as in C#. `a?[i]` is a `?.` for an element (`b?.kids?[0]
+  ?.arr?[0] ?? -1`; the index isn't evaluated when `a` is null).
+  `a ??= b`: `b` (evaluated only then) into `a` when `a` is null, on any
+  place of a type that can be null (a property's setter runs only then);
+  its value is `a`'s afterwards; `a?.b ??= c` too.
 - **Memory:** garbage collected (precise mark-compact, per process). No
   `free`.
 - **Exceptions** (C#'s, `examples/errors`): `throw e;` (an `Exception`:

@@ -1689,6 +1689,65 @@ fn null_conditional_assignment() {
     assert!(e.contains("can be statements"), "{e}");
 }
 
+/// `a?[i]` and `a ??= b`.
+#[test]
+fn null_conditional_index_and_coalescing_assignment() {
+    let out = run("
+        class Box {
+            public int[] arr;
+            public Box[] kids;
+            public string name;
+            public Action OnTap;
+            string label;
+            public string Label { get { return label; } set { Debug.Print(1000); label = value; } }
+        }
+        class Program {
+            int Side(int k) { Debug.Print(k); return k; }
+            string Make(string s) { Debug.Print(s.Length); return s; }
+            void Main() {
+                int[] xs = new int[] { 4, 5 };
+                int[] none = null;
+                Debug.Print(xs?[1] ?? -1);
+                Debug.Print(none?[Side(9)] ?? -1);          // the index isn't evaluated
+                Box b = new Box();
+                b.kids = new Box[2];
+                b.kids[0] = new Box();
+                b.kids[0].arr = new int[] { 7 };
+                Debug.Print(b?.kids?[0]?.arr?[0] ?? -2);
+                Debug.Print(b?.kids?[1]?.arr?[0] ?? -3);
+                none?[0] = Side(8);                         // nothing
+                xs?[0] = 40;
+                xs?[1] += 2;
+                Debug.Print(xs[0] + xs[1]);
+                Box n = null;
+                Debug.Print(n?.kids[0] == null ? 1 : 0);
+                // ??=
+                string s = null;
+                s ??= Make(\"abc\");
+                s ??= Make(\"never\");
+                Debug.Print(s.Length);
+                b.name ??= \"x\";
+                b.name ??= Make(\"no\");
+                Debug.Print(b.name.Length);
+                b.Label ??= \"p\";                          // the setter once
+                b.Label ??= \"q\";
+                n?.name ??= Make(\"skip\");
+                b?.kids[1] ??= new Box();
+                Debug.Print(b.kids[1] != null ? 1 : 0);
+                b.OnTap ??= () => Debug.Print(77);
+                b.OnTap();
+                string t = null;
+                string u = (t ??= \"zz\");
+                Debug.Print(u.Length + t.Length);
+            }
+        }");
+    assert_eq!(out, vec![5, -1, 7, -3, 47, 1, 3, 3, 1, 1000, 1, 77, 4]);
+    let e = error("class Program { void Main() { int a = 0; a ??= 1; } }");
+    assert!(e.contains("`??=` assigns what can be null"), "{e}");
+    let e = error("class Program { void Main() { int a = 0; int b = a?[0] ?? 1; } }");
+    assert!(e.contains("it is never null"), "{e}");
+}
+
 /// A library's event: its own handlers and an app's in one list (each
 /// module's multicast class), the event flag kept in the module.
 #[test]
