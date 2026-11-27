@@ -11,6 +11,7 @@
 extern crate alloc;
 
 pub mod heap;
+mod image;
 mod inline;
 pub mod table;
 mod intrinsics;
@@ -23,7 +24,7 @@ use ferrite_format::module::{NONE, flags};
 use ferrite_format::op;
 
 pub use heap::Heap;
-pub use link::{Base, Bases, LoadError, Method, Native, Natives, Package, Program};
+pub use link::{Base, Bases, Images, LoadError, Method, Native, Natives, Package, Program};
 pub use table::Table;
 
 /// Class ids of the built-in heap objects (outside the program's classes).

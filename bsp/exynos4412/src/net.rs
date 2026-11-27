@@ -1421,6 +1421,9 @@ async fn install(
     match storage::write(storage::PACKAGES, &apps::file_name(id), &body) {
         Ok(()) => {
             say!("net: installed {id} ({length} bytes)");
+            if let Err(e) = apps::prepare_base() {
+                say!("net: the framework's base: {e}");
+            }
             procs::packages_changed(id, false);
             text(socket, "200 OK", "installed\n").await
         }

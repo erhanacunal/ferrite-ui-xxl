@@ -6,7 +6,7 @@ use ferrite_format::Module;
 use ferrite_format::op;
 use ferrite_format::permissions;
 use ferrite_vm::{
-    Base, Fault, FaultAt, Heap, Host, Limits, LoadError, Native, Natives, PackageInfo, Program, Slice, Vm,
+    Base, Bases, Fault, FaultAt, Heap, Host, Limits, LoadError, Native, Natives, PackageInfo, Program, Slice, Vm,
 };
 
 /// The framework the tests compile against: the real one (`lib/`), plus a
@@ -148,7 +148,8 @@ fn run_both(modules: Vec<Module>, limits: Limits) -> (Rec, Result<(), FaultAt>, 
     let bytes: Vec<Vec<u8>> = modules.iter().map(|m| m.write()).collect();
     // `slice`: run in `resume`s of that many instructions
     // the libraries as a shared base (as the board's processes have the
-    // framework), the app on it
+    // framework), the app on it; the base through its image, as the board
+    // reads it at boot
     let (libs, app) = bytes.split_at(bytes.len() - 1);
     let base = {
         let mut prog = Program::new();
@@ -156,7 +157,10 @@ fn run_both(modules: Vec<Module>, limits: Limits) -> (Rec, Result<(), FaultAt>, 
             prog.load(Module::read(b).unwrap(), &mut Rec::default())
                 .unwrap();
         }
-        Base::new(prog)
+        let image = Base::new(prog).write(7, "test");
+        let base = Base::read(&image, 7, "test", &mut Rec::default()).expect("the base's image");
+        assert!(base.write(7, "test") == image, "the image read back");
+        base
     };
     let go_on = |base: Option<&std::sync::Arc<Base>>, threaded: bool, slice: Option<u64>| {
         let (mut prog, mods) = match base {
@@ -5652,4 +5656,24 @@ fn branching_bodies_inlined() {
     }
     left.retain(|n| n != "Print");
     assert_eq!(left, [".ctor", "Loop"], "{left:?}");
+}
+
+/// A base's image is taken back only whole, of its module and by its VM;
+/// anything else is made again.
+#[test]
+fn base_image_checked() {
+    let fw = framework();
+    let key = Bases::key(&fw);
+    let mut prog = Program::new();
+    prog.load(fw, &mut Rec::default()).unwrap();
+    let image = Base::new(prog).write(key, "2026.11.27.1");
+    let read = |b: &[u8], k: u64, s: &str| Base::read(b, k, s, &mut Rec::default()).is_some();
+    assert!(read(&image, key, "2026.11.27.1"));
+    assert!(!read(&image, key ^ 1, "2026.11.27.1"), "another module");
+    assert!(!read(&image, key, "2026.11.27.2"), "another VM");
+    let mut torn = image.clone();
+    torn[image.len() / 2] ^= 0x40;
+    assert!(!read(&torn, key, "2026.11.27.1"), "a byte changed");
+    assert!(!read(&image[..image.len() - 1], key, "2026.11.27.1"), "cut short");
+    assert!(!read(&[], key, "2026.11.27.1"), "empty");
 }

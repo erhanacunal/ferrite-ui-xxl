@@ -1736,6 +1736,22 @@ opaque.
   process that redoes base methods ~12 ms longer (status bar 92 -> 104
   ms, launcher 98 -> 111): the framework's could be done once, at its
   install.
+- 2026-11-27: the base's image (ART's boot image, `image.rs`). The cost
+  above was the base itself, not the processes' redoing: on the host the
+  framework's load (link, checks, the first inlining) is 4 ms and its
+  analysis and inlining 1.75 ms, a process's `finish` 0.01-0.5 ms; on
+  the board the status bar (CPU1) makes the base at boot and the
+  launcher (CPU2) waits for it on `BASES`, both ~70 ms more than an app
+  after them (34-36 ms). Now the base is written as an image (all its
+  tables, what its analysis assumed, the methods as loaded; 265 KB) when
+  the framework is installed (`net::install` -> `apps::prepare_base`)
+  or when a firmware first meets it, `xxl/framework.img`, and read at
+  boot: host 0.7 ms against 5.7 ms. Trusted as the firmware is (the
+  VM's own output on its storage; the checks ran when it was made): a
+  checksum, the module's key, the firmware's version as the stamp (a
+  `dev` build keeps none), the natives resolved again by name. The lang
+  tests run every program on a base read back from its image (and
+  written again the same bytes); `base_image_checked`.
 
 ## Next steps
 
@@ -1753,8 +1769,8 @@ opaque.
    while the apps allocate this little; a cheaper frame, ~165 ns at
    1000 MHz; small bodies that branch inlined, a third fewer frames).
    Guarded inlining only when virtual calls to small bodies are many;
-   the inlining of the base done once (at the framework's install)
-   rather than at every boot and in processes that redo it.
+   (done: the base made once, at the framework's install, an image read
+   at boot).
 2. (Done: interpolation, `StringBuilder`, packed `byte[]`.)
    (Done 2026-11-26: the recent apps freeze the apps: `procs::set_frozen`
    from the display task while `wm.recents()`, a frozen process's task

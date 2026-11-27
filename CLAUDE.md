@@ -82,7 +82,12 @@ Working branch: `main`.
   whose classes the app extends and redoes those base methods (and
   those they were inlined into) in its own copies; `Bases` keeps the
   one base of a host (the board's `apps::program`, the sim), made again
-  when the framework module changes; `Table::seal` at `Vm::new`: a
+  when the framework module changes; its image (`image.rs`, ART's boot
+  image: `Base::write` / `read`, trusted as the firmware is, a checksum,
+  the module's key and the host's stamp, the natives resolved again by
+  name; `Images`, `Bases::link_with`) kept by the board in
+  `xxl/framework.img`, written when the framework is installed or a
+  firmware first meets it, read at boot; `Table::seal` at `Vm::new`: a
   method by one read in the interpreter, its calls by `Vm::rt` (`Rt`:
   code, registers, flags; `Vm::prog()` read only after `new`),
   heap + GC (`heap.rs`; a collection also when the looper is idle 51 ms
@@ -190,7 +195,8 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   joins, leaves as Settings asks: `net::scan` / `connect` / `forget`,
   the network in `system/wifi.txt`; the stack outlives the networks:
   the HAL's `wifi::port`), `apps.rs` (package
-  resolution: installed, else the image's), `out.rs` (console + log ring),
+  resolution: installed, else the image's; the framework's base and its
+  image, `BaseImage`, `prepare_base` after an install), `out.rs` (console + log ring),
   `sampler.rs` (CPU0 sampled by its MCT local timer: PC and SVC's LR,
   `POST /api/sample?us=N`, `GET /api/samples`; `python tools/samples.py
   --seconds S` runs it and names the samples by function from the ELF).

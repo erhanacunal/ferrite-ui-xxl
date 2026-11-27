@@ -231,12 +231,24 @@ impl Base {
     }
 }
 
+/// Where a host keeps the image of its base (`Base::write`), so the
+/// framework's base is made once (at its install, or the first boot of a
+/// firmware) rather than at every boot. One image: a new one replaces it.
+pub trait Images {
+    /// The VM that reads and writes images here (the firmware's version):
+    /// an image another one made is made again. None: no images (a build
+    /// without a version).
+    fn stamp(&self) -> Option<String>;
+    fn read(&mut self) -> Option<Vec<u8>>;
+    fn write(&mut self, image: &[u8]);
+}
+
 /// The base the programs of a host are made on: their first module's (the
 /// framework's), made when first asked for and again when that module
 /// changes (a program made before keeps the one it has).
 #[derive(Default)]
 pub struct Bases {
-    /// (the module's hash, its base)
+    /// (the module's key, its base)
     kept: Option<(u64, Arc<Base>)>,
 }
 
@@ -245,48 +257,77 @@ impl Bases {
         Bases { kept: None }
     }
 
+    /// What tells module `m` from another (its bytes' hash).
+    pub fn key(m: &Module) -> u64 {
+        crate::image::fnv(&m.write())
+    }
+
     /// The program of `mods` (dependencies first, the framework the first
     /// of them): on the first one's base, the others its own. Errors
     /// `load <id>: <why>`.
     pub fn link(&mut self, mods: Vec<Module>, natives: &mut impl Natives) -> Result<Program, String> {
+        self.link_with(mods, natives, None)
+    }
+
+    /// `link`, the base read from `images` if they have it, else made and
+    /// written there.
+    pub fn link_with(
+        &mut self,
+        mods: Vec<Module>,
+        natives: &mut impl Natives,
+        images: Option<&mut dyn Images>,
+    ) -> Result<Program, String> {
         let mut mods = mods.into_iter();
         let first = mods.next().ok_or("no modules")?;
-        let id = |m: &Module| m.str(m.name).to_string();
-        let key = fnv(&first.write());
-        let base = match &self.kept {
-            Some((k, b)) if *k == key => b.clone(),
-            _ => {
-                let name = id(&first);
-                let mut p = Program::new();
-                p.load(first, natives)
-                    .map_err(|e| alloc::format!("load {name}: {e:?}"))?;
-                let b = Base::new(p);
-                self.kept = Some((key, b.clone()));
-                b
-            }
-        };
+        let base = self.base_of(first, natives, images)?;
         let mut prog = Program::on(&base);
         for m in mods {
-            let name = id(&m);
+            let name = m.str(m.name).to_string();
             prog.load(m, natives)
                 .map_err(|e| alloc::format!("load {name}: {e:?}"))?;
         }
         Ok(prog)
     }
 
+    /// The base of module `first` (kept from before, read from `images`,
+    /// else made, written there, and kept). Errors `load <id>: <why>`.
+    pub fn base_of(
+        &mut self,
+        first: Module,
+        natives: &mut impl Natives,
+        mut images: Option<&mut dyn Images>,
+    ) -> Result<Arc<Base>, String> {
+        let key = Bases::key(&first);
+        if let Some((k, b)) = &self.kept
+            && *k == key
+        {
+            return Ok(b.clone());
+        }
+        let stamp = images.as_ref().and_then(|i| i.stamp());
+        let read = (images.as_mut().zip(stamp.as_ref()))
+            .and_then(|(i, s)| Base::read(&i.read()?, key, s, natives));
+        let base = match read {
+            Some(b) => b,
+            None => {
+                let name = first.str(first.name).to_string();
+                let mut p = Program::new();
+                p.load(first, natives)
+                    .map_err(|e| alloc::format!("load {name}: {e:?}"))?;
+                let b = Base::new(p);
+                if let (Some(i), Some(s)) = (images, &stamp) {
+                    i.write(&b.write(key, s));
+                }
+                b
+            }
+        };
+        self.kept = Some((key, base.clone()));
+        Ok(base)
+    }
+
     /// The base kept.
     pub fn base(&self) -> Option<&Arc<Base>> {
         self.kept.as_ref().map(|k| &k.1)
     }
-}
-
-/// FNV-1a, 64 bits.
-fn fnv(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
-    }
-    h
 }
 
 /// A loaded module's package.
@@ -842,24 +883,29 @@ impl Program {
             if !m.code.is_empty() {
                 return Err(LoadError::BadMethod { method: gi });
             }
-            let class = &self.classes[m.class as usize].name;
-            let name = &m.name;
-            // the VM's own natives first (string methods, parsers)
-            let native = match crate::intrinsics::resolve(class, name, m) {
-                Some(Ok(id)) if !instance => Native {
-                    id,
-                    permission: crate::intrinsics::permission(id),
-                },
-                Some(_) => return Err(LoadError::BadMethod { method: gi }),
-                None => natives
-                    .resolve(class, name)
-                    .ok_or_else(|| LoadError::MissingNative(alloc::format!("{class}.{name}")))?,
-            };
-            self.methods[gi as usize].native = native;
+            self.methods[gi as usize].native = self.resolve_native(gi, natives)?;
             Ok(())
         } else {
             check_code(self, gi)
         }
+    }
+
+    /// Native method `gi`'s implementation: the VM's own (string methods,
+    /// parsers) first, else the host's.
+    pub(crate) fn resolve_native(&self, gi: u32, natives: &mut impl Natives) -> Result<Native, LoadError> {
+        let m = &self.methods[gi as usize];
+        let class = &self.classes[m.class as usize].name;
+        let name = &m.name;
+        Ok(match crate::intrinsics::resolve(class, name, m) {
+            Some(Ok(id)) if m.is(flags::STATIC) => Native {
+                id,
+                permission: crate::intrinsics::permission(id),
+            },
+            Some(_) => return Err(LoadError::BadMethod { method: gi }),
+            None => natives
+                .resolve(class, name)
+                .ok_or_else(|| LoadError::MissingNative(alloc::format!("{class}.{name}")))?,
+        })
     }
 }
 

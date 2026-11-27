@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 
 use ferrite_format::Module;
 use exynos_4412_rs::smp::SpinLock;
-use ferrite_vm::{Bases, Native, Natives, PackageInfo, Program};
+use ferrite_vm::{Bases, Images, Native, Natives, PackageInfo, Program};
 
 use crate::storage;
 
@@ -223,12 +223,44 @@ static BASES: SpinLock<Bases> = SpinLock::new(Bases::new());
 /// on the framework's base; if they don't link, the image's ones where it
 /// has them (an installed framework older than the image's system apps).
 pub fn program(id: &str) -> Result<Program, String> {
-    let on_base = |mods: Vec<Module>| BASES.lock().link(mods, &mut Board);
+    let on_base = |mods: Vec<Module>| BASES.lock().link_with(mods, &mut Board, Some(&mut BaseImage));
     modules(id, None).and_then(on_base).or_else(|e| {
         let p = modules_from(id, None, true).and_then(on_base).map_err(|_| e.clone())?;
         crate::out::say!("{e}: the image's modules instead");
         Ok(p)
     })
+}
+
+/// The framework's base made now (if it isn't the one kept), its image
+/// written: after a package is installed (the framework, at its install,
+/// not at the next boot).
+pub fn prepare_base() -> Result<(), String> {
+    let first = modules(&default_app(), None)?.into_iter().next().ok_or("no modules")?;
+    BASES.lock().base_of(first, &mut Board, Some(&mut BaseImage)).map(|_| ())
+}
+
+/// The base's image (`ferrite_vm::Images`): `xxl/framework.img`, by the
+/// firmware's version (a build without one keeps none).
+struct BaseImage;
+
+const IMAGE_FILE: &str = "framework.img";
+
+impl Images for BaseImage {
+    fn stamp(&self) -> Option<String> {
+        let v = crate::version::get();
+        (v != "dev").then(|| v.to_string())
+    }
+
+    fn read(&mut self) -> Option<Vec<u8>> {
+        storage::read(storage::DIR, IMAGE_FILE, MODULE_MAX)
+    }
+
+    fn write(&mut self, image: &[u8]) {
+        match storage::write(storage::DIR, IMAGE_FILE, image) {
+            Ok(()) => crate::out::say!("apps: the framework's image written ({} bytes)", image.len()),
+            Err(e) => crate::out::say!("apps: the framework's image: {e}"),
+        }
+    }
 }
 
 /// `modules`, the image's first if `image`.
