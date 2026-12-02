@@ -650,8 +650,16 @@ pub struct Vm {
     /// false): this process's alone
     pub clip: Option<String>,
     /// the screen's size in pixels (`Screen.Width()`, `Height()`; the host
-    /// sets it)
+    /// sets it): with a [`density`](Self::density), in its units
     pub screen: (u32, u32),
+    /// pixels to the app's unit (Android's density, a whole one: the
+    /// phone's 3; the host sets it, 1 by default): the app lays out and
+    /// draws in units, what it records is in pixels (each coordinate and
+    /// size times this, text at its size times this: crisp, and a list
+    /// as one in pixels would be, its fast ways kept); the text's measures
+    /// in units; `screen` and `insets` and the touches the host gives are
+    /// in units
+    pub density: u32,
     /// the frame `Screen` calls are recording
     drawing: ferrite_gfx::List,
     /// the last frame `Screen.Show()` ended, till the host takes it
@@ -802,6 +810,7 @@ impl Vm {
             files: None,
             clip: None,
             screen: (1280, 800),
+            density: 1,
             drawing: ferrite_gfx::List::new(),
             shown: None,
             images: alloc::collections::BTreeMap::new(),

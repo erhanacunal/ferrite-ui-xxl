@@ -335,6 +335,9 @@ impl Vm {
     pub(crate) fn intrinsic(&mut self, id: u32, args: &[u32]) -> Result<u32, Fault> {
         let op = TABLE.get(id as usize).ok_or(Fault::BadAccess)?.2;
         let a = |i: usize| args[i];
+        // what is recorded is in pixels: units times the density
+        let d = self.density.clamp(1, 8) as i32;
+        let df = d as f32;
         Ok(match op {
             Op::Substring => {
                 let s = self.text(a(0))?;
@@ -524,7 +527,7 @@ impl Vm {
                 0
             }
             Op::FillRect => {
-                let i = |k: usize| a(k) as i32;
+                let i = |k: usize| (a(k) as i32).saturating_mul(d);
                 self.drawing()?.fill_rect(i(0), i(1), i(2), i(3), a(4));
                 0
             }
@@ -545,7 +548,7 @@ impl Vm {
                     2 => Join::Bevel,
                     _ => Join::Miter,
                 };
-                let width = f32::from_bits(a(2));
+                let width = f32::from_bits(a(2)) * df;
                 let p = Paint {
                     color: a(0),
                     style,
@@ -561,7 +564,7 @@ impl Vm {
                 0
             }
             Op::SetGradient => {
-                let f = |k: usize| f32::from_bits(a(k));
+                let f = |k: usize| f32::from_bits(a(k)) * df;
                 if a(4) == 0 {
                     return Err(Fault::NullReference);
                 }
@@ -593,7 +596,7 @@ impl Vm {
                 0
             }
             Op::ShapeRect | Op::ShapeOval | Op::ShapeLine | Op::ClipRect => {
-                let f = |k: usize| f32::from_bits(a(k));
+                let f = |k: usize| f32::from_bits(a(k)) * df;
                 let l = self.drawing()?;
                 let (x0, y0, x1, y1) = (f(0), f(1), f(2), f(3));
                 match op {
@@ -605,15 +608,16 @@ impl Vm {
                 0
             }
             Op::ShapeRoundRect => {
-                let f = |k: usize| f32::from_bits(a(k));
+                let f = |k: usize| f32::from_bits(a(k)) * df;
                 self.drawing()?
                     .round_rect(f(0), f(1), f(2), f(3), f(4), f(5));
                 0
             }
             Op::ShapeArc => {
                 let f = |k: usize| f32::from_bits(a(k));
+                let g = |k: usize| f(k) * df;
                 self.drawing()?
-                    .arc(f(0), f(1), f(2), f(3), f(4), f(5), a(6) != 0);
+                    .arc(g(0), g(1), g(2), g(3), f(4), f(5), a(6) != 0);
                 0
             }
             Op::PathData | Op::ClipPathData => {
@@ -624,7 +628,7 @@ impl Vm {
                 verbs.truncate(a(1) as usize);
                 let mut pts = self.array_words(a(2))?;
                 pts.truncate(a(3) as usize);
-                let pts: Vec<f32> = pts.into_iter().map(f32::from_bits).collect();
+                let pts: Vec<f32> = pts.into_iter().map(|p| f32::from_bits(p) * df).collect();
                 match op {
                     Op::PathData => self.drawing()?.path(a(4) == 1, &verbs, &pts),
                     _ => self.drawing()?.clip_path(a(4) == 1, &verbs, &pts),
@@ -639,7 +643,8 @@ impl Vm {
                 let (x, y) = (f32::from_bits(a(0)), f32::from_bits(a(1)));
                 let l = self.drawing()?;
                 match op {
-                    Op::Translate => l.translate(x, y),
+                    // (a scale or a turn is the same in units and pixels)
+                    Op::Translate => l.translate(x * df, y * df),
                     _ => l.scale(x, y),
                 }
                 0
@@ -658,16 +663,21 @@ impl Vm {
             }
             Op::DrawText => {
                 let t = self.text_or_empty(a(2))?;
-                let i = |k: usize| a(k) as i32;
+                let i = |k: usize| (a(k) as i32).saturating_mul(d);
                 self.drawing()?.text(i(0), i(1), i(3), a(4), &t);
                 0
             }
             Op::TextWidth => {
                 let t = self.text_or_empty(a(0))?;
-                ferrite_text::with(|e| e.width(&t, a(1) as i32)) as u32
+                // (in pixels at the size it is drawn, whole units: it fits)
+                let w = ferrite_text::with(|e| e.width(&t, (a(1) as i32).saturating_mul(d)));
+                (w.max(0) as u32).div_ceil(d as u32)
             }
-            Op::TextAscent => ferrite_text::with(|e| e.metrics(a(0) as i32).ascent) as u32,
-            Op::LineHeight => ferrite_text::with(|e| e.metrics(a(0) as i32).line_height) as u32,
+            Op::TextAscent | Op::LineHeight => {
+                let m = ferrite_text::with(|e| e.metrics((a(0) as i32).saturating_mul(d)));
+                let v = if matches!(op, Op::TextAscent) { m.ascent } else { m.line_height };
+                ((v + d / 2) / d) as u32
+            }
             Op::ImageDecode | Op::ImageDecodeBytes => {
                 if a(0) == 0 {
                     return Err(Fault::NullReference);
@@ -766,9 +776,9 @@ impl Vm {
                     let v = f32::from_bits(a(k));
                     if v.is_finite() { v } else { or }
                 };
-                let (tx, ty) = (f(1, 0.0), f(2, 0.0));
+                let (tx, ty) = (f(1, 0.0) * df, f(2, 0.0) * df);
                 let (sx, sy, turn) = (f(3, 1.0), f(4, 1.0), f(5, 0.0));
-                let (px, py) = (f(6, 0.0), f(7, 0.0));
+                let (px, py) = (f(6, 0.0) * df, f(7, 0.0) * df);
                 let matrix = if (sx, sy, turn) == (1.0, 1.0, 0.0) {
                     // only moved: by whole pixels, so what it draws is
                     // what it drew (kept shapes, text and images as they
@@ -799,7 +809,7 @@ impl Vm {
                 0
             }
             Op::ViewPlace => {
-                let i = |k: usize| a(k) as i32;
+                let i = |k: usize| (a(k) as i32).saturating_mul(d);
                 let n = self.node(a(0));
                 (n.x, n.y, n.width, n.height, n.clip) = (i(1), i(2), i(3), i(4), a(5) != 0);
                 0
@@ -818,9 +828,11 @@ impl Vm {
                 }
                 // an Image that holds nothing draws nothing
                 if let Some(img) = self.images.get(&a(0)).cloned() {
-                    let i = |k: usize| a(k) as i32;
+                    // (its pixels are units: an image is as big as on a
+                    // screen of density 1)
+                    let i = |k: usize| (a(k) as i32).saturating_mul(d);
                     let (w, h) = match op {
-                        Op::DrawImage => (img.width() as i32, img.height() as i32),
+                        Op::DrawImage => (img.width() as i32 * d, img.height() as i32 * d),
                         _ => (i(3), i(4)),
                     };
                     self.drawing()?.image(&img, i(1), i(2), w, h);

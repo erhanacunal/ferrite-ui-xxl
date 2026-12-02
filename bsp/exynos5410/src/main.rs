@@ -10,8 +10,9 @@
 //! image's (`apps`). The screen (`screen`: the panel, FIMD1's windows;
 //! `display`: the tablet's window manager and surfaces, frames played in
 //! software until the GPU's player comes) shows the status bar over the
-//! apps and the launcher under them, as on the tablet. Touch, the keys, the
-//! network, sound: not yet (the plan's steps 3-6).
+//! apps and the launcher under them, as on the tablet; touches and the keys
+//! under the screen come through `input`. The network, sound: not yet (the
+//! plan's steps 4-6).
 //!
 //! CPU0 itself keeps the console's keys and restarts ([`keys_task`]):
 //! keys go to the app in front; uartboot's restart byte (0x18) restarts
@@ -42,6 +43,7 @@ mod files;
 mod framebuffer;
 mod gpu;
 mod hal;
+mod input;
 mod net;
 #[path = "../../common/out.rs"]
 mod out;
@@ -102,6 +104,7 @@ fn main(_args: BootArgs) -> ! {
     irq::init();
     embassy::init();
     let panel = screen::init().inspect_err(|e| say!("display: {e}")).ok();
+    let input = panel.is_some().then(input::init);
     irq::enable();
 
     let boot = storage::read(storage::DIR, storage::BOOT_FILE, 256)
@@ -127,6 +130,9 @@ fn main(_args: BootArgs) -> ! {
         spawner.spawn(keys_task(panel.is_some()).unwrap());
         if let Some(d) = panel {
             spawner.spawn(display::task(d).unwrap());
+        }
+        if let Some(i) = input {
+            spawner.spawn(input::task(i).unwrap());
         }
     })
 }

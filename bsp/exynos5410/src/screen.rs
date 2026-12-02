@@ -21,8 +21,12 @@ use crate::out::say;
 /// The screen's size in pixels.
 pub const WIDTH: usize = panel::WIDTH as usize;
 pub const HEIGHT: usize = panel::HEIGHT as usize;
-/// The status bar's height (a multiple of 16: a GPU target's).
-pub const BAR_HEIGHT: usize = 80;
+/// Pixels to the apps' unit (441 ppi: Android's xxhdpi): the apps see a
+/// screen of 360 x 640.
+pub const DENSITY: usize = 3;
+/// The status bar's height (a multiple of 16: a GPU target's; 32 units,
+/// the tablet's).
+pub const BAR_HEIGHT: usize = 32 * DENSITY;
 /// The panel's brightness at boot (Android's 0-255; the kernel's default).
 const BRIGHTNESS: u8 = 143;
 /// The FIMD's windows (bit n: window n).

@@ -278,7 +278,9 @@ fn spawn(pid: u32, app: &str, mct: Mct) -> Result<Proc, String> {
     // its window: of its kind's size
     let kind = vm.prog().window;
     let (w, h) = display::window_size(kind);
-    vm.screen = (w as u32, h as u32);
+    // (in units: the VM records in pixels)
+    let d = display::DENSITY;
+    (vm.screen, vm.density) = (((w / d) as u32, (h / d) as u32), d as u32);
     procs::set_kind(pid, kind);
     #[cfg(feature = "prof")]
     {

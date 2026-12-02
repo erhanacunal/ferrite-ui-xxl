@@ -70,6 +70,9 @@ const ALL_WINDOWS: u32 = (1 << PLANES) - 1;
 /// held together with `procs`' lock.
 pub static WM: SpinLock<Manager> = SpinLock::new(Manager::new(WIDTH as i32, HEIGHT as i32, BAR_HEIGHT as i32));
 
+/// The screen's pixels to the apps' unit (the board's).
+pub const DENSITY: usize = screen::DENSITY;
+
 /// A window's size in pixels by its kind (`ferrite_format::window`): an
 /// app's is the screen, whatever lies over it.
 pub fn window_size(kind: u16) -> (usize, usize) {
@@ -108,8 +111,10 @@ pub fn expect(pid: u32, anim: Anim) {
 /// Where a touch at (`x`, `y`) on the screen goes: the window under the
 /// finger where it went down, until it lifts, and the point in that
 /// window (`ferrite_wm::Manager::touch`).
+/// The point is in the window's units (its pixels over [`DENSITY`]).
 pub fn touch(what: i32, x: i32, y: i32, finger: usize) -> Option<(u32, i32, i32)> {
-    let to = WM.lock().touch(what, x, y, finger);
+    let d = DENSITY as i32;
+    let to = WM.lock().touch(what, x, y, finger).map(|(pid, x, y)| (pid, x.div_euclid(d), y.div_euclid(d)));
     if to.is_none() {
         // (the recent apps may have taken it: scrolled, or an app picked)
         procs::FRAME.signal(());
@@ -878,7 +883,8 @@ pub async fn task(mut d: Display) {
         // covered, waits); the bar is over the apps' top
         let on: Vec<u32> = seen.iter().copied().filter(|p| pids.contains(p)).collect();
         procs::set_shown(&on);
-        procs::set_insets(inset as u32);
+        // (in the apps' units)
+        procs::set_insets(inset as u32 / DENSITY as u32);
         if frames > 0 && since.elapsed() >= Duration::from_secs(10) {
             say!(
                 "display: {frames} frames in 10 s, {} us each to draw, {} us till shown ({vsyncs} vsyncs, one every {} us)",

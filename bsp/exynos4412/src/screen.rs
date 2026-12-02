@@ -24,6 +24,8 @@ pub const WIDTH: usize = PANEL.width;
 pub const HEIGHT: usize = PANEL.height;
 /// The status bar's height (a multiple of 16: a GPU target's).
 pub const BAR_HEIGHT: usize = 32;
+/// Pixels to the apps' unit (149 ppi: Android's mdpi).
+pub const DENSITY: usize = 1;
 
 const COUNTS_PER_US: u64 = soc::MCT_CLOCK_HZ as u64 / 1_000_000;
 

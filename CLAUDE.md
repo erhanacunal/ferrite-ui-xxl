@@ -76,6 +76,10 @@ Working branch: `main`.
   calls that reach one method made direct, class hierarchy analysis),
   the framework shared: `Base` (linked once, its analysis done on its
   own classes and what each call reached kept; read only, an `Arc`),
+  `Vm::density` (a whole one, the host's: the phone's 3): the app lays
+  out and draws in units, the intrinsics record pixels (coordinates,
+  sizes, text sizes times it; text measured at its drawn size, in units),
+  `screen`, `insets` and touches in units;
   `Program::on(base)` a process's program on it: its tables
   (`table.rs`, `Table`: the base's entries, then its own; a base entry
   changed is copied, `get_mut`), `finish` asks again only the calls
@@ -133,7 +137,9 @@ Working branch: `main`.
   2000 MiB heap): so far the console, USERDATA (ours only: label
   `exynos5410`), the processes on CPU1-2, the screen (`screen.rs`: the
   S6E8FA0 on FIMD1, the HAL's `fimd::set_window`; `framebuffer.rs`; frames
-  in software, `gpu.rs` stands in until step 6; Ctrl+S on the console
+  in software, `gpu.rs` stands in until step 6; density 3: the apps see
+  360 x 640; `input.rs`: the HAL's `input::Input`, touches as the
+  tablet's, home / menu (the recent apps) / back (Escape); Ctrl+S on the console
   prints the screen: `python tools/screen5410.py --port COM8 shot.png`);
   `net.rs`, `audio.rs`, `buttons.rs`, `settings.rs` stand in until the
   plan's steps 3-5.
