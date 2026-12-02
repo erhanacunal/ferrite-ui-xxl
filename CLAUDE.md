@@ -148,7 +148,9 @@ Working branch: `main`.
   `wifi.rs`: the BCM4335 for `bsp/common/net.rs` (the HAL's
   `embassy::wifi`, feature `wifi-net`; the host wake by its EINT
   pending bit, polled), so the HTTP API and `fr run --host
-  192.168.88.160` work (uart_boot doesn't boot a saved firmware yet);
+  192.168.88.160` work; the HAL's uart_boot boots `ferrite/ferrite.bin`
+  5 s after its WiFi is up unless asked to stay (volume down, `s`, an
+  image sent), so `fr firmware --host 192.168.88.160` replaces it;
   `audio.rs`, `buttons.rs`, `gpu.rs`, `sampler.rs` stand in until the
   plan's steps 5-6.
   `.\exynos5410.ps1 [build|uart|http] [-Firmware]` (`-Firmware` copies the

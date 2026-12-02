@@ -358,9 +358,12 @@ Steps (each measured on the phone):
    uart_boot's two lines (name, password). Measured: joined in 3.3 s
    (WPA2, -46 dBm), DHCP, SNTP; `fr ps`, `fr packages`, `fr run --host`
    (the framework and `examples/list` installed and run over WiFi).
-   Left: the phone's uart_boot doesn't boot `ferrite/ferrite.bin`
-   (`PUT /api/firmware` saves it; uart_boot's `/save` and booting the
-   saved image are to come, then BOOT flashed again); `GET
+   Then uart_boot boots the saved firmware (the HAL's `uart_boot`:
+   `ferrite/ferrite.bin` read and checked in 82 ms, started 5 s after
+   WiFi's address unless asked to stay: volume down, the key `s`, an
+   image sent, any `POST`; `POST /save`, `httpboot.py --save`), so `fr
+   firmware --host 192.168.88.160` replaces what the phone boots; tried
+   from RAM, BOOT to be flashed with it. Left: `GET
    /api/touches` and the sampler not on the phone; the DNS answer from
    the router's server failed once (a second try at the next sync).
 5. **The rest of the board:** battery and charger, power key and standby,
