@@ -65,6 +65,7 @@ mod standby;
 mod storage;
 #[path = "../../common/version.rs"]
 mod version;
+mod vibrator;
 mod wifi;
 // (the shared code's name for the touch screen's module)
 use input as touch;
@@ -77,6 +78,8 @@ use exynos_5410_rs::drivers::gic::Gic;
 use exynos_5410_rs::drivers::hsi2c::{self, Hsi2c};
 use exynos_5410_rs::drivers::mct::Mct;
 use exynos_5410_rs::drivers::pmu::{self, BootMode};
+use exynos_5410_rs::asv::Asv;
+use exynos_5410_rs::thermal::{self, Governor};
 use exynos_5410_rs::{BootArgs, chipid, console, cpu, cpufreq, embassy, heap, irq, mmu, smp, soc};
 
 use out::say;
@@ -108,6 +111,11 @@ fn main(_args: BootArgs) -> ! {
         cpufreq::arm_hz() / 1_000_000
     );
     cpu::start_cycle_counter();
+    // each rate at this chip's voltage (the ASV table's, at most SBOOT's)
+    match cpufreq::enable_voltage_scaling(&Asv::read()) {
+        Ok(s) => say!("cpufreq: voltage scaling, {} -> {} mV", s.boot_uv / 1000, s.now_uv / 1000),
+        Err(e) => say!("cpufreq: no voltage scaling: {e:?}"),
+    }
 
     clock::init();
     storage::init();
@@ -145,6 +153,7 @@ fn main(_args: BootArgs) -> ! {
     embassy::run(|spawner| {
         spawner.spawn(keys_task(screen).unwrap());
         spawner.spawn(audio::task(settings::volume()).unwrap());
+        spawner.spawn(vibrator::task().unwrap());
         if let Some(d) = panel {
             spawner.spawn(display::task(d).unwrap());
         }
@@ -263,6 +272,14 @@ impl ferrite_vm::System for BoardSystem {
         audio::playing(id)
     }
 
+    fn has_vibrator(&self) -> bool {
+        vibrator::present()
+    }
+
+    fn vibrate(&self, _pid: u32, ms: u32) {
+        vibrator::vibrate(ms);
+    }
+
     fn setting(&self, key: &str) -> Option<String> {
         settings::get(key)
     }
@@ -285,8 +302,15 @@ static SYSTEM: BoardSystem = BoardSystem;
 async fn keys_task(screen: bool) {
     let mut idle_since: Option<Instant> = None;
     let mut decoder = ferrite_wm::keys::Decoder::new();
+    // the A15s' clock lowered as the chip heats (the kernel's trips)
+    let mut governor = Governor::new(&thermal::KERNEL_TRIPS);
     loop {
         keys(&mut decoder);
+        if let Some(r) = governor.as_mut().and_then(|g| g.poll())
+            && (r.changed || r.error.is_some())
+        {
+            say!("thermal: {:?} °C, {} MHz{}", r.celsius, r.mhz, r.error.map_or(String::new(), |e| format!(", {e:?}")));
+        }
         clock::service();
         settings::service();
         battery::service();
@@ -355,6 +379,8 @@ fn print_screen(scale: usize) {
 fn restart(mode: BootMode) -> ! {
     say!("restarting");
     console::flush();
+    // (SBOOT's voltage back: the PMIC keeps it through a restart)
+    let _ = cpufreq::disable_voltage_scaling();
     pmu::restart(mode)
 }
 

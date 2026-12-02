@@ -12,6 +12,8 @@ public class Gesture {
     public static float MaxFlingVelocity => 8000;
     // a finger held this long without moving is a long press
     public static int LongPressTimeout => 500;
+    // the motor's buzz at a long press, ms
+    public static int LongPressBuzz => 25;
     // a second tap within this long of the first (and no sooner than the
     // least), this near, is a double tap
     public static int DoubleTapTimeout => 300;
@@ -188,6 +190,8 @@ public class GestureDetector : Wrapper {
     }
 
     private void LongPress() {
+        // (Android's haptic feedback for a long press)
+        Vibrator.Vibrate(Gesture.LongPressBuzz);
         longPressed = true;
         tapPending = false;
         second = false;

@@ -1,0 +1,26 @@
+namespace Ferrite;
+
+// The vibration motor (Android's Vibrator): a buzz for some milliseconds,
+// at most 5 s; a new one replaces one going on. Nothing on a device without
+// one (HasVibrator).
+//
+//     Vibrator.Vibrate(40);
+//
+// A view's long press gives a short one (Android's haptic feedback):
+// GestureDetector's OnLongPress.
+public class Vibrator {
+    // whether this device has a motor
+    public static extern bool HasVibrator();
+
+    // the motor on for `millis` milliseconds (0: stopped)
+    public static void Vibrate(int millis) {
+        Run(millis);
+    }
+
+    // the motor stopped
+    public static void Cancel() {
+        Run(0);
+    }
+
+    private static extern void Run(int millis);
+}

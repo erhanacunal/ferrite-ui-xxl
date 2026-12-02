@@ -103,6 +103,8 @@ enum Op {
     SoundPlay,
     SoundStop,
     SoundPlaying,
+    VibratorHas,
+    Vibrate,
     DrawImage,
     DrawImageScaled,
     SetPaint,
@@ -158,6 +160,7 @@ const PACKAGES: &str = "Ferrite.PackageManager";
 const IMAGE: &str = "Ferrite.Image";
 const VIEW: &str = "Ferrite.View";
 const SOUND: &str = "Ferrite.Sound";
+const VIBRATOR: &str = "Ferrite.Vibrator";
 
 /// class, method, op, parameters, return
 const TABLE: &[(&str, &str, Op, &[T], T)] = &[
@@ -294,6 +297,8 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (SOUND, "PlayOf", Op::SoundPlay, &[R, F, B], I),
     (SOUND, "StopStream", Op::SoundStop, &[I], V),
     (SOUND, "StreamPlaying", Op::SoundPlaying, &[I], B),
+    (VIBRATOR, "HasVibrator", Op::VibratorHas, &[], B),
+    (VIBRATOR, "Run", Op::Vibrate, &[I], V),
 ];
 
 /// The permission intrinsic `id` (with `BIT`) needs: `Ferrite.System`'s
@@ -752,6 +757,15 @@ impl Vm {
                 0
             }
             Op::SoundPlaying => self.system.is_some_and(|s| s.sound_playing(a(0))) as u32,
+            Op::VibratorHas => self.system.is_some_and(|s| s.has_vibrator()) as u32,
+            Op::Vibrate => {
+                // (at most 5 s, as Android's timed output caps it)
+                let ms = (a(0) as i32).clamp(0, 5000) as u32;
+                if let Some(s) = self.system {
+                    s.vibrate(self.pid, ms);
+                }
+                0
+            }
             Op::ImageWidth | Op::ImageHeight => {
                 if a(0) == 0 {
                     return Err(Fault::NullReference);

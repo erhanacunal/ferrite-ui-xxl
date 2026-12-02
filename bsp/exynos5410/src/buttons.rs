@@ -177,6 +177,7 @@ fn act(action: Action) -> ! {
     settings::save_now();
     say!("buttons: {action:?}");
     console::flush();
+    let _ = exynos_5410_rs::cpufreq::disable_voltage_scaling();
     match action {
         Action::PowerOff => pmu::power_off(),
         Action::Restart => pmu::restart(BootMode::Normal),

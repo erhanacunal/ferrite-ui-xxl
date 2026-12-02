@@ -369,7 +369,41 @@ Steps (each measured on the phone):
    the router's server failed once (a second try at the next sync).
 5. **The rest of the board:** battery and charger, power key and standby,
    sound (WM5102 + ES325, the mixer), the vibrator, the A15's clock and
-   the thermal governor.
+   the thermal governor. Came 2026-12-02:
+   - The battery: `bsp/common/battery.rs` both boards' (each board's
+     `fuel.rs` reads its gauge and charger: the phone's MAX17048 and
+     MAX77803); at boot 3780 mV, 40 %, charging.
+   - The keys and standby: the phone's `buttons.rs` as the tablet's
+     (power: standby, held 2 s off, with volume up a restart, down
+     download mode; volume steps; the screen's timeout); standby by the
+     HAL's `standby::enter` (panel and touch off, 200 MHz, `wfi` until
+     the power key; the shared `standby` parks the cores and puts WiFi
+     to sleep), the FIMD's windows set anew after (`screen::standby`
+     says so). 40 s asleep 97 %, the panel on again in 420 ms. WiFi
+     rejoins after: `net` drops the chip before it starts it again (the
+     BCM4335's driver has one frame buffer).
+   - Sound: the WM5102 on SPI2, the ES325 in passthrough (Android's
+     `es325_fw.bin` from USERDATA's `system/es325fw.bin`, put there by
+     uart_boot's `POST /system/`; loaded a piece at a time between the
+     tasks: the HAL's `Es325::begin_boot` / `load` / `finish_boot`),
+     I2S0 a slave fed by its IDMA from a 4096-frame ring in the audio
+     subsystem's RAM; up 4.5 s after boot. The ring is refilled from
+     CPU0's MCT local timer interrupt every 10 ms, 43 ms ahead (a task
+     was starved by frames drawn in software: heard distorted); a sound
+     that starts goes into the ring ahead at once. The speaker muted
+     after 1 s of silence (its hiss at a high volume, heard), on again
+     with a sound. The speaker only: the headphones wait on the HAL's
+     open question about the headset's ground.
+   - The vibrator: `Ferrite.Vibrator` (Android's: `HasVibrator`,
+     `Vibrate(ms)`, `Cancel`; the `System` trait's `has_vibrator` /
+     `vibrate`), a long press's 25 ms buzz (`GestureDetector`); the
+     phone's `vibrator.rs` (the MAX77803's haptic driver on PWM 0, a
+     CPU0 task). Felt.
+   - The clock: voltage scaling on (the ASV table: 800 MHz at 900 mV,
+     SBOOT's 1.0 V before), the HAL's thermal `Governor` (the kernel's
+     trips) polled by CPU0; SBOOT's voltage back before a restart. The
+     ceiling stays SBOOT's 800 MHz: faster needs more voltage than SBOOT
+     set, which the HAL doesn't do (the plan's step 7).
 6. **The GPU:** the player's shared half out of the Mali player, the
    HAL's SGX API grown, the SGX's half; the GPU composes the scaled
    layers.

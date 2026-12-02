@@ -126,7 +126,7 @@ Working branch: `main`.
 - `bsp/common` — what the boards' firmware share, each BSP including it
   by `#[path]` (`out`, `version`, `build.rs`, `files`: USERDATA's files,
   `apps`, `procs`, `process`: the processes' tasks and `BoardFiles`,
-  `clock`, `standby`, `display`: the tablet's below, the window manager,
+  `clock`, `standby`, `battery` (the board's `fuel.rs` reads), `display`: the tablet's below, the window manager,
   the surfaces, the frames, the planes; `net`, `settings`: the tablet's
   below, the chip from the BSP's `wifi.rs`: power, `bring_up`, the host
   wake line); the names that differ come from
@@ -151,8 +151,14 @@ Working branch: `main`.
   192.168.88.160` work; the HAL's uart_boot boots `ferrite/ferrite.bin`
   5 s after its WiFi is up unless asked to stay (volume down, `s`, an
   image sent), so `fr firmware --host 192.168.88.160` replaces it;
-  `audio.rs`, `buttons.rs`, `gpu.rs`, `sampler.rs` stand in until the
-  plan's steps 5-6.
+  `fuel.rs` (the MAX17048 and MAX77803 for `bsp/common/battery.rs`),
+  `buttons.rs` (power: standby, held off; volume), `screen::standby`
+  (the HAL's `standby::enter`), `audio.rs` (the WM5102, the ES325 in
+  passthrough: its firmware `system/es325fw.bin` on USERDATA, I2S0's
+  IDMA ring refilled in CPU0's MCT local timer interrupt; the speaker
+  muted while idle), `vibrator.rs` (`Ferrite.Vibrator`), voltage scaling
+  and the thermal governor in `main`'s keys task; `gpu.rs`, `sampler.rs`
+  stand in until the plan's step 6.
   `.\exynos5410.ps1 [build|uart|http] [-Firmware]` (`-Firmware` copies the
   SGX's and the ES325's files from `../exynos-5410-rs/firmware` into the
   ignored `bsp/exynos5410/firmware/`; never commit them).
@@ -304,7 +310,7 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   view's `InputConnection.fr`, Android's; a strip of learned words) (the focused view kept in sight above it:
   `View.RequestRectangle`, a ScrollView scrolls); keys with modifiers
   (`Input.Shift` / `Ctrl` / `Alt`), a terminal's bytes into keys:
-  `ferrite_wm::keys::Decoder` (the board's console); `Snackbar.fr`: Material's snackbar; `Sound.fr`: sounds (SoundPool's);
+  `ferrite_wm::keys::Decoder` (the board's console); `Snackbar.fr`: Material's snackbar; `Sound.fr`: sounds (SoundPool's); `Vibrator.fr`: the motor (`System::vibrate`, a long press's buzz);
   `Dialog.fr`: modal dialogs over a scrim (`Cancelable`,
   `CanceledOnTouchOutside`, `ShouldCancel`), the standard ones with an
   icon (`Dialog.Error` / `Info` / ..., `DialogIcon`); the system's

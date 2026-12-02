@@ -407,6 +407,15 @@ pub trait System {
         let _ = id;
         false
     }
+    /// Whether this system has a vibration motor (`Ferrite.Vibrator`).
+    fn has_vibrator(&self) -> bool {
+        false
+    }
+    /// The motor run for `ms` milliseconds for process `pid` (one running
+    /// stops first; 0 stops it).
+    fn vibrate(&self, pid: u32, ms: u32) {
+        let _ = (pid, ms);
+    }
 }
 
 /// The most a clipboard holds (bytes of UTF-8).
