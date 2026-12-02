@@ -362,8 +362,9 @@ Steps (each measured on the phone):
    `ferrite/ferrite.bin` read and checked in 82 ms, started 5 s after
    WiFi's address unless asked to stay: volume down, the key `s`, an
    image sent, any `POST`; `POST /save`, `httpboot.py --save`), so `fr
-   firmware --host 192.168.88.160` replaces what the phone boots; tried
-   from RAM, BOOT to be flashed with it. Left: `GET
+   firmware --host 192.168.88.160` replaces what the phone boots; on
+   BOOT since 2026-12-02 (a restart: uart_boot's WiFi up in 6.2 s, the
+   window, the saved firmware read and started). Left: `GET
    /api/touches` and the sampler not on the phone; the DNS answer from
    the router's server failed once (a second try at the next sync).
 5. **The rest of the board:** battery and charger, power key and standby,
