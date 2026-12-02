@@ -970,7 +970,6 @@ impl Player {
     }
 
     /// The GPU (the board's standby: `gpu_hw`).
-    #[allow(dead_code)]
     pub fn gpu(&mut self) -> &mut Gpu {
         &mut self.gpu
     }

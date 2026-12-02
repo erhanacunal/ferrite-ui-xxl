@@ -118,6 +118,26 @@ static UI_SOLID: Program = Program {
     samplers: &[],
 };
 
+/// Standby: its clocks stopped (the HAL's `power_down`). Whether they
+/// stopped.
+pub fn suspend(p: &mut crate::gpu::Player) -> bool {
+    p.gpu().power_down().inspect_err(|e| say!("gpu: not off: {e:?}")).is_ok()
+}
+
+/// After [`suspend`]: its clocks running again. Whether it came back (else
+/// the frames are drawn in software).
+pub fn resume(p: &mut crate::gpu::Player) -> bool {
+    // (measured: 0 Hz while it slept)
+    let hz = exynos_5410_rs::drivers::sgx::core_clock_hz();
+    if hz != 0 {
+        say!("gpu: its clock ran in standby ({hz} Hz)");
+    }
+    p.gpu()
+        .power_up()
+        .inspect_err(|e| say!("gpu: not back from standby: {e:?}"))
+        .is_ok()
+}
+
 /// `format` with red and blue the other way round.
 pub fn swapped(format: TexelFormat) -> TexelFormat {
     match format {

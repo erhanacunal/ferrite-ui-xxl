@@ -442,8 +442,18 @@ Steps (each measured on the phone):
      loaded what the one before left as XRGB. Loaded as BGRA, layers and
      clip paths play on the SGX: `examples/layers` held still the same
      as the software player's to 8 levels but 3 pixels; the no-alpha
-     fallback gone. Not yet: every tile is rendered each frame; the GPU
-     stays on in standby.
+     fallback gone.
+   - Standby (2026-12-02): the SGX's clocks stopped (its gates closed,
+     VPLL off; the domain on, its state kept: the HAL's `power_down`),
+     started again on waking: 0 Hz while asleep, frames by the GPU after
+     (348 s asleep, 99 % in `wfi`).
+   - Not yet: only the tiles that changed. An `Output`'s destination is
+     in its USSE code, which can't be rewritten (no code-cache
+     invalidate), so a box of the frame each time would be a render
+     target and an output more, never freed. It needs the render cut to
+     a region of tiles, or an end-of-tile program that reads its
+     destination from data; for now a whole frame is 2.6-4.8 ms of the
+     GPU's.
 7. **Speed:** the VM on the A15 (`examples/bench`). The clock stays
    SBOOT's 800 MHz (the user's choice, 2026-12-02: faster and a higher
    voltage heat the phone).

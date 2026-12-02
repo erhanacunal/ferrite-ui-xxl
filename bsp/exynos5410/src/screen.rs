@@ -18,7 +18,7 @@ use exynos_5410_rs::smp::SpinLock;
 use exynos_5410_rs::standby::{self, Options, PowerButton, Press};
 
 use crate::display::{BACKGROUND, Display, buffer, vsync_began};
-use crate::gpu;
+use crate::{gpu, gpu_hw};
 use crate::hal::Framebuffer;
 use crate::out::say;
 
@@ -131,12 +131,13 @@ pub fn scanning(k: usize) -> u32 {
 }
 
 /// Light standby, CPU0's (the other cores parked, the WiFi chip off by
-/// `display`'s caller): the touch screen and keys and the panel off, the
-/// CPU at 200 MHz, `wfi` until the power key; then the panel up again
+/// `display`'s caller): the GPU's clocks stopped, the touch screen and keys
+/// and the panel off, the CPU at 200 MHz, `wfi` until the power key; then the panel up again
 /// showing `blank` on window 0, the others hidden (true: the windows are
 /// to be set anew). Held 2 s asleep: off.
-pub fn standby(_gpu: &mut Option<gpu::Player>, blank: &Framebuffer) -> bool {
+pub fn standby(gpu: &mut Option<gpu::Player>, blank: &Framebuffer) -> bool {
     let mct = Mct::new();
+    let suspended = gpu.as_mut().is_some_and(gpu_hw::suspend);
     let calibration = *CALIBRATION.lock();
     let fb = fimd::Framebuffer::new(blank.address(), WIDTH as u32, HEIGHT as u32);
     let level = aid::level_for_brightness(crate::settings::backlight());
@@ -152,6 +153,9 @@ pub fn standby(_gpu: &mut Option<gpu::Player>, blank: &Framebuffer) -> bool {
     });
     // (the HAL's wait may have set the timers' comparator)
     exynos_5410_rs::embassy::rearm();
+    if suspended && !gpu.as_mut().is_some_and(gpu_hw::resume) {
+        *gpu = None;
+    }
     // (`display::power_on` shows `blank` on window 2, as at boot)
     hold_updates(ALL_WINDOWS);
     let _ = set_plane(0, Some(Plane { fb: blank, x: 0, y: 0, alpha: 255 }));
