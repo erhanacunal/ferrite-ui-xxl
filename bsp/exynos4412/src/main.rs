@@ -37,7 +37,9 @@ mod clock;
 #[path = "../../common/display.rs"]
 mod display;
 mod divide;
+#[path = "../../common/gpu.rs"]
 mod gpu;
+mod gpu_hw;
 mod screen;
 #[path = "../../common/net.rs"]
 mod net;

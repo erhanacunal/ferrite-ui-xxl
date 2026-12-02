@@ -45,7 +45,9 @@ mod display;
 mod files;
 mod framebuffer;
 mod fuel;
+#[path = "../../common/gpu.rs"]
 mod gpu;
+mod gpu_hw;
 mod hal;
 mod input;
 #[path = "../../common/net.rs"]

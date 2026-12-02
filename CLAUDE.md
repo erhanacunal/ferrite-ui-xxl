@@ -139,7 +139,10 @@ Working branch: `main`.
   2000 MiB heap): so far the console, USERDATA (ours only: label
   `exynos5410`), the processes on CPU1-2, the screen (`screen.rs`: the
   S6E8FA0 on FIMD1, the HAL's `fimd::set_window`; `framebuffer.rs`; frames
-  in software, `gpu.rs` stands in until step 6; density 3: the apps see
+  played by the shared GPU player, `bsp/common/gpu.rs`, on the SGX:
+  `gpu_hw.rs`, the HAL's `sgx_ui`, programs compiled by `build.rs`, the
+  stock microkernel from the ignored `firmware/sgx/`, whole frames, no
+  alpha kept: layers and clip paths in software; density 3: the apps see
   360 x 640; `input.rs`: the HAL's `input::Input`, touches as the
   tablet's, home / menu (the recent apps) / back (out of the recent apps,
   else `Input.KeyBack`: `Window.Back` cancels a dialog, hides the
@@ -157,8 +160,8 @@ Working branch: `main`.
   passthrough: its firmware `system/es325fw.bin` on USERDATA, I2S0's
   IDMA ring refilled in CPU0's MCT local timer interrupt; the speaker
   muted while idle), `vibrator.rs` (`Ferrite.Vibrator`), voltage scaling
-  and the thermal governor in `main`'s keys task; `gpu.rs`, `sampler.rs`
-  stand in until the plan's step 6.
+  and the thermal governor in `main`'s keys task; `sampler.rs` stands in
+  until the plan's step 7.
   `.\exynos5410.ps1 [build|uart|http] [-Firmware]` (`-Firmware` copies the
   SGX's and the ES325's files from `../exynos-5410-rs/firmware` into the
   ignored `bsp/exynos5410/firmware/`; never commit them).
@@ -185,7 +188,8 @@ Working branch: `main`.
   theirs, older ones are played whole when they show again; the FIMD's
   frame interrupt (`on_interrupt`) is the frame clock: `procs::VSYNC_US` /
   `FRAME_US` to each VM, frames held for windows not on the screen;
-  `GET /api/screen[?scale=N]` a BMP of it), `gpu.rs` (the Mali-400
+  `GET /api/screen[?scale=N]` a BMP of it), `gpu.rs` (`bsp/common`,
+  both boards': the board's `gpu_hw.rs` its GPU's runtime and formats; the Mali-400
   player, one for all windows: what it keeps from frame to frame is the
   surface's, `Retained`, swapped in for a play: a list as `ui_flat` quads, a glyph atlas, image textures, in
   strips of 1024 tiles; `Damage`: only the tiles whose draws changed are

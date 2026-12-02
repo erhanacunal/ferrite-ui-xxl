@@ -16,9 +16,12 @@ MEMORY
     RAM : ORIGIN = 0x40008000, LENGTH = 0x7FCF8000
 }
 
-__heap_size = 2000M;
+__heap_size = 1900M;
 
 /*
+ * (96 MiB of .bss are the GPU's own memory, `gpu_hw.rs`: it must be in
+ * DRAM's first GiB, which the heap's blocks needn't be.)
+ *
  * Each core's SVC stack (the code's; link.x's default is 16K): FreeType
  * (crates/text) rasterizes with a few KiB of cells and the auto-hinter's
  * tables on the stack, as on the tablet.

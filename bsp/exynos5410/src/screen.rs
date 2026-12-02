@@ -70,7 +70,8 @@ pub fn init() -> Result<Display, String> {
         (Mct::new().micros() - start) / 1000,
         if blank.is_uncached() { "uncached" } else { "cached" }
     );
-    let d = Display::new(blank, None::<gpu::Player>, true);
+    let gpu = gpu::start(&blank, ());
+    let d = Display::new(blank, gpu, true);
     irq::register(fimd::VSYNC_IRQ, on_vsync);
     fimd::enable_vsync_interrupt();
     Ok(d)
@@ -154,7 +155,7 @@ pub fn standby(_gpu: &mut Option<gpu::Player>, blank: &Framebuffer) -> bool {
     // (`display::power_on` shows `blank` on window 2, as at boot)
     hold_updates(ALL_WINDOWS);
     let _ = set_plane(0, Some(Plane { fb: blank, x: 0, y: 0, alpha: 255 }));
-    for k in 1..fimd::WINDOWS as usize {
+    for k in 1..fimd::WINDOWS {
         let _ = set_plane(k, None);
     }
     release_updates(ALL_WINDOWS);

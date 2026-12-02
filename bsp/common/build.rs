@@ -10,6 +10,9 @@
 //
 // bundle.bin: count u32, then each module (dependencies first, the
 // system's, the app last): length u32 + its `.frx` bytes.
+//
+// Then the board's own step (`board`, defined by the BSP's `build.rs`
+// before it includes this): the phone's GPU programs and blobs.
 
 use std::path::{Path, PathBuf};
 use std::{env, fs};
@@ -88,6 +91,7 @@ fn main() {
         "cargo:rustc-env=FERRITE_APP_ID={} v{} ({label})",
         man.id, man.version
     );
+    board(&out);
 }
 
 fn fail(e: String) -> ! {

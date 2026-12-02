@@ -15,7 +15,7 @@ use exynos_4412_rs::soc;
 use exynos_4412_rs::standby::{self, PowerButton, Press};
 
 use crate::display::{BACKGROUND, Display, buffer, vsync_began};
-use crate::gpu;
+use crate::{gpu, gpu_hw};
 use crate::out::say;
 
 pub const PANEL: Timing = LTN101AL03;
@@ -49,7 +49,7 @@ pub fn init(mct: Mct, pmic: Max77686) -> Result<Display, String> {
         "display: {WIDTH}x{HEIGHT}, {} framebuffers",
         if blank.is_uncached() { "uncached" } else { "cached" }
     );
-    let gpu = gpu::start(mct, &blank, pmic);
+    let gpu = gpu::start(&blank, (mct, pmic));
     // the frame interrupt, to this core
     fimd.enable_frame_interrupt();
     let gic = Gic::new();
@@ -146,7 +146,7 @@ pub fn scanning(k: usize) -> u32 {
 /// windows as they were: false.
 pub fn standby(gpu: &mut Option<gpu::Player>, _blank: &Framebuffer) -> bool {
     let mct = Mct::new();
-    let suspended = gpu.as_mut().is_some_and(|g| g.suspend());
+    let suspended = gpu.as_mut().is_some_and(gpu_hw::suspend);
     let gic = Gic::new();
     let on: Vec<u16> = (32..160u16).filter(|&id| gic.is_enabled(id)).collect();
     on.iter().for_each(|&id| gic.disable(id));
@@ -155,7 +155,7 @@ pub fn standby(gpu: &mut Option<gpu::Player>, _blank: &Framebuffer) -> bool {
     on.iter().for_each(|&id| gic.enable(id));
     // (the HAL's wait may have set the timers' comparator)
     exynos_4412_rs::embassy::rearm();
-    if suspended && !gpu.as_mut().is_some_and(|g| g.resume(mct, pmic())) {
+    if suspended && !gpu.as_mut().is_some_and(|g| gpu_hw::resume(g, mct, pmic())) {
         *gpu = None;
     }
     match result {

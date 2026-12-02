@@ -406,7 +406,35 @@ Steps (each measured on the phone):
      set, which the HAL doesn't do (the plan's step 7).
 6. **The GPU:** the player's shared half out of the Mali player, the
    HAL's SGX API grown, the SGX's half; the GPU composes the scaled
-   layers.
+   layers. Done 2026-12-02:
+   - The player is one file, `bsp/common/gpu.rs`, over the board's
+     `gpu_hw.rs`: the GPU's runtime (the same calls on both), its texel
+     formats, whether it renders only the tiles that changed
+     (`PARTIAL`), whether its targets keep alpha (`ALPHA`), whether it
+     has one-byte texels (`COVERAGE`), its start; the tablet's is the
+     Mali as before (built and run unchanged).
+   - The HAL's `sgx_ui` (feature `heap`): the Mali runtime's shape on
+     the SGX: all of DRAM mapped for it (a target or a texture
+     anywhere), a frame one render of the whole surface, more than 64
+     draws as further renders over what the one before left, programs
+     from `exynos_5410_usc` compiled by the phone's `build.rs` (`ui_flat`
+     and `ui_solid`, the tablet's). Its own 96 MiB in `.bss` (DRAM's
+     first GiB, the HAL's uncached view), the SGX's stock microkernel
+     built into the image from the ignored `firmware/sgx/` (none: the
+     software player).
+   - Measured on the phone: the self-test passes once the viewport is
+     half a pixel up and left (the SGX's pixel corner); Settings and the
+     launcher within 8 levels of the software player (98% of pixels
+     equal), the recent apps' scaled cards composed by it (minified
+     texels sampled nearest: the SGX's strided textures). The
+     launcher's frames 9.6 ms to draw against 38 ms in software. A
+     cached framebuffer is written out and dropped from the caches when
+     made and after the CPU draws (zeroes written back later landed
+     over the GPU's pixels).
+   - Not yet: the SGX's targets keep no alpha (its PBE writes XRGB), so a
+     frame with a layer or a CLIP_PATH to play is the software player's
+     (`Fail::NoAlpha`); every tile is rendered each frame; the GPU stays
+     on in standby.
 7. **Speed:** the VM on the A15 (`examples/bench`), the clock.
 
 ## Progress

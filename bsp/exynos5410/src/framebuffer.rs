@@ -17,8 +17,7 @@ pub struct Framebuffer {
     pixels: &'static mut [u32],
     width: usize,
     height: usize,
-    /// the address of the uncached view of `pixels`; 0 when cached (the
-    /// cached view then has no dirty line of it: nothing writes there)
+    /// the address of the uncached view of `pixels`; 0 when cached
     uncached: usize,
 }
 
@@ -34,9 +33,11 @@ impl Framebuffer {
         let (start, len) = (buffer.address(), size_of_val(buffer.pixels));
         let whole_lines = start % DCACHE_LINE == 0 && len % DCACHE_LINE == 0;
         let reachable = mmu::is_enabled() && mmu::uncached(start + len - 1).is_some();
+        // (cached too: the zeroes of its allocation, dirty lines, would land
+        // later over what the GPU draws there, measured: black lines of 16
+        // pixels)
+        mmu::flush_dcache_range(start, len);
         if let (true, true, Some(uncached)) = (whole_lines, reachable, mmu::uncached(start)) {
-            mmu::clean_dcache_range(start, len);
-            mmu::invalidate_dcache_range(start, len);
             buffer.uncached = uncached;
         }
         Some(buffer)
@@ -113,13 +114,15 @@ impl Framebuffer {
         }
     }
 
-    /// The whole buffer out to DRAM, where the FIMD reads it.
+    /// The whole buffer out to DRAM, where the FIMD reads it, and out of
+    /// the caches (cached: the GPU may draw there next, the CPU then reads
+    /// what it drew, not old lines).
     pub fn flush(&self) {
         if self.is_uncached() {
             // SAFETY: a barrier; it touches no memory or register.
             unsafe { core::arch::asm!("dsb", options(nostack, preserves_flags)) };
         } else {
-            mmu::clean_dcache_range(self.address(), self.stride() * self.height);
+            mmu::flush_dcache_range(self.address(), self.stride() * self.height);
         }
     }
 }

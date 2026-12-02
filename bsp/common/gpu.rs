@@ -1,6 +1,7 @@
-//! The Mali-400 as the display's player: a frame's display list
-//! (`ferrite_gfx::List`) drawn by the GPU straight into the back
-//! framebuffer, as xl's GPU player does.
+//! The GPU as the display's player (both boards': the tablet's Mali-400,
+//! the phone's SGX544MP3, each by its HAL's `gpu` runtime, the board's
+//! `gpu_hw.rs`): a frame's display list (`ferrite_gfx::List`) drawn by the
+//! GPU straight into the back framebuffer, as xl's GPU player does.
 //!
 //! The list as `List::render` gives it (the software player's state and
 //! shapes) is triangles of two programs, blended "over": `ui_flat` (texel
@@ -58,33 +59,28 @@
 //! layers and CLIP_PATHs inside one of those are played before it, into
 //! buffers of their own (`Player::play_parts`).
 //!
-//! [`start`] brings the GPU up (the heap mapped: the framebuffers, textures
-//! and atlas are heap memory; the clock raised to 400 MHz) and runs a
-//! self-test; any failure leaves the display on the software player.
+//! [`start`] brings the GPU up (`gpu_hw::start`: the heap mapped, the
+//! framebuffers, textures and atlas are heap memory; the clock raised) and
+//! runs a self-test; any failure leaves the display on the software
+//! player. Where a board's GPU renders whole frames only (`hw::PARTIAL`
+//! false: the SGX), every tile is rendered every frame, as with
+//! [`WHOLE`]; where it has no one-byte texels (`hw::COVERAGE` none), a
+//! coverage is four bytes a texel, as a gradient's; where its targets keep
+//! no alpha (`hw::ALPHA` false: the SGX's, XRGB), a frame with a layer or a
+//! CLIP_PATH to play is the software player's.
 
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::alloc::Layout;
 
-use exynos_4412_rs::drivers::display::Framebuffer;
-use exynos_4412_rs::drivers::mali::{self, Filter, TexelFormat};
-use exynos_4412_rs::drivers::max77686::{self, Max77686};
-use exynos_4412_rs::drivers::timer::Mct;
-use exynos_4412_rs::gpu::{self, Area, Blend, Gpu, Shaders, Target};
-use exynos_4412_rs::{heap, mmu};
 use ferrite_gfx::{Baked, Draw, Fill, Hash, IRect, Image, List, Of, Scratch, alpha};
 
+use crate::gpu_hw::{self as hw, Area, Blend, FRAME_TILES, Filter, Gpu, ONE_FRAME_TILES, Shaders, Target, TexelFormat, mmu};
+use crate::hal::{Framebuffer, Mct};
 use crate::out::say;
-use crate::shaders::{UI_FLAT, UI_SOLID};
 
-/// The most tiles of one GPU frame: xl's measured best (past
-/// `gpu::MAX_TILES` tiles share polygon list blocks).
-const FRAME_TILES: usize = 1024;
-const TILE: usize = mali::TILE;
-/// Up to this many changed tiles, anywhere on the screen, are one GPU
-/// frame.
-const ONE_FRAME_TILES: usize = 1024;
+const TILE: usize = hw::TILE;
 /// Side of the glyph atlas, texels (ARGB: 4 MiB). Texel coordinates are
 /// exact across 1280 texels (the self-test).
 const ATLAS: usize = 1024;
@@ -93,17 +89,6 @@ const ATLAS: usize = 1024;
 const PLAIN_PIXELS: f32 = 4096.0;
 /// The white block at the atlas's top left (rectangles sample its middle).
 const WHITE: usize = 2;
-/// Linux's top GPU operating point that the 800 MHz MPLL divides to (xl).
-const FAST_HZ: u32 = 400_000_000;
-const FAST_MICROVOLTS: u32 = 1_025_000;
-/// One byte a texel, read as that value in all four channels (lima's
-/// `LIMA_TEXEL_FORMAT_I8`): premultiplied white x coverage in a quarter of
-/// the bytes to write and clean out of the caches (~140 ns a 32-byte line).
-const COVERAGE: TexelFormat = TexelFormat {
-    code: 0x0b,
-    bytes: 1,
-    swap_rb: false,
-};
 
 /// Why a list was not drawn.
 #[derive(Debug)]
@@ -114,8 +99,11 @@ pub enum Fail {
     TooLarge,
     /// No memory for an image's texture.
     NoMemory,
+    /// A layer's or a CLIP_PATH's picture, which this GPU can't play: its
+    /// targets keep no alpha (`hw::ALPHA`).
+    NoAlpha,
     /// (read by its Debug, in the log)
-    Gpu(#[allow(dead_code)] gpu::Error),
+    Gpu(#[allow(dead_code)] hw::Error),
 }
 
 /// A 64-byte aligned heap block, zeroed and out of the data cache.
@@ -389,9 +377,9 @@ impl Damage {
                 b = [b[0].min(x0), b[1].min(y), b[2].max(x1), y + 1];
             }
         }
-        if n > 0 && n < mali::PP_COUNT {
+        if n > 0 && n < hw::PP_COUNT {
             // the box widened to that many tiles, all of it
-            while (b[2] - b[0]) * (b[3] - b[1]) < mali::PP_COUNT {
+            while (b[2] - b[0]) * (b[3] - b[1]) < hw::PP_COUNT {
                 if b[2] < across {
                     b[2] += 1;
                 } else if b[0] > 0 {
@@ -472,7 +460,7 @@ impl Damage {
 /// A GPU frame's memory was too small for its draws (they fit in
 /// smaller ones).
 fn full(result: &Result<(), Fail>) -> bool {
-    matches!(result, Err(Fail::Gpu(gpu::Error::OutOfMemory)))
+    matches!(result, Err(Fail::Gpu(hw::Error::OutOfMemory)))
 }
 
 /// An image's premultiplied copy, lines padded to 64 bytes.
@@ -527,7 +515,7 @@ enum Tex {
 }
 
 /// A path's coverage as a texture, `w` x `h`, lines `stride` bytes apart:
-/// the coverage itself ([`COVERAGE`], `bytes` 1), or a gradient x coverage
+/// the coverage itself (`hw::COVERAGE`, `bytes` 1), or a gradient x coverage
 /// (premultiplied ARGB, 4).
 struct MaskTex {
     texels: Buffer,
@@ -852,17 +840,29 @@ pub struct Player {
     pub times: Times,
 }
 
-/// The coverage `cov` over `r` as a texture of its own ([`COVERAGE`]).
+/// The coverage `cov` over `r` as a texture of its own (`hw::COVERAGE`,
+/// or four bytes a texel: premultiplied white x coverage).
 fn coverage(r: IRect, cov: &[u8]) -> Result<MaskTex, Fail> {
     let (w, h) = ((r.x1 - r.x0) as usize, (r.y1 - r.y0) as usize);
     if w > 4096 || h > 4096 {
         return Err(Fail::TooLarge);
     }
-    let stride = w.div_ceil(64) * 64;
+    let bytes = if hw::COVERAGE.is_some() { 1 } else { 4 };
+    let stride = (w * bytes).div_ceil(64) * 64;
     let mut texels = Buffer::new(stride * h).ok_or(Fail::NoMemory)?;
-    let bytes = texels.bytes();
-    for (row, line) in cov.chunks_exact(w).enumerate() {
-        bytes[row * stride..row * stride + w].copy_from_slice(line);
+    if bytes == 1 {
+        let out = texels.bytes();
+        for (row, line) in cov.chunks_exact(w).enumerate() {
+            out[row * stride..row * stride + w].copy_from_slice(line);
+        }
+    } else {
+        let out = texels.words();
+        for (row, line) in cov.chunks_exact(w).enumerate() {
+            let at = row * stride / 4;
+            for (t, &c) in out[at..at + w].iter_mut().zip(line) {
+                *t = c as u32 * 0x0101_0101;
+            }
+        }
     }
     texels.clean();
     Ok(MaskTex {
@@ -870,63 +870,20 @@ fn coverage(r: IRect, cov: &[u8]) -> Result<MaskTex, Fail> {
         w,
         h,
         stride,
-        bytes: 1,
+        bytes,
     })
 }
 
-/// The GPU up and tested, drawing into framebuffers like `first`; None
-/// (with the reason said) if it can't.
-pub fn start(mct: Mct, first: &Framebuffer, pmic: Max77686) -> Option<Player> {
-    if UI_FLAT.vertex.is_empty() {
-        say!("gpu: shaders.rs has no compiled shaders");
-        return None;
-    }
-    let target = Target {
-        address: first.address(),
-        stride: first.width() * 4,
-        width: first.width(),
-        height: first.height(),
-    };
-    // SAFETY: the framebuffers are drawn by the GPU only during a frame of
-    // `Player::play`, by the CPU only outside one.
-    let mut gpu = match unsafe { Gpu::start_offscreen(mct, target) } {
-        Ok(g) => g,
-        Err(e) => {
-            say!("gpu: start failed: {e:?}");
-            return None;
-        }
-    };
-    let (start, len) = heap::region();
-    // SAFETY: plain memory; the GPU reads in it only the textures named,
-    // writes only the targets set.
-    if let Err(e) = unsafe { gpu.map(start, len) } {
-        say!("gpu: cannot map the heap: {e:?}");
-        return None;
-    }
-    // the frames' memory written past the caches (xl's default): no
-    // clean of it before each GPU frame
-    gpu.set_frame_uncached(true);
-    let hz = raise_clock(mct, pmic);
-    let flat = match gpu.shaders(&UI_FLAT) {
-        Ok(s) => s,
-        Err(e) => {
-            say!("gpu: shaders: {e:?}");
-            return None;
-        }
-    };
-    let plain = match gpu.shaders(&UI_SOLID) {
-        Ok(s) => s,
-        Err(e) => {
-            say!("gpu: shaders: {e:?}");
-            return None;
-        }
-    };
+/// The GPU up and tested (`gpu_hw::start`: the board's), drawing into
+/// framebuffers like `first`; None (with the reason said) if it can't.
+pub fn start(first: &Framebuffer, board: hw::Board) -> Option<Player> {
+    let (gpu, flat, plain, what) = hw::start(first, board)?;
     let atlas = Atlas::new()?;
     let mut p = Player {
         gpu,
         flat,
         plain,
-        argb: TexelFormat::BGRA_BYTES,
+        argb: hw::ARGB,
         atlas,
         textures: BTreeMap::new(),
         pictures: BTreeMap::new(),
@@ -962,11 +919,7 @@ pub fn start(mct: Mct, first: &Framebuffer, pmic: Max77686) -> Option<Player> {
     };
     match p.self_test() {
         Ok(()) => {
-            say!(
-                "gpu: player on ({} MHz, ARGB swap {})",
-                hz / 1_000_000,
-                p.argb.swap_rb
-            );
+            say!("gpu: player on ({what}, ARGB {:?})", p.argb);
             Some(p)
         }
         Err(why) => {
@@ -974,21 +927,6 @@ pub fn start(mct: Mct, first: &Framebuffer, pmic: Max77686) -> Option<Player> {
             None
         }
     }
-}
-
-/// `vdd_g3d` (BUCK4) up to [`FAST_MICROVOLTS`], then the clock to
-/// [`FAST_HZ`] (xl). The clock it runs at.
-fn raise_clock(mct: Mct, pmic: Max77686) -> u32 {
-    if let Err(e) = pmic.set_dvs_microvolts(4, max77686::selected_dvs(), FAST_MICROVOLTS) {
-        say!("gpu: supply not raised ({e:?}), staying at the safe clock");
-        return mali::SAFE_HZ;
-    }
-    // 875 -> 1025 mV ramps in ~11 us; wait 200
-    let begin = mct.count();
-    while mct.count() - begin < 200 * 24 {
-        core::hint::spin_loop();
-    }
-    exynos_4412_rs::drivers::cmu::Cmu::new().set_g3d_clock(FAST_HZ)
 }
 
 /// Six vertices of the rectangle (two triangles).
@@ -1013,7 +951,7 @@ impl Player {
         if t.frames == 0 {
             return;
         }
-        const COUNTS_PER_US: u64 = exynos_4412_rs::soc::MCT_CLOCK_HZ as u64 / 1_000_000;
+        const COUNTS_PER_US: u64 = crate::hal::soc::MCT_CLOCK_HZ as u64 / 1_000_000;
         let n = u64::from(frames.max(1));
         let each = |c: u64| c / COUNTS_PER_US / n;
         say!(
@@ -1036,25 +974,10 @@ impl Player {
         );
     }
 
-    /// Standby: the GPU off (its `G3D` power domain; its memory, the
-    /// kept textures and buffers, stays). Whether it is.
-    pub fn suspend(&mut self) -> bool {
-        self.gpu.power_down().inspect_err(|e| say!("gpu: not off: {e:?}")).is_ok()
-    }
-
-    /// After [`suspend`](Self::suspend): on again, at its clock. Whether
-    /// it came back (else the frames are drawn in software).
-    pub fn resume(&mut self, mct: Mct, pmic: Max77686) -> bool {
-        match self.gpu.power_up() {
-            Ok(_) => {
-                raise_clock(mct, pmic);
-                true
-            }
-            Err(e) => {
-                say!("gpu: not back from standby: {e:?}");
-                false
-            }
-        }
+    /// The GPU (the board's standby: `gpu_hw`).
+    #[allow(dead_code)]
+    pub fn gpu(&mut self) -> &mut Gpu {
+        &mut self.gpu
     }
 
     /// Plays `list` into `fb` (a framebuffer the CPU doesn't touch till
@@ -1106,7 +1029,11 @@ impl Player {
     /// coverage by the frame's last draw ([`Tex::Cut`]), then given to
     /// gfx as the picture, as a layer's is.
     fn play_clips(&mut self, list: &List, of: Of<'_>) -> Result<(), Fail> {
-        for mut c in list.clips_to_play(of, &mut self.scratch) {
+        let clips = list.clips_to_play(of, &mut self.scratch);
+        if !hw::ALPHA && !clips.is_empty() {
+            return Err(Fail::NoAlpha);
+        }
+        for mut c in clips {
             let r = c.rect;
             let (cw, ch) = ((r.x1 - r.x0) as usize, (r.y1 - r.y0) as usize);
             let (bw, bh) = (cw.next_multiple_of(TILE), ch.next_multiple_of(TILE));
@@ -1169,7 +1096,11 @@ impl Player {
     /// the frame draws: a texture of that buffer, of a new number (what it
     /// shows changed).
     fn play_layers(&mut self, list: &List, of: Of<'_>) -> Result<(), Fail> {
-        for l in list.layers_to_play(of, &mut self.scratch) {
+        let layers = list.layers_to_play(of, &mut self.scratch);
+        if !hw::ALPHA && !layers.is_empty() {
+            return Err(Fail::NoAlpha);
+        }
+        for l in layers {
             let (w, h) = (l.width as usize, l.height as usize);
             let (bw, bh) = (w.next_multiple_of(TILE), h.next_multiple_of(TILE));
             let mut layer = match self.layers.remove(&l.id) {
@@ -1262,7 +1193,8 @@ impl Player {
         }
         built?;
         let address = dest.address;
-        if WHOLE.load(core::sync::atomic::Ordering::Relaxed) {
+        // (every tile: asked for, or all this GPU renders)
+        if WHOLE.load(core::sync::atomic::Ordering::Relaxed) || !hw::PARTIAL {
             self.damage.lost(address);
         }
         let target = Target {
@@ -1754,7 +1686,7 @@ impl Player {
         if w > 4096 || h > 4096 {
             return Err(Fail::TooLarge);
         }
-        let bytes = if matches!(fill, Fill::Solid(_)) { 1 } else { 4 };
+        let bytes = if matches!(fill, Fill::Solid(_)) && hw::COVERAGE.is_some() { 1 } else { 4 };
         let stride = (w * bytes).div_ceil(64) * 64;
         let k = self.used_masks;
         if k == self.masks.len() || self.masks[k].texels.layout.size() < stride * h {
@@ -1784,7 +1716,12 @@ impl Player {
         for (row, line) in cov.chunks_exact(w).enumerate() {
             let out = &mut words[row * stride / 4..row * stride / 4 + w];
             match fill {
-                Fill::Solid(_) => break,
+                Fill::Solid(_) if bytes == 1 => break,
+                Fill::Solid(_) => {
+                    for (t, &c) in out.iter_mut().zip(line) {
+                        *t = c as u32 * 0x0101_0101;
+                    }
+                }
                 _ => {
                     // (the fill is (dx, dy) from where it is drawn)
                     let yc = (r.y0 - dy) as f32 + row as f32 + 0.5;
@@ -2434,19 +2371,23 @@ impl Player {
                 Tex::Mask(k) | Tex::Cut(k) => {
                     let m = &self.masks[k];
                     if m.bytes == 1 {
-                        format = COVERAGE;
+                        format = hw::COVERAGE.expect("one-byte coverage only with such texels");
                     }
                     (m.texels.addr(), m.w, m.h, m.stride, Filter::Nearest)
                 }
                 Tex::Kept(id) => {
                     let m = &self.kept[&id].0;
-                    format = COVERAGE;
+                    if m.bytes == 1 {
+                        format = hw::COVERAGE.expect("one-byte coverage only with such texels");
+                    }
                     (m.texels.addr(), m.w, m.h, m.stride, Filter::Nearest)
                 }
                 Tex::Surface(id) => {
                     let Some(p) = self.pictures.get(&id) else {
                         continue;
                     };
+                    // (a window's pixels: opaque, as this GPU reads them)
+                    format = hw::opaque(self.argb);
                     // (scaled: smooth; as it is, each pixel its texel's)
                     (p.address, p.width, p.height, p.stride, Filter::Bilinear)
                 }
@@ -2514,7 +2455,7 @@ impl Player {
         for b in [&red, &white, &line] {
             b.clean();
         }
-        mmu::discard_dcache_range(target.addr(), SIDE * SIDE * 4);
+        hw::discard(target.addr(), SIDE * SIDE * 4);
         let t = Target {
             address: target.addr(),
             stride: SIDE * 4,
@@ -2529,7 +2470,8 @@ impl Player {
         let uvs = |u0: f32, u1: f32| corners([u0, 0.0], [u1, 0.0], [u0, 1.0], [u1, 1.0]);
         let mut frame = self.gpu.frame(Area::new(0, 0, SIDE, SIDE), 0xff00_0000);
         // (texels, width, uv's u, y, color, blend)
-        let rows: [(usize, usize, (f32, f32), f32, [f32; 4], Blend); 4] = [
+        type Row = (usize, usize, (f32, f32), f32, [f32; 4], Blend);
+        let rows: [Row; 4] = [
             (
                 red.addr(),
                 16,
@@ -2594,17 +2536,19 @@ impl Player {
         }
         match px(0, 0) {
             0xff_0000 => {}
-            0x00_00ff => self.argb = self.argb.swapped(),
+            0x00_00ff => self.argb = hw::swapped(self.argb),
             _ => return Err("texel colour"),
         }
         for x in 0..SIDE {
             let p = px(x, 4);
-            let got = if self.argb.swap_rb == TexelFormat::BGRA_BYTES.swap_rb {
+            let got = if self.argb == hw::ARGB {
                 p & 0xffff
             } else {
                 ((p >> 16) & 0xff) | (p & 0xff00)
             };
             if got != (LINE - SIDE + x) as u32 {
+                let row: Vec<u32> = (0..SIDE).map(|x| px(x, 4)).collect();
+                say!("gpu: self-test row 4: {row:x?} ({:?}); rows 0, 6: {:x} {:x}", self.argb, px(0, 0), px(4, 6));
                 return Err("texel coordinates not exact across a 1280-texel line");
             }
         }

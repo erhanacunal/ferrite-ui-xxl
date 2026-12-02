@@ -362,6 +362,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "exynos_5410_usc"
+version = "0.1.0"
+dependencies = [
+ "exynos_5410_usse",
+]
+
+[[package]]
 name = "exynos_5410_usse"
 version = "0.1.0"
 
@@ -401,10 +408,12 @@ dependencies = [
  "embassy-time",
  "exynos_5410_ext4",
  "exynos_5410_rs",
+ "exynos_5410_usc",
  "ferrite-audio",
  "ferrite-cc",
  "ferrite-format",
  "ferrite-gfx",
+ "ferrite-text",
  "ferrite-vm",
  "ferrite-wm",
 ]
