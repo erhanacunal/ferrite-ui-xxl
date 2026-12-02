@@ -329,6 +329,13 @@ pub trait System {
     fn home(&self);
     /// The recent apps (while they show: back to the app in front).
     fn recents(&self);
+    /// Process `pid`'s window behind, the launcher in front, if it is the
+    /// app in front (`Screen.ToBack`, Android's `moveTaskToBack`: any app,
+    /// for itself): whether it was.
+    fn to_back(&self, pid: u32) -> bool {
+        let _ = pid;
+        false
+    }
     /// Setting `key`'s value (`Ferrite.Settings.Get`), None: no such
     /// setting.
     fn setting(&self, key: &str) -> Option<String> {

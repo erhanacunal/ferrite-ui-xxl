@@ -484,6 +484,10 @@ public class Window {
     // back), Enter or a space clicks the view with it, the rest go to
     // Handler (what -1).
     public void Key(int key) {
+        if (Input.Code(key) == Input.KeyBack) {
+            Back();
+            return;
+        }
         if (key == 13) { key = Input.KeyEnter; }
         if (key == 127) { key = Input.KeyBackspace; }
         Dialog top = TopDialog;
@@ -503,6 +507,24 @@ public class Window {
         }
         // (a dialog is modal: the app's handler waits)
         if (Handler != null && top == null) { Handler(-1, key, null); }
+    }
+
+    // Android's back (Input.KeyBack): the dialog on top canceled, else the
+    // soft keyboard hidden (the focus cleared), else the view with the
+    // focus may take it (OnKey), else the app leaves for the launcher.
+    public void Back() {
+        Dialog top = TopDialog;
+        if (top != null) {
+            top.RequestCancel(false);
+            return;
+        }
+        if (KeyboardShown) {
+            Focus(null);
+            return;
+        }
+        View f = focus;
+        if (f != null && f.Enabled && f.OnKey(Input.KeyBack)) { return; }
+        Screen.ToBack();
     }
 
     // The focus to the next view that can take it, in the tree's order

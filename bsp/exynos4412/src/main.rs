@@ -211,6 +211,10 @@ impl ferrite_vm::System for BoardSystem {
         display::recents();
     }
 
+    fn to_back(&self, pid: u32) -> bool {
+        display::focus() == Some(pid) && display::home()
+    }
+
     fn info(&self, key: &str) -> Option<String> {
         match key {
             "time.source" => Some(String::from(clock::source())),

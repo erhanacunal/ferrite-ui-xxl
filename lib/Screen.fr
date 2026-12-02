@@ -33,6 +33,10 @@ public class Screen {
     public static extern void Clear(int color);
     public static extern void FillRect(int x, int y, int width, int height, int color);
     public static extern void Show();
+    // this app's window behind, the launcher in front, if it is the app in
+    // front (Android's moveTaskToBack: Window.Back's last step): whether
+    // it was
+    public static extern bool ToBack();
     // `text` (null: none) at `size` pixels per em, its baseline starting at
     // (x, y), in the default font (Roboto, rendered by FreeType)
     public static extern void DrawText(int x, int y, string text, int size, int color);

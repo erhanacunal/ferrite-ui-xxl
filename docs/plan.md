@@ -334,12 +334,14 @@ Steps (each measured on the phone):
    in software 13 ms. The screen seen over the console: Ctrl+S,
    `tools/screen5410.py`. Then touch and the keys (the HAL's
    `input::Input`: the Synaptics' 1080 x 1920, 10 fingers; home, menu:
-   the recent apps, back: Escape to the app in front) and density
+   the recent apps, back: out of the recent apps, else Android's back,
+   `Window.Back`: a dialog canceled, the keyboard hidden, else the app
+   behind the launcher, `Screen.ToBack()`) and density
    (`Vm::density`, the phone's 3: the apps see 360 x 640 units, what
    they record is in pixels, so the lists' fast ways stay and text is
    drawn at its size in pixels; the status bar 32 units, as on the
    tablet). Left: the launcher and Settings laid out for a narrow
-   screen; back as Android's (an app's activity closing, then home).
+   screen.
 4. **The network:** WiFi on CPU3 (embassy-net over the BCM4335), the
    HTTP API, `fr run --host`; `fr firmware` with uart_boot booting the
    saved firmware from USERDATA.

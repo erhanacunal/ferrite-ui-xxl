@@ -195,6 +195,29 @@ fn launcher_two_apps_switching() {
     g.finish();
 }
 
+/// Android's back key: out of the recent apps to the app in front, then
+/// (no dialog, no keyboard) the app leaves for the launcher.
+#[test]
+fn back_leaves_recents_then_the_app() {
+    let packages = Dirs::examples(&["statusbar", "launcher", "views"]).unwrap();
+    let mut s = Sim::new(Box::new(packages));
+    s.boot(&[VIEWS]).unwrap();
+    s.settle(SECOND);
+    let views = s.pid(VIEWS).unwrap();
+    assert_eq!(s.wm.focus(), Some(views));
+    s.recents();
+    s.settle(SECOND);
+    assert!(s.wm.recents());
+    s.back();
+    s.settle(SECOND);
+    assert!(!s.wm.recents());
+    assert_eq!(s.wm.focus(), Some(views));
+    s.back();
+    s.settle(SECOND);
+    assert_ne!(s.wm.focus(), Some(views), "{:?}", s.log);
+    assert!(s.pid(VIEWS).is_some(), "it went behind, not away: {:?} {:?}", s.ended, s.log);
+}
+
 #[test]
 fn the_sim_is_deterministic() {
     let run = || {

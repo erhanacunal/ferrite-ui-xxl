@@ -360,6 +360,17 @@ impl Sim {
         self.wm.home();
     }
 
+    /// Android's back key (a phone's): out of the recent apps to the app
+    /// that was in front, else `Input.KeyBack` to the app in front
+    /// (`Window.Back`).
+    pub fn back(&mut self) {
+        if self.wm.recents() {
+            self.recents();
+        } else {
+            self.send(None, -1, ferrite_wm::keys::BACK, None);
+        }
+    }
+
     /// The recent apps, or back from them (the status bar's Recents).
     pub fn recents(&mut self) {
         if self.wm.recents() {
@@ -509,6 +520,11 @@ impl Sim {
                     self.wm.raise(pid, Anim::Scale);
                 }
                 Ask::Home => self.home(),
+                Ask::ToBack(pid) => {
+                    if self.wm.focus() == Some(pid) {
+                        self.home();
+                    }
+                }
                 Ask::Recents => self.recents(),
                 Ask::Send(pid, what, arg, text) => {
                     self.send(Some(pid), what, arg, text.as_deref());
@@ -618,6 +634,8 @@ enum Ask {
     Start(u32, String),
     Front(u32),
     Home,
+    /// the launcher in front if app `pid` is in front
+    ToBack(u32),
     Recents,
     Send(u32, i32, i32, Option<String>),
     /// a package's processes ended
@@ -773,6 +791,13 @@ impl ferrite_vm::System for SimSystem {
 
     fn recents(&self) {
         system_view(|s| s.asks.push(Ask::Recents));
+    }
+
+    fn to_back(&self, pid: u32) -> bool {
+        system_view(|s| {
+            s.asks.push(Ask::ToBack(pid));
+            true
+        })
     }
 
     /// The sim's device: a WiFi that finds [`SIM_NETWORKS`] and joins

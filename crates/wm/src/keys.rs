@@ -17,6 +17,8 @@ pub const UP: i32 = 0x11_0006;
 pub const DOWN: i32 = 0x11_0007;
 pub const PAGE_UP: i32 = 0x11_0008;
 pub const PAGE_DOWN: i32 = 0x11_0009;
+/// Android's back key (`Input.KeyBack`: `Window.Back`).
+pub const BACK: i32 = 0x11_000A;
 pub const SHIFT: i32 = 0x40_0000;
 pub const CTRL: i32 = 0x80_0000;
 pub const ALT: i32 = 0x100_0000;

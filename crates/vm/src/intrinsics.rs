@@ -86,6 +86,7 @@ enum Op {
     ScreenClear,
     FillRect,
     ScreenShow,
+    ScreenToBack,
     DrawText,
     TextWidth,
     TextAscent,
@@ -227,6 +228,7 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (SCREEN, "Clear", Op::ScreenClear, &[I], V),
     (SCREEN, "FillRect", Op::FillRect, &[I, I, I, I, I], V),
     (SCREEN, "Show", Op::ScreenShow, &[], V),
+    (SCREEN, "ToBack", Op::ScreenToBack, &[], B),
     (SCREEN, "DrawText", Op::DrawText, &[I, I, S, I, I], V),
     (SCREEN, "TextWidth", Op::TextWidth, &[S, I], I),
     (SCREEN, "TextAscent", Op::TextAscent, &[I], I),
@@ -893,6 +895,7 @@ impl Vm {
                 pid.map_or(-1, |p| p as i32) as u32
             }
             Op::SystemFront => self.system.is_some_and(|s| s.front(a(0))) as u32,
+            Op::ScreenToBack => self.system.is_some_and(|s| s.to_back(self.pid)) as u32,
             Op::SystemHome => {
                 if let Some(s) = self.system {
                     s.home();

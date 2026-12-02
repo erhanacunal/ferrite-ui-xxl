@@ -61,6 +61,8 @@ public class Input {
     public static int KeyDown => 0x110007;
     public static int KeyPageUp => 0x110008;
     public static int KeyPageDown => 0x110009;
+    // Android's back key (a phone's, under the screen): Window.Back
+    public static int KeyBack => 0x11000A;
     // Modifiers held with a key, in its arg's bits above the key: Shift with
     // the keys that aren't characters (a character comes shifted already),
     // Ctrl (Ctrl+C: 'c' | Ctrl), Alt. Code: the key without them.

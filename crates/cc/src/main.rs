@@ -35,7 +35,8 @@
 //! `fr sim` runs the board's system on the host (`ferrite_cc::sim`): the
 //! status bar, the launcher, Settings and the example apps (views,
 //! animation) plus the packages given, in a window: the mouse is a finger,
-//! keys to the app in front, F1 the home screen, F2 the recent apps, the
+//! keys to the app in front, F1 the home screen, F2 the recent apps, F3
+//! back (a phone's key), the
 //! window's close button ends it (`--screen`: the last
 //! screen into an image).
 
@@ -374,7 +375,7 @@ fn sim(a: &Args) -> Result<(), String> {
         }
         down = pressed;
         // keys to the app in front: characters as typed, the others
-        // with their modifiers; F1 home, F2 the recent apps
+        // with their modifiers; F1 home, F2 the recent apps, F3 back
         let held = |a: Key, b: Key| win.is_key_down(a) || win.is_key_down(b);
         let mods = if held(Key::LeftShift, Key::RightShift) { keys::SHIFT } else { 0 }
             | if held(Key::LeftCtrl, Key::RightCtrl) { keys::CTRL } else { 0 }
@@ -387,6 +388,10 @@ fn sim(a: &Args) -> Result<(), String> {
                 }
                 Key::F2 => {
                     s.recents();
+                    continue;
+                }
+                Key::F3 => {
+                    s.back();
                     continue;
                 }
                 Key::Left => keys::LEFT,

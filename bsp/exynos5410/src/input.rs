@@ -7,9 +7,11 @@
 //! down, in that window's coordinates (`display::touch`), as `what` -2 (a
 //! finger down), -3 (it moved) or -4 (it lifted), `arg` = x | y << 12 |
 //! finger << 24. The keys under the screen are Android's: home brings the
-//! launcher in front, menu the recent apps (again: back), back is the
-//! Escape key to the app in front (a dialog or a popup closes). The power
-//! and volume keys: not yet (the plan's step 5).
+//! launcher in front, menu the recent apps (again: back), back leaves the
+//! recent apps for the app that was in front, else is Android's back key
+//! to the app in front (`Window.Back`: a dialog canceled, the keyboard
+//! hidden, else the launcher). The power and volume keys: not yet (the
+//! plan's step 5).
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -86,8 +88,13 @@ fn key(button: Button) {
             display::recents();
         }
         Button::Back => {
-            let escape = ferrite_wm::keys::ESCAPE;
-            let _ = procs::send(None, procs::Msg::new(-1, escape, None));
+            let recents = display::WM.lock().recents();
+            if recents {
+                display::recents();
+            } else {
+                let back = ferrite_wm::keys::BACK;
+                let _ = procs::send(None, procs::Msg::new(-1, back, None));
+            }
         }
         Button::Power | Button::VolumeUp | Button::VolumeDown => say!("input: {button:?} (not yet)"),
     }

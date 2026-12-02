@@ -122,7 +122,7 @@ Working branch: `main`.
   difference writes the pictures into `target/golden/<test>/`,
   `FERRITE_BLESS=1` takes new ones (look first).
   `fr sim` shows it in a window (`minifb`; mouse = finger, keys to the
-  app in front (`ferrite_wm::keys`), F1 home, F2 the recent apps; `--release` for the real pace).
+  app in front (`ferrite_wm::keys`), F1 home, F2 the recent apps, F3 back; `--release` for the real pace).
 - `bsp/common` — what the boards' firmware share, each BSP including it
   by `#[path]` (`out`, `version`, `build.rs`, `files`: USERDATA's files,
   `apps`, `procs`, `process`: the processes' tasks and `BoardFiles`,
@@ -139,7 +139,9 @@ Working branch: `main`.
   S6E8FA0 on FIMD1, the HAL's `fimd::set_window`; `framebuffer.rs`; frames
   in software, `gpu.rs` stands in until step 6; density 3: the apps see
   360 x 640; `input.rs`: the HAL's `input::Input`, touches as the
-  tablet's, home / menu (the recent apps) / back (Escape); Ctrl+S on the console
+  tablet's, home / menu (the recent apps) / back (out of the recent apps,
+  else `Input.KeyBack`: `Window.Back` cancels a dialog, hides the
+  keyboard, else `Screen.ToBack()`, Android's moveTaskToBack); Ctrl+S on the console
   prints the screen: `python tools/screen5410.py --port COM8 shot.png`);
   `net.rs`, `audio.rs`, `buttons.rs`, `settings.rs` stand in until the
   plan's steps 3-5.
