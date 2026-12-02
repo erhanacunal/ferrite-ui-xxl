@@ -1005,6 +1005,37 @@ fn premultiplied(c: u32) -> [f32; 4] {
 }
 
 impl Player {
+    /// The GPU's share of the last `frames` frames (the display's log
+    /// line every 10 s), its times started again.
+    pub fn report(&mut self, frames: u32) {
+        let t = core::mem::take(&mut self.times);
+        say!("display: {} GPU frames: GP {} us, PP {} us", t.frames, t.gp_us, t.pp_us);
+        if t.frames == 0 {
+            return;
+        }
+        const COUNTS_PER_US: u64 = exynos_4412_rs::soc::MCT_CLOCK_HZ as u64 / 1_000_000;
+        let n = u64::from(frames.max(1));
+        let each = |c: u64| c / COUNTS_PER_US / n;
+        say!(
+            "display: us a frame: render {:?}, draw {:?} ({:?}), strips {} (gather {}, streams {}, meshes {}, GPU run {}, clean {}), {} vertices, {} tiles, {} draws kept, {} made, {} layers and {} clips played",
+            t.render.map(each),
+            t.draw.map(each),
+            KINDS,
+            each(t.strips),
+            each(t.gather),
+            each(t.streams),
+            each(t.meshes),
+            t.run_us / n,
+            t.clean_us / n,
+            t.verts / n,
+            t.tiles / n,
+            t.kept / n,
+            t.made / n,
+            t.layers,
+            t.clips
+        );
+    }
+
     /// Standby: the GPU off (its `G3D` power domain; its memory, the
     /// kept textures and buffers, stays). Whether it is.
     pub fn suspend(&mut self) -> bool {

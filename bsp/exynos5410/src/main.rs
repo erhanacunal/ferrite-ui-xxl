@@ -7,14 +7,19 @@
 //! as on the tablet; their output goes to the console (UART2) and the log
 //! ring. At boot it starts the app `xxl/boot.txt` names, else the image's
 //! (build.rs). A package resolves to the installed module, else the
-//! image's (`apps`). The screen, the network, sound: not yet (the plan's
-//! steps 3-6).
+//! image's (`apps`). The screen (`screen`: the panel, FIMD1's windows;
+//! `display`: the tablet's window manager and surfaces, frames played in
+//! software until the GPU's player comes) shows the status bar over the
+//! apps and the launcher under them, as on the tablet. Touch, the keys, the
+//! network, sound: not yet (the plan's steps 3-6).
 //!
 //! CPU0 itself keeps the console's keys and restarts ([`keys_task`]):
-//! keys go to the newest process; uartboot's restart byte (0x18) restarts
-//! the phone, and while no process runs `r` restarts it, `d` into download
-//! mode. Without the network the phone restarts 15 s after the last app
-//! ends (SBOOT then boots uart_boot from BOOT).
+//! keys go to the app in front; uartboot's restart byte (0x18) restarts
+//! the phone, Ctrl+S prints the screen (a BMP, every 8th pixel, in base64
+//! between `SCREEN` and `END`: `tools/screen5410.py`), and while no app
+//! runs `r` restarts it, `d` into download mode. Without the network and
+//! the screen the phone restarts 15 s after the last app ends (SBOOT then
+//! boots uart_boot from BOOT).
 
 #![no_std]
 #![no_main]
@@ -27,11 +32,15 @@ extern crate alloc;
 #[path = "../../common/apps.rs"]
 mod apps;
 mod audio;
+mod buttons;
 #[path = "../../common/clock.rs"]
 mod clock;
+#[path = "../../common/display.rs"]
 mod display;
 #[path = "../../common/files.rs"]
 mod files;
+mod framebuffer;
+mod gpu;
 mod hal;
 mod net;
 #[path = "../../common/out.rs"]
@@ -40,6 +49,8 @@ mod out;
 mod process;
 #[path = "../../common/procs.rs"]
 mod procs;
+mod screen;
+mod settings;
 #[path = "../../common/standby.rs"]
 mod standby;
 mod storage;
@@ -57,7 +68,7 @@ use exynos_5410_rs::drivers::pmu::{self, BootMode};
 use exynos_5410_rs::{BootArgs, chipid, console, cpu, cpufreq, embassy, heap, irq, mmu, smp, soc};
 
 use out::say;
-use process::{CLIPBOARD, control_task};
+use process::{CLIPBOARD, LAUNCHER, STATUS_BAR, control_task};
 
 exynos_5410_rs::entry!(main);
 exynos_5410_rs::global_heap!();
@@ -90,6 +101,7 @@ fn main(_args: BootArgs) -> ! {
     storage::init();
     irq::init();
     embassy::init();
+    let panel = screen::init().inspect_err(|e| say!("display: {e}")).ok();
     irq::enable();
 
     let boot = storage::read(storage::DIR, storage::BOOT_FILE, 256)
@@ -101,9 +113,22 @@ fn main(_args: BootArgs) -> ! {
             stop(&format!("CPU{core}: {e:?}"));
         }
     }
-    // (the status bar and the launcher come with the screen)
+    // the status bar and the launcher (installed, or the image's), then
+    // the app
+    if panel.is_some() {
+        for system in [STATUS_BAR, LAUNCHER] {
+            if boot != system {
+                procs::run(system);
+            }
+        }
+    }
     procs::run(&boot);
-    embassy::run(|spawner| spawner.spawn(keys_task().unwrap()))
+    embassy::run(|spawner| {
+        spawner.spawn(keys_task(panel.is_some()).unwrap());
+        if let Some(d) = panel {
+            spawner.spawn(display::task(d).unwrap());
+        }
+    })
 }
 
 /// CPU1 and CPU2: an executor for processes, the first task the one
@@ -115,28 +140,35 @@ fn process_core(core: usize) -> ! {
     embassy::run(|spawner| spawner.spawn(control_task(spawner, core).unwrap()))
 }
 
-/// `Ferrite.System` on the phone: the packages, the processes; the window
-/// manager's calls do nothing until the screen comes.
+/// `Ferrite.System` on the phone: the packages, the processes, the window
+/// manager.
 struct BoardSystem;
 
 impl ferrite_vm::System for BoardSystem {
     fn start(&self, id: &str) -> Option<u32> {
         if let Some(pid) = procs::running_app(id) {
+            display::raise(pid, ferrite_wm::Anim::Scale);
             return Some(pid);
         }
         if !apps::apps().iter().any(|a| a.0 == id) {
             return None;
         }
-        procs::run(id)
+        let pid = procs::run(id)?;
+        display::expect(pid, ferrite_wm::Anim::Scale);
+        Some(pid)
     }
 
-    fn front(&self, _pid: u32) -> bool {
-        false
+    fn front(&self, pid: u32) -> bool {
+        display::raise(pid, ferrite_wm::Anim::Scale)
     }
 
-    fn home(&self) {}
+    fn home(&self) {
+        display::home();
+    }
 
-    fn recents(&self) {}
+    fn recents(&self) {
+        display::recents();
+    }
 
     fn info(&self, key: &str) -> Option<String> {
         match key {
@@ -198,10 +230,10 @@ impl ferrite_vm::System for BoardSystem {
 static SYSTEM: BoardSystem = BoardSystem;
 
 /// CPU0: the console's keys and a restart asked for (`procs`) every 50 ms;
-/// without the network, a restart 15 s after the last process has ended
-/// (SBOOT then boots uart_boot).
+/// without the network or a `screen`, a restart 15 s after the last app
+/// has ended (SBOOT then boots uart_boot).
 #[embassy_executor::task]
-async fn keys_task() {
+async fn keys_task(screen: bool) {
     let mut idle_since: Option<Instant> = None;
     let mut decoder = ferrite_wm::keys::Decoder::new();
     loop {
@@ -210,7 +242,7 @@ async fn keys_task() {
         if let Some(mode) = procs::restart_requested() {
             restart(mode);
         }
-        if !net::active() && procs::running() == 0 {
+        if !net::active() && !screen && procs::running() == 0 {
             let since = *idle_since.get_or_insert_with(|| {
                 say!("r: restart, d: download mode (restart in 15 s)");
                 Instant::now()
@@ -236,12 +268,37 @@ fn keys(decoder: &mut ferrite_wm::keys::Decoder) {
         let idle = procs::running() == 0;
         match b {
             0x18 => restart(BootMode::Normal),
+            0x13 => print_screen(8),
             b'r' if idle => restart(BootMode::Normal),
             b'd' if idle => restart(BootMode::Download),
             _ => decoder.feed(b, send),
         }
     }
     decoder.flush(send);
+}
+
+/// The screen as a BMP (`display::screenshot`, every `scale`th pixel) to
+/// the console in base64, 76 characters a line, between `SCREEN <bytes>`
+/// and `END`.
+fn print_screen(scale: usize) {
+    let Some(bmp) = display::screenshot(scale) else {
+        say!("no screen");
+        return;
+    };
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    exynos_5410_rs::println!("SCREEN {}", bmp.len());
+    for line in bmp.chunks(57) {
+        let mut out = String::with_capacity(76);
+        for c in line.chunks(3) {
+            let n = c.iter().enumerate().fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+            for i in 0..4 {
+                let ch = if i <= c.len() { ABC[(n >> (18 - 6 * i) & 63) as usize] } else { b'=' };
+                out.push(ch as char);
+            }
+        }
+        exynos_5410_rs::println!("{out}");
+    }
+    exynos_5410_rs::println!("END");
 }
 
 fn restart(mode: BootMode) -> ! {

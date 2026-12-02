@@ -122,14 +122,21 @@ Working branch: `main`.
 - `bsp/common` — what the boards' firmware share, each BSP including it
   by `#[path]` (`out`, `version`, `build.rs`, `files`: USERDATA's files,
   `apps`, `procs`, `process`: the processes' tasks and `BoardFiles`,
-  `clock`, `standby`); the names that differ come from the BSP's
-  `hal.rs`. Moved here as the phone needs them (docs/plan.md, "The second
+  `clock`, `standby`, `display`: the tablet's below, the window manager,
+  the surfaces, the frames, the planes); the names that differ come from
+  the BSP's `hal.rs`, the screen's from its `screen.rs` (the panel up,
+  `WIDTH` / `HEIGHT` / `BAR_HEIGHT`, the frame interrupt into
+  `display::vsync_began`, `set_plane` on a FIMD window, `standby`). Moved here as the phone needs them (docs/plan.md, "The second
   board").
 - `bsp/exynos5410` — the Galaxy S4's firmware (GT-I9500, its own
   workspace as the tablet's, tuned for the Cortex-A15, `memory.x`: a
   2000 MiB heap): so far the console, USERDATA (ours only: label
-  `exynos5410`), the processes on CPU1-2; `display.rs`, `net.rs`,
-  `audio.rs` stand in until the plan's steps 3-5.
+  `exynos5410`), the processes on CPU1-2, the screen (`screen.rs`: the
+  S6E8FA0 on FIMD1, the HAL's `fimd::set_window`; `framebuffer.rs`; frames
+  in software, `gpu.rs` stands in until step 6; Ctrl+S on the console
+  prints the screen: `python tools/screen5410.py --port COM8 shot.png`);
+  `net.rs`, `audio.rs`, `buttons.rs`, `settings.rs` stand in until the
+  plan's steps 3-5.
   `.\exynos5410.ps1 [build|uart|http] [-Firmware]` (`-Firmware` copies the
   SGX's and the ES325's files from `../exynos-5410-rs/firmware` into the
   ignored `bsp/exynos5410/firmware/`; never commit them).
@@ -141,7 +148,7 @@ Working branch: `main`.
   (`Vm::system`: the apps, start, front, home, recents); `main.rs` runs apps as processes (`procs.rs`: a task each
   on CPU1-2's executors, mailboxes for their loopers; CPU0 keys/restarts;
   the apps frozen while the recent apps show: `set_frozen`),
-  `display.rs` (CPU0: the panel; a surface per window, two buffers of the
+  `display.rs` (`bsp/common`; the board's `screen.rs`) (CPU0: the panel; a surface per window, two buffers of the
   window's size and the player's `Retained`; the window manager `WM`'s
   scene each frame (each vsync while a transition runs): each layer's
   newest list played into its surface, the FIMD's windows set to them

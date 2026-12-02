@@ -29,7 +29,8 @@ use exynos_4412_rs::drivers::timer::Mct;
 use exynos_4412_rs::embassy::eint::EintInput;
 use exynos_4412_rs::smp::SpinLock;
 
-use crate::display::{self, PANEL};
+use crate::display;
+use crate::screen::PANEL;
 use crate::out::say;
 use crate::procs;
 

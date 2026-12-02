@@ -1,8 +1,10 @@
-//! The panel (CPU0): the windows' surfaces, composed by the FIMD
-//! (docs/plan.md, "Windows and the compositor", steps 1-3).
+//! The screen (CPU0), both boards': the windows' surfaces, composed by the
+//! FIMD (docs/plan.md, "Windows and the compositor", steps 1-3).
 //!
-//! [`init`] brings the LCD up at boot (FIMD, LVDS, backlight) showing a
-//! blank buffer. A window (a process that has shown a frame) has a
+//! The board's `screen` brings the panel up at boot showing a blank
+//! buffer ([`Display::new`]), takes the frame interrupt ([`vsync_began`]),
+//! sets the FIMD's windows (`screen::set_plane`) and sleeps
+//! (`screen::standby`); its `gpu` plays frames when it can. A window (a process that has shown a frame) has a
 //! [`Surface`]: two buffers of its size ([`window_size`]) and what the
 //! player keeps of its frames. The window manager ([`WM`], `ferrite_wm`)
 //! orders the windows and says what the screen shows: a scene of layers
@@ -21,7 +23,7 @@
 //! appears at one vsync. A buffer is drawn again only once the FIMD scans
 //! the other one.
 //!
-//! The FIMD's frame interrupt ([`on_interrupt`], at each vsync's start)
+//! The FIMD's frame interrupt ([`vsync_began`], at each vsync's start)
 //! wakes the waits here and is the frame clock: its time and the measured
 //! time between two (`procs::VSYNC_US`, `procs::FRAME_US`) are what the
 //! processes' `Looper.PostFrame` frames follow.
@@ -45,29 +47,17 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
-use exynos_4412_rs::drivers::display::{
-    self, Fimd, Framebuffer, LTN101AL03, LVDS_SETTLE_MS, Overlay, Timing, rgb,
-};
-use exynos_4412_rs::standby::{self, PowerButton, Press};
-use exynos_4412_rs::drivers::gic::Gic;
-use exynos_4412_rs::drivers::i2c::{Bus, I2c};
-use exynos_4412_rs::drivers::max77686::Max77686;
-use exynos_4412_rs::drivers::timer::Mct;
-use exynos_4412_rs::smp::SpinLock;
-use exynos_4412_rs::soc;
 use ferrite_format::window;
 use ferrite_gfx::{List, Target};
 use ferrite_wm::{Anim, Manager, PLANES};
 
-use crate::gpu;
+use crate::hal::{Framebuffer, Mct, SpinLock, soc};
 use crate::out::say;
-use crate::procs;
+use crate::screen::{self, BAR_HEIGHT, HEIGHT, WIDTH};
+use crate::{gpu, procs};
 
-pub const PANEL: Timing = LTN101AL03;
-/// The status bar's height (a multiple of 16: a GPU target's).
-pub const BAR_HEIGHT: usize = 32;
 /// What shows while no process has drawn.
-const BACKGROUND: u32 = rgb(16, 16, 24);
+pub const BACKGROUND: u32 = 0x10_1018;
 /// Apps behind the one in front that keep their surface (8.2 MB each).
 const KEEP_HIDDEN: usize = 2;
 /// The surface the GPU composes into (no process's: pids count from 1).
@@ -78,18 +68,14 @@ const ALL_WINDOWS: u32 = (1 << PLANES) - 1;
 /// The window manager: [`task`] tells it the windows and shows its scene;
 /// the others ask it ([`focus`], [`touch`]) or [`raise`] an app. Never
 /// held together with `procs`' lock.
-pub static WM: SpinLock<Manager> = SpinLock::new(Manager::new(
-    PANEL.width as i32,
-    PANEL.height as i32,
-    BAR_HEIGHT as i32,
-));
+pub static WM: SpinLock<Manager> = SpinLock::new(Manager::new(WIDTH as i32, HEIGHT as i32, BAR_HEIGHT as i32));
 
 /// A window's size in pixels by its kind (`ferrite_format::window`): an
 /// app's is the screen, whatever lies over it.
 pub fn window_size(kind: u16) -> (usize, usize) {
     match kind {
-        window::STATUS_BAR => (PANEL.width, BAR_HEIGHT),
-        _ => (PANEL.width, PANEL.height),
+        window::STATUS_BAR => (WIDTH, BAR_HEIGHT),
+        _ => (WIDTH, HEIGHT),
     }
 }
 
@@ -259,7 +245,6 @@ struct Surface {
 }
 
 pub struct Display {
-    fimd: Fimd,
     /// what window 0 shows while there is no app
     blank: Framebuffer,
     surfaces: Vec<Surface>,
@@ -280,85 +265,51 @@ pub struct Display {
     told: bool,
 }
 
-/// The panel on, showing [`BACKGROUND`].
-pub fn init(mct: Mct, pmic: Max77686) -> Result<Display, display::Error> {
-    let fimd = Fimd::new();
-    fimd.power_on()?;
-    display::configure_pins();
-    let mut blank = buffer(PANEL.width, PANEL.height)?;
-    blank.fill_rect(0, 0, PANEL.width, PANEL.height, BACKGROUND);
-    blank.flush();
-    fimd.start(&PANEL, &blank)?;
-    display::set_lvds(true);
-    let end = mct.count() + u64::from(LVDS_SETTLE_MS) * 1000 * COUNTS_PER_US;
-    while mct.count() < end {
-        core::hint::spin_loop();
-    }
-    display::set_brightness(crate::settings::backlight());
-    SCANNED.lock()[0] = layer(&blank, 0, 0, 255);
-    say!(
-        "display: {}x{}, {} framebuffers",
-        PANEL.width,
-        PANEL.height,
-        if blank.is_uncached() {
-            "uncached"
-        } else {
-            "cached"
+impl Display {
+    /// The screen's state, the panel showing `blank` (window 0, of the
+    /// screen's size), `gpu` the player if the GPU is up; the frame
+    /// interrupt on if `ticking`.
+    pub fn new(blank: Framebuffer, gpu: Option<gpu::Player>, ticking: bool) -> Display {
+        SCANNED.lock()[0] = layer(&blank, 0, 0, 255);
+        GPU_OK.store(gpu.is_some(), Ordering::Relaxed);
+        TICKING.store(ticking, Ordering::Release);
+        Display {
+            blank,
+            surfaces: Vec::new(),
+            free: Vec::new(),
+            planes: [None; PLANES],
+            on: Vec::new(),
+            clock: 0,
+            serial: 0,
+            composed: Vec::new(),
+            gpu,
+            told: false,
         }
-    );
-    let gpu = gpu::start(mct, &blank, pmic);
-    GPU_OK.store(gpu.is_some(), Ordering::Relaxed);
-    // the frame interrupt, to this core
-    fimd.enable_frame_interrupt();
-    let gic = Gic::new();
-    gic.set_target(soc::FIMD_IRQ, 0);
-    TICKING.store(true, Ordering::Release);
-    gic.enable(soc::FIMD_IRQ);
-    Ok(Display {
-        fimd,
-        blank,
-        surfaces: Vec::new(),
-        free: Vec::new(),
-        planes: [None; PLANES],
-        on: Vec::new(),
-        clock: 0,
-        serial: 0,
-        composed: Vec::new(),
-        gpu,
-        told: false,
-    })
+    }
 }
 
-/// The PMIC, for the CPU's clock (its voltage).
-fn pmic() -> Max77686 {
-    Max77686::new(I2c::new(Bus::I2c0))
-}
-
-/// The interrupt `id`, if it is the FIMD's (`handle_irq`, CPU0): a vsync
-/// began. Its time and the time between two go to `procs` (the frame
-/// clock); who waits for a vsync here is woken.
-pub fn on_interrupt(id: u16) -> bool {
-    if id != soc::FIMD_IRQ {
-        return false;
+/// A frame interrupt was taken at `t` (MCT µs; the board's handler, CPU0):
+/// a vsync began. Its time and the time between two go to `procs` (the
+/// frame clock); who waits for a vsync here is woken. False when they come
+/// far more often than a panel's 60 a second (the interrupt doesn't
+/// clear): the board turns it off, the waits then poll and the frame clock
+/// runs free.
+pub fn vsync_began(t: u64) -> bool {
+    let dt = t.saturating_sub(procs::VSYNC_US.swap(t, Ordering::AcqRel));
+    // (a frame's time: not the first one's, nor after a missed vsync)
+    if (12_000..22_000).contains(&dt) {
+        let p = procs::FRAME_US.load(Ordering::Relaxed);
+        procs::FRAME_US.store((p * 7 + dt as u32 + 4) / 8, Ordering::Relaxed);
     }
-    let t = Mct::new().count() / COUNTS_PER_US;
-    if Fimd::new().take_frame_interrupt() {
-        let dt = t.saturating_sub(procs::VSYNC_US.swap(t, Ordering::AcqRel));
-        // (a frame's time: not the first one's, nor after a missed vsync)
-        if (12_000..22_000).contains(&dt) {
-            let p = procs::FRAME_US.load(Ordering::Relaxed);
-            procs::FRAME_US.store((p * 7 + dt as u32 + 4) / 8, Ordering::Relaxed);
-        }
-        VSYNC.signal(());
-    }
+    VSYNC.signal(());
     let second = (t / 1_000_000) as u32;
     if STORM_FROM.swap(second, Ordering::Relaxed) != second {
         STORM.store(0, Ordering::Relaxed);
     }
     if STORM.fetch_add(1, Ordering::Relaxed) == STORM_LIMIT {
-        Gic::new().disable(soc::FIMD_IRQ);
         TICKING.store(false, Ordering::Release);
         procs::VSYNC_US.store(0, Ordering::Release);
+        return false;
     }
     true
 }
@@ -384,67 +335,24 @@ fn layer(fb: &Framebuffer, x: i32, y: i32, alpha: u8) -> Layer {
     }
 }
 
-/// Where the FIMD starts to scan an overlay of `fb` at (`x`, `y`): its
-/// first pixel on the screen (`Fimd::set_overlay` cuts what is left of or
-/// above it off).
-fn overlay_start(fb: &Framebuffer, x: i32, y: i32) -> u32 {
-    let (skip_x, skip_y) = ((-x).max(0) as usize, (-y).max(0) as usize);
-    (fb.address() + skip_y * fb.stride() + skip_x * 4) as u32
-}
-
 impl Display {
     /// Light standby (xl's): no frames for anyone, the other cores
-    /// parked (`standby`: CPU3 with the WiFi chip off), the GPU off,
-    /// every interrupt but the power key's off at the GIC, then the HAL's
-    /// `standby::enter` (the screen off, the CPU at 200 MHz, CPU0 in
-    /// `wfi` until the power key); after, all back in the reverse order.
-    /// Held 2 s asleep: off.
+    /// parked (`standby`: CPU3 with the WiFi chip off), then the board's
+    /// (`screen::standby`: the GPU off, the screen off, CPU0 asleep until
+    /// the power key; held 2 s: off); after, all back in the reverse order.
     async fn standby(&mut self) {
         procs::set_shown(&[]);
         ASLEEP.store(true, Ordering::Release);
         crate::settings::save_now();
         // (the DMA plays the ring on while CPU0 sleeps)
         crate::audio::silence();
-        let mct = Mct::new();
         if !crate::standby::park_others().await {
             return;
         }
-        let gpu = self.gpu.as_mut().is_some_and(|g| g.suspend());
-        let gic = Gic::new();
-        let on: Vec<u16> = (32..160u16).filter(|&id| gic.is_enabled(id)).collect();
-        on.iter().for_each(|&id| gic.disable(id));
-        let mut button = PowerButton::new();
-        let result = standby::enter(mct, Some(pmic()), &mut button);
-        on.iter().for_each(|&id| gic.enable(id));
-        // (the HAL's wait may have set the timers' comparator)
-        exynos_4412_rs::embassy::rearm();
-        if gpu && !self.gpu.as_mut().is_some_and(|g| g.resume(mct, pmic())) {
-            self.gpu = None;
-            GPU_OK.store(false, Ordering::Relaxed);
-        }
+        screen::standby(&mut self.gpu);
+        GPU_OK.store(self.gpu.is_some(), Ordering::Relaxed);
         crate::standby::release();
         WOKE_US.store(Instant::now().as_micros(), Ordering::Release);
-        match result {
-            Ok(r) => {
-                say!(
-                    "display: standby {} ms ({:?}, {} wakes), asleep {}%, {} -> {} -> {} MHz",
-                    r.standby_us / 1000,
-                    r.press,
-                    r.wakes,
-                    r.slept_us * 100 / r.standby_us.max(1),
-                    r.before_hz / 1_000_000,
-                    r.standby_hz / 1_000_000,
-                    r.after_hz / 1_000_000
-                );
-                if r.press == Press::Long {
-                    // held 2 s asleep: off, as awake
-                    say!("display: off");
-                    exynos_4412_rs::console::flush();
-                    exynos_4412_rs::drivers::power::power_off();
-                }
-            }
-            Err(e) => say!("display: standby ERROR {e:?}"),
-        }
     }
 
     /// The index of `pid`'s surface (a window of `kind`), made if it has
@@ -549,12 +457,7 @@ impl Display {
         if key == self.composed && !redraw {
             return Some((i, false));
         }
-        let list = ferrite_wm::compose(
-            layers,
-            BACKGROUND,
-            PANEL.width as i32,
-            PANEL.height as i32,
-        );
+        let list = ferrite_wm::compose(layers, BACKGROUND, WIDTH as i32, HEIGHT as i32);
         // the pictures, where they are (the surfaces stay put meanwhile)
         let mut gpu_pictures = BTreeMap::new();
         for &(l, serial) in &key {
@@ -647,20 +550,20 @@ impl Display {
 }
 
 /// `width` x `height` pixels from the heap, on whole pages.
-fn buffer(width: usize, height: usize) -> Result<Framebuffer, display::Error> {
+pub fn buffer(width: usize, height: usize) -> Result<Framebuffer, &'static str> {
     let words = width * height;
     let bytes = (words * 4).next_multiple_of(4096);
-    let layout = Layout::from_size_align(bytes, 4096).map_err(|_| display::Error::BadSize)?;
+    let layout = Layout::from_size_align(bytes, 4096).map_err(|_| "a buffer's size")?;
     // SAFETY: a non-zero size; the block is never freed, so the slice is
     // 'static, and nothing else refers to it.
     let pixels = unsafe {
         let p = alloc::alloc::alloc_zeroed(layout) as *mut u32;
         if p.is_null() {
-            return Err(display::Error::BadSize);
+            return Err("no memory for a buffer");
         }
         core::slice::from_raw_parts_mut(p, bytes / 4)
     };
-    Framebuffer::new(pixels, width, height).ok_or(display::Error::BadSize)
+    Framebuffer::new(pixels, width, height).ok_or("a buffer's size")
 }
 
 /// What the panel shows, every `scale`th pixel each way, as a 32-bit BMP:
@@ -683,7 +586,7 @@ pub fn screenshot(scale: usize) -> Option<Vec<u8>> {
         return None;
     }
     let scale = scale.clamp(1, 16);
-    let (w, h) = (PANEL.width / scale, PANEL.height / scale);
+    let (w, h) = (WIDTH / scale, HEIGHT / scale);
     let data = w * h * 4;
     let mut out = Vec::with_capacity(54 + data);
     out.extend_from_slice(b"BM");
@@ -762,6 +665,10 @@ impl Target for Fb<'_> {
     }
 }
 
+/// A window's picture: its pid, its surface, whether it was drawn just
+/// now (into `buffers[1]`).
+type Pic = (u32, usize, bool);
+
 /// The windows' frames into their surfaces, and those on the screen.
 #[embassy_executor::task]
 pub async fn task(mut d: Display) {
@@ -826,7 +733,7 @@ pub async fn task(mut d: Display) {
         // those under it): by the GPU into the composition's buffer, on
         // window 0. Only these are seen (not a layer off the screen, or
         // under one that covers it)
-        let split = scene.split(PANEL.width as i32, PANEL.height as i32);
+        let split = scene.split(WIDTH as i32, HEIGHT as i32);
         let seen: Vec<u32> = (split.composed.iter().map(|l| l.pid))
             .chain(split.planes.iter().flatten().map(|p| p.pid))
             .collect();
@@ -865,7 +772,7 @@ pub async fn task(mut d: Display) {
         }
         let pic = |pid: u32| pics.iter().find(|p| p.0 == pid).copied();
         let buffer = |p: (u32, usize, bool)| &d.surfaces[p.1].buffers[usize::from(p.2)];
-        let want: [Option<(Shown, (u32, usize, bool))>; PLANES] = planes.map(|p| {
+        let want: [Option<(Shown, Pic)>; PLANES] = planes.map(|p| {
             let p = p?;
             let at = pic(p.pid)?;
             let shown = Shown {
@@ -883,43 +790,23 @@ pub async fn task(mut d: Display) {
         let mut ok = true;
         if any {
             // all the windows' registers at one vsync
-            d.fimd.hold_updates(ALL_WINDOWS);
-            for k in (0..PLANES).filter(|&k| changes[k]) {
-                let r = match (k, want[k]) {
-                    (0, w) => d.fimd.show(w.map_or(&d.blank, |w| buffer(w.1))),
-                    (_, w) => {
-                        let overlay = w.map(|(s, at)| {
-                            let fb = buffer(at);
-                            Overlay {
-                                address: fb.address(),
-                                stride: fb.stride(),
-                                width: fb.width(),
-                                height: fb.height(),
-                                x: s.x,
-                                y: s.y,
-                                alpha: s.alpha,
-                            }
-                        });
-                        d.fimd.set_overlay(k, overlay.as_ref())
-                    }
-                };
-                ok &= r.inspect_err(|e| say!("display: {e:?}")).is_ok();
-            }
-            d.fimd.release_updates(ALL_WINDOWS);
-            // until the FIMD scans them (a window hidden: a vsync)
-            let scans: [Option<u32>; PLANES] = core::array::from_fn(|k| match (k, want[k]) {
-                _ if !changes[k] => None,
-                (0, w) => Some(w.map_or(&d.blank, |w| buffer(w.1)).address() as u32),
-                (_, w) => w.map(|(s, at)| overlay_start(buffer(at), s.x, s.y)),
-            });
-            let there = || {
-                scans.iter().enumerate().all(|(k, a)| {
-                    a.is_none_or(|a| match k {
-                        0 => d.fimd.scan_address() == a,
-                        _ => d.fimd.overlay_scan_address(k) == a,
-                    })
-                })
+            screen::hold_updates(ALL_WINDOWS);
+            // (window 0 without a layer shows the blank buffer)
+            let plane = |k: usize| match (k, want[k]) {
+                (0, None) => Some(screen::Plane { fb: &d.blank, x: 0, y: 0, alpha: 255 }),
+                (_, w) => w.map(|(s, at)| screen::Plane { fb: buffer(at), x: s.x, y: s.y, alpha: s.alpha }),
             };
+            for k in (0..PLANES).filter(|&k| changes[k]) {
+                let r = screen::set_plane(k, plane(k));
+                ok &= r.inspect_err(|e| say!("display: {e}")).is_ok();
+            }
+            screen::release_updates(ALL_WINDOWS);
+            // until the FIMD scans them (a window hidden: a vsync)
+            let scans: [Option<u32>; PLANES] = core::array::from_fn(|k| {
+                let p = plane(k).filter(|_| changes[k])?;
+                Some(screen::scan_start(k, p.fb, p.x, p.y))
+            });
+            let there = || (scans.iter().enumerate()).all(|(k, a)| a.is_none_or(|a| screen::scanning(k) == a));
             let deadline = Instant::now() + SWITCH_TIMEOUT;
             let t = mct.count();
             'switch: loop {
@@ -993,40 +880,14 @@ pub async fn task(mut d: Display) {
         procs::set_shown(&on);
         procs::set_insets(inset as u32);
         if frames > 0 && since.elapsed() >= Duration::from_secs(10) {
-            let t = d
-                .gpu
-                .as_mut()
-                .map(|g| core::mem::take(&mut g.times))
-                .unwrap_or_default();
             say!(
-                "display: {frames} frames in 10 s, {} us each to draw ({} GPU frames: GP {} us, PP {} us), {} us till shown ({vsyncs} vsyncs, one every {} us)",
+                "display: {frames} frames in 10 s, {} us each to draw, {} us till shown ({vsyncs} vsyncs, one every {} us)",
                 busy / COUNTS_PER_US / u64::from(frames),
-                t.frames,
-                t.gp_us,
-                t.pp_us,
                 switching / COUNTS_PER_US / u64::from(frames),
                 procs::FRAME_US.load(Ordering::Relaxed)
             );
-            if t.frames > 0 {
-                let each = |c: u64| c / COUNTS_PER_US / u64::from(frames);
-                say!(
-                    "display: us a frame: render {:?}, draw {:?} ({:?}), strips {} (gather {}, streams {}, meshes {}, GPU run {}, clean {}), {} vertices, {} tiles, {} draws kept, {} made, {} layers and {} clips played",
-                    t.render.map(each),
-                    t.draw.map(each),
-                    gpu::KINDS,
-                    each(t.strips),
-                    each(t.gather),
-                    each(t.streams),
-                    each(t.meshes),
-                    t.run_us / u64::from(frames),
-                    t.clean_us / u64::from(frames),
-                    t.verts / u64::from(frames),
-                    t.tiles / u64::from(frames),
-                    t.kept / u64::from(frames),
-                    t.made / u64::from(frames),
-                    t.layers,
-                    t.clips
-                );
+            if let Some(g) = d.gpu.as_mut() {
+                g.report(frames);
             }
             (frames, busy, since) = (0, 0, Instant::now());
             (switching, vsyncs) = (0, 0);

@@ -7,6 +7,7 @@ use alloc::string::String;
 use exynos_5410_rs::drivers::rtc::Rtc;
 
 pub use exynos_5410_ext4::ext4_rs;
+pub use crate::framebuffer::Framebuffer;
 pub use exynos_5410_rs::drivers::mct::Mct;
 pub use exynos_5410_rs::drivers::pmu::BootMode;
 pub use exynos_5410_rs::smp::SpinLock;

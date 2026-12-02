@@ -9,6 +9,7 @@ use exynos_4412_rs::drivers::max77686::Rtc;
 
 pub use exynos_4412_ext4::ext4_rs;
 pub use exynos_4412_rs::drivers::power::BootMode;
+pub use exynos_4412_rs::drivers::display::Framebuffer;
 pub use exynos_4412_rs::drivers::timer::Mct;
 pub use exynos_4412_rs::smp::SpinLock;
 pub use exynos_4412_rs::time::DateTime;

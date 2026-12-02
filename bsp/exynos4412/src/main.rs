@@ -33,9 +33,11 @@ mod files;
 mod audio;
 #[path = "../../common/clock.rs"]
 mod clock;
+#[path = "../../common/display.rs"]
 mod display;
 mod divide;
 mod gpu;
+mod screen;
 mod net;
 #[path = "../../common/out.rs"]
 mod out;
@@ -85,7 +87,7 @@ extern "C" fn handle_irq(frame: &mut ExceptionFrame) {
     };
     // the display's frame interrupt; CPU0's sampling timer; the MCT
     // (embassy time: every core's timers), the WiFi host wake, …
-    if !display::on_interrupt(irq.id()) && !sampler::on_interrupt(irq.id(), frame) {
+    if !screen::on_interrupt(irq.id()) && !sampler::on_interrupt(irq.id(), frame) {
         embassy::on_interrupt(irq.id());
     }
     gic.end_of_interrupt(irq);
@@ -126,8 +128,8 @@ fn main(_args: BootArgs) -> ! {
     embassy::init();
     cpu::enable_irq();
     // the screen and touch: CPU0's tasks, apps' frames and input
-    let panel = display::init(mct, Max77686::new(pmic_bus))
-        .inspect_err(|e| say!("display: {e:?}"))
+    let panel = screen::init(mct, Max77686::new(pmic_bus))
+        .inspect_err(|e| say!("display: {e}"))
         .ok();
     let touch = touch::init(Max77686::new(pmic_bus), mct)
         .inspect_err(|e| say!("touch: {e}"))

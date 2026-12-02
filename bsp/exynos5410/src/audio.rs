@@ -3,3 +3,6 @@
 
 /// Process `pid` has ended: its sounds stop.
 pub fn stop_owner(_pid: u32) {}
+
+/// Standby: nothing plays meanwhile.
+pub fn silence() {}

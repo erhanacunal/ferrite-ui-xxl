@@ -320,7 +320,19 @@ Steps (each measured on the phone):
    on CPU1-2, settings, the RTC's clock.
 3. **The screen:** the panel, a surface per window on FIMD1's windows,
    the window manager, the software player; touch, the keys (home: home,
-   back key: back, menu: the recent apps); density.
+   back key: back, menu: the recent apps); density. The screen came
+   2026-12-02: the tablet's `display.rs` is both boards' now
+   (`bsp/common/display.rs`: the window manager, the surfaces, the frames
+   and the planes), each board's `screen.rs` what differs (the panel,
+   the frame interrupt, the FIMD's windows, standby); the phone's HAL
+   got `fimd::set_window` (any window a premultiplied ARGB layer with a
+   place and a plane alpha) and `hold_updates` / `release_updates`.
+   Measured: the panel up again from SBOOT's in 441 ms (its calibration
+   read first), a vsync every 16 680 us (the frame interrupt on combiner
+   18), the status bar and the launcher drawn at boot and a transition
+   played on FIMD1's windows (316 ms, 16 frames); a frame of the launcher
+   in software 13 ms. The screen seen over the console: Ctrl+S,
+   `tools/screen5410.py`. Next: touch, the keys, density.
 4. **The network:** WiFi on CPU3 (embassy-net over the BCM4335), the
    HTTP API, `fr run --host`; `fr firmware` with uart_boot booting the
    saved firmware from USERDATA.
