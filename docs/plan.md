@@ -311,7 +311,11 @@ Decisions:
 Steps (each measured on the phone):
 
 1. **Boot:** console, MMU, the heap over most of DRAM, the image's app on
-   the VM, its output on the console.
+   the VM, its output on the console. Done 2026-12-02, measured: sent by
+   uart_boot's `POST /boot` (1.6 MB in 0.5 s), the heap 2000 MiB, CPU0 at
+   SBOOT's 800 MHz, the RTC's time, USERDATA (9160 MiB, ours) mounted,
+   `examples/hello` loaded on CPU1 in 38 ms and run right (1 021 362
+   steps in 34 ms, 29 steps/us), the restart 15 s after it.
 2. **Storage and processes:** USERDATA (`xxl/`), packages, the processes
    on CPU1-2, settings, the RTC's clock.
 3. **The screen:** the panel, a surface per window on FIMD1's windows,
