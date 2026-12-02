@@ -11,8 +11,9 @@
 //! `display`: the tablet's window manager and surfaces, frames played in
 //! software until the GPU's player comes) shows the status bar over the
 //! apps and the launcher under them, as on the tablet; touches and the keys
-//! under the screen come through `input`. The network, sound: not yet (the
-//! plan's steps 4-6).
+//! under the screen come through `input`; the network (`net`, CPU3),
+//! sound (`audio`), the battery, the power and volume keys and standby
+//! (`buttons`, `screen::standby`). The GPU: not yet (the plan's step 6).
 //!
 //! CPU0 itself keeps the console's keys and restarts ([`keys_task`]):
 //! keys go to the app in front; uartboot's restart byte (0x18) restarts
@@ -143,6 +144,7 @@ fn main(_args: BootArgs) -> ! {
     let screen = panel.is_some();
     embassy::run(|spawner| {
         spawner.spawn(keys_task(screen).unwrap());
+        spawner.spawn(audio::task(settings::volume()).unwrap());
         if let Some(d) = panel {
             spawner.spawn(display::task(d).unwrap());
         }
@@ -247,6 +249,18 @@ impl ferrite_vm::System for BoardSystem {
     fn set_clipboard(&self, text: &str) -> bool {
         *CLIPBOARD.lock() = String::from(text);
         true
+    }
+
+    fn sound_play(&self, pid: u32, pcm: &alloc::sync::Arc<ferrite_audio::Pcm>, volume: f32, looping: bool) -> u32 {
+        audio::play(pid, pcm, volume, looping)
+    }
+
+    fn sound_stop(&self, pid: u32, id: u32) {
+        audio::stop(pid, id);
+    }
+
+    fn sound_playing(&self, id: u32) -> bool {
+        audio::playing(id)
     }
 
     fn setting(&self, key: &str) -> Option<String> {
