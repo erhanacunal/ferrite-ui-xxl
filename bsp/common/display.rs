@@ -354,7 +354,10 @@ impl Display {
         if !crate::standby::park_others().await {
             return;
         }
-        screen::standby(&mut self.gpu);
+        if screen::standby(&mut self.gpu, &self.blank) {
+            // (the FIMD's windows set up again: every one set anew)
+            self.planes = core::array::from_fn(|_| None);
+        }
         GPU_OK.store(self.gpu.is_some(), Ordering::Relaxed);
         crate::standby::release();
         WOKE_US.store(Instant::now().as_micros(), Ordering::Release);

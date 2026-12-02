@@ -10,14 +10,18 @@
 //! launcher in front, menu the recent apps (again: back), back leaves the
 //! recent apps for the app that was in front, else is Android's back key
 //! to the app in front (`Window.Back`: a dialog canceled, the keyboard
-//! hidden, else the launcher). The power and volume keys: not yet (the
-//! plan's step 5).
+//! hidden, else the launcher). The power and volume keys are `buttons`'
+//! (their pins read).
+//!
+//! The `Input` is kept here ([`with`]): standby turns its sources off and
+//! on again.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use embassy_time::{Duration, Instant, Timer};
 use exynos_5410_rs::input::{Button, Config, EventKind, Input, Phase, SourceState};
 
+use crate::hal::SpinLock;
 use crate::out::say;
 use crate::screen::{HEIGHT, WIDTH};
 use crate::{display, procs};
@@ -28,9 +32,18 @@ const POLL_MS: u64 = 4;
 /// Touches that went nowhere (no window there, or its queue full).
 pub static UNSENT: AtomicU32 = AtomicU32::new(0);
 
+/// The input's sources and queue (CPU0's).
+static INPUT: SpinLock<Option<Input>> = SpinLock::new(None);
+
+/// `f` with the input, if it is up (CPU0).
+pub fn with<R>(f: impl FnOnce(Option<&mut Input>) -> R) -> R {
+    f(INPUT.lock().as_mut())
+}
+
 /// The touch screen, the touch keys and the keys up (not the console: the
-/// keys task reads it). Between `irq::init` and `irq::enable`.
-pub fn init() -> Input {
+/// keys task reads it), kept for [`task`]. Between `irq::init` and
+/// `irq::enable`.
+pub fn init() {
     let input = Input::start(Config { console: false, ..Config::default() });
     let s = input.started();
     for (name, state) in [("touch", s.touch), ("touch keys", s.touch_keys), ("keys", s.buttons)] {
@@ -41,18 +54,19 @@ pub fn init() -> Input {
     if let Some(f) = input.touch_sensor() {
         say!("input: touch {}x{}, {} fingers", u32::from(f.max_x) + 1, u32::from(f.max_y) + 1, f.fingers);
     }
-    input
+    *INPUT.lock() = Some(input);
 }
 
 #[embassy_executor::task]
-pub async fn task(mut input: Input) {
+pub async fn task() {
     // the sensor's range, scaled to the screen's pixels
-    let (max_x, max_y) = input.touch_sensor().map_or((WIDTH as u32 - 1, HEIGHT as u32 - 1), |f| {
+    let sensor = with(|i| i.and_then(|i| i.touch_sensor()));
+    let (max_x, max_y) = sensor.map_or((WIDTH as u32 - 1, HEIGHT as u32 - 1), |f| {
         (u32::from(f.max_x).max(1), u32::from(f.max_y).max(1))
     });
     let scale = |v: u16, max: u32, size: usize| (u32::from(v) * (size as u32 - 1) / max).min(size as u32 - 1);
     loop {
-        while let Some(e) = input.poll() {
+        while let Some(e) = with(|i| i.and_then(|i| i.poll())) {
             match e.kind {
                 EventKind::Touch { slot, phase, x, y } => {
                     let what = match phase {
@@ -96,7 +110,8 @@ fn key(button: Button) {
                 let _ = procs::send(None, procs::Msg::new(-1, back, None));
             }
         }
-        Button::Power | Button::VolumeUp | Button::VolumeDown => say!("input: {button:?} (not yet)"),
+        // (`buttons` reads their pins)
+        Button::Power | Button::VolumeUp | Button::VolumeDown => {}
     }
 }
 

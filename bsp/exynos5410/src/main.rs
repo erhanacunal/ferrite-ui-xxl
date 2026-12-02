@@ -33,6 +33,8 @@ extern crate alloc;
 #[path = "../../common/apps.rs"]
 mod apps;
 mod audio;
+#[path = "../../common/battery.rs"]
+mod battery;
 mod buttons;
 #[path = "../../common/clock.rs"]
 mod clock;
@@ -41,6 +43,7 @@ mod display;
 #[path = "../../common/files.rs"]
 mod files;
 mod framebuffer;
+mod fuel;
 mod gpu;
 mod hal;
 mod input;
@@ -111,7 +114,9 @@ fn main(_args: BootArgs) -> ! {
     irq::init();
     embassy::init();
     let panel = screen::init().inspect_err(|e| say!("display: {e}")).ok();
-    let input = panel.is_some().then(input::init);
+    if panel.is_some() {
+        input::init();
+    }
     irq::enable();
     // WiFi and the HTTP API on CPU3
     net::start(wifi::Power, mct);
@@ -135,13 +140,15 @@ fn main(_args: BootArgs) -> ! {
         }
     }
     procs::run(&boot);
+    let screen = panel.is_some();
     embassy::run(|spawner| {
-        spawner.spawn(keys_task(panel.is_some()).unwrap());
+        spawner.spawn(keys_task(screen).unwrap());
         if let Some(d) = panel {
             spawner.spawn(display::task(d).unwrap());
         }
-        if let Some(i) = input {
-            spawner.spawn(input::task(i).unwrap());
+        if screen {
+            spawner.spawn(input::task().unwrap());
+            spawner.spawn(buttons::task().unwrap());
         }
     })
 }
@@ -193,6 +200,7 @@ impl ferrite_vm::System for BoardSystem {
         match key {
             "time.source" => Some(String::from(clock::source())),
             "time.synced" => clock::synced().map(|s| s.to_string()),
+            k if k.starts_with("battery.") => battery::info(k),
             "device.model" => Some(String::from("Samsung Galaxy S4 (GT-I9500)")),
             "device.cpu" => Some(String::from("Samsung Exynos 5410, 4 × Cortex-A15")),
             "device.mhz" => Some((cpufreq::arm_hz() / 1_000_000).to_string()),
@@ -267,6 +275,7 @@ async fn keys_task(screen: bool) {
         keys(&mut decoder);
         clock::service();
         settings::service();
+        battery::service();
         if let Some(mode) = procs::restart_requested() {
             restart(mode);
         }

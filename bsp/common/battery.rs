@@ -1,9 +1,10 @@
 //! The battery (`Ferrite.Battery`, Settings' Battery, the status bar's
-//! icon): the MAX17040 fuel gauge on I2C3 (voltage, charge) and the
-//! MAX8903 charger's pins (HAL `drivers::max17040`, `drivers::max8903`).
+//! icon), both boards': the board's `fuel::read` reads its gauge and
+//! charger (the tablet's MAX17040 and MAX8903, the phone's MAX17048 and
+//! MAX77803).
 //!
 //! CPU0's `keys_task` calls [`service`]: the gauge is read every
-//! [`READ_US`] (two I2C reads at 100 kHz, ~1 ms) into atomics any core
+//! [`READ_US`] (a few ms on its I2C bus) into atomics any core
 //! reads; every [`SAMPLE_US`] the level goes into the history (the last
 //! [`HISTORY`] samples: a day), Settings' graph.
 
@@ -12,12 +13,7 @@ use alloc::string::String;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
-use exynos_4412_rs::drivers::i2c::{Bus, I2c};
-use exynos_4412_rs::drivers::max8903::{Max8903, State};
-use exynos_4412_rs::drivers::max17040::{self, Max17040};
-use exynos_4412_rs::smp::SpinLock;
-
-use crate::out::say;
+use crate::hal::SpinLock;
 
 /// How often the gauge and the charger are read.
 const READ_US: u64 = 2_000_000;
@@ -37,22 +33,19 @@ static SAMPLED_AT: AtomicU64 = AtomicU64::new(0);
 /// The samples, oldest first: the level, +128 while charging.
 static SAMPLES: SpinLock<VecDeque<u8>> = SpinLock::new(VecDeque::new());
 
-const DISCHARGING: i32 = 0;
-const CHARGING: i32 = 1;
-const FULL: i32 = 2;
-const FAULT: i32 = 3;
+/// The charger's state, as `fuel::read` gives it.
+pub const DISCHARGING: i32 = 0;
+pub const CHARGING: i32 = 1;
+pub const FULL: i32 = 2;
+pub const FAULT: i32 = 3;
 
-/// CPU0's parts (only `service` touches them).
-struct Parts {
-    /// None until the first call; Some(None) if the bus didn't start.
-    gauge: Option<Option<Max17040>>,
-    charger: Option<Max8903>,
+/// What the board's `fuel::read` found: mV and % (-1: the gauge didn't
+/// answer), the charger's state.
+pub struct Reading {
+    pub mv: i32,
+    pub level: i32,
+    pub status: i32,
 }
-
-static PARTS: SpinLock<Parts> = SpinLock::new(Parts {
-    gauge: None,
-    charger: None,
-});
 
 /// CPU0, often: reads the gauge and the charger when it is time, takes a
 /// sample when it is time.
@@ -63,33 +56,12 @@ pub fn service() {
         return;
     }
     READ_AT.store(now.max(1), Ordering::Relaxed);
-    let mut parts = PARTS.lock();
-    let gauge = *parts.gauge.get_or_insert_with(|| {
-        let i2c = I2c::new(Bus::I2c3);
-        match i2c.init(max17040::BUS_HZ, max17040::BUS_SDA_DELAY_NS) {
-            Ok(_) => Some(Max17040::new(i2c)),
-            Err(e) => {
-                say!("battery: fuel gauge bus: {e:?}");
-                None
-            }
-        }
-    });
-    let charger = *parts.charger.get_or_insert_with(Max8903::new);
-    drop(parts);
-    let (mv, level) = match gauge.map(|g| g.reading()) {
-        Some(Ok(r)) => (i32::from(r.millivolts), i32::from(r.percent()).min(100)),
-        _ => (-1, -1),
-    };
-    let s = charger.status();
-    let status = if s.fault {
-        FAULT
-    } else {
-        match s.state() {
-            State::Charging => CHARGING,
-            State::NotCharging => FULL,
-            State::Discharging => DISCHARGING,
-        }
-    };
+    let Reading { mv, level, status } = crate::fuel::read();
+    if read == 0 {
+        let what = ["discharging", "charging", "full", "fault"];
+        let state = what.get(status as usize).unwrap_or(&"unknown");
+        crate::out::say!("battery: {mv} mV, {level} %, {state}");
+    }
     MV.store(mv, Ordering::Relaxed);
     LEVEL.store(level, Ordering::Relaxed);
     STATUS.store(status, Ordering::Relaxed);

@@ -1,7 +1,9 @@
 //! The phone's screen (CPU0): the S6E8FA0 AMOLED panel on FIMD1 and the
 //! DSI master, what `display` (both boards') asks of the board: the panel
 //! up at boot, its frame interrupt, the FIMD's windows (the HAL's
-//! `fimd::set_window`), standby (not yet: the plan's step 5).
+//! `fimd::set_window`), standby (the HAL's `standby::enter`: the panel,
+//! the touch screen and keys off, the CPU slowed, CPU0 in `wfi` until the
+//! power key).
 
 use alloc::format;
 use alloc::string::String;
@@ -13,6 +15,7 @@ use exynos_5410_rs::drivers::s6e8fa0::{self, aid};
 use exynos_5410_rs::drivers::display as panel;
 use exynos_5410_rs::irq;
 use exynos_5410_rs::smp::SpinLock;
+use exynos_5410_rs::standby::{self, Options, PowerButton, Press};
 
 use crate::display::{BACKGROUND, Display, buffer, vsync_began};
 use crate::gpu;
@@ -126,7 +129,55 @@ pub fn scanning(k: usize) -> u32 {
     Window::new(k).scanning()
 }
 
-/// Standby: not yet (the plan's step 5); the screen stays on.
-pub fn standby(_gpu: &mut Option<gpu::Player>) {
-    say!("display: no standby yet");
+/// Light standby, CPU0's (the other cores parked, the WiFi chip off by
+/// `display`'s caller): the touch screen and keys and the panel off, the
+/// CPU at 200 MHz, `wfi` until the power key; then the panel up again
+/// showing `blank` on window 0, the others hidden (true: the windows are
+/// to be set anew). Held 2 s asleep: off.
+pub fn standby(_gpu: &mut Option<gpu::Player>, blank: &Framebuffer) -> bool {
+    let mct = Mct::new();
+    let calibration = *CALIBRATION.lock();
+    let fb = fimd::Framebuffer::new(blank.address(), WIDTH as u32, HEIGHT as u32);
+    let level = aid::level_for_brightness(crate::settings::backlight());
+    let mut button = PowerButton::new();
+    let result = crate::input::with(|input| {
+        let options = Options {
+            screen: Some(standby::Screen { fb: &fb, calibration: calibration.as_ref(), level }),
+            input,
+            wifi_off: false,
+            park_cores: false,
+        };
+        standby::enter(mct, &mut button, options)
+    });
+    // (the HAL's wait may have set the timers' comparator)
+    exynos_5410_rs::embassy::rearm();
+    // (`display::power_on` shows `blank` on window 2, as at boot)
+    hold_updates(ALL_WINDOWS);
+    let _ = set_plane(0, Some(Plane { fb: blank, x: 0, y: 0, alpha: 255 }));
+    for k in 1..fimd::WINDOWS as usize {
+        let _ = set_plane(k, None);
+    }
+    release_updates(ALL_WINDOWS);
+    fimd::enable_vsync_interrupt();
+    match result {
+        Ok(r) => {
+            say!(
+                "display: standby {} ms ({:?}, {} wakes), asleep {}%, {} -> {} -> {} MHz, panel on in {} ms",
+                r.standby_us / 1000,
+                r.press,
+                r.wakes,
+                r.slept_us * 100 / r.standby_us.max(1),
+                r.before_hz / 1_000_000,
+                r.standby_hz / 1_000_000,
+                r.after_hz / 1_000_000,
+                r.display_on_us / 1000
+            );
+            if r.press == Press::Long {
+                // held 2 s asleep: off, as awake
+                crate::buttons::power_off();
+            }
+        }
+        Err(e) => say!("display: standby ERROR {e:?}"),
+    }
+    true
 }

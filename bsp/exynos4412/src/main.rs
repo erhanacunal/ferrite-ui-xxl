@@ -30,6 +30,7 @@ extern crate alloc;
 mod apps;
 #[path = "../../common/files.rs"]
 mod files;
+mod fuel;
 mod audio;
 #[path = "../../common/clock.rs"]
 mod clock;
@@ -57,6 +58,7 @@ mod touch;
 mod wifi;
 #[path = "../../common/version.rs"]
 mod version;
+#[path = "../../common/battery.rs"]
 mod battery;
 mod buttons;
 mod hal;

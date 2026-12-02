@@ -517,6 +517,16 @@ fn own() -> [u8; 6] {
     [b[2], b[3], b[4], b[5], b[6], b[7]]
 }
 
+/// The chip from reset again ([`restart_chip`]), the one before dropped
+/// first (the BCM4335's driver has one frame buffer, for one chip).
+fn renew(chip: &mut Option<Chip>, mct: Mct) {
+    *chip = None;
+    match restart_chip(mct) {
+        Ok(c) => *chip = Some(c),
+        Err(e) => say!("net: WiFi chip ERROR {e:?}"),
+    }
+}
+
 /// Power off, a pause, power on, `bring_up` (the chip from reset, as a
 /// join some access points refused needs).
 fn restart_chip(mct: Mct) -> Result<Chip, Error> {
@@ -702,31 +712,38 @@ fn cpu3(_core: usize) -> ! {
 #[embassy_executor::task]
 async fn wifi_task(chip: Chip, mut port: wifi::Port<'static>) {
     let mct = Mct::new();
-    let mut chip = chip;
+    // (None: it didn't come up again; tried a while later)
+    let mut chip = Some(chip);
     let mut joined: Option<Supplicant> = None;
     let mut errors = 0;
     loop {
         if SLEEP.load(Ordering::Acquire) {
-            if joined.take().is_some() {
-                let _ = chip.disassociate();
+            if joined.take().is_some()
+                && let Some(c) = chip.as_mut()
+            {
+                let _ = c.disassociate();
                 CHANNEL.store(0, Ordering::Release);
             }
             wifi::power_off();
+            chip = None;
             STATE.store(State::Joining as u8, Ordering::Release);
             crate::standby::park_here();
             SLEEP.store(false, Ordering::Release);
             // the chip from reset, and the network again
-            match restart_chip(mct) {
-                Ok(c) => chip = c,
-                Err(e) => say!("net: WiFi chip ERROR {e:?}"),
-            }
+            renew(&mut chip, mct);
             continue;
         }
+        let Some(c) = chip.as_mut() else {
+            STATE.store(State::Failed as u8, Ordering::Release);
+            let _ = with_timeout(RETRY_AFTER, WAKE.wait()).await;
+            renew(&mut chip, mct);
+            continue;
+        };
         if SCAN_WANTED.swap(false, Ordering::AcqRel) {
-            scan_now(&mut chip);
+            scan_now(c);
         }
         if REJOIN.swap(false, Ordering::AcqRel) && joined.take().is_some() {
-            let _ = chip.disassociate();
+            let _ = c.disassociate();
             CHANNEL.store(0, Ordering::Release);
             say!("net: left the network");
         }
@@ -734,7 +751,7 @@ async fn wifi_task(chip: Chip, mut port: wifi::Port<'static>) {
             if STATE.load(Ordering::Acquire) != State::Up as u8 {
                 STATE.store(State::Joining as u8, Ordering::Release);
             }
-            match port.serve(&mut chip, supplicant, report, WAKE.wait()).await {
+            match port.serve(c, supplicant, report, WAKE.wait()).await {
                 wifi::Served::Stopped => {}
                 wifi::Served::Lost(e) => {
                     say!("net: WiFi lost: {e:?}, joining again");
@@ -751,7 +768,7 @@ async fn wifi_task(chip: Chip, mut port: wifi::Port<'static>) {
             continue;
         };
         STATE.store(State::Joining as u8, Ordering::Release);
-        match join(&mut chip, &ssid, &password, mct) {
+        match join(c, &ssid, &password, mct) {
             Ok(Ok(supplicant)) => {
                 joined = Some(supplicant);
                 errors = 0;
@@ -769,10 +786,7 @@ async fn wifi_task(chip: Chip, mut port: wifi::Port<'static>) {
             Err(e) => {
                 say!("net: WiFi ERROR {e:?}");
                 errors += 1;
-                match restart_chip(mct) {
-                    Ok(c) => chip = c,
-                    Err(e) => say!("net: WiFi chip ERROR {e:?}"),
-                }
+                renew(&mut chip, mct);
                 if errors >= JOIN_TRIES {
                     *ERROR.lock() = format!("Couldn't connect ({e:?})");
                     STATE.store(State::Failed as u8, Ordering::Release);

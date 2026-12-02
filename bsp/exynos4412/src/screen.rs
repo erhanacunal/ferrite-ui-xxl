@@ -142,8 +142,9 @@ pub fn scanning(k: usize) -> u32 {
 /// the GPU off, every interrupt but the power key's off at the GIC, then
 /// the HAL's `standby::enter` (the screen off, the CPU at 200 MHz, CPU0 in
 /// `wfi` until the power key); after, all back in the reverse order. Held
-/// 2 s asleep: off. `gpu` None after if it didn't come back.
-pub fn standby(gpu: &mut Option<gpu::Player>) {
+/// 2 s asleep: off. `gpu` None after if it didn't come back. The FIMD's
+/// windows as they were: false.
+pub fn standby(gpu: &mut Option<gpu::Player>, _blank: &Framebuffer) -> bool {
     let mct = Mct::new();
     let suspended = gpu.as_mut().is_some_and(|g| g.suspend());
     let gic = Gic::new();
@@ -178,4 +179,5 @@ pub fn standby(gpu: &mut Option<gpu::Player>) {
         }
         Err(e) => say!("display: standby ERROR {e:?}"),
     }
+    false
 }
