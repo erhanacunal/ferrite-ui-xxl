@@ -378,6 +378,9 @@ public class Button : TextView {
     }
 }
 
+// Android's OnBackPressedCallback (Window.OnBack): true, the back taken.
+public delegate bool BackHandler();
+
 // A tree of views on the screen (Android's Window and ViewRootImpl in
 // one): it gives the root the whole screen (less the system's insets),
 // and before each frame lays out the tree if a view asked
@@ -400,6 +403,10 @@ public class Window {
 
     // who gets the messages that aren't touches (null: no one)
     public MessageHandler Handler { get; set; }
+
+    // the app's back, after a dialog's, the keyboard's and the focused
+    // view's (Back): true, taken (null: none, the app leaves)
+    public BackHandler OnBack { get; set; }
 
     // a soft keyboard for a view that wants one (false: keys come from
     // elsewhere)
@@ -511,7 +518,9 @@ public class Window {
 
     // Android's back (Input.KeyBack): the dialog on top canceled, else the
     // soft keyboard hidden (the focus cleared), else the view with the
-    // focus may take it (OnKey), else the app leaves for the launcher.
+    // focus may take it (OnKey), else the app's OnBack (Android's
+    // OnBackPressedCallback: true, taken; a page of its own left), else the
+    // app leaves for the launcher.
     public void Back() {
         Dialog top = TopDialog;
         if (top != null) {
@@ -524,6 +533,7 @@ public class Window {
         }
         View f = focus;
         if (f != null && f.Enabled && f.OnKey(Input.KeyBack)) { return; }
+        if (OnBack != null && OnBack()) { return; }
         Screen.ToBack();
     }
 

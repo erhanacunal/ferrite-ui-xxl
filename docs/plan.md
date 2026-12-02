@@ -340,8 +340,14 @@ Steps (each measured on the phone):
    (`Vm::density`, the phone's 3: the apps see 360 x 640 units, what
    they record is in pixels, so the lists' fast ways stay and text is
    drawn at its size in pixels; the status bar 32 units, as on the
-   tablet). Left: the launcher and Settings laid out for a narrow
-   screen.
+   tablet). The launcher, the status bar and Settings laid out for a
+   narrow screen (2026-12-02, under 600 units as Android's: the bar the
+   time and the battery, the phone's keys being home and the recent
+   apps; four columns of 56-unit icons; Settings' sections a page each,
+   a back arrow and the back key, `Window.OnBack`, its text three
+   quarters of the tablet's). Checked on the phone page by page through
+   `POST /api/send` (touches and the back key); the tablet's pictures
+   the same (the golden tests).
 4. **The network:** WiFi on CPU3 (embassy-net over the BCM4335), the
    HTTP API, `fr run --host`; `fr firmware` with uart_boot booting the
    saved firmware from USERDATA.

@@ -146,7 +146,9 @@ Working branch: `main`.
   360 x 640; `input.rs`: the HAL's `input::Input`, touches as the
   tablet's, home / menu (the recent apps) / back (out of the recent apps,
   else `Input.KeyBack`: `Window.Back` cancels a dialog, hides the
-  keyboard, else `Screen.ToBack()`, Android's moveTaskToBack); Ctrl+S on the console
+  keyboard, else the app's `Window.OnBack` (Android's
+  OnBackPressedCallback), else `Screen.ToBack()`, Android's
+  moveTaskToBack); Ctrl+S on the console
   prints the screen: `python tools/screen5410.py --port COM8 shot.png`);
   `wifi.rs`: the BCM4335 for `bsp/common/net.rs` (the HAL's
   `embassy::wifi`, feature `wifi-net`; the host wake by its EINT
@@ -329,9 +331,13 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   (`Looper.PostFrame`, `Vm::frame_us`). A board keeps the
   framework it has installed: after changing `lib/`, `fr run --host`
   installs the new one.
-- `examples/` — programs. `examples/settings`: the system's Settings app
+- `examples/` — programs. The system's apps follow the width as
+  Android's do (narrow: under 600 units, the phone's 360): the status bar
+  (the time left, the battery right), the launcher (4 columns, 56-unit
+  icons), `examples/settings`: the system's Settings app
   (Android's tablet layout: sections on the left, a section's preferences
-  on the right: Network & internet, Display, Date & time, Apps, Battery,
+  on the right; narrow: the sections, a section a page of its own with a
+  back arrow, `Window.OnBack`, text at three quarters, `C.T`: Network & internet, Display, Date & time, Apps, Battery,
   Storage, About tablet; the pages with lists (networks, apps, apps by
   size) a RecyclerView of `PageRows`: the page's views and recycled
   rows; golden tests `settings`, `apps`).

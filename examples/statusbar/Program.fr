@@ -10,7 +10,9 @@ using Ferrite;
 // (Ferrite.Clock: the device's zone, 12 or 24 hours), looked at every
 // second; the volume for two seconds when it changes (the volume keys:
 // Input.VolumeChanged, Android's volume panel); a touch elsewhere on it
-// is its own (counted, to show it).
+// is its own (counted, to show it). On a narrow screen (a phone's, under
+// 600 units) as Android's there: the time on the left, the volume and the
+// battery on the right (home and the recent apps are the phone's keys).
 class Bar : Container {
     public Action Tapped;
 
@@ -80,6 +82,11 @@ class BatteryIcon : View {
 class VolumeBar : View {
     Paint paint = new Paint();
     int level = -1;
+    int width;
+
+    public VolumeBar(int width = 180) {
+        this.width = width;
+    }
 
     // shows `level` (0 to 100); -1 hides it
     public void Set(int level) {
@@ -89,7 +96,7 @@ class VolumeBar : View {
     }
 
     public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
-        SetSize(int.Max(minWidth, 180), int.Max(minHeight, 24));
+        SetSize(int.Max(minWidth, width), int.Max(minHeight, 24));
     }
 
     public override void OnDraw(Canvas canvas) {
@@ -170,7 +177,20 @@ class Program {
         taps = new TextView(size: 20, color: 0xff90a4ae);
         percent = new TextView(size: 20, color: 0xffeceff1);
         battery = new BatteryIcon();
-        volume = new VolumeBar();
+        bool narrow = Screen.Width() < 600;
+        volume = new VolumeBar(width: narrow ? 120 : 180);
+        View power = new Row(spacing: 4, children: new View[] { percent, battery });
+        if (narrow) {
+            window = new Window(new Bar(new Padding(new Row(spacing: 12, children: new View[] {
+                clock,
+                new Spacer(),
+                volume,
+                power,
+            }), left: 8, right: 8)));
+            window.Handler = On;
+            Tick();
+            return;
+        }
         TextView home = new TextView("Home", size: 20, color: 0xffeceff1);
         home.OnClick += v => System.Home();
         TextView recents = new TextView("Recents", size: 20, color: 0xffeceff1);
@@ -182,7 +202,7 @@ class Program {
             new Spacer(),
             volume,
             taps,
-            new Row(spacing: 4, children: new View[] { percent, battery }),
+            power,
             clock,
         }));
         bar.Tapped = Tap;

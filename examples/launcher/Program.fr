@@ -4,45 +4,52 @@ using Ferrite;
 
 // An app on the home screen: a rounded square of its color with the
 // label's first letter, the label under it. A tap starts it (or brings it
-// in front if it runs): it grows out of the home screen.
+// in front if it runs): it grows out of the home screen. `Icon` units
+// square, the label `Text` high.
 class Tile : View {
     Paint paint = new Paint();
     string id;
     string label;
     int color;
+    int Icon;
+    int Text;
 
-    int Icon = 112;
-
-    public Tile(string id, string label, int color) {
+    public Tile(string id, string label, int color, int icon, int text) {
         this.id = id;
         this.label = label;
         this.color = color;
+        Icon = icon;
+        Text = text;
         OnClick += v => System.Start(this.id);
     }
 
+    int Above => Icon / 9;
+
     public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
-        SetSize(int.Max(minWidth, int.Min(maxWidth, 176)), int.Max(minHeight, int.Min(maxHeight, 176)));
+        int h = int.Max(Icon * 11 / 7, Above + Icon + Text / 2 + Screen.LineHeight(Text) + Above);
+        SetSize(int.Max(minWidth, int.Min(maxWidth, Icon * 11 / 7)), int.Max(minHeight, int.Min(maxHeight, h)));
     }
 
     public override void OnDraw(Canvas canvas) {
         int left = (Width - Icon) / 2;
-        int top = 12;
+        int top = Above;
         if (Pressed) {
             paint.Color = 0x22ffffff;
-            canvas.DrawRoundRect(4, 0, Width - 4, Height, 20, 20, paint);
+            canvas.DrawRoundRect(4, 0, Width - 4, Height, Icon * 5 / 28, Icon * 5 / 28, paint);
         }
         paint.Color = color;
-        canvas.DrawRoundRect(left, top, left + Icon, top + Icon, 28, 28, paint);
+        canvas.DrawRoundRect(left, top, left + Icon, top + Icon, Icon / 4, Icon / 4, paint);
         string letter = label.Length > 0 ? label.Substring(0, 1).ToUpper() : "?";
-        int w = Screen.TextWidth(letter, 56);
-        canvas.DrawText(left + (Icon - w) / 2, top + (Icon - Screen.LineHeight(56)) / 2 + Screen.TextAscent(56),
-            letter, 56, 0xffffffff);
+        int big = Icon / 2;
+        int w = Screen.TextWidth(letter, big);
+        canvas.DrawText(left + (Icon - w) / 2, top + (Icon - Screen.LineHeight(big)) / 2 + Screen.TextAscent(big),
+            letter, big, 0xffffffff);
         string name = label;
-        while (name.Length > 1 && Screen.TextWidth(name, 20) > Width - 8) {
+        while (name.Length > 1 && Screen.TextWidth(name, Text) > Width - 8) {
             name = name.Substring(0, name.Length - 2) + "…";
         }
-        int nw = Screen.TextWidth(name, 20);
-        canvas.DrawText((Width - nw) / 2, top + Icon + 10 + Screen.TextAscent(20), name, 20, 0xffeceff1);
+        int nw = Screen.TextWidth(name, Text);
+        canvas.DrawText((Width - nw) / 2, top + Icon + Text / 2 + Screen.TextAscent(Text), name, Text, 0xffeceff1);
     }
 }
 
@@ -50,8 +57,13 @@ class Tile : View {
 // permissions `windows` and `apps`): the apps there are, as tiles in rows
 // of `Columns`. The system keeps it under the apps; System.Home() brings it
 // in front. A message 1 reads the list again (an app installed meanwhile).
+// On a narrow screen (a phone's, under 600 units) as Android's there: four
+// columns, icons of 56 units.
 class Program {
-    int Columns = 5;
+    bool narrow = Screen.Width() < 600;
+    int Columns => narrow ? 4 : 5;
+    int Icon => narrow ? 56 : 112;
+    int Text => narrow ? 14 : 20;
     Window window;
     Column grid;
     string shown = "";
@@ -79,7 +91,7 @@ class Program {
             for (int c = 0; c < Columns; c++) {
                 int i = r * Columns + c;
                 if (i < apps.Length) {
-                    row[c] = new Expanded(new Tile(apps[i], System.Label(apps[i]), ColorOf(apps[i])));
+                    row[c] = new Expanded(new Tile(apps[i], System.Label(apps[i]), ColorOf(apps[i]), Icon, Text));
                 } else {
                     row[c] = new Spacer();
                 }
@@ -94,15 +106,16 @@ class Program {
     }
 
     void Main() {
-        grid = new Column(spacing: 24, crossAxis: CrossAxis.Stretch);
+        int gap = narrow ? 16 : 24;
+        grid = new Column(spacing: gap, crossAxis: CrossAxis.Stretch);
         View root = new Container(
             color: 0xff102027,
-            padding: 32,
+            padding: narrow ? 16 : 32,
             child: new Column(
                 crossAxis: CrossAxis.Stretch,
-                spacing: 24,
+                spacing: gap,
                 children: new View[] {
-                    new TextView("Apps", size: 40, color: 0xffeceff1),
+                    new TextView("Apps", size: narrow ? 32 : 40, color: 0xffeceff1),
                     new Expanded(new ScrollView(grid)),
                 }));
         window = new Window(root);

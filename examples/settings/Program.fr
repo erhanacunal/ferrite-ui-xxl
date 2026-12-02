@@ -5,7 +5,10 @@ using Ferrite;
 // Settings, as Android's on a tablet: the sections on the left (a round
 // icon, a title and what is in it), the one chosen on the right, its
 // preferences in rows under category headers (a title, a summary, a
-// switch at the end; a slider under its title). The settings are the
+// switch at the end; a slider under its title). On a narrow screen (a
+// phone's, under 600 units) as Android's there: the sections fill the
+// screen, one opens as a page of its own (a back arrow over it; the back
+// key the same), the text three quarters of the tablet's (C.T). The settings are the
 // system's (Ferrite.Settings, the permission `settings`): a change takes
 // effect at once and the system keeps it.
 //
@@ -21,8 +24,18 @@ using Ferrite;
 // status bar's percentage), About (the device, its software, hardware, network, the
 // licenses).
 
-// The colors (Material 3's dark scheme).
+// The colors (Material 3's dark scheme), the layout's width.
 class C {
+    // a phone's screen: one pane (Android's, under 600 units)
+    public static bool Narrow => Screen.Width() < 600;
+
+    // a text's (or an icon's) size: the tablet's, three quarters of it on a
+    // narrow screen
+    public static int T(int size) {
+        if (Narrow) { return size * 3 / 4; }
+        return size;
+    }
+
     public static int Background => 0xff141218;
     public static int Pane => 0xff1d1b20;
     public static int Chosen => 0xff4a4458;
@@ -269,6 +282,29 @@ class Icon : View {
     }
 }
 
+// The back arrow over a page on a narrow screen (Material's).
+class BackArrow : View {
+    Paint paint = new Paint();
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(int.Max(minWidth, 48), int.Max(minHeight, 48));
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        if (Pressed) {
+            paint.Style = Paint.Fill;
+            paint.Color = C.Pressed;
+            canvas.DrawCircle(24, 24, 22, paint);
+        }
+        paint.Style = Paint.Stroke;
+        paint.StrokeWidth = 2;
+        paint.Color = C.Title;
+        canvas.DrawLine(16, 24, 32, 24, paint);
+        canvas.DrawLine(16, 24, 23, 17, paint);
+        canvas.DrawLine(16, 24, 23, 31, paint);
+    }
+}
+
 // A row that can be tapped: rounded, tinted while pressed.
 class Tile : Container {
     Paint shade = new Paint();
@@ -405,8 +441,8 @@ class AppRow : Tile {
 
     public AppRow(Program app) : base(null) {
         Letter = new LetterIcon("?", "?");
-        Title = new TextView("", size: 24, color: C.Title);
-        About = new TextView("", size: 18, color: C.Summary);
+        Title = new TextView("", size: C.T(24), color: C.Title);
+        About = new TextView("", size: C.T(18), color: C.Summary);
         Add(new Row(spacing: 20, children: new View[] {
             Letter,
             new Expanded(new Column(spacing: 2, crossAxis: CrossAxis.Start, children: new View[] { Title, About }))
@@ -425,9 +461,9 @@ class SizeRow : Tile {
 
     public SizeRow(Program app) : base(null) {
         Letter = new LetterIcon("?", "?");
-        Title = new TextView("", size: 24, color: C.Title);
-        Parts = new TextView("", size: 18, color: C.Summary);
-        Taken = new TextView("", size: 18, color: C.Summary);
+        Title = new TextView("", size: C.T(24), color: C.Title);
+        Parts = new TextView("", size: C.T(18), color: C.Summary);
+        Taken = new TextView("", size: C.T(18), color: C.Summary);
         Add(new Row(spacing: 20, children: new View[] {
             Letter,
             new Expanded(new Column(spacing: 2, crossAxis: CrossAxis.Start, children: new View[] { Title, Parts })),
@@ -451,9 +487,9 @@ class NetRow : Tile {
     public NetRow(Program app) : base(null) {
         this.app = app;
         ask = v => app.AskPassword(ssid);
-        signal = new Icon(Glyph.Wifi, C.Title, size: 40, bare: true);
-        title = new TextView("", size: 24, color: C.Title);
-        why = new TextView("", size: 18, color: C.Summary);
+        signal = new Icon(Glyph.Wifi, C.Title, size: C.T(40), bare: true);
+        title = new TextView("", size: C.T(24), color: C.Title);
+        why = new TextView("", size: C.T(18), color: C.Summary);
         Add(new Row(spacing: 20, children: new View[] {
             signal,
             new Expanded(new Column(spacing: 2, crossAxis: CrossAxis.Start, children: new View[] { title, why }))
@@ -607,7 +643,7 @@ class BatteryGraph : View {
             float y = bottom - (bottom - top) * i / 2;
             paint.Color = C.Grid;
             canvas.DrawRect(left, y - 0.5, right, y + 0.5, paint);
-            canvas.DrawText((int)right + 10, (int)y + 6, (i * 50) + "%", 16, C.Summary);
+            canvas.DrawText((int)right + 10, (int)y + 6, (i * 50) + "%", C.T(16), C.Summary);
         }
         // a day across, the newest at the right
         int slots = 24 * 60 / every;
@@ -621,11 +657,14 @@ class BatteryGraph : View {
             canvas.DrawRect(x, y, x + w + 0.35, bottom, paint);
         }
         string[] marks = new string[] { "24 h ago", "18 h", "12 h", "6 h", "Now" };
+        int t = C.T(16);
         for (int i = 0; i < 5; i++) {
+            // (narrow: every other one, they would touch)
+            if (C.Narrow && i % 2 == 1) { continue; }
             float x = left + (right - left) * i / 4;
-            int tw = Screen.TextWidth(marks[i], 16);
+            int tw = Screen.TextWidth(marks[i], t);
             int at = i == 0 ? (int)x : i == 4 ? (int)x - tw : (int)x - tw / 2;
-            canvas.DrawText(at, (int)bottom + 26, marks[i], 16, C.Summary);
+            canvas.DrawText(at, (int)bottom + 26, marks[i], t, C.Summary);
         }
     }
 }
@@ -649,7 +688,7 @@ class Spinner {
         this.min = min;
         this.max = max;
         this.format = format;
-        text = new TextView("", size: 30, color: C.Title);
+        text = new TextView("", size: C.T(30), color: C.Title);
         View = new Column(spacing: 6, crossAxis: CrossAxis.Center, children: new View[] {
             Step("+", 1),
             text,
@@ -659,7 +698,7 @@ class Spinner {
     }
 
     View Step(string sign, int by) {
-        return new SizedBox(width: 72, child: new Button(sign, v => { Value = value + by; }, size: 26, padding: 10,
+        return new SizedBox(width: 72, child: new Button(sign, v => { Value = value + by; }, size: C.T(26), padding: 10,
             color: C.Chosen, pressedColor: 0xff5b5369));
     }
 
@@ -692,15 +731,22 @@ class Program {
     Section[] sections;
     Wrapper page;
     Section shown;
+    // a narrow screen's: the sections or a page (in `frame`)
+    bool narrow = C.Narrow;
+    Wrapper frame;
+    View sectionsScreen;
+    View pageScreen;
+    // Storage's apps by size show (back: Storage)
+    bool bySizeShown;
 
     // --- the parts of a page ---
 
     TextView Header(string text) {
-        return new TextView(text, size: 40, color: C.Title);
+        return new TextView(text, size: C.T(40), color: C.Title);
     }
 
     View Category(string text) {
-        return new Padding(new TextView(text, size: 18, color: C.Accent), left: 16, top: 24, bottom: 4);
+        return new Padding(new TextView(text, size: C.T(18), color: C.Accent), left: 16, top: 24, bottom: 4);
     }
 
     // a list page's rows, its title first (as a ScrollView's page has it)
@@ -750,13 +796,13 @@ class Program {
 
     // a title and a summary under it (none if null)
     View Texts(string title, TextView summary, bool enabled = true) {
-        TextView t = new TextView(title, size: 24, color: enabled ? C.Title : C.Disabled);
+        TextView t = new TextView(title, size: C.T(24), color: enabled ? C.Title : C.Disabled);
         if (summary == null) { return t; }
         return new Column(spacing: 2, crossAxis: CrossAxis.Start, children: new View[] { t, summary });
     }
 
     TextView Summary(string text, bool enabled = true) {
-        return new TextView(text, size: 18, color: enabled ? C.Summary : C.Disabled);
+        return new TextView(text, size: C.T(18), color: enabled ? C.Summary : C.Disabled);
     }
 
     // a preference with a switch at its end: the whole row toggles it
@@ -806,9 +852,9 @@ class Program {
     // Android's password dialog: the network's name, the password (dots,
     // or shown), Cancel / Connect
     public void AskPassword(string ssid) {
-        TextField field = new TextField(hint: "Password", size: 24);
+        TextField field = new TextField(hint: "Password", size: C.T(24));
         field.Password = true;
-        CheckBox show = new CheckBox("Show password", false, on => { field.Password = !on; }, size: 20,
+        CheckBox show = new CheckBox("Show password", false, on => { field.Password = !on; }, size: C.T(20),
             color: C.Accent);
         View content = new Column(spacing: 12, crossAxis: CrossAxis.Stretch, children: new View[] { field, show });
         new Dialog(page, ssid, "", content)
@@ -848,7 +894,7 @@ class Program {
     void AskDns() {
         string chosen = Or(Settings.Get(Settings.Dns), "auto");
         RadioGroup group = new RadioGroup(chosen == "auto" ? 0 : 1);
-        TextField field = new TextField(hint: "4.2.2.5, 8.8.8.8", size: 24);
+        TextField field = new TextField(hint: "4.2.2.5, 8.8.8.8", size: C.T(24));
         if (chosen != "auto") { field.Text = chosen; }
         field.Enabled = chosen != "auto";
         group.OnChanged += v => {
@@ -856,8 +902,8 @@ class Program {
             if (v == 1) { field.RequestFocus(); }
         };
         View content = new Column(spacing: 8, crossAxis: CrossAxis.Stretch, children: new View[] {
-            new RadioButton("Automatic (the network's)", group, 0, size: 22, color: C.Accent),
-            new RadioButton("These servers", group, 1, size: 22, color: C.Accent),
+            new RadioButton("Automatic (the network's)", group, 0, size: C.T(22), color: C.Accent),
+            new RadioButton("These servers", group, 1, size: C.T(22), color: C.Accent),
             field
         });
         new Dialog(page, "DNS servers", "Up to three IPv4 addresses, between commas.", content)
@@ -872,10 +918,10 @@ class Program {
     }
 
     View Network() {
-        Icon icon = new Icon(Glyph.Wifi, C.Title, size: 40, bare: true);
-        TextView name = new TextView("", size: 24, color: C.Title);
+        Icon icon = new Icon(Glyph.Wifi, C.Title, size: C.T(40), bare: true);
+        TextView name = new TextView("", size: C.T(24), color: C.Title);
         TextView state = Summary("");
-        Button forget = new Button("Forget", v => AskForget(), size: 20, padding: 10, color: C.Chosen,
+        Button forget = new Button("Forget", v => AskForget(), size: C.T(20), padding: 10, color: C.Chosen,
             pressedColor: 0xff5b5369);
         TextView signal = Summary("");
         TextView band = Summary("");
@@ -907,7 +953,7 @@ class Program {
         string shownKey = "";
         Button refresh = new Button("Refresh", v => {
             if (Wifi.Scan()) { network.Refresh(); }
-        }, size: 18, padding: 8, color: 0, pressedColor: C.Pressed);
+        }, size: C.T(18), padding: 8, color: 0, pressedColor: C.Pressed);
         refresh.TextColor = C.Accent;
         refresh.RippleColor = 0x33d0bcff;
         View available = new Row(children: new View[] {
@@ -1069,7 +1115,7 @@ class Program {
 
     // an action under the app's name: dimmed when it can't be done
     Button ActionButton(string text, ClickHandler onClick) {
-        return new Button(text, onClick, size: 20, padding: 12, color: C.Chosen, pressedColor: 0xff5b5369);
+        return new Button(text, onClick, size: C.T(20), padding: 12, color: C.Chosen, pressedColor: 0xff5b5369);
     }
 
     void Able(Button b, bool on) {
@@ -1140,16 +1186,16 @@ class Program {
             Able(clear, p.DataFiles > 0 && !self);
         };
         infoRefresh();
-        TextView back = new TextView("‹  All apps", size: 20, color: C.Accent);
+        TextView back = new TextView("‹  All apps", size: C.T(20), color: C.Accent);
         back.OnClick += v => ShowList();
         string kind = !first.IsApp ? "Library" : first.Window == "app" ? "App"
             : first.Window == "statusbar" ? "Status bar" : "Home screen";
         return new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
             new Padding(back, left: 16, bottom: 12),
             new Padding(new Row(spacing: 20, children: new View[] {
-                new LetterIcon(first.Label, id, size: 64),
+                new LetterIcon(first.Label, id, size: C.T(64)),
                 new Expanded(new Column(spacing: 2, crossAxis: CrossAxis.Start, children: new View[] {
-                    new TextView(first.Label, size: 30, color: C.Title),
+                    new TextView(first.Label, size: C.T(30), color: C.Title),
                     Summary($"{kind}, {id}")
                 }))
             }), left: 16, bottom: 16),
@@ -1204,7 +1250,7 @@ class Program {
     }
 
     View BatteryPage() {
-        TextView level = new TextView("", size: 44, color: C.Title);
+        TextView level = new TextView("", size: C.T(44), color: C.Title);
         TextView state = Summary("");
         TextView volts = Summary("");
         TextView charger = Summary("");
@@ -1279,9 +1325,9 @@ class Program {
         string name = Device.Info(Device.HostName);
         return new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
             new Padding(new Row(spacing: 20, children: new View[] {
-                new Icon(Glyph.About, C.About, size: 64),
+                new Icon(Glyph.About, C.About, size: C.T(64)),
                 new Expanded(new Column(spacing: 2, crossAxis: CrossAxis.Start, children: new View[] {
-                    new TextView(Known(Device.Model), size: 30, color: C.Title),
+                    new TextView(Known(Device.Model), size: C.T(30), color: C.Title),
                     Summary(name == null ? "Ferrite" : $"Ferrite, \"{name}\" on the network")
                 }))
             }), left: 16, top: 8, bottom: 8),
@@ -1351,8 +1397,8 @@ class Program {
             new Swatch(color),
             new Expanded(new Column(spacing: 8, crossAxis: CrossAxis.Stretch, children: new View[] {
                 new Row(children: new View[] {
-                    new Expanded(new TextView(title, size: 24, color: C.Title)),
-                    new TextView(KbText(kb), size: 18, color: C.Summary)
+                    new Expanded(new TextView(title, size: C.T(24), color: C.Title)),
+                    new TextView(KbText(kb), size: C.T(18), color: C.Summary)
                 }),
                 bar
             }))
@@ -1363,6 +1409,7 @@ class Program {
 
     // Android's Storage: what is used of it, by what
     void ShowStorage() {
+        bySizeShown = false;
         PageRows rows = NewRows(storage.Title);
         int total = Device.InfoInt(Device.StorageTotal);
         int free = Device.InfoInt(Device.StorageFree);
@@ -1388,7 +1435,7 @@ class Program {
             new int[] { C.AppsPart, C.DataPart, C.SystemPart, C.OtherPart });
         rows.Add(new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
             new Padding(new Column(spacing: 4, crossAxis: CrossAxis.Stretch, children: new View[] {
-                new TextView(KbText(used), size: 44, color: C.Title),
+                new TextView(KbText(used), size: C.T(44), color: C.Title),
                 Summary($"used of {KbText(total)}"),
                 new Padding(bar, top: 16, bottom: 8),
                 Summary($"{KbText(free)} free")
@@ -1432,7 +1479,8 @@ class Program {
                 k++;
             }
         }
-        TextView back = new TextView("‹  Storage", size: 20, color: C.Accent);
+        bySizeShown = true;
+        TextView back = new TextView("‹  Storage", size: C.T(20), color: C.Accent);
         back.OnClick += v => ShowStorage();
         PageRows rows = NewRows(storage.Title);
         rows.Add(new Padding(back, left: 16, bottom: 4));
@@ -1478,7 +1526,7 @@ class Program {
     void AskZone(Action changed) {
         RadioGroup group = new RadioGroup(Clock.Zone);
         RecyclerView scroll = new RecyclerView(new ItemAdapter(zones.Length,
-            t => new RadioButton("", group, -100000, size: 22, color: C.Accent),
+            t => new RadioButton("", group, -100000, size: C.T(22), color: C.Accent),
             (v, i) => {
                 RadioButton b = (RadioButton)v;
                 b.Text = ZoneName(zones[i]);
@@ -1529,7 +1577,7 @@ class Program {
             : (v % 12 == 0 ? 12 : v % 12) + (v < 12 ? " AM" : " PM"));
         Spinner minute = new Spinner(now.Minute, 0, 59, v => DateTime.Two(v));
         View pickers = new Row(spacing: 40, mainAxis: MainAxis.Center, children: new View[] {
-            hour.View, new TextView(":", size: 30, color: C.Title), minute.View
+            hour.View, new TextView(":", size: C.T(30), color: C.Title), minute.View
         });
         new Dialog(page, "Time", "", pickers)
             .SetNegativeButton("Cancel")
@@ -1618,7 +1666,7 @@ class Program {
         RadioGroup group = new RadioGroup(Settings.GetInt(Settings.ScreenTimeout, 0));
         Column list = new Column(crossAxis: CrossAxis.Stretch);
         for (int i = 0; i < timeouts.Length; i++) {
-            list.Add(new RadioButton(TimeoutName(timeouts[i]), group, timeouts[i], size: 22,
+            list.Add(new RadioButton(TimeoutName(timeouts[i]), group, timeouts[i], size: C.T(22),
                 color: C.Accent));
         }
         Dialog d = new Dialog(page, "Screen timeout", "", list).SetNegativeButton("Cancel");
@@ -1651,9 +1699,9 @@ class Program {
         View volume = new Tile(new Column(spacing: 8, crossAxis: CrossAxis.Stretch, children: new View[] {
             Texts("Volume", level),
             new Row(spacing: 12, children: new View[] {
-                new Icon(Glyph.Sound, C.Summary, size: 28, bare: true),
+                new Icon(Glyph.Sound, C.Summary, size: C.T(28), bare: true),
                 new Expanded(volumeSlider),
-                new Icon(Glyph.Sound, C.Summary, size: 40, bare: true)
+                new Icon(Glyph.Sound, C.Summary, size: C.T(40), bare: true)
             })
         }));
         return new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
@@ -1675,9 +1723,9 @@ class Program {
         View brightness = new Tile(new Column(spacing: 8, crossAxis: CrossAxis.Stretch, children: new View[] {
             Texts("Brightness level", level),
             new Row(spacing: 12, children: new View[] {
-                new Icon(Glyph.Display, C.Summary, size: 28, bare: true),
+                new Icon(Glyph.Display, C.Summary, size: C.T(28), bare: true),
                 new Expanded(slider),
-                new Icon(Glyph.Display, C.Summary, size: 40, bare: true)
+                new Icon(Glyph.Display, C.Summary, size: C.T(40), bare: true)
             })
         }));
 
@@ -1687,7 +1735,7 @@ class Program {
         TextView how = Summary("", can);
         Action tell = () => {
             how.Text = !can ? "The GPU isn't available: frames are drawn in software"
-                : gpu.Checked ? "The Mali-400 GPU draws the frames"
+                : gpu.Checked ? $"The GPU draws the frames ({Known(Device.Gpu)})"
                 : "Frames are drawn in software, by the CPU";
         };
         tell();
@@ -1717,11 +1765,11 @@ class Program {
     // --- the frame ---
 
     Tile Entry(Section s) {
-        s.SummaryView = new TextView(s.Summary, size: 18, color: C.Summary, maxLines: 1);
+        s.SummaryView = new TextView(s.Summary, size: C.T(18), color: C.Summary, maxLines: 1);
         Tile t = new Tile(new Row(spacing: 20, children: new View[] {
-            new Icon(s.Glyph, s.Color),
+            new Icon(s.Glyph, s.Color, size: C.T(40)),
             new Expanded(new Column(spacing: 2, crossAxis: CrossAxis.Start, children: new View[] {
-                new TextView(s.Title, size: 24, color: C.Title),
+                new TextView(s.Title, size: C.T(24), color: C.Title),
                 s.SummaryView
             }))
         }), radius: 36, padding: 20);
@@ -1733,7 +1781,7 @@ class Program {
         if (shown == s) { return; }
         if (shown != null) { shown.Entry.Color = 0; }
         shown = s;
-        s.Entry.Color = C.Chosen;
+        if (!narrow) { s.Entry.Color = C.Chosen; }
         if (s.Page == null && s.List) {
             s.Page = s.Make();
         } else if (s.Page == null) {
@@ -1744,7 +1792,36 @@ class Program {
         }
         page.RemoveAll();
         page.Add(s.Page);
+        if (narrow) {
+            frame.RemoveAll();
+            frame.Add(pageScreen);
+        }
         if (s.Shown != null) { s.Shown(); }
+    }
+
+    // a narrow screen's sections again
+    void ShowSections() {
+        shown = null;
+        frame.RemoveAll();
+        frame.Add(sectionsScreen);
+    }
+
+    // the back key (Window.OnBack): an app's info to the apps, Storage's
+    // apps to Storage, a narrow screen's page to the sections
+    bool Back() {
+        if (shown == apps && infoId != null) {
+            ShowList();
+            return true;
+        }
+        if (shown == storage && bySizeShown) {
+            ShowStorage();
+            return true;
+        }
+        if (narrow && shown != null) {
+            ShowSections();
+            return true;
+        }
+        return false;
     }
 
     // the page showing read again, every two seconds
@@ -1773,7 +1850,7 @@ class Program {
         apps = new Section("Apps", "Installed apps, their storage", Glyph.Apps, C.Apps, AppsSection, list: true);
         storage = new Section("Storage", StorageSummary(), Glyph.Storage, C.Storage, StorageSection, list: true);
         battery = new Section("Battery", BatterySummary(), Glyph.Battery, C.Battery, BatteryPage);
-        about = new Section("About tablet", Known(Device.Model), Glyph.About, C.About, AboutPage);
+        about = new Section(narrow ? "About phone" : "About tablet", Known(Device.Model), Glyph.About, C.About, AboutPage);
         sections = new Section[] {
             network,
             new Section("Display", "Brightness, screen timeout", Glyph.Display, C.Display, Display),
@@ -1790,14 +1867,35 @@ class Program {
             list.Add(s.Entry);
         }
         page = new Wrapper();
+        if (narrow) {
+            BackArrow up = new BackArrow();
+            up.OnClick += v => Back();
+            sectionsScreen = new Container(color: C.Background, padding: 12, child: new Column(crossAxis: CrossAxis.Stretch,
+                spacing: 16, children: new View[] {
+                    new Padding(new TextView("Settings", size: C.T(44), color: C.Title), left: 12, top: 16),
+                    new Expanded(new ScrollView(list))
+                }));
+            pageScreen = new Container(color: C.Background, child: new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
+                new Padding(up, left: 4, top: 4),
+                new Expanded(new Padding(page, left: 4, right: 4))
+            }));
+            frame = new Wrapper();
+            frame.Add(sectionsScreen);
+            window = new Window(frame);
+            window.Handler = On;
+            window.OnBack = Back;
+            Looper.PostDelayed(2000, Tick);
+            return;
+        }
         window = new Window(new Container(color: C.Background, child: new Row(crossAxis: CrossAxis.Stretch, children: new View[] {
             new Container(width: 440, color: C.Pane, padding: 24, child: new Column(crossAxis: CrossAxis.Stretch, spacing: 24, children: new View[] {
-                new Padding(new TextView("Settings", size: 44, color: C.Title), left: 20, top: 16),
+                new Padding(new TextView("Settings", size: C.T(44), color: C.Title), left: 20, top: 16),
                 new Expanded(new ScrollView(list))
             })),
             new Expanded(new Padding(page, left: 32, right: 48, top: 40))
         })));
         window.Handler = On;
+        window.OnBack = Back;
         Show(sections[0]);
         Looper.PostDelayed(2000, Tick);
     }
