@@ -119,6 +119,20 @@ Working branch: `main`.
   `FERRITE_BLESS=1` takes new ones (look first).
   `fr sim` shows it in a window (`minifb`; mouse = finger, keys to the
   app in front (`ferrite_wm::keys`), F1 home, F2 the recent apps; `--release` for the real pace).
+- `bsp/common` — what the boards' firmware share, each BSP including it
+  by `#[path]` (`out`, `version`, `build.rs`, `files`: USERDATA's files,
+  `apps`, `procs`, `process`: the processes' tasks and `BoardFiles`,
+  `clock`, `standby`); the names that differ come from the BSP's
+  `hal.rs`. Moved here as the phone needs them (docs/plan.md, "The second
+  board").
+- `bsp/exynos5410` — the Galaxy S4's firmware (GT-I9500, its own
+  workspace as the tablet's, tuned for the Cortex-A15, `memory.x`: a
+  2000 MiB heap): so far the console, USERDATA (ours only: label
+  `exynos5410`), the processes on CPU1-2; `display.rs`, `net.rs`,
+  `audio.rs` stand in until the plan's steps 3-5.
+  `.\exynos5410.ps1 [build|uart|http] [-Firmware]` (`-Firmware` copies the
+  SGX's and the ES325's files from `../exynos-5410-rs/firmware` into the
+  ignored `bsp/exynos5410/firmware/`; never commit them).
 - `bsp/exynos4412` — the firmware (its own cargo workspace, custom target
   `armv7a-ferrite-eabihf.json`: no frame pointers, build-std, `divide.rs`): `build.rs` compiles `lib/`, the image's app
   and the system's packages (`SYSTEM`: status bar, launcher, Settings,
@@ -189,7 +203,8 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   time's settings, `xxl/settings.txt`, applied at boot, the backlight by CPU0's
   `keys_task`, saved a second after the last change),
   `storage.rs` (USERDATA ext4: `xxl/packages/<id>.frx`, `xxl/boot.txt`,
-  the apps' own files in `xxl/data/<id>/` (`main.rs`'s `BoardFiles`);
+  the apps' own files in `xxl/data/<id>/` (`bsp/common/process.rs`'s
+  `BoardFiles`);
   `system/` WiFi files shared with uart_boot and ferrite-ui-xl), `net.rs`
   (CPU3: WiFi + the HTTP API, table in its header; `wifi_task` scans,
   joins, leaves as Settings asks: `net::scan` / `connect` / `forget`,
@@ -206,6 +221,9 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
 - `vendor/exynos_4412_rs` — the HAL (git submodule, MIT; ours: change it
   there, commit and push its `main`, then the pointer here; now ahead of
   ferrite-ui-xl's). Its `jpeg` / `mfc` crates are GPL: never depend on them.
+- `vendor/exynos_5410_rs` — the phone's HAL (git submodule, the user's
+  `exynos-5410-rs`, MIT; changed there, its `main` pushed, then the
+  pointer here).
 - `vendor/freetype` — FreeType (git submodule, tag VER-2-13-3), used under
   the FreeType License (FTL, credit in the docs), not its GPL option.
 - `lib/*.fr` — the framework (namespace `Ferrite`), its own library module

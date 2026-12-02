@@ -248,6 +248,86 @@ opaque.
 - How many hidden windows keep a buffer for a quick return (4.1 MB
   each), against playing their list again.
 
+## The second board: Galaxy S4, Exynos 5410 (2026-12-02)
+
+The user's choice: the phone (GT-I9500) as a board of its own, beside the
+tablet, integrated whole, step by step, the GPU used. Its HAL is the
+user's `exynos-5410-rs` (MIT), here as the submodule
+`vendor/exynos_5410_rs` (changed there, its `main` pushed, then the
+pointer here, as the 4412's).
+
+What differs from the tablet:
+
+| | tablet (`bsp/exynos4412`) | phone (`bsp/exynos5410`) |
+|---|---|---|
+| CPU | 4 × Cortex-A9, 1000 MHz | 4 × Cortex-A15 (+ 4 × A7, not coherent with them: unused) |
+| RAM | 1 GiB | 2 GiB (0x40000000..0xBFD00000); the GPU reaches the first GiB |
+| screen | 1280 × 800, ~149 dpi, LVDS | 1080 × 1920 portrait, ~441 dpi, MIPI DSI (S6E8FA0), FIMD1 |
+| GPU | Mali-400 MP4 | PowerVR SGX544MP3 (the stock microkernel, our shaders: `exynos_5410_usc`) |
+| touch | Atmel mXT | Synaptics RMI4; touch keys (menu, back); home, power, volume keys |
+| audio | WM8758 on I2S0 | WM5102 behind the ES325 on I2S0 (IDMA) |
+| power | MAX77686, MAX17040, MAX8903 | S2MPS11 (and its RTC), MAX77803, MAX17048 |
+| WiFi | BCM4334 | BCM4335 |
+| boot | U-Boot, uart_boot | SBOOT boots uart_boot from BOOT (a boot image) |
+
+Decisions:
+
+- **Code shared, not copied.** What is not the board's (`out`, `version`,
+  the image's build script, then storage's files, `procs`, `apps`,
+  `settings`, the processes' task, the HTTP API, ...) moves to
+  `bsp/common/`, each BSP including it by `#[path]`; the names that
+  differ (`SpinLock`, `print!`, `cpu`, the restart's `BootMode`, ...)
+  come from the BSP's own `hal` module. Moved when the phone needs it;
+  moving changes nothing on the tablet (both build from the same file).
+- **Cores as on the tablet:** CPU0 the system (display, touch, keys),
+  CPU1-2 the apps, CPU3 the network; the A7 cluster stays off.
+- **Density.** The phone's pixels are 3 times as dense: a window is laid
+  out in its own units (Android's dp, Flutter's logical pixels), 360 × 640
+  on the phone, the screen's pixels on the tablet (density 1), and played
+  under a scale of its density, text rasterized at that size (not a
+  picture scaled up); touches divided by it. The apps and the framework
+  stay in their units; layouts that need it (Settings' two panes) follow
+  the width as Android's do (one pane under 600 units).
+- **The GPU player.** The Mali player (`bsp/exynos4412/src/gpu.rs`) is
+  two things: a GPU-free half (a list's draws into batches of
+  triangles, solid or textured, blended over or destination-in; the glyph
+  atlas; the tiles' numbers that say what changed; the shapes kept from
+  frame to frame) and the Mali's half (textures, programs, frames in
+  strips). The first half moves to a crate of its own, tested on the host
+  against the software player by a reference device; each board writes
+  the second: the Mali's (the tablet measured the same before and after),
+  the SGX's. The HAL's SGX API is a small 3D API now (`drivers::gpu`:
+  the screen triple buffered, at most 16 draws a frame, textures written
+  once); what the player needs is added to it: any buffer as the target
+  (a window's surface, a layer), vertices and indices a frame, many
+  draws, textures updated in place (the atlas), only the tiles that
+  changed (a tile no triangle reaches keeps its pixels).
+- **Firmware files** (Broadcom's WiFi, the ES325's, the SGX's
+  microkernel): proprietary, never committed. The WiFi's are on USERDATA
+  (`system/`, as uart_boot keeps them); the others are copied from the
+  HAL's repository into the ignored `bsp/exynos5410/firmware/` and built
+  into the image.
+
+Steps (each measured on the phone):
+
+1. **Boot:** console, MMU, the heap over most of DRAM, the image's app on
+   the VM, its output on the console.
+2. **Storage and processes:** USERDATA (`xxl/`), packages, the processes
+   on CPU1-2, settings, the RTC's clock.
+3. **The screen:** the panel, a surface per window on FIMD1's windows,
+   the window manager, the software player; touch, the keys (home: home,
+   back key: back, menu: the recent apps); density.
+4. **The network:** WiFi on CPU3 (embassy-net over the BCM4335), the
+   HTTP API, `fr run --host`; `fr firmware` with uart_boot booting the
+   saved firmware from USERDATA.
+5. **The rest of the board:** battery and charger, power key and standby,
+   sound (WM5102 + ES325, the mixer), the vibrator, the A15's clock and
+   the thermal governor.
+6. **The GPU:** the player's shared half out of the Mali player, the
+   HAL's SGX API grown, the SGX's half; the GPU composes the scaled
+   layers.
+7. **Speed:** the VM on the A15 (`examples/bench`), the clock.
+
 ## Progress
 
 - 2026-11-24: repo, plan, language and bytecode drafts; first vertical slice

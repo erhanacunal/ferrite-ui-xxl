@@ -1,0 +1,257 @@
+//! ferrite on the Galaxy S4 (GT-I9500, Exynos 5410): docs/plan.md, "The
+//! second board". Started by SBOOT (or the HAL's uart_boot) as a kernel.
+//!
+//! CPU0 (the A15 cluster's core 0; the A7s stay off) mounts USERDATA
+//! (`storage`) and starts CPU1-2 for apps, which run as processes (`procs`,
+//! `process`: each its own VM in a task of the core's embassy executor),
+//! as on the tablet; their output goes to the console (UART2) and the log
+//! ring. At boot it starts the app `xxl/boot.txt` names, else the image's
+//! (build.rs). A package resolves to the installed module, else the
+//! image's (`apps`). The screen, the network, sound: not yet (the plan's
+//! steps 3-6).
+//!
+//! CPU0 itself keeps the console's keys and restarts ([`keys_task`]):
+//! keys go to the newest process; uartboot's restart byte (0x18) restarts
+//! the phone, and while no process runs `r` restarts it, `d` into download
+//! mode. Without the network the phone restarts 15 s after the last app
+//! ends (SBOOT then boots uart_boot from BOOT).
+
+#![no_std]
+#![no_main]
+// The shared modules (`bsp/common/`) hold more than the phone uses until
+// its screen and network come (the plan's steps 3-4).
+#![allow(dead_code)]
+
+extern crate alloc;
+
+#[path = "../../common/apps.rs"]
+mod apps;
+mod audio;
+#[path = "../../common/clock.rs"]
+mod clock;
+mod display;
+#[path = "../../common/files.rs"]
+mod files;
+mod hal;
+mod net;
+#[path = "../../common/out.rs"]
+mod out;
+#[path = "../../common/process.rs"]
+mod process;
+#[path = "../../common/procs.rs"]
+mod procs;
+#[path = "../../common/standby.rs"]
+mod standby;
+mod storage;
+#[path = "../../common/version.rs"]
+mod version;
+
+use alloc::format;
+use alloc::string::{String, ToString};
+
+use embassy_time::{Duration, Instant, Timer};
+use exynos_5410_rs::drivers::gic::Gic;
+use exynos_5410_rs::drivers::hsi2c::{self, Hsi2c};
+use exynos_5410_rs::drivers::mct::Mct;
+use exynos_5410_rs::drivers::pmu::{self, BootMode};
+use exynos_5410_rs::{BootArgs, chipid, console, cpu, cpufreq, embassy, heap, irq, mmu, smp, soc};
+
+use out::say;
+use process::{CLIPBOARD, control_task};
+
+exynos_5410_rs::entry!(main);
+exynos_5410_rs::global_heap!();
+
+fn main(_args: BootArgs) -> ! {
+    // no `say!` before the heap and the MMU: it allocates and takes a lock
+    exynos_5410_rs::println!(
+        "\nferrite-xxl {} on the Exynos 5410, image app {}",
+        version::get(),
+        env!("FERRITE_APP_ID")
+    );
+    let mct = Mct::new();
+    mct.start();
+    mmu::enable();
+    match heap::init() {
+        Ok(size) => say!("heap: {} MiB", size >> 20),
+        Err(e) => stop(&format!("heap::init: {e:?}")),
+    }
+    // the PMIC's bus (S2MPS11: the RTC, the supplies)
+    Hsi2c::new(soc::PMIC_I2C).init(hsi2c::DEFAULT_SPEED_HZ);
+    let ceiling = cpufreq::init();
+    say!(
+        "Exynos 5410 rev {:#x}, CPU0 at {} MHz (ceiling {ceiling:?})",
+        chipid::revision(),
+        cpufreq::arm_hz() / 1_000_000
+    );
+    cpu::start_cycle_counter();
+
+    clock::init();
+    storage::init();
+    irq::init();
+    embassy::init();
+    irq::enable();
+
+    let boot = storage::read(storage::DIR, storage::BOOT_FILE, 256)
+        .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+        .filter(|id| apps::valid_id(id))
+        .unwrap_or_else(apps::default_app);
+    for core in procs::CORES {
+        if let Err(e) = smp::start_cpu(core, process_core) {
+            stop(&format!("CPU{core}: {e:?}"));
+        }
+    }
+    // (the status bar and the launcher come with the screen)
+    procs::run(&boot);
+    embassy::run(|spawner| spawner.spawn(keys_task().unwrap()))
+}
+
+/// CPU1 and CPU2: an executor for processes, the first task the one
+/// receiving this core's runs.
+fn process_core(core: usize) -> ! {
+    Gic::new().init_this_cpu();
+    irq::enable();
+    cpu::start_cycle_counter();
+    embassy::run(|spawner| spawner.spawn(control_task(spawner, core).unwrap()))
+}
+
+/// `Ferrite.System` on the phone: the packages, the processes; the window
+/// manager's calls do nothing until the screen comes.
+struct BoardSystem;
+
+impl ferrite_vm::System for BoardSystem {
+    fn start(&self, id: &str) -> Option<u32> {
+        if let Some(pid) = procs::running_app(id) {
+            return Some(pid);
+        }
+        if !apps::apps().iter().any(|a| a.0 == id) {
+            return None;
+        }
+        procs::run(id)
+    }
+
+    fn front(&self, _pid: u32) -> bool {
+        false
+    }
+
+    fn home(&self) {}
+
+    fn recents(&self) {}
+
+    fn info(&self, key: &str) -> Option<String> {
+        match key {
+            "time.source" => Some(String::from(clock::source())),
+            "time.synced" => clock::synced().map(|s| s.to_string()),
+            "device.model" => Some(String::from("Samsung Galaxy S4 (GT-I9500)")),
+            "device.cpu" => Some(String::from("Samsung Exynos 5410, 4 × Cortex-A15")),
+            "device.mhz" => Some((cpufreq::arm_hz() / 1_000_000).to_string()),
+            "device.gpu" => Some(String::from("PowerVR SGX544MP3")),
+            "device.firmware" => Some(String::from(version::get())),
+            "device.uptime" => Some(Instant::now().as_secs().to_string()),
+            // KiB: the RAM, the system's heap (the apps' VMs live in it)
+            // and what is used of it
+            "memory.total" => Some((soc::DRAM_SIZE / 1024).to_string()),
+            "memory.heap" => Some((heap::stats().size / 1024).to_string()),
+            "memory.used" => Some((heap::stats().used / 1024).to_string()),
+            // KiB: USERDATA's size, free, the system's files
+            "storage.total" => storage::usage().map(|u| (u.0 / 1024).to_string()),
+            "storage.free" => storage::usage().map(|u| (u.1 / 1024).to_string()),
+            "storage.system" => {
+                let bytes = storage::tree_size(storage::SYSTEM_DIR) + storage::tree_size("ferrite");
+                Some((bytes / 1024).to_string())
+            }
+            _ => net::info(key),
+        }
+    }
+
+    fn packages(&self) -> alloc::vec::Vec<String> {
+        apps::ids()
+    }
+
+    fn package(&self, id: &str) -> Option<ferrite_vm::PackageInfo> {
+        apps::info(id)
+    }
+
+    fn uninstall(&self, id: &str) -> Result<(), String> {
+        apps::uninstall(id)
+    }
+
+    fn stop(&self, id: &str) -> u32 {
+        apps::stop(id)
+    }
+
+    fn clipboard(&self) -> Option<String> {
+        let c = CLIPBOARD.lock();
+        (!c.is_empty()).then(|| c.clone())
+    }
+
+    fn set_clipboard(&self, text: &str) -> bool {
+        *CLIPBOARD.lock() = String::from(text);
+        true
+    }
+
+    fn wall_offset_us(&self) -> i64 {
+        clock::offset_us()
+    }
+}
+
+static SYSTEM: BoardSystem = BoardSystem;
+
+/// CPU0: the console's keys and a restart asked for (`procs`) every 50 ms;
+/// without the network, a restart 15 s after the last process has ended
+/// (SBOOT then boots uart_boot).
+#[embassy_executor::task]
+async fn keys_task() {
+    let mut idle_since: Option<Instant> = None;
+    let mut decoder = ferrite_wm::keys::Decoder::new();
+    loop {
+        keys(&mut decoder);
+        clock::service();
+        if let Some(mode) = procs::restart_requested() {
+            restart(mode);
+        }
+        if !net::active() && procs::running() == 0 {
+            let since = *idle_since.get_or_insert_with(|| {
+                say!("r: restart, d: download mode (restart in 15 s)");
+                Instant::now()
+            });
+            if since.elapsed() >= Duration::from_secs(15) {
+                restart(BootMode::Normal);
+            }
+        } else {
+            idle_since = None;
+        }
+        Timer::after(Duration::from_millis(50)).await;
+    }
+}
+
+/// The console's keys (a terminal's bytes: `ferrite_wm::keys::Decoder`)
+/// to the newest process; Ctrl+X restarts, and with no app running `r`
+/// restarts, `d` into download mode.
+fn keys(decoder: &mut ferrite_wm::keys::Decoder) {
+    let send = |k: i32| {
+        let _ = procs::send(None, procs::Msg::new(-1, k, None));
+    };
+    while let Some(b) = console::uart().try_read_byte() {
+        let idle = procs::running() == 0;
+        match b {
+            0x18 => restart(BootMode::Normal),
+            b'r' if idle => restart(BootMode::Normal),
+            b'd' if idle => restart(BootMode::Download),
+            _ => decoder.feed(b, send),
+        }
+    }
+    decoder.flush(send);
+}
+
+fn restart(mode: BootMode) -> ! {
+    say!("restarting");
+    console::flush();
+    pmu::restart(mode)
+}
+
+fn stop(msg: &str) -> ! {
+    say!("{msg}");
+    console::flush();
+    cpu::halt()
+}

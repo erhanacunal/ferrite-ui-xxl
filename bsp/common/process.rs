@@ -1,0 +1,392 @@
+//! The apps' processes as the cores run them, both boards'
+//! (docs/plan.md, phase 4): each its own VM in a task ([`process_task`]) of
+//! the embassy executor of the core it was placed on (`procs::CORES`, the
+//! one with the fewest), which runs a slice of instructions then yields to
+//! that core's others, with `Debug.Print` / `Debug.Log` on the console and
+//! in the log ring (`out`; lines tagged `[pid]` while several run), and
+//! messages from outside handed to its looper (`procs::send`).
+//!
+//! The board gives `crate::SYSTEM` (`Ferrite.System`), `display::window_size`,
+//! `audio::stop_owner` and `standby::park_task`.
+
+use alloc::string::String;
+use core::pin::Pin;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use core::task::Poll;
+
+use embassy_executor::Spawner;
+use embassy_time::{Instant, Timer};
+use ferrite_vm::{Fault, FaultAt, Heap, Host, Limits, Slice, Vm};
+
+use crate::hal::{Mct, SpinLock, cpu, cpufreq, soc};
+use crate::out::say;
+use crate::{apps, audio, display, procs, standby, storage};
+
+pub const COUNTS_PER_US: u64 = soc::MCT_CLOCK_HZ as u64 / 1_000_000;
+
+/// A running app: its own VM (program, heap, frames).
+struct Proc {
+    pid: u32,
+    app: String,
+    vm: Vm,
+    /// MCT counts spent in its slices
+    busy: u64,
+}
+
+/// The clipboard (`Ferrite.Clipboard`): every app's, any core's.
+pub static CLIPBOARD: SpinLock<String> = SpinLock::new(String::new());
+
+/// The packages run at boot besides the app: the status bar, the launcher.
+pub const STATUS_BAR: &str = "ferrite.statusbar";
+pub const LAUNCHER: &str = "ferrite.launcher";
+
+/// Processes whose task runs (for the `[pid]` tags).
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// The runs for this core (`procs::RUNS`): a process loaded here and its
+/// task spawned on this core's executor.
+#[embassy_executor::task(pool_size = 2)]
+pub async fn control_task(spawner: Spawner, core: usize) {
+    const _: () = assert!(procs::CORES.len() == 2);
+    let at = procs::CORES.iter().position(|&c| c == core).unwrap();
+    spawner.spawn(standby::park_task(core).unwrap());
+    let mct = Mct::new();
+    loop {
+        let procs::Run { pid, app } = procs::RUNS[at].receive().await;
+        let r = spawn(pid, &app, mct)
+            .and_then(|p| process_task(p, mct, at).map_err(|_| String::from("too many processes")));
+        match r {
+            Ok(token) => {
+                RUNNING.fetch_add(1, Ordering::Relaxed);
+                spawner.spawn(token);
+            }
+            Err(e) => {
+                say!("[{pid}] {e}");
+                procs::ended(pid, 0, e);
+            }
+        }
+    }
+}
+
+/// A process: a slice of instructions, then the others' turn (`yield_now`
+/// puts it in the executor's next batch), or asleep till the looper's next
+/// message is due or one comes from outside; until it is done, faults or is
+/// killed. It runs its slice in chunks: between them it takes its mail and
+/// gives up the rest of the slice if a process of this core has woken.
+#[embassy_executor::task(pool_size = 16)]
+async fn process_task(mut p: Proc, mct: Mct, at: usize) {
+    const _: () = assert!(procs::MAX == 16);
+    let (mut used, mut seen, mut decoded) = (0, u32::MAX, 0);
+    let (mut idle, mut gc_ticks) = (0, 0);
+    // the MCT's count (embassy's `Instant` is it in µs)
+    let mut t = mct.count();
+    let result = loop {
+        let tagged = RUNNING.load(Ordering::Relaxed) > 1;
+        p.vm.now = t / COUNTS_PER_US;
+        // frozen while the recent apps show: until it goes on (or is killed)
+        if procs::frozen(p.pid) {
+            if procs::progress(p.pid, p.vm.steps) {
+                break String::from("killed");
+            }
+            procs::wait(p.pid, Some(u64::MAX));
+            wake(p.pid, u64::MAX).await;
+            procs::wait(p.pid, None);
+            used = 0;
+            t = mct.count();
+            continue;
+        }
+        let mail = procs::take(p.pid, &mut seen);
+        if let Some((shown, top)) = mail.state {
+            // its window on the screen or not, and what covers its top
+            p.vm.hold_frames(!shown);
+            if p.vm.insets[1] != top {
+                p.vm.insets[1] = top;
+                p.vm.deliver(INSETS, top as i32, None);
+            }
+        }
+        for m in mail.msgs {
+            p.vm.deliver_at(m.what, m.arg, m.text.as_deref(), m.at);
+        }
+        // the frame clock: the display's
+        p.vm.vsync = procs::VSYNC_US.load(Ordering::Acquire);
+        p.vm.frame_us = u64::from(procs::FRAME_US.load(Ordering::Relaxed));
+        let r =
+            p.vm.resume(&mut Console { pid: p.pid, tagged }, procs::CHUNK);
+        let end = mct.count();
+        p.busy += end - t;
+        t = end;
+        if let Some(frame) = p.vm.take_frame() {
+            procs::show(p.pid, frame);
+        }
+        if p.vm.idle_collections != idle {
+            idle = p.vm.idle_collections;
+            let mhz = (cpufreq::arm_hz() / 1_000_000).max(1) as u64;
+            let st = p.vm.heap.stats();
+            say!(
+                "[{}] collected while idle in {} us ({} objects live, arena {} words)",
+                p.pid,
+                (p.vm.gc_ticks - gc_ticks) / mhz,
+                st.live_objects,
+                st.arena_words
+            );
+        }
+        gc_ticks = p.vm.gc_ticks;
+        if p.vm.decoded != decoded {
+            decoded = p.vm.decoded;
+            let mhz = (cpufreq::arm_hz() / 1_000_000).max(1) as u64;
+            let (w, h, ticks) = p.vm.last_decode;
+            say!(
+                "[{}] image {w}x{h} decoded in {} us ({decoded} images, {} us in all)",
+                p.pid,
+                ticks / mhz,
+                p.vm.decode_ticks / mhz
+            );
+        }
+        let wait = match r {
+            Ok(Slice::Yield) => None,
+            Ok(Slice::Wait(t)) => Some(t),
+            Ok(Slice::Done) => break String::from("ok"),
+            Err(f) => break fault_text(&p.vm, f),
+        };
+        if wait.is_none() {
+            used += procs::CHUNK;
+            if used < procs::SLICE && !procs::woken(at, t / COUNTS_PER_US) {
+                continue;
+            }
+        }
+        used = 0;
+        if procs::progress(p.pid, p.vm.steps) {
+            break String::from("killed");
+        }
+        match wait {
+            Some(t) => {
+                procs::wait(p.pid, Some(t));
+                wake(p.pid, t).await;
+                procs::wait(p.pid, None);
+            }
+            None => {
+                yield_now().await;
+                // a woken one may be in the same batch, after this one (a
+                // batch runs newest first): let it run before going on
+                for _ in 0..4 {
+                    if !procs::woken(at, Instant::now().as_micros()) {
+                        break;
+                    }
+                    yield_now().await;
+                }
+            }
+        }
+        t = mct.count();
+    };
+    RUNNING.fetch_sub(1, Ordering::Relaxed);
+    audio::stop_owner(p.pid);
+    report(&p, &result);
+}
+
+/// `Ferrite.Input.Insets`: a window's insets changed.
+const INSETS: i32 = -6;
+
+/// Until `t` (µs; MAX: no time), a message for process `pid` or its kill.
+async fn wake(pid: u32, t: u64) {
+    let mut timer = (t != u64::MAX).then(|| Timer::at(Instant::from_micros(t)));
+    core::future::poll_fn(|cx| {
+        if procs::poll_wake(pid, cx.waker()) {
+            return Poll::Ready(());
+        }
+        match timer.as_mut() {
+            Some(tm) => Pin::new(tm).poll(cx),
+            None => Poll::Pending,
+        }
+    })
+    .await
+}
+
+/// `Process.Send` to another process (`Vm::send`).
+fn send_message(pid: u32, what: i32, arg: i32, text: Option<&str>) -> bool {
+    let text = text.map(String::from);
+    procs::send(Some(pid), procs::Msg::new(what, arg, text)).is_ok()
+}
+
+/// `Ferrite.Files` on the board: `storage::DATA/<app id>/` on USERDATA
+/// (none without it). A call holds the file system's lock on the app's
+/// core for its length (a write commits: some ms).
+struct BoardFiles;
+
+impl BoardFiles {
+    fn dir(app: &str) -> String {
+        alloc::format!("{}/{app}", storage::DATA)
+    }
+}
+
+impl ferrite_vm::Files for BoardFiles {
+    fn read(&self, app: &str, name: &str) -> Option<alloc::vec::Vec<u8>> {
+        storage::read(&Self::dir(app), name, ferrite_vm::FILE_MAX)
+    }
+
+    fn write(&self, app: &str, name: &str, data: &[u8]) -> bool {
+        storage::write(&Self::dir(app), name, data).is_ok()
+    }
+
+    fn delete(&self, app: &str, name: &str) -> bool {
+        storage::remove(&Self::dir(app), name).unwrap_or(false)
+    }
+
+    fn size(&self, app: &str, name: &str) -> Option<u64> {
+        let files = storage::list(&Self::dir(app)).unwrap_or_default();
+        files.into_iter().find(|f| f.0 == name).map(|f| f.1)
+    }
+
+    fn list(&self, app: &str) -> alloc::vec::Vec<String> {
+        let files = storage::list(&Self::dir(app)).unwrap_or_default();
+        // (a write cut short leaves `NAME.new`)
+        files
+            .into_iter()
+            .map(|f| f.0)
+            .filter(|n| !n.ends_with(".new"))
+            .collect()
+    }
+}
+
+static FILES: BoardFiles = BoardFiles;
+
+/// Wakes itself once: the task goes to the end of the run queue.
+async fn yield_now() {
+    let mut yielded = false;
+    core::future::poll_fn(|cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+/// Process `pid` of package `app`: loaded with what it requires, started.
+fn spawn(pid: u32, app: &str, mct: Mct) -> Result<Proc, String> {
+    let t = mct.count();
+    let prog = apps::program(app)?;
+    let mut vm = Vm::new(prog, Limits::default());
+    vm.clock = Some(cpu::read_cycle_counter);
+    vm.clock_per_us = cpufreq::arm_hz() / 1_000_000;
+    vm.pid = pid;
+    vm.send = Some(send_message);
+    vm.system = Some(&crate::SYSTEM);
+    vm.files = Some(&FILES);
+    // its window: of its kind's size
+    let kind = vm.prog().window;
+    let (w, h) = display::window_size(kind);
+    vm.screen = (w as u32, h as u32);
+    procs::set_kind(pid, kind);
+    #[cfg(feature = "prof")]
+    {
+        vm.prof.clock = Some(cpu::read_cycle_counter);
+    }
+    vm.start().map_err(|f| fault_text(&vm, f))?;
+    say!(
+        "[{pid}] {app} loaded on CPU{} in {} us",
+        cpu::id(),
+        (mct.count() - t) / COUNTS_PER_US
+    );
+    Ok(Proc {
+        pid,
+        app: app.into(),
+        vm,
+        busy: 0,
+    })
+}
+
+fn fault_text(vm: &Vm, f: FaultAt) -> String {
+    vm.fault_text(f)
+}
+
+/// Process `p` has ended with `result`: its numbers printed, the table told.
+fn report(p: &Proc, result: &str) {
+    let (vm, pid) = (&p.vm, p.pid);
+    let us = (p.busy / COUNTS_PER_US).max(1);
+    let st = vm.heap.stats();
+    say!(
+        "[{pid}] {} ended: {result} [{} steps in {} us = {} steps/us; {} objects live, {} collections]",
+        p.app,
+        vm.steps,
+        us,
+        vm.steps / us,
+        st.live_objects,
+        st.collections
+    );
+    say!(
+        "[{pid}] [collections: {} Mcycles, {} cycles each; arena {} words]",
+        vm.gc_ticks / 1_000_000,
+        vm.gc_ticks / (st.collections.max(1) as u64),
+        st.arena_words
+    );
+    #[cfg(feature = "prof")]
+    print_profile(vm);
+    procs::ended(pid, vm.steps, result.into());
+    // stopped by a fault or an exception: the user is told (after its
+    // window has gone: the app in front then gets it)
+    if result != "ok" && result != "killed" {
+        procs::notice(vm.stopped_notice(&p.app, result));
+    }
+}
+
+/// The opcodes by time: count, share, cycles each.
+#[cfg(feature = "prof")]
+fn print_profile(vm: &Vm) {
+    let top = vm.prof.top();
+    let (n, t) = top
+        .iter()
+        .fold((0u64, 0u64), |(n, t), x| (n + x.1, t + x.2));
+    say!("opcode          count      %    Mcycles      %  cycles each");
+    for (o, c, cy) in top.into_iter().take(24) {
+        let name = ferrite_format::op::info(o).map_or("?", |(_, n)| n);
+        say!(
+            "{name:<10} {c:>10} {:>5}% {:>10} {:>5}% {:>8}",
+            c * 100 / n.max(1),
+            cy / 1_000_000,
+            cy * 100 / t.max(1),
+            cy / c.max(1)
+        );
+    }
+}
+
+/// `Ferrite.Debug` on the console and the log ring (`apps::Board` resolves
+/// them), for process `pid` (its lines tagged when `tagged`).
+struct Console {
+    pid: u32,
+    tagged: bool,
+}
+
+impl Console {
+    fn line(&self, text: core::fmt::Arguments<'_>) {
+        if self.tagged {
+            say!("[{}] {text}", self.pid);
+        } else {
+            say!("{text}");
+        }
+    }
+}
+
+impl ferrite_vm::Natives for Console {
+    fn resolve(&mut self, class: &str, method: &str) -> Option<ferrite_vm::Native> {
+        apps::Board.resolve(class, method)
+    }
+}
+
+impl Host for Console {
+    fn call(&mut self, id: u32, args: &[u32], heap: &mut Heap) -> Result<u32, Fault> {
+        match id {
+            apps::PRINT => self.line(format_args!("{}", args[0] as i32)),
+            apps::LOG if args[0] == 0 => self.line(format_args!("")),
+            apps::LOG => {
+                let s = ferrite_vm::read_str(heap, args[0]).ok_or(Fault::BadAccess)?;
+                self.line(format_args!("{s}"))
+            }
+            apps::MICROS => return Ok((Mct::new().count() / COUNTS_PER_US) as u32),
+            _ => return Err(Fault::Native(id)),
+        }
+        Ok(0)
+    }
+}

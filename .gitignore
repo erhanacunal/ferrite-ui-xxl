@@ -3,3 +3,5 @@ target/
 *.frx
 private/
 bsp/exynos4412/version.txt
+bsp/exynos5410/version.txt
+bsp/exynos5410/firmware/

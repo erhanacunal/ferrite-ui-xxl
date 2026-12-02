@@ -1,8 +1,8 @@
 //! The wall clock: UTC, as seconds since 2000-01-01 00:00 (`Ferrite.Clock`,
 //! `System::wall_offset_us`). Kept as an offset from the MCT's count in µs
 //! (every core's clock, the one `Vm::now` is), so any core reads the time
-//! without a lock: [`OFFSET_US`]. Read from the PMIC's RTC (MAX77686, on
-//! CPU0's I2C0, runs from the battery while the board is off) at boot;
+//! without a lock: [`OFFSET_US`]. Read from the PMIC's RTC (the board's:
+//! `hal::rtc_time`; it runs from the battery while the board is off) at boot;
 //! set by Settings (by hand) or by the network (`net`'s SNTP task, while
 //! `time.auto` is on), and then written back to the RTC by CPU0
 //! ([`service`]). Without a valid RTC the clock starts at 2000-01-01 at
@@ -10,11 +10,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 
-use exynos_4412_rs::drivers::i2c::{Bus, I2c};
-use exynos_4412_rs::drivers::max77686::Rtc;
-use exynos_4412_rs::drivers::timer::Mct;
-use exynos_4412_rs::soc;
-use exynos_4412_rs::time::DateTime;
+use crate::hal::{self, DateTime, Mct, soc};
 
 use crate::out::say;
 
@@ -85,9 +81,8 @@ pub fn synced() -> Option<i64> {
 
 /// CPU0 at boot (the MCT running): the RTC's time, if it holds a valid
 /// one from 2020 on (an RTC that lost its supply starts at 2000).
-pub fn init(i2c: I2c, mct: Mct) {
-    let reading = Rtc::new(i2c).read(mct);
-    match reading.as_ref().map(|r| r.time()) {
+pub fn init() {
+    match hal::rtc_time() {
         Ok(Some(t)) if t.year >= 2020 => {
             OFFSET_US.store(
                 (t.to_unix() - UNIX_2000) * 1_000_000 - mct_us(),
@@ -97,7 +92,7 @@ pub fn init(i2c: I2c, mct: Mct) {
             say!("clock: {t} UTC (RTC)");
         }
         Ok(t) => say!("clock: the RTC holds no time ({t:?})"),
-        Err(e) => say!("clock: RTC ERROR {e:?}"),
+        Err(e) => say!("clock: RTC ERROR {e}"),
     }
 }
 
@@ -107,9 +102,8 @@ pub fn service() {
     if !WRITE_RTC.swap(false, Ordering::AcqRel) {
         return;
     }
-    let (i2c, mct) = (I2c::new(Bus::I2c0), Mct::new());
     let t = DateTime::from_unix(now_us().div_euclid(1_000_000) + UNIX_2000);
-    if let Err(e) = Rtc::new(i2c).set(t, mct) {
-        say!("clock: RTC not set: {e:?}");
+    if let Err(e) = hal::set_rtc(t) {
+        say!("clock: RTC not set: {e}");
     }
 }

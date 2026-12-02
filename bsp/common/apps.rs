@@ -12,8 +12,9 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use ferrite_format::Module;
-use exynos_4412_rs::smp::SpinLock;
 use ferrite_vm::{Bases, Images, Native, Natives, PackageInfo, Program};
+
+use crate::hal::SpinLock;
 
 use crate::storage;
 

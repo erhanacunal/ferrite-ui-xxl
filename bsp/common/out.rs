@@ -7,8 +7,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use exynos_4412_rs::smp::SpinLock;
-use exynos_4412_rs::{cpu, print};
+use crate::hal::SpinLock;
+use crate::hal::{cpu, print};
 
 const SIZE: usize = 64 * 1024;
 

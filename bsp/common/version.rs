@@ -2,10 +2,11 @@
 //! how-manieth build of that day (a build whose image differs from the one
 //! before).
 //!
-//! Not compiled in: `exynos4412.ps1` writes it into `ferrite.bin` after the
-//! build, over [`VERSION`]'s spaces after the marker (so a new version
-//! doesn't make cargo build again), and keeps the count in
-//! `bsp/exynos4412/version.txt`. An image it didn't write says `dev`.
+//! Not compiled in: the board's script (`exynos4412.ps1`, `exynos5410.ps1`)
+//! writes it into `ferrite.bin` after the build, over [`VERSION`]'s spaces
+//! after the marker (so a new version doesn't make cargo build again), and
+//! keeps the count in the BSP's ignored `version.txt`. An image it didn't
+//! write says `dev`.
 
 /// The marker, then the version padded with spaces.
 #[used]

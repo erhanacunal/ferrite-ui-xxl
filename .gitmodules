@@ -4,3 +4,6 @@
 [submodule "vendor/freetype"]
 	path = vendor/freetype
 	url = https://github.com/freetype/freetype.git
+[submodule "vendor/exynos_5410_rs"]
+	path = vendor/exynos_5410_rs
+	url = https://github.com/erhanacunal/exynos-5410-rs.git

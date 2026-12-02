@@ -1,0 +1,19 @@
+# Build from this directory: cargo build --release
+#
+# As the tablet's (bsp/exynos4412/.cargo/config.toml): the built-in
+# armv7a-none-eabihf with "frame-pointer" "may-omit", hence a custom target
+# and build-std (rust-src, the pinned nightly). Tuned for the Cortex-A15,
+# which divides in hardware (no `divide.rs`), with NEON (the HAL's startup
+# enables VFP and NEON). Re-check the spec when the toolchain changes.
+[build]
+target = "armv7a-ferrite-eabihf.json"
+
+[unstable]
+json-target-spec = true
+build-std = ["core", "alloc"]
+build-std-features = ["compiler-builtins-mem"]
+
+# link.x comes from exynos_5410_rs, memory.x from this crate (build.rs puts
+# it on the linker's search path).
+[target.armv7a-ferrite-eabihf]
+rustflags = ["-Clink-arg=-Tlink.x", "-Ctarget-cpu=cortex-a15", "-Ctarget-feature=+neon"]

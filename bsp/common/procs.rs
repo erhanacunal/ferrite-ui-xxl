@@ -38,8 +38,7 @@ use core::task::Waker;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
-use exynos_4412_rs::drivers::power::BootMode;
-use exynos_4412_rs::smp::SpinLock;
+use crate::hal::{BootMode, LOADER, SpinLock};
 use ferrite_format::window;
 use ferrite_gfx::List;
 
@@ -534,10 +533,7 @@ pub fn woken(at: usize, now: u64) -> bool {
 }
 
 pub fn restart(mode: BootMode) {
-    let v = match mode {
-        BootMode::Fastboot => 2,
-        _ => 1,
-    };
+    let v = if mode == LOADER { 2 } else { 1 };
     RESTART.store(v, Ordering::Release);
 }
 
@@ -545,7 +541,7 @@ pub fn restart(mode: BootMode) {
 pub fn restart_requested() -> Option<BootMode> {
     match RESTART.load(Ordering::Acquire) {
         0 => None,
-        2 => Some(BootMode::Fastboot),
+        2 => Some(LOADER),
         _ => Some(BootMode::Normal),
     }
 }
