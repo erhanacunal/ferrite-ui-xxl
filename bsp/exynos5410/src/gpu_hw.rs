@@ -5,9 +5,10 @@
 //! `exynos_5410_usc` in `build.rs`), its memory (a block of the heap of its
 //! own, the page tables for all of DRAM), its texel formats.
 //!
-//! The SGX renders whole frames (`PARTIAL` false: every tile every
-//! frame); it has no one-byte texels (`COVERAGE` none: coverages are four
-//! bytes a texel). Its targets keep alpha as the Mali's: the PBE writes
+//! The SGX renders the blocks of 32 pixels its primitives reach (`BLOCK`:
+//! the player cuts its draws to the blocks that changed, `sgx_ui`'s
+//! `Frame::only`); it has no one-byte texels (`COVERAGE` none: coverages
+//! are four bytes a texel). Its targets keep alpha as the Mali's: the PBE writes
 //! all four bytes, a render over another loads them (`sgx_ui`).
 
 use alloc::alloc::{Layout, alloc_zeroed};
@@ -34,9 +35,10 @@ mod shaders {
 /// A frame is one render of the whole surface (more draws than one scene
 /// takes: several, each over what the one before left).
 pub const FRAME_TILES: usize = 1 << 20;
-/// (never one frame of a few tiles: with `PARTIAL` false every tile has
-/// changed)
-pub const ONE_FRAME_TILES: usize = 1;
+/// What changed is one box of blocks, rendered alone, however large.
+pub const ONE_FRAME_TILES: usize = 1 << 20;
+/// The blocks the SGX renders a frame by: the draws are cut to them.
+pub const BLOCK: Option<usize> = Some(exynos_5410_rs::drivers::sgx_ui::BLOCK);
 /// ARGB texels: a word 0xAARRGGBB, blue in byte 0.
 pub const ARGB: TexelFormat = TexelFormat::Bgra8888;
 /// No one-byte texels.

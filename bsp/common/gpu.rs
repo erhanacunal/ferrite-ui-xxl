@@ -930,6 +930,95 @@ fn corners<T: Copy>(a: T, b: T, c: T, d: T) -> [T; 6] {
     [a, b, c, b, d, c]
 }
 
+/// A vertex being cut: its position, colour, texel coordinates.
+#[derive(Clone, Copy)]
+struct Corner {
+    p: [f32; 2],
+    c: [f32; 4],
+    t: [f32; 2],
+}
+
+impl Corner {
+    /// The point `k` of the way from `self` to `o`, every attribute
+    /// linear (as the GPU interpolates them on the screen).
+    fn to(&self, o: &Corner, k: f32) -> Corner {
+        let l = |a: f32, b: f32| a + (b - a) * k;
+        Corner {
+            p: [l(self.p[0], o.p[0]), l(self.p[1], o.p[1])],
+            c: [
+                l(self.c[0], o.c[0]),
+                l(self.c[1], o.c[1]),
+                l(self.c[2], o.c[2]),
+                l(self.c[3], o.c[3]),
+            ],
+            t: [l(self.t[0], o.t[0]), l(self.t[1], o.t[1])],
+        }
+    }
+}
+
+/// The sides of a box (x0, y0, x1, y1): axis, limit's index, the low one.
+const SIDES: [(usize, usize, bool); 4] = [(0, 0, true), (1, 1, true), (0, 2, false), (1, 3, false)];
+
+/// Triangle `tri` cut to the box `r` (x0, y0, x1, y1): what is in it, as
+/// triangles (a fan) onto `out`.
+fn cut(tri: [Corner; 3], r: [f32; 4], out: &mut Vec<Corner>) {
+    let inside = |v: &Corner| v.p[0] >= r[0] && v.p[1] >= r[1] && v.p[0] <= r[2] && v.p[1] <= r[3];
+    if tri.iter().all(inside) {
+        out.extend_from_slice(&tri);
+        return;
+    }
+    let keeps = |v: &Corner, (axis, at, low): (usize, usize, bool)| {
+        if low { v.p[axis] >= r[at] } else { v.p[axis] <= r[at] }
+    };
+    // wholly past one side: nothing
+    if SIDES.iter().any(|&side| tri.iter().all(|v| !keeps(v, side))) {
+        return;
+    }
+    // Sutherland and Hodgman, one side after the other (3 + 4 at most)
+    let mut poly = [tri[0]; 8];
+    let mut n = 3;
+    poly[..3].copy_from_slice(&tri);
+    for side @ (axis, at, _) in SIDES {
+        let mut next = [tri[0]; 8];
+        let mut m = 0;
+        for i in 0..n {
+            let (a, b) = (&poly[i], &poly[(i + 1) % n]);
+            if keeps(a, side) {
+                next[m] = *a;
+                m += 1;
+            }
+            if keeps(a, side) != keeps(b, side) {
+                next[m] = a.to(b, (r[at] - a.p[axis]) / (b.p[axis] - a.p[axis]));
+                m += 1;
+            }
+        }
+        poly = next;
+        n = m;
+        if n < 3 {
+            return;
+        }
+    }
+    for i in 1..n - 1 {
+        out.extend_from_slice(&[poly[0], poly[i], poly[i + 1]]);
+    }
+}
+
+/// The box `b` (in pixels) out to whole blocks of `block` pixels, inside
+/// `w` x `h`; and the box a primitive must keep to so as to reach only
+/// those blocks: the GPU takes it half a pixel up and left (its pixel's
+/// corner, the player's centre), so from half a pixel into the first and
+/// less than half a pixel into the next (no limit at the surface's edge).
+fn blocks(b: [f32; 4], block: usize, w: usize, h: usize) -> ([f32; 4], [f32; 4]) {
+    // (the box's sides are whole pixels, none below 0)
+    let down = |v: f32| (v as usize / block * block) as f32;
+    let up = |v: f32, max: usize| ((v as usize).div_ceil(block) * block).min(max) as f32;
+    let a = [down(b[0]), down(b[1]), up(b[2], w), up(b[3], h)];
+    // (an eighth of a pixel: past the rasterizer's rounding)
+    let end = |v: f32, max: usize| if v >= max as f32 { f32::MAX } else { v + 0.5 - 0.125 };
+    let start = |v: f32| if v <= 0.0 { f32::MIN } else { v + 0.5 };
+    (a, [start(a[0]), start(a[1]), end(a[2], w), end(a[3], h)])
+}
+
 /// `c` (straight ARGB) premultiplied, as floats.
 fn premultiplied(c: u32) -> [f32; 4] {
     let a = alpha(c) as f32 / 255.0;
@@ -2234,6 +2323,17 @@ impl Player {
     ) -> Result<(), Fail> {
         let scale = [2.0 / w as f32, 2.0 / (y1 - y0) as f32];
         let top = y0 as f32;
+        // a GPU that renders the blocks its primitives reach: the box out
+        // to whole blocks (all of them redrawn: what reaches them
+        // gathered), the draws cut to it, one rectangle of the clear over
+        // it (each block reached)
+        let (part, cut_to) = match (part, hw::BLOCK) {
+            (Some(b), Some(block)) => {
+                let (a, r) = blocks(b, block, w, y1 - y0);
+                (Some(a), Some(r))
+            }
+            _ => (part, None),
+        };
         let reach = match part {
             Some(b) => [b[0], b[1] + top, b[2], b[3] + top],
             None => [f32::MIN, top, f32::MAX, y1 as f32],
@@ -2263,18 +2363,72 @@ impl Player {
         // nothing here: a rectangle of the clear (a GPU frame without a
         // draw leaves the buffer as it was)
         let (r, b) = (w as f32, (y1 - y0) as f32);
+        let (l, t, r, b) = match cut_to {
+            Some(c) => (c[0].max(0.0), c[1].max(0.0), c[2].min(r), c[3].min(b)),
+            None => (0.0, 0.0, r, b),
+        };
         let blank = (
-            corners([0.0, 0.0], [r, 0.0], [0.0, b], [r, b]),
+            corners([l, t], [r, t], [l, b], [r, b]),
             [premultiplied(self.clear); 6],
         );
+        if cut_to.is_some() {
+            // (opaque: the clear exactly, as the background object leaves it)
+            let drawn = frame
+                .mesh(&self.plain)
+                .attribute("pos", &blank.0)
+                .attribute("color", &blank.1)
+                .build()
+                .map(|mesh| {
+                    frame.draw(&mesh).uniform("scale", &scale).blend(Blend::Off);
+                });
+            if let Err(e) = drawn {
+                result = Err(Fail::Gpu(e));
+            }
+        }
+        // a run's vertices cut to the blocks (else streamed as they are)
+        let mut cut_run: Vec<Corner> = Vec::new();
         for i in 0..s.runs.len().max(1) {
             let run = s.runs.get(i);
             let tex = run.map_or(Tex::None, |r| r.tex);
             let plain = tex == Tex::None;
             // the vertices straight into the frame's memory
             let builder = frame.mesh(if plain { &self.plain } else { &self.flat });
-            let builder = match run {
-                Some(run) => {
+            let builder = match (run, cut_to) {
+                (Some(run), Some(rect)) => {
+                    cut_run.clear();
+                    for p in &s.pieces[run.from..run.to] {
+                        let v = of(p);
+                        let [ox, oy] = items[p.item].off;
+                        let oy = oy - top;
+                        let corner = |i: usize| Corner {
+                            p: [v.pos[i][0] + ox, v.pos[i][1] + oy],
+                            c: v.color[i],
+                            t: if plain { [0.0; 2] } else { v.uv[i] },
+                        };
+                        for i in (p.from..p.to).step_by(3) {
+                            cut([corner(i), corner(i + 1), corner(i + 2)], rect, &mut cut_run);
+                        }
+                    }
+                    if cut_run.is_empty() {
+                        continue;
+                    }
+                    let n = cut_run.len();
+                    let builder = builder
+                        .attribute_with("pos", n, |out| {
+                            out.iter_mut().zip(&cut_run).for_each(|(o, c)| *o = c.p)
+                        })
+                        .attribute_with("color", n, |out| {
+                            out.iter_mut().zip(&cut_run).for_each(|(o, c)| *o = c.c)
+                        });
+                    if plain {
+                        builder
+                    } else {
+                        builder.attribute_with("uv", n, |out| {
+                            out.iter_mut().zip(&cut_run).for_each(|(o, c)| *o = c.t)
+                        })
+                    }
+                }
+                (Some(run), None) => {
                     let pieces = &s.pieces[run.from..run.to];
                     let builder = builder
                         .attribute_with("pos", run.verts, |out| {
@@ -2305,7 +2459,7 @@ impl Player {
                         })
                     }
                 }
-                None => builder
+                (None, _) => builder
                     .attribute("pos", &blank.0)
                     .attribute("color", &blank.1),
             };

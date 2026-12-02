@@ -23,6 +23,8 @@ pub const TILE: usize = mali::TILE;
 pub const PP_COUNT: usize = mali::PP_COUNT;
 /// Only the tiles that changed are rendered (`Frame::only`).
 pub const PARTIAL: bool = true;
+/// (`Frame::only` takes the tiles to render: no blocks to keep the draws to)
+pub const BLOCK: Option<usize> = None;
 /// The most tiles of one GPU frame: xl's measured best (past
 /// `gpu::MAX_TILES` tiles share polygon list blocks).
 pub const FRAME_TILES: usize = 1024;

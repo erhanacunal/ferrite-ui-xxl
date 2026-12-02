@@ -447,13 +447,18 @@ Steps (each measured on the phone):
      VPLL off; the domain on, its state kept: the HAL's `power_down`),
      started again on waking: 0 Hz while asleep, frames by the GPU after
      (348 s asleep, 99 % in `wfi`).
-   - Not yet: only the tiles that changed. An `Output`'s destination is
-     in its USSE code, which can't be rewritten (no code-cache
-     invalidate), so a box of the frame each time would be a render
-     target and an output more, never freed. It needs the render cut to
-     a region of tiles, or an end-of-tile program that reads its
-     destination from data; for now a whole frame is 2.6-4.8 ms of the
-     GPU's.
+   - Only what changed (2026-12-02): the ISP renders only the tiles
+     something is binned to when told not to process empty ones (the
+     HAL's `Scene::skip_empty`), binning by blocks of 2 x 2 tiles. The
+     TA's region clip (GL's scissor) drew nothing with any words tried,
+     so the player cuts its triangles to the box of blocks that changed
+     (`gpu.rs`'s `cut`, `blocks`; the board's `gpu_hw::BLOCK`) and covers
+     the box with the clear first. Measured: a square sliding on a still
+     screen 178 tiles a frame of 8160, the GPU 1.1 ms instead of 4.2,
+     the CPU 2.2 ms a frame instead of ~9.6; the screen after, Settings
+     after a fling, the layers scene after 30 ticks the same as the
+     software player's; partial and whole GPU frames of the recent apps
+     the same.
 7. **Speed:** the VM on the A15 (`examples/bench`). The clock stays
    SBOOT's 800 MHz (the user's choice, 2026-12-02: faster and a higher
    voltage heat the phone).
