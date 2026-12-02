@@ -6,9 +6,9 @@
 //! own, the page tables for all of DRAM), its texel formats.
 //!
 //! The SGX renders whole frames (`PARTIAL` false: every tile every
-//! frame), and its targets keep no alpha (`ALPHA` false: a frame with a
-//! layer or a CLIP_PATH to play is played in software); it has no one-byte
-//! texels (`COVERAGE` none: coverages are four bytes a texel).
+//! frame); it has no one-byte texels (`COVERAGE` none: coverages are four
+//! bytes a texel). Its targets keep alpha as the Mali's: the PBE writes
+//! all four bytes, a render over another loads them (`sgx_ui`).
 
 use alloc::alloc::{Layout, alloc_zeroed};
 
@@ -31,8 +31,6 @@ mod shaders {
     include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
 }
 
-/// The targets keep no alpha (XRGB8888).
-pub const ALPHA: bool = false;
 /// A frame is one render of the whole surface (more draws than one scene
 /// takes: several, each over what the one before left).
 pub const FRAME_TILES: usize = 1 << 20;
@@ -127,12 +125,6 @@ pub fn swapped(format: TexelFormat) -> TexelFormat {
         TexelFormat::Rgba8888 => TexelFormat::Bgra8888,
         f => f,
     }
-}
-
-/// The texel format of a window's pixels (opaque): XRGB, alpha read as 1
-/// (what the SGX writes there is not alpha).
-pub fn opaque(_format: TexelFormat) -> TexelFormat {
-    TexelFormat::Xrgb8888
 }
 
 /// The CPU's caches of a block the GPU writes next dropped.

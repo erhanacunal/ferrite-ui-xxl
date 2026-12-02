@@ -23,8 +23,6 @@ pub const TILE: usize = mali::TILE;
 pub const PP_COUNT: usize = mali::PP_COUNT;
 /// Only the tiles that changed are rendered (`Frame::only`).
 pub const PARTIAL: bool = true;
-/// The targets keep alpha: layers' and clips' pictures are played here.
-pub const ALPHA: bool = true;
 /// The most tiles of one GPU frame: xl's measured best (past
 /// `gpu::MAX_TILES` tiles share polygon list blocks).
 pub const FRAME_TILES: usize = 1024;
@@ -53,12 +51,6 @@ pub type Board = (Mct, Max77686);
 /// `format` with red and blue the other way round.
 pub fn swapped(format: TexelFormat) -> TexelFormat {
     format.swapped()
-}
-
-/// `format` for a window's pixels (opaque): the same (the Mali keeps the
-/// alpha it writes).
-pub fn opaque(format: TexelFormat) -> TexelFormat {
-    format
 }
 
 /// The CPU's caches of a block the GPU writes next dropped (unwritten).

@@ -65,9 +65,7 @@
 //! player. Where a board's GPU renders whole frames only (`hw::PARTIAL`
 //! false: the SGX), every tile is rendered every frame, as with
 //! [`WHOLE`]; where it has no one-byte texels (`hw::COVERAGE` none), a
-//! coverage is four bytes a texel, as a gradient's; where its targets keep
-//! no alpha (`hw::ALPHA` false: the SGX's, XRGB), a frame with a layer or a
-//! CLIP_PATH to play is the software player's.
+//! coverage is four bytes a texel, as a gradient's.
 
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
@@ -99,9 +97,6 @@ pub enum Fail {
     TooLarge,
     /// No memory for an image's texture.
     NoMemory,
-    /// A layer's or a CLIP_PATH's picture, which this GPU can't play: its
-    /// targets keep no alpha (`hw::ALPHA`).
-    NoAlpha,
     /// (read by its Debug, in the log)
     Gpu(#[allow(dead_code)] hw::Error),
 }
@@ -1029,11 +1024,7 @@ impl Player {
     /// coverage by the frame's last draw ([`Tex::Cut`]), then given to
     /// gfx as the picture, as a layer's is.
     fn play_clips(&mut self, list: &List, of: Of<'_>) -> Result<(), Fail> {
-        let clips = list.clips_to_play(of, &mut self.scratch);
-        if !hw::ALPHA && !clips.is_empty() {
-            return Err(Fail::NoAlpha);
-        }
-        for mut c in clips {
+        for mut c in list.clips_to_play(of, &mut self.scratch) {
             let r = c.rect;
             let (cw, ch) = ((r.x1 - r.x0) as usize, (r.y1 - r.y0) as usize);
             let (bw, bh) = (cw.next_multiple_of(TILE), ch.next_multiple_of(TILE));
@@ -1096,11 +1087,7 @@ impl Player {
     /// the frame draws: a texture of that buffer, of a new number (what it
     /// shows changed).
     fn play_layers(&mut self, list: &List, of: Of<'_>) -> Result<(), Fail> {
-        let layers = list.layers_to_play(of, &mut self.scratch);
-        if !hw::ALPHA && !layers.is_empty() {
-            return Err(Fail::NoAlpha);
-        }
-        for l in layers {
+        for l in list.layers_to_play(of, &mut self.scratch) {
             let (w, h) = (l.width as usize, l.height as usize);
             let (bw, bh) = (w.next_multiple_of(TILE), h.next_multiple_of(TILE));
             let mut layer = match self.layers.remove(&l.id) {
@@ -2386,8 +2373,6 @@ impl Player {
                     let Some(p) = self.pictures.get(&id) else {
                         continue;
                     };
-                    // (a window's pixels: opaque, as this GPU reads them)
-                    format = hw::opaque(self.argb);
                     // (scaled: smooth; as it is, each pixel its texel's)
                     (p.address, p.width, p.height, p.stride, Filter::Bilinear)
                 }

@@ -141,8 +141,8 @@ Working branch: `main`.
   S6E8FA0 on FIMD1, the HAL's `fimd::set_window`; `framebuffer.rs`; frames
   played by the shared GPU player, `bsp/common/gpu.rs`, on the SGX:
   `gpu_hw.rs`, the HAL's `sgx_ui`, programs compiled by `build.rs`, the
-  stock microkernel from the ignored `firmware/sgx/`, whole frames, no
-  alpha kept: layers and clip paths in software; density 3: the apps see
+  stock microkernel from the ignored `firmware/sgx/`, whole frames;
+  density 3: the apps see
   360 x 640; `input.rs`: the HAL's `input::Input`, touches as the
   tablet's, home / menu (the recent apps) / back (out of the recent apps,
   else `Input.KeyBack`: `Window.Back` cancels a dialog, hides the

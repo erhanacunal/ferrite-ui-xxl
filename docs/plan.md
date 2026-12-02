@@ -437,10 +437,13 @@ Steps (each measured on the phone):
      cached framebuffer is written out and dropped from the caches when
      made and after the CPU draws (zeroes written back later landed
      over the GPU's pixels).
-   - Not yet: the SGX's targets keep no alpha (its PBE writes XRGB), so a
-     frame with a layer or a CLIP_PATH to play is the software player's
-     (`Fail::NoAlpha`); every tile is rendered each frame; the GPU stays
-     on in standby.
+   - Alpha (2026-12-02): the targets keep it after all (the PBE writes
+     four bytes, the blends compute alpha); it was lost where a render
+     loaded what the one before left as XRGB. Loaded as BGRA, layers and
+     clip paths play on the SGX: `examples/layers` held still the same
+     as the software player's to 8 levels but 3 pixels; the no-alpha
+     fallback gone. Not yet: every tile is rendered each frame; the GPU
+     stays on in standby.
 7. **Speed:** the VM on the A15 (`examples/bench`). The clock stays
    SBOOT's 800 MHz (the user's choice, 2026-12-02: faster and a higher
    voltage heat the phone).
