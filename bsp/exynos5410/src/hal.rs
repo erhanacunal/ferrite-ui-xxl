@@ -12,7 +12,7 @@ pub use exynos_5410_rs::drivers::mct::Mct;
 pub use exynos_5410_rs::drivers::pmu::BootMode;
 pub use exynos_5410_rs::smp::SpinLock;
 pub use exynos_5410_rs::time::DateTime;
-pub use exynos_5410_rs::{cpu, cpufreq, print, soc};
+pub use exynos_5410_rs::{cpu, cpufreq, crypto, embassy, heap, print, smp, soc, wpa};
 
 /// The restart into the bootloader's loader (`procs::restart`): SBOOT's
 /// download mode, where Odin or Heimdall write the partitions.

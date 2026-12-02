@@ -1,4 +1,5 @@
-//! The device's settings (`Ferrite.Settings`, `main`'s `BoardSystem`):
+//! The device's settings (`Ferrite.Settings`, `main`'s `BoardSystem`), both
+//! boards':
 //! the backlight and who draws the frames, kept in [`FILE`] in
 //! `storage::DIR` (`xxl/settings.txt`, `key=value` lines) and applied at
 //! boot. An app's change takes effect at once (the backlight by CPU0, in
@@ -12,13 +13,11 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-use exynos_4412_rs::drivers::display as panel;
-
 use crate::display;
+use crate::hal::SpinLock;
 use crate::out::say;
 use crate::procs;
 use crate::storage;
-use exynos_4412_rs::smp::SpinLock;
 
 pub const FILE: &str = "settings.txt";
 
@@ -111,7 +110,8 @@ pub fn load() {
     }
 }
 
-/// The backlight as the HAL takes it: 0..=255.
+/// The backlight (the panel's brightness) as the board's
+/// `screen::set_backlight` takes it: 0..=255.
 pub fn backlight() -> u8 {
     percent_to_level(BRIGHTNESS.load(Ordering::Relaxed))
 }
@@ -369,7 +369,7 @@ pub fn service() {
         false => WANT.swap(NONE, Ordering::Relaxed),
     };
     if p != NONE {
-        panel::set_brightness(percent_to_level(p));
+        crate::screen::set_backlight(percent_to_level(p));
     }
     // the volume, and every process told (the status bar shows it)
     let v = WANT_VOLUME.swap(NONE, Ordering::Relaxed);

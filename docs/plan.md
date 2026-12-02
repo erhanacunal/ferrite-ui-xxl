@@ -345,6 +345,24 @@ Steps (each measured on the phone):
 4. **The network:** WiFi on CPU3 (embassy-net over the BCM4335), the
    HTTP API, `fr run --host`; `fr firmware` with uart_boot booting the
    saved firmware from USERDATA.
+   The network came 2026-12-02: the tablet's `net.rs` and `settings.rs`
+   are both boards' now (`bsp/common/`: the settings, joining, scans,
+   DHCP, DNS, SNTP, the HTTP API), each board's `wifi.rs` the chip (the
+   tablet's BCM4334 on SDHCI, the phone's BCM4335 on DW MMC: power,
+   `bring_up`, the host wake line), `screen::set_backlight` the
+   brightness. The phone's HAL got `embassy::wifi` (feature `wifi-net`,
+   the tablet HAL's adapter) and the BCM4335's `enable_host_wake` /
+   `has_pending`; the host wake line's edges are seen by its EINT
+   pending bit, polled every 250 us while it stays masked (EINT16-31
+   share an SPI with the keys' handlers). `system/wifi.txt` may be
+   uart_boot's two lines (name, password). Measured: joined in 3.3 s
+   (WPA2, -46 dBm), DHCP, SNTP; `fr ps`, `fr packages`, `fr run --host`
+   (the framework and `examples/list` installed and run over WiFi).
+   Left: the phone's uart_boot doesn't boot `ferrite/ferrite.bin`
+   (`PUT /api/firmware` saves it; uart_boot's `/save` and booting the
+   saved image are to come, then BOOT flashed again); `GET
+   /api/touches` and the sampler not on the phone; the DNS answer from
+   the router's server failed once (a second try at the next sync).
 5. **The rest of the board:** battery and charger, power key and standby,
    sound (WM5102 + ES325, the mixer), the vibrator, the A15's clock and
    the thermal governor.

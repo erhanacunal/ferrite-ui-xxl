@@ -8,6 +8,10 @@ use ferrite_gfx::{List, Scratch};
 
 use crate::hal::Framebuffer;
 
+/// Every tile rendered every frame (`POST /api/gpu?damage=0`): no GPU
+/// player yet.
+pub static WHOLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Why a frame wasn't played.
 #[derive(Debug)]
 pub enum Fail {

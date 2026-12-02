@@ -38,6 +38,7 @@ mod display;
 mod divide;
 mod gpu;
 mod screen;
+#[path = "../../common/net.rs"]
 mod net;
 #[path = "../../common/out.rs"]
 mod out;
@@ -46,12 +47,14 @@ mod process;
 #[path = "../../common/procs.rs"]
 mod procs;
 mod sampler;
+#[path = "../../common/settings.rs"]
 mod settings;
 mod shaders;
 #[path = "../../common/standby.rs"]
 mod standby;
 mod storage;
 mod touch;
+mod wifi;
 #[path = "../../common/version.rs"]
 mod version;
 mod battery;

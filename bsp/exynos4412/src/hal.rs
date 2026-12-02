@@ -13,7 +13,7 @@ pub use exynos_4412_rs::drivers::display::Framebuffer;
 pub use exynos_4412_rs::drivers::timer::Mct;
 pub use exynos_4412_rs::smp::SpinLock;
 pub use exynos_4412_rs::time::DateTime;
-pub use exynos_4412_rs::{cpu, cpufreq, print, soc};
+pub use exynos_4412_rs::{cpu, cpufreq, crypto, embassy, heap, print, smp, soc, wpa};
 
 /// The restart into the bootloader's loader (`procs::restart`).
 pub const LOADER: BootMode = BootMode::Fastboot;

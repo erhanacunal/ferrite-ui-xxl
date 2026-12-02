@@ -59,6 +59,11 @@ pub fn init(mct: Mct, pmic: Max77686) -> Result<Display, String> {
     Ok(d)
 }
 
+/// The backlight at `level` (0..=255; `settings`).
+pub fn set_backlight(level: u8) {
+    display::set_brightness(level);
+}
+
 /// The PMIC, for the CPU's clock (its voltage).
 fn pmic() -> Max77686 {
     Max77686::new(I2c::new(Bus::I2c0))

@@ -1,10 +1,12 @@
-//! WiFi (BCM4334 over SDIO), embassy-net with DHCP and an HTTP API, on CPU3.
+//! WiFi (the board's Broadcom chip over SDIO: `crate::wifi`, the BCM4334
+//! on the tablet, the BCM4335 on the phone), embassy-net with DHCP and an
+//! HTTP API, on CPU3; both boards'.
 //!
 //! CPU0 at boot ([`start`]) reads the settings and the chip's files from
 //! `system/` on USERDATA (`wifi.txt`: `ssid=`, `password=`, optional
 //! `band=2.4|5`, `hostname=`; `wififw.bin`, `wifinv.txt`: the same files
-//! uart_boot and ferrite-ui-xl use), powers the chip (the PMIC is on I2C0,
-//! CPU0's) and starts CPU3, which joins as uart_boot does and serves (a
+//! uart_boot and ferrite-ui-xl use), powers the chip (`wifi::power_on`)
+//! and starts CPU3, which joins as uart_boot does and serves (a
 //! network or none: the chip runs while there are its files). Settings
 //! changes the network while it runs ([`scan`], [`connect`], [`forget`]:
 //! `wifi.txt` rewritten, the network left and the new one joined, the
@@ -50,19 +52,12 @@ use embassy_net::{Config, DhcpConfig, Stack, StackResources};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, with_timeout};
-use exynos_4412_rs::crypto::{self, Hmac};
-use exynos_4412_rs::drivers::bcm4334::{self, Activity, Bcm4334, Error};
-use exynos_4412_rs::drivers::gic::Gic;
-use exynos_4412_rs::drivers::max77686::Max77686;
-use exynos_4412_rs::drivers::power::BootMode;
-use exynos_4412_rs::drivers::sdhci::Sdhci;
-use exynos_4412_rs::drivers::timer::Mct;
-use exynos_4412_rs::embassy::{self, wifi};
-use exynos_4412_rs::smp::{self, SpinLock};
-use exynos_4412_rs::wpa::{self, Supplicant};
-use exynos_4412_rs::{cpu, soc};
 
+use crate::hal::crypto::{self, Hmac};
+use crate::hal::wpa::{self, Supplicant};
+use crate::hal::{LOADER, Mct, SpinLock, cpu, embassy, smp, soc};
 use crate::out::say;
+use crate::wifi::{self, Activity, Chip, Error};
 use crate::{apps, out, procs, storage};
 
 pub const CORE: usize = 3;
@@ -123,7 +118,7 @@ struct Settings {
     firmware: &'static [u8],
     nvram: &'static [u8],
     /// to power the chip again for another try
-    pmic: Option<Max77686>,
+    power: Option<wifi::Power>,
 }
 
 impl Settings {
@@ -162,7 +157,9 @@ fn network_key(key: &[u8]) -> bool {
 }
 
 /// `key=value` lines (uart_boot's `settings.rs` rules): `#` lines are
-/// comments, `band` / `hostname` values may end in one.
+/// comments, `band` / `hostname` values may end in one. Without an
+/// `ssid=`, the first two lines without `=` are the name and the password
+/// (the phone's uart_boot's form, the HAL's `wifi::parse_network`).
 fn parse(text: &[u8]) -> Settings {
     let mut s = Settings {
         ssid: String::new(),
@@ -171,7 +168,7 @@ fn parse(text: &[u8]) -> Settings {
         hostname: String::from(DEFAULT_HOSTNAME),
         firmware: &[],
         nvram: &[],
-        pmic: None,
+        power: None,
     };
     for line in text.split(|&b| b == b'\n') {
         let line = line.trim_ascii();
@@ -202,6 +199,16 @@ fn parse(text: &[u8]) -> Settings {
             s.hostname = text(short);
         }
     }
+    if s.ssid.is_empty() {
+        let mut bare = text
+            .split(|&b| b == b'\n')
+            .map(|l| l.trim_ascii())
+            .filter(|l| !l.is_empty() && !l.starts_with(b"#") && !l.contains(&b'='));
+        if let (Some(ssid), Some(password)) = (bare.next(), bare.next()) {
+            s.ssid = String::from_utf8_lossy(ssid).into_owned();
+            s.password = String::from_utf8_lossy(password).into_owned();
+        }
+    }
     s
 }
 
@@ -213,8 +220,12 @@ fn save_network(network: Option<(&str, &str)>) -> Result<(), String> {
     let mut text = String::new();
     for line in String::from_utf8_lossy(&old).lines() {
         let key = line.split('=').next().unwrap_or("").trim();
-        if line.contains('=') && !line.trim_start().starts_with('#') && network_key(key.as_bytes())
-        {
+        let comment = line.trim_start().starts_with('#');
+        if line.contains('=') && !comment && network_key(key.as_bytes()) {
+            continue;
+        }
+        // (a line without `=`: the old network in the two-line form)
+        if !line.contains('=') && !comment {
             continue;
         }
         if !line.trim().is_empty() {
@@ -289,7 +300,7 @@ struct Found {
 
 /// What a scan's result says, kept in `found` (one per name, the
 /// strongest).
-fn note(found: &mut Vec<Found>, bss: &bcm4334::Bss, rsn: &[u8]) {
+fn note(found: &mut Vec<Found>, bss: &wifi::Bss, rsn: &[u8]) {
     let ssid = String::from_utf8_lossy(&bss.ssid[..usize::from(bss.ssid_length)]).into_owned();
     if ssid.is_empty() || ssid.contains(['\t', '\n']) {
         return;
@@ -441,7 +452,7 @@ pub fn active() -> bool {
 /// CPU0 at boot, after storage, the GIC and `embassy::init`: reads the
 /// settings, powers the chip, starts CPU3 (with the chip's files, a
 /// network or not: one can be joined later). Not fatal on any error.
-pub fn start(pmic: Max77686, mct: Mct) {
+pub fn start(power: wifi::Power, mct: Mct) {
     let text = storage::read(storage::SYSTEM_DIR, WIFI_FILE, 4096).unwrap_or_default();
     let mut s = parse(&text);
     let fw = storage::read(storage::SYSTEM_DIR, FW_FILE, 2 << 20);
@@ -461,9 +472,9 @@ pub fn start(pmic: Max77686, mct: Mct) {
     }
     s.firmware = Box::leak(fw.into_boxed_slice());
     s.nvram = Box::leak(nv.into_boxed_slice());
-    s.pmic = Some(pmic);
+    s.power = Some(power);
     SETTINGS.store(Box::leak(Box::new(s)), Ordering::Release);
-    if let Err(e) = bcm4334::power_on(pmic, mct) {
+    if let Err(e) = wifi::power_on(&power, mct) {
         say!("net: chip power ERROR {e:?}");
         STATE.store(State::Off as u8, Ordering::Release);
         return;
@@ -477,8 +488,8 @@ pub fn start(pmic: Max77686, mct: Mct) {
 fn report(activity: Activity) {
     match activity {
         Activity::Event(event)
-            if event.code == bcm4334::EVENT_DEAUTH_IND
-                || event.code == bcm4334::EVENT_DISASSOC_IND =>
+            if event.code == wifi::EVENT_DEAUTH_IND
+                || event.code == wifi::EVENT_DISASSOC_IND =>
         {
             say!("net: WiFi event {}, reason {}", event.code, event.reason);
         }
@@ -488,14 +499,9 @@ fn report(activity: Activity) {
 }
 
 /// The chip (powered) started, its firmware loaded, its radio ready.
-fn bring_up(mct: Mct) -> Result<Bcm4334, Error> {
+fn bring_up(mct: Mct) -> Result<Chip, Error> {
     let s = settings();
-    let (mut chip, _rate) = Bcm4334::start(Sdhci::new()?, mct, bcm4334::HIGH_SPEED_MAX_HZ)?;
-    chip.attach()?;
-    chip.load_firmware(s.firmware, s.nvram)?;
-    chip.start_firmware()?;
-    chip.enable_host_wake()?;
-    chip.disable_glomming()?;
+    let mut chip = wifi::bring_up(s.firmware, s.nvram, mct)?;
     let mut address = [0; 32];
     chip.get_variable("cur_etheraddr", &mut address)?;
     let mut mac = [0; 8];
@@ -513,19 +519,21 @@ fn own() -> [u8; 6] {
 
 /// Power off, a pause, power on, `bring_up` (the chip from reset, as a
 /// join some access points refused needs).
-fn restart_chip(mct: Mct) -> Result<Bcm4334, Error> {
-    bcm4334::power_off();
+fn restart_chip(mct: Mct) -> Result<Chip, Error> {
+    wifi::power_off();
     let at = mct.count();
     while mct.count() - at < RETRY_MS * COUNTS_PER_MS {
         core::hint::spin_loop();
     }
-    let pmic = settings().pmic.expect("set with the settings");
-    bcm4334::power_on(pmic, mct)?;
+    let power = settings().power.expect("set with the settings");
+    if let Err(e) = wifi::power_on(&power, mct) {
+        say!("net: chip power ERROR {e}");
+    }
     bring_up(mct)
 }
 
 /// Scans (the chip up, joined or not), into [`FOUND`].
-fn scan_now(chip: &mut Bcm4334) {
+fn scan_now(chip: &mut Chip) {
     SCANNING.store(true, Ordering::Release);
     let mut found = Vec::new();
     let r = chip.scan(SCAN_TIMEOUT_MS, |bss, rsn| note(&mut found, bss, rsn));
@@ -541,7 +549,7 @@ fn scan_now(chip: &mut Bcm4334) {
 /// Joins `ssid` with `password`, as uart_boot (the scan's results kept
 /// too). `Ok(Err(why))`: not joined, for a reason a person can act on.
 fn join(
-    chip: &mut Bcm4334,
+    chip: &mut Chip,
     ssid: &str,
     password: &str,
     mct: Mct,
@@ -634,8 +642,7 @@ fn join(
 }
 
 fn cpu3(_core: usize) -> ! {
-    Gic::new().init_this_cpu();
-    cpu::enable_irq();
+    wifi::core_init();
     let mct = Mct::new();
     let mut chip = None;
     for tries in 1..=JOIN_TRIES {
@@ -671,10 +678,8 @@ fn cpu3(_core: usize) -> ! {
         )
     };
     let (device, port) = wifi::port(state, own);
-    // `wifi::port` routes the host wake interrupt to CPU0: its task runs here.
-    if let Some(eint) = bcm4334::HOST_WAKE.eint() {
-        Gic::new().set_target(eint.irq(), CORE);
-    }
+    // (the host wake line's edges to this core, where the chip is served)
+    wifi::host_wake_here(CORE);
     let (stack, net_runner) = embassy_net::new(
         device,
         Config::dhcpv4(dhcp),
@@ -695,7 +700,7 @@ fn cpu3(_core: usize) -> ! {
 /// The network wanted, joined and served; scans and changes of network as
 /// they are asked for; a lost or failed one tried again a while later.
 #[embassy_executor::task]
-async fn wifi_task(chip: Bcm4334, mut port: wifi::Port<'static>) {
+async fn wifi_task(chip: Chip, mut port: wifi::Port<'static>) {
     let mct = Mct::new();
     let mut chip = chip;
     let mut joined: Option<Supplicant> = None;
@@ -706,7 +711,7 @@ async fn wifi_task(chip: Bcm4334, mut port: wifi::Port<'static>) {
                 let _ = chip.disassociate();
                 CHANNEL.store(0, Ordering::Release);
             }
-            bcm4334::power_off();
+            wifi::power_off();
             STATE.store(State::Joining as u8, Ordering::Release);
             crate::standby::park_here();
             SLEEP.store(false, Ordering::Release);
@@ -1353,9 +1358,9 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
         }
         ("POST", "/api/restart") => {
             let mode = if query(q, "fastboot").is_some_and(|v| v == "1") {
-                BootMode::Fastboot
+                LOADER
             } else {
-                BootMode::Normal
+                crate::hal::BootMode::Normal
             };
             text(socket, "200 OK", "restarting\n").await?;
             procs::restart(mode);
@@ -1552,7 +1557,7 @@ fn status_json() -> String {
         .iter()
         .map(|p| p.to_string())
         .collect();
-    let heap = exynos_4412_rs::heap::stats();
+    let heap = crate::hal::heap::stats();
     format!(
         "{{\"version\": \"{}\", \"processes\": [{}], \"apps\": [{}], \"touch\": {}, \"dropped\": {}, \"log\": {}, \"heap\": {{\"used_kb\": {}, \"peak_kb\": {}, \"size_kb\": {}}}}}",
         crate::version::get(),

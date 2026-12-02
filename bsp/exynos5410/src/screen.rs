@@ -12,6 +12,7 @@ use exynos_5410_rs::drivers::mct::Mct;
 use exynos_5410_rs::drivers::s6e8fa0::{self, aid};
 use exynos_5410_rs::drivers::display as panel;
 use exynos_5410_rs::irq;
+use exynos_5410_rs::smp::SpinLock;
 
 use crate::display::{BACKGROUND, Display, buffer, vsync_began};
 use crate::gpu;
@@ -27,8 +28,16 @@ pub const DENSITY: usize = 3;
 /// The status bar's height (a multiple of 16: a GPU target's; 32 units,
 /// the tablet's).
 pub const BAR_HEIGHT: usize = 32 * DENSITY;
-/// The panel's brightness at boot (Android's 0-255; the kernel's default).
-const BRIGHTNESS: u8 = 143;
+/// The panel's calibration, read at boot: its brightness by level.
+static CALIBRATION: SpinLock<Option<aid::Calibration>> = SpinLock::new(None);
+
+/// The panel's brightness at `level` (0..=255, Android's; `settings`).
+pub fn set_backlight(level: u8) {
+    if let Some(c) = CALIBRATION.lock().as_ref() {
+        let _ = panel::set_brightness(c, aid::level_for_brightness(level));
+    }
+}
+
 /// The FIMD's windows (bit n: window n).
 const ALL_WINDOWS: u32 = (1 << fimd::WINDOWS) - 1;
 
@@ -44,7 +53,7 @@ pub fn init() -> Result<Display, String> {
     blank.flush();
     let start = Mct::new().micros();
     let first = fimd::Framebuffer::new(blank.address(), WIDTH as u32, HEIGHT as u32);
-    let level = aid::level_for_brightness(BRIGHTNESS);
+    let level = aid::level_for_brightness(crate::settings::backlight());
     panel::init(&first, calibration.as_ref(), level).map_err(|e| format!("{e:?}"))?;
     // (`panel::init` shows it on SBOOT's window 2: ours, the lowest)
     hold_updates(ALL_WINDOWS);
@@ -52,6 +61,7 @@ pub fn init() -> Result<Display, String> {
     let hidden = set_plane(2, None);
     release_updates(ALL_WINDOWS);
     moved.and(hidden)?;
+    *CALIBRATION.lock() = calibration;
     say!(
         "display: {WIDTH}x{HEIGHT} in {} ms, {} framebuffers",
         (Mct::new().micros() - start) / 1000,

@@ -25,7 +25,7 @@
 #![no_std]
 #![no_main]
 // The shared modules (`bsp/common/`) hold more than the phone uses until
-// its screen and network come (the plan's steps 3-4).
+// the rest of the board comes (the plan's steps 5-6).
 #![allow(dead_code)]
 
 extern crate alloc;
@@ -44,6 +44,7 @@ mod framebuffer;
 mod gpu;
 mod hal;
 mod input;
+#[path = "../../common/net.rs"]
 mod net;
 #[path = "../../common/out.rs"]
 mod out;
@@ -51,13 +52,18 @@ mod out;
 mod process;
 #[path = "../../common/procs.rs"]
 mod procs;
+mod sampler;
 mod screen;
+#[path = "../../common/settings.rs"]
 mod settings;
 #[path = "../../common/standby.rs"]
 mod standby;
 mod storage;
 #[path = "../../common/version.rs"]
 mod version;
+mod wifi;
+// (the shared code's name for the touch screen's module)
+use input as touch;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -101,11 +107,14 @@ fn main(_args: BootArgs) -> ! {
 
     clock::init();
     storage::init();
+    settings::load();
     irq::init();
     embassy::init();
     let panel = screen::init().inspect_err(|e| say!("display: {e}")).ok();
     let input = panel.is_some().then(input::init);
     irq::enable();
+    // WiFi and the HTTP API on CPU3
+    net::start(wifi::Power, mct);
 
     let boot = storage::read(storage::DIR, storage::BOOT_FILE, 256)
         .map(|b| String::from_utf8_lossy(&b).trim().to_string())
@@ -232,6 +241,14 @@ impl ferrite_vm::System for BoardSystem {
         true
     }
 
+    fn setting(&self, key: &str) -> Option<String> {
+        settings::get(key)
+    }
+
+    fn set_setting(&self, key: &str, value: &str) -> bool {
+        settings::set(key, value)
+    }
+
     fn wall_offset_us(&self) -> i64 {
         clock::offset_us()
     }
@@ -249,6 +266,7 @@ async fn keys_task(screen: bool) {
     loop {
         keys(&mut decoder);
         clock::service();
+        settings::service();
         if let Some(mode) = procs::restart_requested() {
             restart(mode);
         }

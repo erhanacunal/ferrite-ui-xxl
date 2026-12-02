@@ -127,7 +127,9 @@ Working branch: `main`.
   by `#[path]` (`out`, `version`, `build.rs`, `files`: USERDATA's files,
   `apps`, `procs`, `process`: the processes' tasks and `BoardFiles`,
   `clock`, `standby`, `display`: the tablet's below, the window manager,
-  the surfaces, the frames, the planes); the names that differ come from
+  the surfaces, the frames, the planes; `net`, `settings`: the tablet's
+  below, the chip from the BSP's `wifi.rs`: power, `bring_up`, the host
+  wake line); the names that differ come from
   the BSP's `hal.rs`, the screen's from its `screen.rs` (the panel up,
   `WIDTH` / `HEIGHT` / `BAR_HEIGHT`, the frame interrupt into
   `display::vsync_began`, `set_plane` on a FIMD window, `standby`). Moved here as the phone needs them (docs/plan.md, "The second
@@ -143,8 +145,12 @@ Working branch: `main`.
   else `Input.KeyBack`: `Window.Back` cancels a dialog, hides the
   keyboard, else `Screen.ToBack()`, Android's moveTaskToBack); Ctrl+S on the console
   prints the screen: `python tools/screen5410.py --port COM8 shot.png`);
-  `net.rs`, `audio.rs`, `buttons.rs`, `settings.rs` stand in until the
-  plan's steps 3-5.
+  `wifi.rs`: the BCM4335 for `bsp/common/net.rs` (the HAL's
+  `embassy::wifi`, feature `wifi-net`; the host wake by its EINT
+  pending bit, polled), so the HTTP API and `fr run --host
+  192.168.88.160` work (uart_boot doesn't boot a saved firmware yet);
+  `audio.rs`, `buttons.rs`, `gpu.rs`, `sampler.rs` stand in until the
+  plan's steps 5-6.
   `.\exynos5410.ps1 [build|uart|http] [-Firmware]` (`-Firmware` copies the
   SGX's and the ES325's files from `../exynos-5410-rs/firmware` into the
   ignored `bsp/exynos5410/firmware/`; never commit them).

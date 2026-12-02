@@ -100,6 +100,16 @@ fn key(button: Button) {
     }
 }
 
+/// The last touches, for `GET /api/touches`: none kept here.
+pub fn trace_text() -> alloc::string::String {
+    alloc::string::String::new()
+}
+
+/// What the touches came to, JSON (`GET /api/status`).
+pub fn stats_json() -> alloc::string::String {
+    alloc::format!("{{\"unsent\": {}}}", UNSENT.load(Ordering::Relaxed))
+}
+
 /// A touch (`what` -2 down, -3 moved, -4 lifted; `arg` = x | y << 12 |
 /// finger << 24, on the screen; `at` when, µs) to the window it is on, in
 /// that window's coordinates: the pid it went to.
