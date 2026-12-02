@@ -441,7 +441,20 @@ Steps (each measured on the phone):
      frame with a layer or a CLIP_PATH to play is the software player's
      (`Fail::NoAlpha`); every tile is rendered each frame; the GPU stays
      on in standby.
-7. **Speed:** the VM on the A15 (`examples/bench`), the clock.
+7. **Speed:** the VM on the A15 (`examples/bench`). The clock stays
+   SBOOT's 800 MHz (the user's choice, 2026-12-02: faster and a higher
+   voltage heat the phone).
+   - Measured 2026-12-02 at 800 MHz: the bench 1.70-1.85 s, the
+     tablet's last at 1000 MHz 1.90 s: the A15 ~1.25 times the A9 a
+     cycle. A case's time is steady within a build (a few ns) but moves
+     between builds with the code's layout: `static` 4.4 / 11.7 ns,
+     `frame` 244 / 186, `virtual` 168 / 172 / 238 (functions aligned to
+     64 bytes: no steadier, dropped). The A15's event counters (branch
+     mispredictions, refills) read 0 on the S4: its debug signals are
+     off (a production phone), only the cycle counter counts. So the
+     interpreter has no fault of the A15's own to fix; what would help
+     both boards is fewer instructions (the inliner, the threaded
+     handlers), measured as before.
 
 ## Progress
 
