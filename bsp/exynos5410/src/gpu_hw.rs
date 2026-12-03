@@ -79,6 +79,12 @@ pub fn depth<'f, 'g>(d: Draw<'f, 'g>, test: Option<bool>) -> Draw<'f, 'g> {
     })
 }
 
+/// A GPU frame done (`us` of the GPU's), the GPU idle: its rate by load
+/// (`dvfs`).
+pub fn ran(us: u64) {
+    crate::dvfs::gpu_ran(us);
+}
+
 /// The vertices' depths (0 near to 1 far; the programs' `depth`).
 pub fn with_depth<'a>(b: MeshBuilder<'a>, n: usize, z: impl Fn(usize) -> f32) -> MeshBuilder<'a> {
     b.attribute_with("depth", n, |out: &mut [[f32; 1]]| {

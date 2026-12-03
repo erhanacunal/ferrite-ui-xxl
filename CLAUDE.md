@@ -164,8 +164,13 @@ Working branch: `main`.
   (the HAL's `standby::enter`), `audio.rs` (the WM5102, the ES325 in
   passthrough: its firmware `system/es325fw.bin` on USERDATA, I2S0's
   IDMA ring refilled in CPU0's MCT local timer interrupt; the speaker
-  muted while idle), `vibrator.rs` (`Ferrite.Vibrator`), voltage scaling
-  and the thermal governor in `main`'s keys task; `sampler.rs` stands in
+  muted while idle), `vibrator.rs` (`Ferrite.Vibrator`), voltage scaling;
+  `dvfs.rs`: the A15s' and the GPU's rates by load (Android's
+  `interactive` and the SGX driver's `sec_dvfs`: the busiest core's share
+  awake, the HAL's `load`; the GPU's share of each 50 ms, `gpu_hw::ran`
+  after each GPU frame; a touch boosts both for 200 ms), the thermal
+  governor's trips the ceiling, every rate at this chip's voltage (the
+  HAL's `cpufreq`, `g3dfreq`), never above SBOOT's; `sampler.rs` stands in
   until the plan's step 7.
   `.\exynos5410.ps1 [build|uart|http] [-Firmware]` (`-Firmware` copies the
   SGX's and the ES325's files from `../exynos-5410-rs/firmware` into the

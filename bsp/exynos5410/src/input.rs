@@ -76,6 +76,9 @@ pub async fn task() {
                     };
                     let (x, y) = (scale(x, max_x, WIDTH), scale(y, max_y, HEIGHT));
                     crate::buttons::touched();
+                    if phase != Phase::Up {
+                        crate::dvfs::touched();
+                    }
                     let arg = (x | y << 12 | u32::from(slot) << 24) as i32;
                     if send(what, arg, Instant::now().as_micros()).is_err() {
                         UNSENT.fetch_add(1, Ordering::Relaxed);
@@ -83,6 +86,7 @@ pub async fn task() {
                 }
                 EventKind::Button { button, pressed: true } => {
                     crate::buttons::touched();
+                    crate::dvfs::touched();
                     key(button);
                 }
                 _ => {}

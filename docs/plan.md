@@ -520,8 +520,22 @@ Steps (each measured on the phone):
      flung: the SGX 5.1 -> 2.5 ms a frame, the CPU's frame 7.2 -> 4.8
      ms; the launcher and Settings the same as the software player's
      but for the clock and the battery's figure changing between the
-     shots, the layers scene and the recent apps as they were. Next:
-     the SGX at up to 533 MHz (its voltage as the A15's).
+     shots, the layers scene and the recent apps as they were.
+   - The rates by load (2026-12-03), as Android's: `dvfs.rs`. The CPUs
+     every 20 ms by the busiest core's share awake (the HAL's `load`:
+     the time in `wfe` / `wfi`), the rate that makes it 75 % busy, the
+     fastest from 90 %, down after 4 samples, 600 MHz the floor; the GPU
+     by its share of each 50 ms (`gpu_hw::ran` after each frame, the
+     SGX idle then: VPLL relocked, `g3dfreq`), up past 50 %, down under
+     35 % as the slower rate would see it, the slowest after a pause; a
+     touch holds both at the fastest for 200 ms. Each rate at this
+     chip's voltage: the GPU's (ASV `g3d_asv_volt_info`, group 3 here)
+     350 MHz at 950 mV, below SBOOT's 1000; 480 and 532 MHz would need
+     1062 and 1100 mV, so not allowed (the user's call). Phone:
+     `examples/scroll` flung (by `/api/send`, no touch boost): the CPUs
+     at 600 MHz, the SGX at 177, every frame at its vsync (8.7 ms to
+     draw instead of 4.8); the layers demo 60 frames a second, the SGX
+     mostly at 266.
 
 ## Progress
 

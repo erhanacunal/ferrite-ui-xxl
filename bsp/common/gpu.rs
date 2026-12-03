@@ -2640,6 +2640,8 @@ impl Player {
         self.times.clean_us += t.clean_us;
         self.times.gp_us += t.gp_us;
         self.times.pp_us += t.pps_us;
+        // (the SGX's: the GPU's time, the GPU idle now)
+        hw::ran(t.total_us);
         Ok(())
     }
 

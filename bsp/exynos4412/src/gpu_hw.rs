@@ -58,6 +58,9 @@ pub fn depth<'f, 'g>(d: Draw<'f, 'g>, _test: Option<bool>) -> Draw<'f, 'g> {
     d
 }
 
+/// A GPU frame started (its rate is fixed here).
+pub fn ran(_us: u64) {}
+
 /// `b` as it is (no depth here).
 pub fn with_depth<'a>(b: MeshBuilder<'a>, _n: usize, _z: impl Fn(usize) -> f32) -> MeshBuilder<'a> {
     b
