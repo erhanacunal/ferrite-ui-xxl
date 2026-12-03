@@ -543,7 +543,7 @@ Steps (each measured on the phone):
 
 ## Processes isolated by the MMU (design, 2026-12-03)
 
-Being built: phase 8 (steps 1-4 done, "Progress" at the end of this
+Being built: phase 8 (steps 1-5 done, "Progress" at the end of this
 section). Until it is done a process is isolated only by its bytecode
 being checked (`link.rs`); everything runs in SVC mode in one address
 space. To run native code (an app's own `.so`, Android's NDK) the
@@ -642,14 +642,15 @@ they are.
 
 ### The runtime
 
-`crates/rt`: the user-space program a process starts as (Android's
-`app_process`): the VM, the framework image read, the intrinsics on
-calls, an allocator (TLSF) over pages it maps, the looper. An ELF linked
-at the window's start for a USR target (`armv7a-none-eabihf`, no
+`user/rt` (`ferrite-rt`): the user-space program a process starts as
+(Android's `app_process`): the VM, the framework image read, the
+intrinsics on calls, an allocator (TLSF) over pages it maps, the looper.
+An ELF linked at the window's start for the firmware's target (the
+built-in `armv7a-none-eabihf` without frame pointers, build-std; no
 privileged instructions), built by the firmware's `build.rs` and carried
-in its image; its code pages shared read-only by every process. The
-kernel's loader maps its segments (`ET_EXEC`, fixed addresses: a few
-lines, no relocations).
+in its image (`RUNTIME`); its code pages to be shared read-only by every
+process (step 7: each loads its own copy now). The kernel's loader maps
+its segments (`ET_EXEC`, fixed addresses: a few lines, no relocations).
 
 ### Native libraries (the goal)
 
@@ -685,7 +686,7 @@ phone follows once the tablet runs it (step 9).
    firmware. A refactor only: goldens and the board as they are.
 4. **Frames and images across it:** the frame copied in as above,
    image buffers by id, the lists fuzzed and hardened. Still in-process.
-5. **`crates/rt` and the switch:** the runtime in user mode on the
+5. **`user/rt` and the switch:** the runtime in user mode on the
    tablet, the VM's processes started as ELF processes; both kinds side
    by side behind a setting (`process.isolated`, like the GPU's switch)
    until the new one is as fast (`examples/bench`, the scroll and
@@ -798,6 +799,40 @@ phone follows once the tablet runs it (step 9).
   Left for the switch (step 5): the frame copied by a call, images
   decoded into pages both sides map; a process whose renders pass the
   budget stopped (step 6).
+- 2026-12-03, step 5 done (tablet): the VM in user mode. `user/rt`
+  (`ferrite-rt`, 1.5 MB with FreeType and the decoders): asks what to
+  run (`BOOT`: `msg::Boot`, the app's modules and the framework's base
+  as an image, `Base::write`, that the kernel keeps for the framework
+  it has, `apps::base_image`; its window), links on it, and runs the
+  looper: its mail (`MAIL`: `Event`s; r0-r1 its instruction count, for
+  `/api/status`), slices of 20000, its frames (`SHOW`: `wire`'s words
+  copied in and decoded by the kernel; one refused ends it), waits
+  (`SLEEP`: woken by mail as before), and the `System` / `Files` calls
+  (`CALL`: `msg` bytes, answered into its buffer or kept for `TAKE`);
+  how it ended and the notice for the app in front by `Call::Ended`.
+  Its heap: TLSF over 4 MiB pieces it maps from `0x2800_0000` (a piece
+  as large as a request and 1/16 more: TLSF looks a size class up).
+  The kernel answers its files only as its own app's (the app it names
+  replaced, a name with `/` refused), and counts its calls' time in its
+  busy time (as the old path its frame's, now). The page pool gives a
+  16 MiB piece back to the heap once it is all free (pages from the
+  fullest piece). `user/` built as the firmware is (its target spec,
+  build-std, `opt-level` 3, NEON, the firmware's `divide.rs`): with the
+  built-in target and `opt-level` "s" the bench was 10 % slower (array
+  1.8x). A process's table walks cacheable (the HAL's `WALK_CACHED`,
+  Linux's `TTB_FLAGS_SMP`: through the PL310): with uncached ones a
+  4 KiB page's TLB miss read DRAM twice, the animation 6.6 % slower.
+  Measured on the tablet at 1000 MHz, both ways (busy time: the
+  process's mail, instructions and frame): `examples/bench` 1858 ->
+  1903 ms (its 22 ms load and two log lines counted; each operation
+  within 1 %), `examples/animation` 646 -> 657 ms in 20 s (581 frames
+  in 10 s both), `examples/scroll` flung each second 1943 -> 1904 ms,
+  the launcher's boot 718 -> 766 ms (the runtime loaded in ~40 ms:
+  374 pages copied, step 7's to share). `process.isolated` on by
+  default where the firmware has user mode (the tablet: the status
+  bar, the launcher, every app; Settings, the gallery's JPEG, HTTPS,
+  a fault's notice the same); off, the VM in the kernel as before. The
+  old path stays for the phone until step 9, then goes.
 - FreeType twice (process and kernel) or measuring by a call.
 - The rules in `CLAUDE.md` once switched: "the VM must stay memory-safe
   on any module" protects a process from itself only; kept anyway.

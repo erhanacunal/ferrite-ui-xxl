@@ -55,6 +55,23 @@ pub mod call {
     /// Made executable, they are the instruction caches' from then on (written data reaches
     /// the code).
     pub const PROTECT: u32 = 8;
+
+    // A VM's process (the runtime, `user/rt`): what `ferrite_vm::System` and `Files` ask, its
+    // frames, its mail. An answer of bytes is copied to r2 (r3 bytes there) when it fits; the
+    // result is its length either way, and one that didn't fit is kept for [`TAKE`].
+
+    /// A request (`msg::Call`'s bytes): r0, r1 its bytes; its answer (`msg::Answer`).
+    pub const CALL: u32 = 9;
+    /// The answer kept (the last one that didn't fit): r0 where, r1 its length (as said).
+    pub const TAKE: u32 = 10;
+    /// A frame (`ferrite_gfx::wire`'s words): r0 where, r1 how many words. One the kernel
+    /// refuses ends the process.
+    pub const SHOW: u32 = 11;
+    /// Its mail since it last asked (`msg::Event::encode_all`'s bytes; none: 0); r0, r1 the
+    /// instructions it has run (for the list of processes).
+    pub const MAIL: u32 = 12;
+    /// What it is to run (`msg::Boot`'s bytes): asked first.
+    pub const BOOT: u32 = 13;
 }
 
 /// A page's access for [`call::MAP`] and [`call::PROTECT`]: read always; write or run, never

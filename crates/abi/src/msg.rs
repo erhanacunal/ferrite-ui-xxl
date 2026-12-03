@@ -131,6 +131,56 @@ pub enum Call {
     FileSize(String, String),
     /// `System::log`: a line of `Ferrite.Debug`'s: [`Answer::Unit`].
     Log(String),
+    /// The process is ending (the runtime's last call before `EXIT`): how (`ok`, a fault's
+    /// text, ...), the instructions it ran, the notice for the app in front if any:
+    /// [`Answer::Unit`].
+    Ended(String, u64, Option<String>),
+}
+
+/// What a VM's process is to run ([`crate::call::BOOT`]): who it is, its window, its modules.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Boot {
+    pub pid: u32,
+    /// its package
+    pub app: String,
+    /// its window: its size in units, the pixels a unit
+    pub screen: (u32, u32),
+    pub density: u32,
+    /// its modules, dependencies first (the framework's first): their bytes
+    pub modules: Vec<Vec<u8>>,
+    /// the framework's linked base (`ferrite_vm::Base::write`), if the kernel has one for the
+    /// first module and this firmware (`stamp`)
+    pub image: Option<Vec<u8>>,
+    pub stamp: String,
+}
+
+impl Boot {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u32(self.pid);
+        w.str(&self.app);
+        w.u32(self.screen.0);
+        w.u32(self.screen.1);
+        w.u32(self.density);
+        w.seq(&self.modules, |w, m| w.bytes(m));
+        w.opt(self.image.as_deref(), Writer::bytes);
+        w.str(&self.stamp);
+        w.0
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Boot> {
+        let mut r = Reader(bytes);
+        let b = Boot {
+            pid: r.u32()?,
+            app: r.str()?,
+            screen: (r.u32()?, r.u32()?),
+            density: r.u32()?,
+            modules: r.seq(4, Reader::bytes)?,
+            image: r.opt(Reader::bytes)?,
+            stamp: r.str()?,
+        };
+        r.done().then_some(b)
+    }
 }
 
 /// What comes to a process from outside, for its looper (the board's mail): taken in a batch,
@@ -358,6 +408,12 @@ impl Call {
             Call::FileList(app) => (w.u8(33), w.str(app)).1,
             Call::FileSize(app, name) => (w.u8(34), w.str(app), w.str(name)).2,
             Call::Log(t) => (w.u8(40), w.str(t)).1,
+            Call::Ended(result, steps, notice) => {
+                w.u8(41);
+                w.str(result);
+                w.u64(*steps);
+                w.opt(notice.as_deref(), Writer::str);
+            }
         }
         w.0
     }
@@ -397,6 +453,7 @@ impl Call {
             33 => Call::FileList(r.str()?),
             34 => Call::FileSize(r.str()?, r.str()?),
             40 => Call::Log(r.str()?),
+            41 => Call::Ended(r.str()?, r.u64()?, r.opt(Reader::str)?),
             _ => return None,
         };
         r.done().then_some(c)
@@ -579,6 +636,7 @@ mod tests {
             Call::FileList(s("com.a")),
             Call::FileSize(s("com.a"), s("f.txt")),
             Call::Log(s("a line")),
+            Call::Ended(s("ok"), 12345, Some(s("App stopped"))),
         ]
     }
 
@@ -658,6 +716,24 @@ mod tests {
                 }),
             ),
         ]
+    }
+
+    #[test]
+    fn boot_round_trips() {
+        let b = Boot {
+            pid: 4,
+            app: s("com.a"),
+            screen: (1280, 752),
+            density: 1,
+            modules: vec![vec![1, 2, 3], vec![]],
+            image: Some(vec![9; 10]),
+            stamp: s("2026.12.03.9"),
+        };
+        let e = b.encode();
+        assert_eq!(Boot::decode(&e), Some(b));
+        for n in 0..e.len() {
+            assert_eq!(Boot::decode(&e[..n]), None);
+        }
     }
 
     #[test]

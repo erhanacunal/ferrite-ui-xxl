@@ -3,7 +3,7 @@
 # script, which carries them in its image.
 [workspace]
 resolver = "3"
-members = ["sys", "tests"]
+members = ["sys", "tests", "rt"]
 
 [workspace.package]
 edition = "2024"
@@ -12,7 +12,7 @@ license = "MIT"
 
 [profile.release]
 panic = "abort"
-opt-level = "s"
+opt-level = 3
 lto = true
 codegen-units = 1
 debug = false

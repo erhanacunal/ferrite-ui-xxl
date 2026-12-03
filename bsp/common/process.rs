@@ -63,6 +63,12 @@ pub fn sound_unload(pid: u32, id: u32) {
     }
 }
 
+/// Process `pid` has ended: its sounds stop and are forgotten.
+pub fn forget_sounds(pid: u32) {
+    audio::stop_owner(pid);
+    SOUNDS.lock().retain(|_, v| v.0 != pid);
+}
+
 /// Process `pid`'s sound `id`, if it is one of its.
 pub fn sound(pid: u32, id: u32) -> Option<Arc<ferrite_audio::Pcm>> {
     SOUNDS.lock().get(&id).filter(|v| v.0 == pid).map(|v| v.1.clone())
@@ -90,7 +96,7 @@ pub const STATUS_BAR: &str = "ferrite.statusbar";
 pub const LAUNCHER: &str = "ferrite.launcher";
 
 /// Processes whose task runs (for the `[pid]` tags).
-static RUNNING: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static RUNNING: AtomicUsize = AtomicUsize::new(0);
 
 /// The runs for this core (`procs::RUNS`): a process loaded here and its
 /// task spawned on this core's executor.
@@ -108,6 +114,15 @@ pub async fn control_task(spawner: Spawner, core: usize) {
             #[cfg(not(feature = "user"))]
             let r: Result<(), String> = Err(String::from("no user mode on this board"));
             if let Err(e) = r {
+                say!("[{pid}] {e}");
+                procs::ended(pid, 0, e);
+            }
+            continue;
+        }
+        // an app in user mode, run by the runtime (`process.isolated`)
+        #[cfg(feature = "user")]
+        if crate::settings::ISOLATED.load(Ordering::Relaxed) {
+            if let Err(e) = crate::userland::spawn_vm(spawner, pid, &app, at) {
                 say!("[{pid}] {e}");
                 procs::ended(pid, 0, e);
             }
@@ -189,15 +204,16 @@ async fn process_task(mut p: Proc, mct: Mct, at: usize) {
         p.vm.frame_us = u64::from(procs::FRAME_US.load(Ordering::Relaxed));
         let r =
             p.vm.resume(&mut Console, procs::CHUNK);
-        let end = mct.count();
-        p.busy += end - t;
-        t = end;
         if let Some(frame) = p.vm.take_frame() {
             match p.decoder.decode(&p.encoder.encode(&frame)) {
                 Ok(frame) => procs::show(p.pid, frame),
                 Err(e) => break alloc::format!("its frame refused: {e:?}"),
             }
         }
+        // (its time: its mail, its instructions, its frame, as a process in user mode counts)
+        let end = mct.count();
+        p.busy += end - t;
+        t = end;
         if p.vm.idle_collections != idle {
             idle = p.vm.idle_collections;
             let mhz = (cpufreq::arm_hz() / 1_000_000).max(1) as u64;
@@ -259,8 +275,7 @@ async fn process_task(mut p: Proc, mct: Mct, at: usize) {
         t = mct.count();
     };
     RUNNING.fetch_sub(1, Ordering::Relaxed);
-    audio::stop_owner(p.pid);
-    SOUNDS.lock().retain(|_, v| v.0 != p.pid);
+    forget_sounds(p.pid);
     report(&p, &result);
 }
 
@@ -291,7 +306,7 @@ pub fn send_message(pid: u32, what: i32, arg: i32, text: Option<&str>) -> bool {
 /// `Ferrite.Files` on the board: `storage::DATA/<app id>/` on USERDATA
 /// (none without it). A call holds the file system's lock on the app's
 /// core for its length (a write commits: some ms).
-struct BoardFiles;
+pub(crate) struct BoardFiles;
 
 impl BoardFiles {
     fn dir(app: &str) -> String {
@@ -328,7 +343,7 @@ impl ferrite_vm::Files for BoardFiles {
     }
 }
 
-static FILES: BoardFiles = BoardFiles;
+pub(crate) static FILES: BoardFiles = BoardFiles;
 
 /// Wakes itself once: the task goes to the end of the run queue.
 pub(crate) async fn yield_now() {

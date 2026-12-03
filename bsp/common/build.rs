@@ -13,7 +13,8 @@
 //
 // With feature `user`: the programs of `user/` (built for user mode by a
 // cargo of their own) into `programs.rs`, `PROGRAMS` (name, ELF bytes):
-// what `POST /api/exec?name=` runs (`userland.rs`).
+// what `POST /api/exec?name=` runs (`userland.rs`); `RUNTIME`, `user/rt`: the program a VM's
+// process runs as in user mode.
 //
 // Then the board's own step (`board`, defined by the BSP's `build.rs`
 // before it includes this): the phone's GPU programs and blobs.
@@ -107,25 +108,32 @@ fn main() {
 fn user_programs(root: &Path, out: &Path) {
     let user = root.join("user");
     println!("cargo:rerun-if-changed={}", user.display());
-    println!("cargo:rerun-if-changed={}", root.join("crates/abi").display());
+    // (the runtime carries these: a change to them is a new runtime)
+    for c in ["abi", "vm", "gfx", "text", "image", "audio", "net", "format"] {
+        println!("cargo:rerun-if-changed={}", root.join("crates").join(c).display());
+    }
     let target = out.join("user");
-    let mut cargo = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-    cargo
-        .current_dir(&user)
-        .args(["build", "--release", "--target-dir"])
-        .arg(&target);
-    // (none of the firmware's own build: its target, flags, build-std)
-    for (k, _) in env::vars_os() {
-        let k = k.to_string_lossy().into_owned();
-        if k.starts_with("CARGO_") && k != "CARGO_HOME" || k == "RUSTFLAGS" || k.starts_with("RUSTC") {
-            cargo.env_remove(&k);
+    // each on its own: the runtime's features (`ferrite-abi`'s `msg`: alloc)
+    // aren't the test programs'
+    for package in ["ferrite-user-tests", "ferrite-rt"] {
+        let mut cargo = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        cargo
+            .current_dir(&user)
+            .args(["build", "--release", "-p", package, "--target-dir"])
+            .arg(&target);
+        // (none of the firmware's own build: its target, flags, build-std)
+        for (k, _) in env::vars_os() {
+            let k = k.to_string_lossy().into_owned();
+            if k.starts_with("CARGO_") && k != "CARGO_HOME" || k == "RUSTFLAGS" || k.starts_with("RUSTC") {
+                cargo.env_remove(&k);
+            }
+        }
+        let status = cargo.status().expect("run cargo for user/");
+        if !status.success() {
+            fail(format!("user/'s {package} didn't build ({status})"));
         }
     }
-    let status = cargo.status().expect("run cargo for user/");
-    if !status.success() {
-        fail(format!("user/ didn't build ({status})"));
-    }
-    let bins = target.join("armv7a-none-eabihf/release");
+    let bins = target.join("armv7a-ferrite-eabihf/release");
     let mut names: Vec<String> = fs::read_dir(user.join("tests/src/bin"))
         .expect("user/tests/src/bin")
         .filter_map(|e| {
@@ -142,6 +150,9 @@ fn user_programs(root: &Path, out: &Path) {
         src += &format!("    ({n:?}, include_bytes!({elf:?})),\n");
     }
     src += "];\n";
+    // the runtime a VM's process runs as (`user/rt`)
+    let rt = bins.join("rt").display().to_string();
+    src += &format!("/// `user/rt`: a VM's process in user mode.\npub static RUNTIME: &[u8] = include_bytes!({rt:?});\n");
     fs::write(out.join("programs.rs"), src).expect("write programs.rs");
 }
 

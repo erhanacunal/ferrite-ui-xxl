@@ -240,6 +240,24 @@ pub fn prepare_base() -> Result<(), String> {
     BASES.lock().base_of(first, &mut Board, Some(&mut BaseImage)).map(|_| ())
 }
 
+/// The framework's linked base as an image (`Base::write`) for a process in
+/// user mode to read (`userland::spawn_vm`), and its stamp: of the base of
+/// `first` (made if it isn't kept), kept while it is the framework.
+pub fn base_image(first: &Module) -> Result<(alloc::sync::Arc<Vec<u8>>, String), String> {
+    static KEPT: SpinLock<Option<(u64, alloc::sync::Arc<Vec<u8>>)>> = SpinLock::new(None);
+    let key = Bases::key(first);
+    let stamp = String::from(crate::version::get());
+    if let Some((k, image)) = &*KEPT.lock()
+        && *k == key
+    {
+        return Ok((image.clone(), stamp));
+    }
+    let base = BASES.lock().base_of(first.clone(), &mut Board, Some(&mut BaseImage))?;
+    let image = alloc::sync::Arc::new(base.write(key, &stamp));
+    *KEPT.lock() = Some((key, image.clone()));
+    Ok((image, stamp))
+}
+
 /// The base's image (`ferrite_vm::Images`): `xxl/framework.img`, by the
 /// firmware's version (a build without one keeps none).
 struct BaseImage;

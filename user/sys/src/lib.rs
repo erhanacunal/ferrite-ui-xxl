@@ -5,6 +5,10 @@
 
 #![no_std]
 
+// 32-bit division as the firmware's (build-std's compiler_builtins has only a slow one)
+#[path = "../../../bsp/exynos4412/src/divide.rs"]
+mod divide;
+
 pub use ferrite_abi as abi;
 
 use abi::{Clocks, Error, Shared, call};
@@ -46,9 +50,15 @@ macro_rules! entry {
     };
 }
 
-/// A call: number `n`, arguments `a`; r0 and r1 after it.
+/// A call: number `n`, arguments `a` (r0-r2); r0 and r1 after it.
 #[inline(always)]
 pub fn syscall(n: u32, a: [u32; 3]) -> (u32, u32) {
+    syscall4(n, [a[0], a[1], a[2], 0])
+}
+
+/// A call with four arguments (r0-r3).
+#[inline(always)]
+pub fn syscall4(n: u32, a: [u32; 4]) -> (u32, u32) {
     let (r0, r1);
     // SAFETY: `svc` goes to the kernel, which changes r0 and r1 only (its convention) and no
     // memory of this process but what the call says.
@@ -58,6 +68,7 @@ pub fn syscall(n: u32, a: [u32; 3]) -> (u32, u32) {
             inlateout("r0") a[0] => r0,
             inlateout("r1") a[1] => r1,
             in("r2") a[2],
+            in("r3") a[3],
             in("r7") n,
             options(nostack),
         );
@@ -65,7 +76,8 @@ pub fn syscall(n: u32, a: [u32; 3]) -> (u32, u32) {
     (r0, r1)
 }
 
-fn result(r0: u32) -> Result<u32, Error> {
+/// A call's result: an error, or its value.
+pub fn result(r0: u32) -> Result<u32, Error> {
     match Error::of(r0 as i32) {
         Some(e) => Err(e),
         None => Ok(r0),

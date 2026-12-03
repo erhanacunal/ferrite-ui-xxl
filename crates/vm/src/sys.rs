@@ -208,6 +208,8 @@ pub fn serve(system: &dyn System, files: Option<&dyn Files>, pid: u32, bytes: &[
         Call::FileList(app) => Answer::Strs(files.map(|f| f.list(&app)).unwrap_or_default()),
         Call::FileSize(app, name) => Answer::OptU64(files.and_then(|f| f.size(&app, &name))),
         Call::Log(t) => (system.log(pid, &t), Answer::Unit).1,
+        // (the kernel's own, about the process: not the system's)
+        Call::Ended(..) => Answer::Unit,
     };
     a.encode()
 }

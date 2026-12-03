@@ -27,6 +27,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use embassy_executor::Spawner;
 use embassy_time::Instant;
+use ferrite_abi::msg::{Answer, Boot, Call, Event};
 use ferrite_abi::{self as abi, Clocks, Error, Shared, call, elf, prot};
 
 use crate::hal::user::{self, Access, AddressSpace, Context, Exit, FaultKind};
@@ -50,36 +51,79 @@ const LOG_MAX: usize = 4096;
 
 // The page pool.
 
-/// The pool grows by this much at a time, from the heap.
+/// The pool grows by this much at a time, from the heap, and gives a piece back once none of
+/// its pages is in use (a process's memory is the kernel's heap's again after it).
 const POOL_PIECE: usize = 16 << 20;
 /// And to this much at most.
 const POOL_MAX: usize = 512 << 20;
 
-struct Pool {
+/// A piece of the pool: where it starts, its free pages.
+struct Piece {
+    at: usize,
     free: Vec<usize>,
-    taken: usize,
 }
 
-static POOL: SpinLock<Pool> = SpinLock::new(Pool { free: Vec::new(), taken: 0 });
+struct Pool {
+    /// by address
+    pieces: Vec<Piece>,
+}
+
+static POOL: SpinLock<Pool> = SpinLock::new(Pool { pieces: Vec::new() });
+
+const PIECE_PAGES: usize = POOL_PIECE / PAGE;
+
+impl Pool {
+    /// A free page: of the piece most in use that has one (so that the others empty), else of
+    /// a new piece.
+    fn take(&mut self) -> Option<usize> {
+        let best = (self.pieces.iter_mut())
+            .filter(|p| !p.free.is_empty())
+            .min_by_key(|p| p.free.len());
+        if let Some(p) = best {
+            return p.free.pop();
+        }
+        if self.pieces.len() * POOL_PIECE >= POOL_MAX {
+            return None;
+        }
+        let layout = Layout::from_size_align(POOL_PIECE, PAGE).unwrap();
+        // SAFETY: a non-zero size; freed with the same layout in `give`.
+        let at = unsafe { alloc::alloc::alloc(layout) } as usize;
+        if at == 0 {
+            return None;
+        }
+        let mut free = Vec::new();
+        if free.try_reserve_exact(PIECE_PAGES).is_err() {
+            // SAFETY: just allocated with `layout`, no one's.
+            unsafe { alloc::alloc::dealloc(at as *mut u8, layout) };
+            return None;
+        }
+        free.extend((0..PIECE_PAGES).rev().map(|i| at + i * PAGE));
+        let i = self.pieces.partition_point(|p| p.at < at);
+        self.pieces.insert(i, Piece { at, free });
+        self.pieces[i].free.pop()
+    }
+
+    /// Page `page` free again; its piece back to the heap if it is all free.
+    fn give(&mut self, page: usize) {
+        let i = self.pieces.partition_point(|p| p.at <= page) - 1;
+        let piece = &mut self.pieces[i];
+        debug_assert!(page < piece.at + POOL_PIECE);
+        piece.free.push(page);
+        if piece.free.len() == PIECE_PAGES {
+            let piece = self.pieces.remove(i);
+            let layout = Layout::from_size_align(POOL_PIECE, PAGE).unwrap();
+            // SAFETY: allocated by `take` with this layout; none of its pages is in use.
+            unsafe { alloc::alloc::dealloc(piece.at as *mut u8, layout) };
+        }
+    }
+}
 
 /// A zeroed page of the pool, owned: back to the pool when dropped.
 struct Page(usize);
 
 impl Page {
     fn new() -> Option<Page> {
-        let at = {
-            let mut pool = POOL.lock();
-            if pool.free.is_empty() && pool.taken < POOL_MAX {
-                let layout = Layout::from_size_align(POOL_PIECE, PAGE).unwrap();
-                // SAFETY: a non-zero size; the block is never freed (the pool keeps it).
-                let p = unsafe { alloc::alloc::alloc(layout) } as usize;
-                if p != 0 {
-                    pool.free.extend((0..POOL_PIECE / PAGE).rev().map(|i| p + i * PAGE));
-                    pool.taken += POOL_PIECE;
-                }
-            }
-            pool.free.pop()?
-        };
+        let at = POOL.lock().take()?;
         // SAFETY: a page of the pool, no one's now.
         unsafe { core::ptr::write_bytes(at as *mut u8, 0, PAGE) };
         Some(Page(at))
@@ -88,15 +132,15 @@ impl Page {
 
 impl Drop for Page {
     fn drop(&mut self) {
-        POOL.lock().free.push(self.0);
+        POOL.lock().give(self.0);
     }
 }
 
 /// The pool's pages: in use, in all.
 pub fn pool_pages() -> (usize, usize) {
     let pool = POOL.lock();
-    let all = pool.taken / PAGE;
-    (all - pool.free.len(), all)
+    let all = pool.pieces.len() * PIECE_PAGES;
+    (all - pool.pieces.iter().map(|p| p.free.len()).sum::<usize>(), all)
 }
 
 // The shared page: the clocks.
@@ -240,7 +284,6 @@ impl Space {
     }
 
     /// `data` written at `va`, if the process could write all of it itself.
-    #[allow(dead_code)] // (the calls that answer in memory come with step 3)
     fn copy_out(&self, va: usize, data: &[u8]) -> Result<(), Error> {
         let mut spans = Vec::new();
         let (mut at, mut done) = (va, 0);
@@ -356,8 +399,52 @@ pub fn spawn(spawner: Spawner, pid: u32, name: &str, at: usize) -> Result<(), St
         t.elapsed().as_micros(),
         space.pages.len()
     );
-    let p = Box::new(Proc { pid, name: name.into(), space, context, busy_us: 0 });
+    let p = Box::new(Proc { pid, name: name.into(), space, context, busy_us: 0, calls: [(0, 0); 16], vm: None });
     spawner.spawn(task(p, at).map_err(|_| String::from("too many processes"))?);
+    Ok(())
+}
+
+/// Process `pid`: app `app` run by the runtime (`RUNTIME`, `user/rt`) in user mode on this
+/// core, its task spawned: what it is to run ready for its `BOOT` (its modules, the framework's
+/// base as an image, its window). Or why not.
+pub fn spawn_vm(spawner: Spawner, pid: u32, app: &str, at: usize) -> Result<(), String> {
+    let t = Instant::now();
+    let mods = crate::apps::modules(app, None)?;
+    let first = mods.first().ok_or("no modules")?;
+    let (image, stamp) = crate::apps::base_image(first)?;
+    let kind = mods.last().map_or(0, |m| m.window);
+    let (w, h) = crate::display::window_size(kind);
+    let d = crate::display::DENSITY;
+    procs::set_kind(pid, kind);
+    let boot = Boot {
+        pid,
+        app: app.into(),
+        screen: ((w / d) as u32, (h / d) as u32),
+        density: d as u32,
+        modules: mods.iter().map(|m| m.write()).collect(),
+        image: Some((*image).clone()),
+        stamp,
+    };
+    let mut space = Space::new().ok_or("no address space")?;
+    let entry = space.load(RUNTIME)?;
+    let context = Context::new(entry, abi::STACK_TOP as u32);
+    say!(
+        "[{pid}] {app}: the runtime loaded on CPU{} in {} us: {} pages",
+        cpu::id(),
+        t.elapsed().as_micros(),
+        space.pages.len()
+    );
+    let vm = VmProc {
+        boot: Some(boot.encode()),
+        decoder: Default::default(),
+        kept: None,
+        seen: u32::MAX,
+        steps: 0,
+        ended: None,
+    };
+    let p = Box::new(Proc { pid, name: app.into(), space, context, busy_us: 0, calls: [(0, 0); 16], vm: Some(Box::new(vm)) });
+    spawner.spawn(task(p, at).map_err(|_| String::from("too many processes"))?);
+    crate::process::RUNNING.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 
@@ -366,7 +453,28 @@ struct Proc {
     name: String,
     space: Space,
     context: Context,
+    /// its time in user mode and in the kernel's answers to its calls
     busy_us: u64,
+    /// its calls by number: how many, the MCT's counts in their answers
+    calls: [(u32, u64); 16],
+    /// a VM's process (the runtime): what the kernel keeps of it
+    vm: Option<Box<VmProc>>,
+}
+
+/// What the kernel keeps of a VM's process ([`spawn_vm`]).
+struct VmProc {
+    /// what it is to run (`msg::Boot`'s bytes), until it asks
+    boot: Option<Vec<u8>>,
+    /// what it has of its frames' lists and images
+    decoder: ferrite_gfx::wire::Decoder,
+    /// an answer that didn't fit where it asked, for `TAKE`
+    kept: Option<Vec<u8>>,
+    /// its mail's count seen (`procs::take`)
+    seen: u32,
+    /// the instructions it has run, as it says (`MAIL`)
+    steps: u64,
+    /// how it said it ended (`msg::Call::Ended`)
+    ended: Option<(String, u64, Option<String>)>,
 }
 
 /// What a call leaves the task to do.
@@ -375,6 +483,8 @@ enum Then {
     Yield,
     Sleep(u64),
     Exit(i32),
+    /// the process stopped by the kernel: why
+    Fail(String),
 }
 
 #[embassy_executor::task(pool_size = 8)]
@@ -405,7 +515,15 @@ async fn task(mut p: Box<Proc>, at: usize) {
                     Then::Go
                 }
             }
-            Exit::Call => answer(&mut p),
+            Exit::Call => {
+                let n = (p.context.r[7] as usize).min(15);
+                let then = answer(&mut p);
+                let t = mct.count() - now;
+                p.busy_us += us(t);
+                p.calls[n].0 += 1;
+                p.calls[n].1 += t;
+                then
+            }
             Exit::Fault(f) => {
                 let kind = match f.kind {
                     FaultKind::Undefined => "undefined instruction",
@@ -424,10 +542,11 @@ async fn task(mut p: Box<Proc>, at: usize) {
         match then {
             Then::Go => continue,
             Then::Exit(code) => break format!("exit {code}"),
+            Then::Fail(why) => break why,
             Then::Yield | Then::Sleep(_) => {}
         }
         tick_off();
-        if procs::progress(p.pid, 0, p.busy_us) {
+        if procs::progress(p.pid, p.vm.as_ref().map_or(0, |v| v.steps), p.busy_us) {
             break String::from("killed");
         }
         match then {
@@ -443,10 +562,136 @@ async fn task(mut p: Box<Proc>, at: usize) {
     tick_off();
     let (pid, name, busy) = (p.pid, p.name.clone(), p.busy_us);
     let pages = p.space.pages.len();
+    let calls: String = (p.calls.iter().enumerate())
+        .filter(|(_, c)| c.0 > 0)
+        .map(|(n, c)| format!(" {n}: {} in {} us", c.0, c.1 / (soc::MCT_CLOCK_HZ as u64 / 1_000_000)))
+        .collect();
+    say!("[{pid}] its calls (number: how many, the kernel's time):{calls}");
+    // a VM's: how it said it ended (unless it was stopped)
+    let (mut steps, mut notice) = (0, None);
+    let mut result = result;
+    if let Some(vm) = p.vm.take() {
+        if let (Some((r, s, n)), true) = (vm.ended, result == "exit 0") {
+            (result, steps, notice) = (r, s, n);
+        }
+        crate::process::forget_sounds(pid);
+        crate::process::RUNNING.fetch_sub(1, Ordering::Relaxed);
+    }
     drop(p);
     let (used, all) = pool_pages();
     say!("[{pid}] {name} ended: {result} [{busy} us in user mode, {pages} pages; pool {used} of {all} in use]");
-    procs::ended(pid, 0, result);
+    procs::ended(pid, steps, result);
+    if let Some(n) = notice {
+        procs::notice(n);
+    }
+}
+
+/// An answer of bytes: copied to `at` if it fits in `cap` bytes, else kept for `TAKE`; its
+/// length (or why not).
+fn reply(space: &Space, vm: &mut VmProc, bytes: Vec<u8>, at: usize, cap: usize) -> u32 {
+    let len = bytes.len();
+    if len <= cap {
+        if let Err(e) = space.copy_out(at, &bytes) {
+            return e as i32 as u32;
+        }
+    } else {
+        vm.kept = Some(bytes);
+    }
+    len as u32
+}
+
+/// The most bytes a `CALL` asks with (a file written whole is at most 1 MiB; a sound's frames
+/// more), and a frame's words.
+const CALL_MAX: usize = 32 << 20;
+const SHOW_MAX: usize = 96 << 20;
+
+/// A VM process's call (`CALL`, `TAKE`, `SHOW`, `MAIL`, `BOOT`): r0, r1, and what next; None:
+/// not one of those.
+fn answer_vm(p: &mut Proc, n: u32) -> Option<(u32, Then)> {
+    let r = p.context.r;
+    let (a0, a1, a2, a3) = (r[0] as usize, r[1] as usize, r[2] as usize, r[3] as usize);
+    let pid = p.pid;
+    let name = p.name.clone();
+    let space = &p.space;
+    let vm = p.vm.as_deref_mut()?;
+    let err = |e: Error| e as i32 as u32;
+    Some(match n {
+        call::BOOT => {
+            let boot = vm.boot.take().unwrap_or_default();
+            (reply(space, vm, boot, a2, a3), Then::Go)
+        }
+        call::CALL => {
+            if a1 > CALL_MAX {
+                return Some((err(Error::Invalid), Then::Go));
+            }
+            let bytes = match space.copy_in(a0, a1) {
+                Ok(b) => b,
+                Err(e) => return Some((err(e), Then::Go)),
+            };
+            let serve = |c: &Call| {
+                ferrite_vm::sys::serve(&crate::SYSTEM, Some(&crate::process::FILES), pid, &c.encode())
+            };
+            // (its files are its own app's whatever it names; a name is a file's, not a path)
+            let own = || name.clone();
+            let bad = |n: &str| n.is_empty() || n.contains('/') || n.contains('\\') || n == "." || n == "..";
+            let answer = match Call::decode(&bytes) {
+                Some(Call::Ended(result, steps, notice)) => {
+                    vm.ended = Some((result, steps, notice));
+                    Answer::Unit.encode()
+                }
+                Some(Call::FileRead(_, n)) if bad(&n) => Answer::OptBytes(None).encode(),
+                Some(Call::FileSize(_, n)) if bad(&n) => Answer::OptU64(None).encode(),
+                Some(Call::FileWrite(_, n, _) | Call::FileDelete(_, n)) if bad(&n) => Answer::Bool(false).encode(),
+                Some(Call::FileRead(_, n)) => serve(&Call::FileRead(own(), n)),
+                Some(Call::FileWrite(_, n, d)) => serve(&Call::FileWrite(own(), n, d)),
+                Some(Call::FileDelete(_, n)) => serve(&Call::FileDelete(own(), n)),
+                Some(Call::FileList(_)) => serve(&Call::FileList(own())),
+                Some(Call::FileSize(_, n)) => serve(&Call::FileSize(own(), n)),
+                Some(c) => serve(&c),
+                None => Answer::Unit.encode(),
+            };
+            (reply(space, vm, answer, a2, a3), Then::Go)
+        }
+        call::TAKE => match vm.kept.take() {
+            Some(b) if b.len() == a1 => match space.copy_out(a0, &b) {
+                Ok(()) => (0, Then::Go),
+                Err(e) => (err(e), Then::Go),
+            },
+            _ => (err(Error::Invalid), Then::Go),
+        },
+        call::MAIL => {
+            vm.steps = u64::from(r[0]) | u64::from(r[1]) << 32;
+            let mail = procs::take(pid, &mut vm.seen);
+            let events: Vec<Event> = (mail.state.map(|(shown, top)| Event::Window(shown, top)).into_iter())
+                .chain(mail.msgs.into_iter().map(|m| match m.http {
+                    Some((id, outcome)) => Event::Http(id, outcome),
+                    None => Event::Message(m.what, m.arg, m.text, m.at),
+                }))
+                .collect();
+            let bytes = if events.is_empty() { Vec::new() } else { Event::encode_all(&events) };
+            (reply(space, vm, bytes, a2, a3), Then::Go)
+        }
+        call::SHOW => {
+            let Some(len) = a1.checked_mul(4).filter(|&l| l <= SHOW_MAX) else {
+                return Some((0, Then::Fail(String::from("its frame too large"))));
+            };
+            let bytes = match space.copy_in(a0, len) {
+                Ok(b) => b,
+                Err(e) => return Some((err(e), Then::Go)),
+            };
+            let words: Vec<u32> =
+                bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+            drop(bytes);
+            match vm.decoder.decode(&words) {
+                Ok(frame) => {
+                    procs::show(pid, frame);
+                    (0, Then::Go)
+                }
+                Err(e) => (0, Then::Fail(format!("its frame refused: {e:?}"))),
+            }
+        }
+        _ => return None,
+    })
 }
 
 /// The call in `p`'s registers answered (r0, r1): what next.
@@ -457,6 +702,10 @@ fn answer(p: &mut Proc) -> Then {
         Ok(()) => 0,
         Err(e) => e as i32 as u32,
     };
+    if let Some((r0, then)) = answer_vm(p, r[7]) {
+        p.context.r[0] = r0;
+        return then;
+    }
     let (mut r0, mut r1, mut then) = (0, r[1], Then::Go);
     match r[7] {
         call::EXIT => then = Then::Exit(r[0] as i32),

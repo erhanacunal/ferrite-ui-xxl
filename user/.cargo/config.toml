@@ -1,7 +1,14 @@
-# User programs: the built-in target (its prebuilt core), linked at the user window's start by
-# sys/user.ld (sys's build script puts it on the linker's search path).
+# User programs: the firmware's target (bsp/exynos4412's spec: the built-in armv7a-none-eabihf
+# without frame pointers, so the interpreter's handlers keep r11), core and alloc built for it
+# (build-std; ferrite-sys links the firmware's division, `divide.rs`), linked at the user
+# window's start by sys/user.ld (sys's build script puts it on the linker's search path).
 [build]
-target = "armv7a-none-eabihf"
+target = "armv7a-ferrite-eabihf.json"
 
-[target.armv7a-none-eabihf]
-rustflags = ["-Clink-arg=-Tuser.ld", "-Ctarget-cpu=cortex-a9"]
+[target.armv7a-ferrite-eabihf]
+rustflags = ["-Clink-arg=-Tuser.ld", "-Ctarget-cpu=cortex-a9", "-Ctarget-feature=+neon"]
+
+[unstable]
+json-target-spec = true
+build-std = ["core", "alloc"]
+build-std-features = ["compiler-builtins-mem"]

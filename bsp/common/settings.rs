@@ -39,6 +39,17 @@ static HOUR_24: AtomicBool = AtomicBool::new(true);
 /// (`battery.percent`).
 static BATTERY_PERCENT: AtomicBool = AtomicBool::new(true);
 
+/// The apps' processes start in user mode, each in an address space of its own
+/// (`process.isolated`; docs/plan.md, "Processes isolated by the MMU"): the
+/// runtime, `userland::spawn_vm`. On where the firmware has user mode (the
+/// tablet's); off, the VMs run in the kernel as before (the phone's, until
+/// step 9).
+pub static ISOLATED: AtomicBool = AtomicBool::new(cfg!(feature = "user"));
+
+fn isolated_available() -> bool {
+    cfg!(feature = "user")
+}
+
 /// The screen's timeout doesn't apply while charging (`screen.stay_awake`).
 static STAY_AWAKE: AtomicBool = AtomicBool::new(true);
 
@@ -81,6 +92,7 @@ pub fn load() {
                 }
             }
             "gpu" => display::GPU.store(v.trim() != "off", Ordering::Relaxed),
+            "process.isolated" => ISOLATED.store(isolated_available() && v.trim() != "off", Ordering::Relaxed),
             "time.auto" => TIME_AUTO.store(v.trim() != "off", Ordering::Relaxed),
             "time.24h" => HOUR_24.store(v.trim() != "off", Ordering::Relaxed),
             "battery.percent" => BATTERY_PERCENT.store(v.trim() != "off", Ordering::Relaxed),
@@ -209,6 +221,8 @@ pub fn get(key: &str) -> Option<String> {
         "brightness" => BRIGHTNESS.load(Ordering::Relaxed).to_string(),
         "gpu" => on_off(gpu_available() && display::GPU.load(Ordering::Relaxed)),
         "gpu.available" => String::from(if gpu_available() { "yes" } else { "no" }),
+        "process.isolated" => on_off(ISOLATED.load(Ordering::Relaxed)),
+        "process.isolated.available" => String::from(if isolated_available() { "yes" } else { "no" }),
         "time.auto" => on_off(TIME_AUTO.load(Ordering::Relaxed)),
         "time.24h" => on_off(HOUR_24.load(Ordering::Relaxed)),
         "battery.percent" => on_off(BATTERY_PERCENT.load(Ordering::Relaxed)),
@@ -230,6 +244,18 @@ pub fn set(key: &str, value: &str) -> bool {
             };
             if BRIGHTNESS.swap(b, Ordering::Relaxed) != b {
                 WANT.store(b, Ordering::Relaxed);
+                changed();
+            }
+            true
+        }
+        "process.isolated" => {
+            // (the processes started from now on)
+            let on = match value {
+                "on" if isolated_available() => true,
+                "off" => false,
+                _ => return false,
+            };
+            if ISOLATED.swap(on, Ordering::Relaxed) != on {
                 changed();
             }
             true
@@ -383,7 +409,7 @@ pub fn service() {
     {
         DIRTY.store(false, Ordering::Release);
         let text = format!(
-            "brightness={}\ngpu={}\ntime.auto={}\ntime.zone={}\ntime.24h={}\nnet.dns={}\nbattery.percent={}\nscreen.timeout={}\nvolume={}\nscreen.stay_awake={}\n",
+            "brightness={}\ngpu={}\ntime.auto={}\ntime.zone={}\ntime.24h={}\nnet.dns={}\nbattery.percent={}\nscreen.timeout={}\nvolume={}\nscreen.stay_awake={}\nprocess.isolated={}\n",
             BRIGHTNESS.load(Ordering::Relaxed),
             on_off(display::GPU.load(Ordering::Relaxed)),
             on_off(TIME_AUTO.load(Ordering::Relaxed)),
@@ -394,6 +420,7 @@ pub fn service() {
             TIMEOUT.load(Ordering::Relaxed),
             VOLUME.load(Ordering::Relaxed),
             on_off(STAY_AWAKE.load(Ordering::Relaxed)),
+            on_off(ISOLATED.load(Ordering::Relaxed)),
         );
         if let Err(e) = storage::write(storage::DIR, FILE, text.as_bytes()) {
             say!("settings: not saved: {e}");

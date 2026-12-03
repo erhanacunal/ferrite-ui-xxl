@@ -94,10 +94,16 @@ Working branch: `main`.
   `msg` (feature `msg`: a VM process's `System` / `Files` calls and their
   answers as bytes, `Call` / `Answer`, decoding checked; `PackageInfo`;
   `Event`, its mail: messages, HTTP outcomes, its window's state).
-- `user/` — programs for user mode (their own workspace, the built-in
-  `armv7a-none-eabihf`): `sys` (`ferrite-sys`: `_start`, the calls,
-  `println!`, panics; `user.ld`), `tests` (`hello`, `spin`, `crash`),
-  built by the firmware's `build.rs` into `PROGRAMS` (feature `user`).
+- `user/` — programs for user mode (their own workspace, the firmware's
+  target spec without frame pointers, build-std, `opt-level` 3: as fast
+  as the kernel's code): `sys` (`ferrite-sys`: `_start`, the calls,
+  `println!`, panics, the firmware's `divide.rs`; `user.ld`), `tests`
+  (`hello`, `spin`, `crash`), `rt` (`ferrite-rt`, Android's
+  `app_process`: a VM's process; `BOOT` its modules and the framework's
+  base image, the looper on `MAIL` / `SHOW` / `SLEEP` / `CALL` (`msg`
+  bytes), a TLSF heap over pages it maps), built by the firmware's
+  `build.rs` (each package on its own: features) into `PROGRAMS` and
+  `RUNTIME` (feature `user`).
 - `crates/vm` — loader / checks (`link.rs`), small methods inlined at
   load (`inline.rs`: straight or branching forward, up to 10
   instructions; faults reported at the module's offsets,
@@ -159,9 +165,13 @@ Working branch: `main`.
 - `bsp/common` — what the boards' firmware share, each BSP including it
   by `#[path]` (`out`, `version`, `build.rs`, `files`: USERDATA's files,
   `userland` (feature `user`, the tablet's for now: processes in user
-  mode, the HAL's `user`: a page pool, `Space`, the ELF loader, the
-  calls, the clocks' shared page, CPU1-2's tick while user code runs;
-  `POST /api/exec?name=`),
+  mode, the HAL's `user`: a page pool (16 MiB pieces, given back when
+  empty), `Space`, the ELF loader, the calls, the clocks' shared page,
+  CPU1-2's tick while user code runs; `POST /api/exec?name=`;
+  `spawn_vm`: an app run by `RUNTIME` when `process.isolated` is on,
+  the default with user mode (else `process.rs`'s VM in the kernel, the
+  phone's): its `BOOT`, its frames decoded, its files only its own
+  app's, its calls' time in its busy time and by number at its end),
   `apps`, `procs`, `process`: the processes' tasks and `BoardFiles`,
   `clock`, `standby`, `battery` (the board's `fuel.rs` reads), `display`: the tablet's below, the window manager,
   the surfaces, the frames, the planes; `net`, `settings`: the tablet's
