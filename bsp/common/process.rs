@@ -9,9 +9,12 @@
 //! The board gives `crate::SYSTEM` (`Ferrite.System`), `display::window_size`,
 //! `audio::stop_owner` and `standby::park_task`.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use core::task::Poll;
 
 use embassy_executor::Spawner;
@@ -35,6 +38,47 @@ struct Proc {
 
 /// The clipboard (`Ferrite.Clipboard`): every app's, any core's.
 pub static CLIPBOARD: SpinLock<String> = SpinLock::new(String::new());
+
+/// The processes' sounds (`System::sound_load`): id → (pid, frames).
+static SOUNDS: SpinLock<BTreeMap<u32, (u32, Arc<ferrite_audio::Pcm>)>> = SpinLock::new(BTreeMap::new());
+static LAST_SOUND: AtomicU32 = AtomicU32::new(0);
+
+/// Process `pid`'s sound kept: its id.
+pub fn sound_load(pid: u32, pcm: ferrite_audio::Pcm) -> u32 {
+    let id = LAST_SOUND.fetch_add(1, Ordering::Relaxed) + 1;
+    SOUNDS.lock().insert(id, (pid, Arc::new(pcm)));
+    id
+}
+
+/// Process `pid`'s sound `id` forgotten.
+pub fn sound_unload(pid: u32, id: u32) {
+    let mut s = SOUNDS.lock();
+    if s.get(&id).is_some_and(|v| v.0 == pid) {
+        s.remove(&id);
+    }
+}
+
+/// Process `pid`'s sound `id`, if it is one of its.
+pub fn sound(pid: u32, id: u32) -> Option<Arc<ferrite_audio::Pcm>> {
+    SOUNDS.lock().get(&id).filter(|v| v.0 == pid).map(|v| v.1.clone())
+}
+
+/// The process whose VM each core runs now: who a call through [`CLIENT`] is from (as the
+/// kernel will know who made an `svc`).
+static CALLER: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+fn set_caller(pid: u32) {
+    CALLER[cpu::id()].store(pid, Ordering::Relaxed);
+}
+
+/// What the processes ask of the system, in bytes ([`ferrite_vm::sys`]): served at once, for
+/// the process this core runs.
+static CLIENT: ferrite_vm::sys::Client = ferrite_vm::sys::Client(call);
+
+fn call(bytes: &[u8]) -> Vec<u8> {
+    let pid = CALLER[cpu::id()].load(Ordering::Relaxed);
+    ferrite_vm::sys::serve(&crate::SYSTEM, Some(&FILES), pid, bytes)
+}
 
 /// The packages run at boot besides the app: the status bar, the launcher.
 pub const STATUS_BAR: &str = "ferrite.statusbar";
@@ -93,6 +137,8 @@ async fn process_task(mut p: Proc, mct: Mct, at: usize) {
     let mut t = mct.count();
     let result = loop {
         let tagged = RUNNING.load(Ordering::Relaxed) > 1;
+        // (no await from here to the next turn: no other process runs on this core meanwhile)
+        set_caller(p.pid);
         p.vm.now = t / COUNTS_PER_US;
         // frozen while the recent apps show: until it goes on (or is killed)
         if procs::frozen(p.pid) {
@@ -198,6 +244,7 @@ async fn process_task(mut p: Proc, mct: Mct, at: usize) {
     };
     RUNNING.fetch_sub(1, Ordering::Relaxed);
     audio::stop_owner(p.pid);
+    SOUNDS.lock().retain(|_, v| v.0 != p.pid);
     report(&p, &result);
 }
 
@@ -219,8 +266,8 @@ pub(crate) async fn wake(pid: u32, t: u64) {
     .await
 }
 
-/// `Process.Send` to another process (`Vm::send`).
-fn send_message(pid: u32, what: i32, arg: i32, text: Option<&str>) -> bool {
+/// `Process.Send` to another process (`System::send`).
+pub fn send_message(pid: u32, what: i32, arg: i32, text: Option<&str>) -> bool {
     let text = text.map(String::from);
     procs::send(Some(pid), procs::Msg::new(what, arg, text)).is_ok()
 }
@@ -290,9 +337,9 @@ fn spawn(pid: u32, app: &str, mct: Mct) -> Result<Proc, String> {
     vm.clock = Some(cpu::read_cycle_counter);
     vm.clock_per_us = cpufreq::arm_hz() / 1_000_000;
     vm.pid = pid;
-    vm.send = Some(send_message);
-    vm.system = Some(&crate::SYSTEM);
-    vm.files = Some(&FILES);
+    vm.system = Some(&CLIENT);
+    vm.files = Some(&CLIENT);
+    set_caller(pid);
     // its window: of its kind's size
     let kind = vm.prog().window;
     let (w, h) = display::window_size(kind);

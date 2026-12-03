@@ -20,4 +20,6 @@ ferrite-image = { path = "../image" }
 ferrite-audio = { path = "../audio" }
 # `Ferrite.Http`'s requests and answers (the types: the host fetches)
 ferrite-net = { path = "../net" }
+# What a process asks of the system as messages (`sys`), `PackageInfo`
+ferrite-abi = { path = "../abi", features = ["msg"] }
 libm = "0.2"

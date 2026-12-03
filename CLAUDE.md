@@ -83,7 +83,9 @@ Working branch: `main`.
 - `crates/abi` — what a process in user mode and the kernel agree on
   (`no_std`; docs/plan.md, "Processes isolated by the MMU"): the calls
   (`svc #0`, r7 the number), their errors, the user window's layout, the
-  shared page (`Shared`: the clocks), `elf` (a checked `ET_EXEC` reader).
+  shared page (`Shared`: the clocks), `elf` (a checked `ET_EXEC` reader),
+  `msg` (feature `msg`: a VM process's `System` / `Files` calls and their
+  answers as bytes, `Call` / `Answer`, decoding checked; `PackageInfo`).
 - `user/` — programs for user mode (their own workspace, the built-in
   `armv7a-none-eabihf`): `sys` (`ferrite-sys`: `_start`, the calls,
   `println!`, panics; `user.ld`), `tests` (`hello`, `spin`, `crash`),
@@ -113,6 +115,10 @@ Working branch: `main`.
   firmware first meets it, read at boot; `Table::seal` at `Vm::new`: a
   method by one read in the interpreter, its calls by `Vm::rt` (`Rt`:
   code, registers, flags; `Vm::prog()` read only after `new`),
+  `sys.rs`: the VM's `System` and `Files` as `msg` bytes (`Client`
+  through a transport; `serve`, the host's side, for the caller the
+  transport names: the board's per-core `CALLER`, the sim's running
+  process; sounds loaded by id, `Process.Send` a `System::send`),
   heap + GC (`heap.rs`; a collection also when the looper is idle 51 ms
   with the heap over half full, `Vm::idle`, Flutter's `NotifyIdle`),
   interpreter: threaded handlers (`tc.rs`, `become`; `Dispatch`: an

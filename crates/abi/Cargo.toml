@@ -6,3 +6,9 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
+ferrite-format = { path = "../format", optional = true }
+ferrite-net = { path = "../net", optional = true }
+
+[features]
+# The calls' messages (`msg`): what the VM's System and Files ask, as bytes. Needs an allocator.
+msg = ["dep:ferrite-format", "dep:ferrite-net"]

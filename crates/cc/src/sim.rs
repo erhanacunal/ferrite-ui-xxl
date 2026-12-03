@@ -227,6 +227,8 @@ impl Sim {
             s.mixer.stop_all();
             s.mixed_at = 0;
             s.clip = None;
+            s.sounds.clear();
+            s.last_sound = 0;
         });
         Sim {
             now: 0,
@@ -277,9 +279,9 @@ impl Sim {
         let prog = self.bases.link(mods, &mut Console::default())?;
         let mut vm = Vm::new(prog, Limits::default());
         vm.pid = pid;
-        vm.send = Some(send_message);
-        vm.system = Some(&SIM_SYSTEM);
-        vm.files = Some(&crate::files::HOST_FILES);
+        vm.system = Some(&SIM_CLIENT);
+        vm.files = Some(&SIM_CLIENT);
+        system_view(|s| s.caller = pid);
         vm.now = self.now;
         let kind = vm.prog().window;
         let (w, h) = self.wm.size(kind);
@@ -450,6 +452,7 @@ impl Sim {
             s.running = self.procs.iter().map(|p| (p.pid, p.app.clone())).collect();
             s.next_pid = self.last_pid + 1;
             s.now = self.now;
+            s.caller = self.procs[i].pid;
             // the sounds as far as now
             let frames = (self.now.saturating_sub(s.mixed_at) * u64::from(ferrite_audio::RATE) / 1_000_000) as usize;
             if frames > 0 {
@@ -499,7 +502,10 @@ impl Sim {
 
     fn end(&mut self, i: usize, result: String) {
         let p = self.procs.remove(i);
-        system_view(|s| s.mixer.stop_owner(p.pid));
+        system_view(|s| {
+            s.mixer.stop_owner(p.pid);
+            s.sounds.retain(|_, v| v.0 != p.pid);
+        });
         self.say(format!("[{}] {} ended: {result}", p.pid, p.app));
         // stopped by a fault or an exception: the app in front is told
         // (the next frame, the window manager without its window)
@@ -711,6 +717,11 @@ struct SystemView {
     /// `Ferrite.Sound`: what plays, mixed for nothing (no output), as far
     /// as `mixed_at` (the clock's µs)
     mixer: ferrite_audio::Mixer,
+    /// the processes' sounds (`System::sound_load`): id → (pid, frames)
+    sounds: std::collections::BTreeMap<u32, (u32, std::sync::Arc<ferrite_audio::Pcm>)>,
+    last_sound: u32,
+    /// the process running now: who a call through [`SIM_CLIENT`] is from
+    caller: u32,
     mixed_at: u64,
     /// `Ferrite.Clipboard` (every app's)
     clip: Option<String>,
@@ -731,6 +742,15 @@ fn system_view<R>(f: impl FnOnce(&mut SystemView) -> R) -> R {
 struct SimSystem;
 
 static SIM_SYSTEM: SimSystem = SimSystem;
+
+/// What the sim's processes ask, as the board's: in bytes ([`ferrite_vm::sys`]), served for the
+/// process running now.
+static SIM_CLIENT: ferrite_vm::sys::Client = ferrite_vm::sys::Client(sim_call);
+
+fn sim_call(call: &[u8]) -> Vec<u8> {
+    let pid = system_view(|s| s.caller);
+    ferrite_vm::sys::serve(&SIM_SYSTEM, Some(&crate::files::HOST_FILES), pid, call)
+}
 
 impl ferrite_vm::System for SimSystem {
     fn packages(&self) -> Vec<String> {
@@ -902,8 +922,37 @@ impl ferrite_vm::System for SimSystem {
         system_view(|s| s.clip.clone())
     }
 
-    fn sound_play(&self, pid: u32, pcm: &std::sync::Arc<ferrite_audio::Pcm>, volume: f32, looping: bool) -> u32 {
-        system_view(|s| s.mixer.play(pid, pcm.clone(), volume, looping))
+    fn sound_load(&self, pid: u32, pcm: ferrite_audio::Pcm) -> u32 {
+        system_view(|s| {
+            s.last_sound += 1;
+            s.sounds.insert(s.last_sound, (pid, std::sync::Arc::new(pcm)));
+            s.last_sound
+        })
+    }
+
+    fn sound_unload(&self, pid: u32, sound: u32) {
+        system_view(|s| {
+            if s.sounds.get(&sound).is_some_and(|v| v.0 == pid) {
+                s.sounds.remove(&sound);
+            }
+        });
+    }
+
+    fn sound_play(&self, pid: u32, sound: u32, volume: f32, looping: bool) -> u32 {
+        system_view(|s| match s.sounds.get(&sound) {
+            Some((owner, pcm)) if *owner == pid => s.mixer.play(pid, pcm.clone(), volume, looping),
+            _ => 0,
+        })
+    }
+
+    fn send(&self, to: u32, what: i32, arg: i32, text: Option<&str>) -> bool {
+        system_view(|s| {
+            let known = s.running.iter().any(|r| r.0 == to);
+            if known {
+                s.asks.push(Ask::Send(to, what, arg, text.map(String::from)));
+            }
+            known
+        })
     }
 
     fn sound_stop(&self, pid: u32, id: u32) {
@@ -1025,18 +1074,6 @@ impl ferrite_vm::System for SimSystem {
             _ => false,
         }
     }
-}
-
-/// `Process.Send` between the sim's processes: to its mail after the
-/// slice; false for a pid that doesn't run.
-fn send_message(pid: u32, what: i32, arg: i32, text: Option<&str>) -> bool {
-    system_view(|s| {
-        let known = s.running.iter().any(|r| r.0 == pid);
-        if known {
-            s.asks.push(Ask::Send(pid, what, arg, text.map(String::from)));
-        }
-        known
-    })
 }
 
 /// The natives of the sim's processes: `Ferrite.Debug`'s, into the log.

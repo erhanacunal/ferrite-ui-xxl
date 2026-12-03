@@ -282,8 +282,20 @@ impl ferrite_vm::System for BoardSystem {
         true
     }
 
-    fn sound_play(&self, pid: u32, pcm: &alloc::sync::Arc<ferrite_audio::Pcm>, volume: f32, looping: bool) -> u32 {
-        audio::play(pid, pcm, volume, looping)
+    fn sound_load(&self, pid: u32, pcm: ferrite_audio::Pcm) -> u32 {
+        process::sound_load(pid, pcm)
+    }
+
+    fn sound_unload(&self, pid: u32, sound: u32) {
+        process::sound_unload(pid, sound);
+    }
+
+    fn sound_play(&self, pid: u32, sound: u32, volume: f32, looping: bool) -> u32 {
+        process::sound(pid, sound).map_or(0, |pcm| audio::play(pid, &pcm, volume, looping))
+    }
+
+    fn send(&self, to: u32, what: i32, arg: i32, text: Option<&str>) -> bool {
+        process::send_message(to, what, arg, text)
     }
 
     fn sound_stop(&self, pid: u32, id: u32) {

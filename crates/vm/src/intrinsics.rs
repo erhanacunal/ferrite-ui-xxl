@@ -747,7 +747,7 @@ impl Vm {
                 };
                 match ferrite_audio::decode_wav(&data) {
                     Ok(pcm) => {
-                        self.sounds.insert(a(0), alloc::sync::Arc::new(pcm));
+                        self.sound_loaded(a(0), pcm);
                         1
                     }
                     Err(_) => 0,
@@ -755,10 +755,10 @@ impl Vm {
             }
             Op::SoundTone => {
                 let pcm = ferrite_audio::tone((a(1) as i32).max(0) as u32, (a(2) as i32).max(0) as u32);
-                self.sounds.insert(a(0), alloc::sync::Arc::new(pcm));
+                self.sound_loaded(a(0), pcm);
                 0
             }
-            Op::SoundMillis => self.sounds.get(&a(0)).map_or(0, |p| p.millis()),
+            Op::SoundMillis => self.sounds.get(&a(0)).map_or(0, |s| s.millis),
             Op::HttpBegin => {
                 let method = self.text(a(1))?;
                 let url = self.text(a(2))?;
@@ -808,7 +808,7 @@ impl Vm {
             Op::SoundPlay => {
                 let volume = f32::from_bits(a(1));
                 match (self.system, self.sounds.get(&a(0))) {
-                    (Some(s), Some(pcm)) => s.sound_play(self.pid, pcm, volume, a(2) != 0),
+                    (Some(s), Some(sound)) if sound.id != 0 => s.sound_play(self.pid, sound.id, volume, a(2) != 0),
                     _ => 0,
                 }
             }

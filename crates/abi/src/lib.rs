@@ -9,7 +9,12 @@
 
 #![no_std]
 
+#[cfg(feature = "msg")]
+extern crate alloc;
+
 pub mod elf;
+#[cfg(feature = "msg")]
+pub mod msg;
 
 /// A page of a process's memory.
 pub const PAGE_SIZE: usize = 4096;

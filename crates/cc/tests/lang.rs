@@ -2213,9 +2213,16 @@ impl ferrite_vm::System for FakeSystem {
     fn wall_offset_us(&self) -> i64 {
         849_017_109_250_000
     }
+    /// (its frames' count kept: a sound's id is where)
+    fn sound_load(&self, _pid: u32, pcm: ferrite_audio::Pcm) -> u32 {
+        let mut l = LOADED.lock().unwrap();
+        l.push(pcm.frames.len());
+        l.len() as u32
+    }
     /// (stream 5 plays, whatever is asked)
-    fn sound_play(&self, pid: u32, pcm: &std::sync::Arc<ferrite_audio::Pcm>, volume: f32, looping: bool) -> u32 {
-        SOUNDS.lock().unwrap().push(format!("play {pid} {} {volume} {looping}", pcm.frames.len()));
+    fn sound_play(&self, pid: u32, sound: u32, volume: f32, looping: bool) -> u32 {
+        let frames = LOADED.lock().unwrap()[sound as usize - 1];
+        SOUNDS.lock().unwrap().push(format!("play {pid} {frames} {volume} {looping}"));
         5
     }
     fn sound_stop(&self, pid: u32, id: u32) {
@@ -3538,11 +3545,26 @@ fn looper_quit_and_faults() {
 type Sent = (u32, i32, i32, Option<String>);
 static SENT: std::sync::Mutex<Vec<Sent>> = std::sync::Mutex::new(Vec::new());
 
-fn record_send(pid: u32, what: i32, arg: i32, text: Option<&str>) -> bool {
-    SENT.lock()
-        .unwrap()
-        .push((pid, what, arg, text.map(String::from)));
-    pid == 7
+/// A system that only records `Process.Send` (pid 7 takes them).
+struct RecordSend;
+
+static LOADED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+impl ferrite_vm::System for RecordSend {
+    fn start(&self, _: &str) -> Option<u32> {
+        None
+    }
+    fn front(&self, _: u32) -> bool {
+        false
+    }
+    fn home(&self) {}
+    fn recents(&self) {}
+    fn send(&self, pid: u32, what: i32, arg: i32, text: Option<&str>) -> bool {
+        SENT.lock()
+            .unwrap()
+            .push((pid, what, arg, text.map(String::from)));
+        pid == 7
+    }
 }
 
 const ECHO: &str = r#"
@@ -3588,7 +3610,7 @@ fn messages_from_outside() {
         );
         vm.threaded = threaded;
         vm.pid = 3;
-        vm.send = Some(record_send);
+        vm.system = Some(&RecordSend);
         let mut h = Rec::default();
         vm.start().unwrap();
         // the message to itself (pid 3 now) ran, the posted one waits

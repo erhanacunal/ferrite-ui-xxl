@@ -15,6 +15,7 @@ mod image;
 mod inline;
 pub mod table;
 mod intrinsics;
+pub mod sys;
 pub mod link;
 mod tc;
 
@@ -259,63 +260,8 @@ const IDLE_AFTER_US: u64 = 51_000;
 /// the engine's deadline)
 const IDLE_DEADLINE_US: u64 = 100_000;
 
-/// `Vm::send`: deliver a message to process `pid` (not this one); whether
-/// it was taken.
-pub type SendFn = fn(pid: u32, what: i32, arg: i32, text: Option<&str>) -> bool;
-
 /// A package as `Ferrite.PackageManager` tells of it ([`System::package`]).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PackageInfo {
-    pub id: String,
-    /// the manifest's label, else the id
-    pub label: String,
-    pub version: u32,
-    /// it has a `Program` (else a library)
-    pub app: bool,
-    /// its window's kind (`ferrite_format::window`)
-    pub window: u16,
-    /// the permissions it asks for (`ferrite_format::permissions`)
-    pub permissions: u32,
-    /// the packages it requires: (id, version)
-    pub requires: Vec<(String, u32)>,
-    /// in the system image; installed (both: an update of the image's)
-    pub system: bool,
-    pub installed: bool,
-    /// the module's bytes (the one in use)
-    pub size: u64,
-    /// its running processes
-    pub pids: Vec<u32>,
-}
-
-impl PackageInfo {
-    /// What module `m` (`size` bytes) says of itself.
-    pub fn of(m: &ferrite_format::Module, size: u64) -> PackageInfo {
-        let id = String::from(m.str(m.name));
-        PackageInfo {
-            label: match m.label {
-                NONE => id.clone(),
-                l => String::from(m.str(l)),
-            },
-            id,
-            version: m.package_version,
-            app: m.entry != NONE,
-            window: m.window,
-            permissions: m.permissions,
-            requires: m
-                .requires
-                .iter()
-                .map(|r| (String::from(m.str(r.name)), r.version))
-                .collect(),
-            size,
-            ..PackageInfo::default()
-        }
-    }
-
-    /// One to start from a launcher: an app with an app's window.
-    pub fn launchable(&self) -> bool {
-        self.app && self.window == ferrite_format::window::APP
-    }
-}
+pub use ferrite_abi::msg::PackageInfo;
 
 /// `Vm::system`: the system's services `Ferrite.System` asks for (the
 /// board's packages, processes and window manager).
@@ -391,11 +337,22 @@ pub trait System {
         let _ = text;
         false
     }
-    /// Plays `pcm` for process `pid` (`Ferrite.Sound.Play`) at `volume`
-    /// (0 to 1, times the system's volume), again and again when
-    /// `looping`: the sound's id, 0 if this system has no sound.
-    fn sound_play(&self, pid: u32, pcm: &alloc::sync::Arc<ferrite_audio::Pcm>, volume: f32, looping: bool) -> u32 {
-        let _ = (pid, pcm, volume, looping);
+    /// Keeps `pcm` for process `pid` to play (a `Ferrite.Sound` loaded):
+    /// its id, 0 if this system has no sound. The process's sounds go
+    /// when it ends, or one by [`System::sound_unload`].
+    fn sound_load(&self, pid: u32, pcm: ferrite_audio::Pcm) -> u32 {
+        let _ = (pid, pcm);
+        0
+    }
+    /// Forgets process `pid`'s sound `sound` (one playing plays on).
+    fn sound_unload(&self, pid: u32, sound: u32) {
+        let _ = (pid, sound);
+    }
+    /// Plays process `pid`'s sound `sound` (`Ferrite.Sound.Play`) at
+    /// `volume` (0 to 1, times the system's volume), again and again when
+    /// `looping`: the playing's id, 0 if it doesn't play.
+    fn sound_play(&self, pid: u32, sound: u32, volume: f32, looping: bool) -> u32 {
+        let _ = (pid, sound, volume, looping);
         0
     }
     /// Stops sound `id`, one of process `pid`'s.
@@ -428,6 +385,12 @@ pub trait System {
     /// stops first; 0 stops it).
     fn vibrate(&self, pid: u32, ms: u32) {
         let _ = (pid, ms);
+    }
+    /// A message for process `to`'s looper (`Process.Send`, not to itself):
+    /// whether it was taken.
+    fn send(&self, to: u32, what: i32, arg: i32, text: Option<&str>) -> bool {
+        let _ = (to, what, arg, text);
+        false
     }
 }
 
@@ -490,6 +453,13 @@ enum Work {
         text: Option<String>,
         at: u64,
     },
+}
+
+/// A loaded `Ferrite.Sound` (`Vm::sounds`).
+pub(crate) struct Sound {
+    pub(crate) millis: u32,
+    /// the system's (`System::sound_load`), 0: none
+    pub(crate) id: u32,
 }
 
 /// An HTTP request of the app's (`Vm::http`).
@@ -686,8 +656,6 @@ pub struct Vm {
     handler_slot: u32,
     /// this program's process id (`Process.Id()`; the host sets it)
     pub pid: u32,
-    /// how `Process.Send` reaches other processes (None: it can't)
-    pub send: Option<SendFn>,
     /// what `Ferrite.System` asks (None: no apps, nothing started)
     pub system: Option<&'static dyn System>,
     /// where `Ferrite.Files` keeps the app's files (None: there are none
@@ -715,9 +683,10 @@ pub struct Vm {
     /// entry goes when the collector frees its object (a frame that draws
     /// it keeps its own reference)
     pub(crate) images: alloc::collections::BTreeMap<u32, alloc::sync::Arc<ferrite_gfx::Image>>,
-    /// each `Ferrite.Sound` object's frames, by its handle (as an image's
-    /// pixels; one playing keeps its own)
-    pub(crate) sounds: alloc::collections::BTreeMap<u32, alloc::sync::Arc<ferrite_audio::Pcm>>,
+    /// each loaded `Ferrite.Sound` object, by its handle: its length and
+    /// the system's id for its frames (`System::sound_load`; 0: none),
+    /// unloaded when the collector frees the object
+    pub(crate) sounds: alloc::collections::BTreeMap<u32, Sound>,
     /// each `Ferrite.View` object's render node, by its handle: the list
     /// its last drawing recorded and its box in its parent; goes with its
     /// object, as an image's pixels
@@ -856,7 +825,6 @@ impl Vm {
             http: Vec::new(),
             http_last: 0,
             pid: 1,
-            send: None,
             system: None,
             files: None,
             clip: None,
@@ -1049,12 +1017,25 @@ impl Vm {
         self.shown = Some(frame);
     }
 
-    /// `Process.Send`: to this process itself, else through `send`.
+    /// `Ferrite.Sound` object `h` has frames `pcm` now: given to the system
+    /// (the ones it had before forgotten there).
+    pub(crate) fn sound_loaded(&mut self, h: u32, pcm: ferrite_audio::Pcm) {
+        let millis = pcm.millis();
+        let id = self.system.map_or(0, |s| s.sound_load(self.pid, pcm));
+        let old = self.sounds.insert(h, Sound { millis, id });
+        if let (Some(s), Some(old)) = (self.system, old)
+            && old.id != 0
+        {
+            s.sound_unload(self.pid, old.id);
+        }
+    }
+
+    /// `Process.Send`: to this process itself, else through the system.
     pub(crate) fn send_to(&mut self, pid: u32, what: i32, arg: i32, text: Option<&str>) -> bool {
         if pid == self.pid {
             return self.deliver(what, arg, text);
         }
-        self.send.is_some_and(|f| f(pid, what, arg, text))
+        self.system.is_some_and(|s| s.send(pid, what, arg, text))
     }
 
     /// `Looper.Post` / `PostDelayed`: `action` to run `delay_us` from now.
@@ -1957,6 +1938,8 @@ impl Vm {
             images,
             sounds,
             nodes,
+            system,
+            pid,
             ..
         } = self;
         let methods = &prog.methods;
@@ -1986,7 +1969,14 @@ impl Vm {
         );
         // freed handles are reused only by later allocations
         images.retain(|&h, _| heap.is_live(h));
-        sounds.retain(|&h, _| heap.is_live(h));
+        let system = *system;
+        sounds.retain(|&h, s| {
+            let live = heap.is_live(h);
+            if !live && s.id != 0 {
+                system.inspect(|sys| sys.sound_unload(*pid, s.id));
+            }
+            live
+        });
         nodes.retain(|&h, _| heap.is_live(h));
     }
 

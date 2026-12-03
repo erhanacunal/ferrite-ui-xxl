@@ -543,7 +543,7 @@ Steps (each measured on the phone):
 
 ## Processes isolated by the MMU (design, 2026-12-03)
 
-Being built: phase 8 (steps 1-2 done, "Progress" at the end of this
+Being built: phase 8 (steps 1-3 done, "Progress" at the end of this
 section). Until it is done a process is isolated only by its bytecode
 being checked (`link.rs`); everything runs in SVC mode in one address
 space. To run native code (an app's own `.so`, Android's NDK) the
@@ -746,6 +746,26 @@ phone follows once the tablet runs it (step 9).
   loaded in ~0.4 ms; `crash` stopped alone (a data abort at the
   kernel's address); `spin` 3 s without a call beside the status bar on
   CPU1, which went on, the API answering.
+- 2026-12-03, step 3 done: what a VM process asks of the system as
+  bytes. `ferrite_abi::msg` (feature `msg`): `Call` (each of `System`'s
+  and `Files`' methods) and `Answer`, encoded whole, decoded checking
+  every length (a count can't ask for more than the message holds; not
+  UTF-8, short or long refused; host tests); `PackageInfo` moved there.
+  `ferrite_vm::sys`: `Client` (`System` + `Files` through a transport,
+  `fn(&[u8]) -> Vec<u8>`) and `serve` (bytes run on the host's own
+  `System` and `Files`). Who asks is the transport's to say, not the
+  call's: the board keeps the process each core runs (`CALLER`, set
+  where its task's turn starts, no await until the next), the sim the
+  one it runs. Nothing points into a process's memory across it:
+  `Process.Send` is a call now (`Vm::send` gone), and a sound is loaded
+  once (`SoundLoad`: its frames copied, an id) and played by id; the
+  host keeps the frames (the board's `process::SOUNDS`), dropped by
+  `SoundUnload` when the collector frees the `Sound` or when the
+  process ends. The sim's processes and both boards' go through it;
+  goldens unchanged, on the phone a process's settings, packages,
+  files, tone and sends answered the same. Left for step 4: frames,
+  the console (`Debug`'s natives) and the messages in (they are the
+  host's pushes and pulls, not calls).
 - FreeType twice (process and kernel) or measuring by a call.
 - The rules in `CLAUDE.md` once switched: "the VM must stay memory-safe
   on any module" protects a process from itself only; kept anyway.

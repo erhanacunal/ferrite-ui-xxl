@@ -1,0 +1,563 @@
+//! What a process asks of the system, as bytes (docs/plan.md, "Processes isolated by the MMU",
+//! step 3): a [`Call`] and its [`Answer`], each encoded whole ([`Call::encode`],
+//! [`Call::decode`]). The VM's `System` and `Files` (`ferrite_vm::sys::Client`) send calls this
+//! way and the host answers them (`ferrite_vm::sys::serve`): in the same address space for now,
+//! across `svc` once the VM runs in user mode. Decoding never trusts the bytes: anything short,
+//! too long or not UTF-8 where text must be is refused (`None`).
+//!
+//! Nothing in a call points into the caller's memory: strings, bytes and samples are copied.
+//! Sounds are loaded once ([`Call::SoundLoad`]: an id) and then played by id.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use ferrite_net::Request;
+
+/// A package as `Ferrite.PackageManager` tells of it (`System::package`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PackageInfo {
+    pub id: String,
+    /// the manifest's label, else the id
+    pub label: String,
+    pub version: u32,
+    /// it has a `Program` (else a library)
+    pub app: bool,
+    /// its window's kind (`ferrite_format::window`)
+    pub window: u16,
+    /// the permissions it asks for (`ferrite_format::permissions`)
+    pub permissions: u32,
+    /// the packages it requires: (id, version)
+    pub requires: Vec<(String, u32)>,
+    /// in the system image; installed (both: an update of the image's)
+    pub system: bool,
+    pub installed: bool,
+    /// the module's bytes (the one in use)
+    pub size: u64,
+    /// its running processes
+    pub pids: Vec<u32>,
+}
+
+impl PackageInfo {
+    /// What module `m` (`size` bytes) says of itself.
+    pub fn of(m: &ferrite_format::Module, size: u64) -> PackageInfo {
+        use ferrite_format::module::NONE;
+        let id = String::from(m.str(m.name));
+        PackageInfo {
+            label: match m.label {
+                NONE => id.clone(),
+                l => String::from(m.str(l)),
+            },
+            id,
+            version: m.package_version,
+            app: m.entry != NONE,
+            window: m.window,
+            permissions: m.permissions,
+            requires: m.requires.iter().map(|r| (String::from(m.str(r.name)), r.version)).collect(),
+            size,
+            ..PackageInfo::default()
+        }
+    }
+
+    /// One to start from a launcher: an app with an app's window.
+    pub fn launchable(&self) -> bool {
+        self.app && self.window == ferrite_format::window::APP
+    }
+}
+
+/// A process's request, one of `System`'s or `Files`' methods. Who asks (the pid, the
+/// package) is the host's to know, not the call's: where a method of `System` takes a pid,
+/// the caller's is meant, but where it names another process (`Front`, `Send`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Call {
+    /// `System::start`: [`Answer::OptU32`].
+    Start(String),
+    /// `System::front`: [`Answer::Bool`].
+    Front(u32),
+    /// `System::home`: [`Answer::Unit`].
+    Home,
+    /// `System::recents`: [`Answer::Unit`].
+    Recents,
+    /// `System::to_back` (the caller): [`Answer::Bool`].
+    ToBack,
+    /// `System::setting`: [`Answer::OptStr`].
+    Setting(String),
+    /// `System::info`: [`Answer::OptStr`].
+    Info(String),
+    /// `System::set_setting` (key, value): [`Answer::Bool`].
+    SetSetting(String, String),
+    /// `System::packages`: [`Answer::Strs`].
+    Packages,
+    /// `System::package`: [`Answer::Package`].
+    Package(String),
+    /// `System::uninstall`: [`Answer::Done`].
+    Uninstall(String),
+    /// `System::stop` (a package's processes): [`Answer::U32`].
+    StopPackage(String),
+    /// `System::wall_offset_us`: [`Answer::I64`].
+    WallOffset,
+    /// `System::clipboard`: [`Answer::OptStr`].
+    Clipboard,
+    /// `System::set_clipboard`: [`Answer::Bool`].
+    SetClipboard(String),
+    /// `System::sound_load` (its frames): [`Answer::U32`], the sound's id (0: none).
+    SoundLoad(Vec<u32>),
+    /// `System::sound_unload`: [`Answer::Unit`].
+    SoundUnload(u32),
+    /// `System::sound_play` (sound, volume, looping): [`Answer::U32`], the playing's id.
+    SoundPlay(u32, f32, bool),
+    /// `System::sound_stop`: [`Answer::Unit`].
+    SoundStop(u32),
+    /// `System::sound_playing`: [`Answer::Bool`].
+    SoundPlaying(u32),
+    /// `System::http_start` (id, request): [`Answer::Bool`].
+    HttpStart(u32, Request),
+    /// `System::http_cancel`: [`Answer::Unit`].
+    HttpCancel(u32),
+    /// `System::has_vibrator`: [`Answer::Bool`].
+    HasVibrator,
+    /// `System::vibrate` (ms): [`Answer::Unit`].
+    Vibrate(u32),
+    /// `System::send` (to, what, arg, text): [`Answer::Bool`].
+    Send(u32, i32, i32, Option<String>),
+    /// `Files::read` (app, name): [`Answer::OptBytes`].
+    FileRead(String, String),
+    /// `Files::write` (app, name, data): [`Answer::Bool`].
+    FileWrite(String, String, Vec<u8>),
+    /// `Files::delete` (app, name): [`Answer::Bool`].
+    FileDelete(String, String),
+    /// `Files::list` (app): [`Answer::Strs`].
+    FileList(String),
+    /// `Files::size` (app, name): [`Answer::OptU64`].
+    FileSize(String, String),
+}
+
+/// What a [`Call`] gets back (its variant says which).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Answer {
+    Unit,
+    Bool(bool),
+    U32(u32),
+    OptU32(Option<u32>),
+    I64(i64),
+    OptU64(Option<u64>),
+    OptStr(Option<String>),
+    Strs(Vec<String>),
+    Package(Option<PackageInfo>),
+    Done(Result<(), String>),
+    OptBytes(Option<Vec<u8>>),
+}
+
+/// Bytes being written.
+#[derive(Default)]
+pub struct Writer(pub Vec<u8>);
+
+impl Writer {
+    pub fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    pub fn bool(&mut self, v: bool) {
+        self.u8(v as u8);
+    }
+    pub fn u16(&mut self, v: u16) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    pub fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    pub fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    pub fn bytes(&mut self, v: &[u8]) {
+        self.u32(v.len() as u32);
+        self.0.extend_from_slice(v);
+    }
+    pub fn str(&mut self, v: &str) {
+        self.bytes(v.as_bytes());
+    }
+    pub fn opt<T>(&mut self, v: Option<T>, f: impl FnOnce(&mut Self, T)) {
+        self.bool(v.is_some());
+        if let Some(v) = v {
+            f(self, v);
+        }
+    }
+    pub fn seq<T>(&mut self, v: &[T], mut f: impl FnMut(&mut Self, &T)) {
+        self.u32(v.len() as u32);
+        for x in v {
+            f(self, x);
+        }
+    }
+}
+
+/// Bytes being read: every read checks there are enough.
+pub struct Reader<'a>(pub &'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if n > self.0.len() {
+            return None;
+        }
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Some(a)
+    }
+    pub fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+    pub fn bool(&mut self) -> Option<bool> {
+        match self.u8()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+    pub fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+    pub fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    pub fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+    pub fn bytes(&mut self) -> Option<Vec<u8>> {
+        let n = self.u32()? as usize;
+        Some(self.take(n)?.to_vec())
+    }
+    pub fn str(&mut self) -> Option<String> {
+        String::from_utf8(self.bytes()?).ok()
+    }
+    pub fn opt<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<Option<T>> {
+        Some(if self.bool()? { Some(f(self)?) } else { None })
+    }
+    /// A sequence of things at least `least` bytes each: its count checked against the bytes
+    /// left first, so a count can't make it allocate more than the message holds.
+    pub fn seq<T>(&mut self, least: usize, mut f: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T>> {
+        let n = self.u32()? as usize;
+        if n.checked_mul(least.max(1))? > self.0.len() {
+            return None;
+        }
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            v.push(f(self)?);
+        }
+        Some(v)
+    }
+    /// Whether it is all read.
+    pub fn done(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+fn package(w: &mut Writer, p: &PackageInfo) {
+    w.str(&p.id);
+    w.str(&p.label);
+    w.u32(p.version);
+    w.bool(p.app);
+    w.u16(p.window);
+    w.u32(p.permissions);
+    w.seq(&p.requires, |w, (id, v)| {
+        w.str(id);
+        w.u32(*v);
+    });
+    w.bool(p.system);
+    w.bool(p.installed);
+    w.u64(p.size);
+    w.seq(&p.pids, |w, &pid| w.u32(pid));
+}
+
+fn read_package(r: &mut Reader<'_>) -> Option<PackageInfo> {
+    Some(PackageInfo {
+        id: r.str()?,
+        label: r.str()?,
+        version: r.u32()?,
+        app: r.bool()?,
+        window: r.u16()?,
+        permissions: r.u32()?,
+        requires: r.seq(8, |r| Some((r.str()?, r.u32()?)))?,
+        system: r.bool()?,
+        installed: r.bool()?,
+        size: r.u64()?,
+        pids: r.seq(4, Reader::u32)?,
+    })
+}
+
+fn request(w: &mut Writer, q: &Request) {
+    w.str(&q.method);
+    w.str(&q.url);
+    w.seq(&q.headers, |w, (k, v)| {
+        w.str(k);
+        w.str(v);
+    });
+    w.bytes(&q.body);
+    w.u32(q.timeout_ms);
+}
+
+fn read_request(r: &mut Reader<'_>) -> Option<Request> {
+    Some(Request {
+        method: r.str()?,
+        url: r.str()?,
+        headers: r.seq(8, |r| Some((r.str()?, r.str()?)))?,
+        body: r.bytes()?,
+        timeout_ms: r.u32()?,
+    })
+}
+
+impl Call {
+    /// Its bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        match self {
+            Call::Start(id) => (w.u8(0), w.str(id)).1,
+            Call::Front(pid) => (w.u8(1), w.u32(*pid)).1,
+            Call::Home => w.u8(2),
+            Call::Recents => w.u8(3),
+            Call::ToBack => w.u8(4),
+            Call::Setting(k) => (w.u8(5), w.str(k)).1,
+            Call::Info(k) => (w.u8(6), w.str(k)).1,
+            Call::SetSetting(k, v) => (w.u8(7), w.str(k), w.str(v)).2,
+            Call::Packages => w.u8(8),
+            Call::Package(id) => (w.u8(9), w.str(id)).1,
+            Call::Uninstall(id) => (w.u8(10), w.str(id)).1,
+            Call::StopPackage(id) => (w.u8(11), w.str(id)).1,
+            Call::WallOffset => w.u8(12),
+            Call::Clipboard => w.u8(13),
+            Call::SetClipboard(t) => (w.u8(14), w.str(t)).1,
+            Call::SoundLoad(frames) => (w.u8(15), w.seq(frames, |w, &f| w.u32(f))).1,
+            Call::SoundUnload(id) => (w.u8(16), w.u32(*id)).1,
+            Call::SoundPlay(id, volume, looping) => (w.u8(17), w.u32(*id), w.u32(volume.to_bits()), w.bool(*looping)).3,
+            Call::SoundStop(id) => (w.u8(18), w.u32(*id)).1,
+            Call::SoundPlaying(id) => (w.u8(19), w.u32(*id)).1,
+            Call::HttpStart(id, q) => (w.u8(20), w.u32(*id), request(&mut w, q)).2,
+            Call::HttpCancel(id) => (w.u8(21), w.u32(*id)).1,
+            Call::HasVibrator => w.u8(22),
+            Call::Vibrate(ms) => (w.u8(23), w.u32(*ms)).1,
+            Call::Send(to, what, arg, text) => {
+                w.u8(24);
+                w.u32(*to);
+                w.u32(*what as u32);
+                w.u32(*arg as u32);
+                w.opt(text.as_deref(), Writer::str);
+            }
+            Call::FileRead(app, name) => (w.u8(30), w.str(app), w.str(name)).2,
+            Call::FileWrite(app, name, data) => (w.u8(31), w.str(app), w.str(name), w.bytes(data)).3,
+            Call::FileDelete(app, name) => (w.u8(32), w.str(app), w.str(name)).2,
+            Call::FileList(app) => (w.u8(33), w.str(app)).1,
+            Call::FileSize(app, name) => (w.u8(34), w.str(app), w.str(name)).2,
+        }
+        w.0
+    }
+
+    /// The call `bytes` are, all of them.
+    pub fn decode(bytes: &[u8]) -> Option<Call> {
+        let mut r = Reader(bytes);
+        let c = match r.u8()? {
+            0 => Call::Start(r.str()?),
+            1 => Call::Front(r.u32()?),
+            2 => Call::Home,
+            3 => Call::Recents,
+            4 => Call::ToBack,
+            5 => Call::Setting(r.str()?),
+            6 => Call::Info(r.str()?),
+            7 => Call::SetSetting(r.str()?, r.str()?),
+            8 => Call::Packages,
+            9 => Call::Package(r.str()?),
+            10 => Call::Uninstall(r.str()?),
+            11 => Call::StopPackage(r.str()?),
+            12 => Call::WallOffset,
+            13 => Call::Clipboard,
+            14 => Call::SetClipboard(r.str()?),
+            15 => Call::SoundLoad(r.seq(4, Reader::u32)?),
+            16 => Call::SoundUnload(r.u32()?),
+            17 => Call::SoundPlay(r.u32()?, f32::from_bits(r.u32()?), r.bool()?),
+            18 => Call::SoundStop(r.u32()?),
+            19 => Call::SoundPlaying(r.u32()?),
+            20 => Call::HttpStart(r.u32()?, read_request(&mut r)?),
+            21 => Call::HttpCancel(r.u32()?),
+            22 => Call::HasVibrator,
+            23 => Call::Vibrate(r.u32()?),
+            24 => Call::Send(r.u32()?, r.u32()? as i32, r.u32()? as i32, r.opt(Reader::str)?),
+            30 => Call::FileRead(r.str()?, r.str()?),
+            31 => Call::FileWrite(r.str()?, r.str()?, r.bytes()?),
+            32 => Call::FileDelete(r.str()?, r.str()?),
+            33 => Call::FileList(r.str()?),
+            34 => Call::FileSize(r.str()?, r.str()?),
+            _ => return None,
+        };
+        r.done().then_some(c)
+    }
+}
+
+impl Answer {
+    /// Its bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        match self {
+            Answer::Unit => w.u8(0),
+            Answer::Bool(b) => (w.u8(1), w.bool(*b)).1,
+            Answer::U32(v) => (w.u8(2), w.u32(*v)).1,
+            Answer::OptU32(v) => (w.u8(3), w.opt(*v, Writer::u32)).1,
+            Answer::I64(v) => (w.u8(4), w.u64(*v as u64)).1,
+            Answer::OptU64(v) => (w.u8(5), w.opt(*v, Writer::u64)).1,
+            Answer::OptStr(v) => (w.u8(6), w.opt(v.as_deref(), Writer::str)).1,
+            Answer::Strs(v) => (w.u8(7), w.seq(v, |w, s| w.str(s))).1,
+            Answer::Package(p) => (w.u8(8), w.opt(p.as_ref(), package)).1,
+            Answer::Done(d) => {
+                w.u8(9);
+                w.opt(d.as_ref().err().map(String::as_str), Writer::str);
+            }
+            Answer::OptBytes(v) => (w.u8(10), w.opt(v.as_deref(), Writer::bytes)).1,
+        }
+        w.0
+    }
+
+    /// The answer `bytes` are, all of them.
+    pub fn decode(bytes: &[u8]) -> Option<Answer> {
+        let mut r = Reader(bytes);
+        let a = match r.u8()? {
+            0 => Answer::Unit,
+            1 => Answer::Bool(r.bool()?),
+            2 => Answer::U32(r.u32()?),
+            3 => Answer::OptU32(r.opt(Reader::u32)?),
+            4 => Answer::I64(r.u64()? as i64),
+            5 => Answer::OptU64(r.opt(Reader::u64)?),
+            6 => Answer::OptStr(r.opt(Reader::str)?),
+            7 => Answer::Strs(r.seq(4, Reader::str)?),
+            8 => Answer::Package(r.opt(read_package)?),
+            9 => Answer::Done(match r.opt(Reader::str)? {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }),
+            10 => Answer::OptBytes(r.opt(Reader::bytes)?),
+            _ => return None,
+        };
+        r.done().then_some(a)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::ToString;
+    use alloc::vec;
+
+    fn s(t: &str) -> String {
+        t.to_string()
+    }
+
+    fn calls() -> Vec<Call> {
+        vec![
+            Call::Start(s("com.a")),
+            Call::Front(7),
+            Call::Home,
+            Call::Recents,
+            Call::ToBack,
+            Call::Setting(s("screen.timeout")),
+            Call::Info(s("wifi.ssid")),
+            Call::SetSetting(s("k"), s("välue")),
+            Call::Packages,
+            Call::Package(s("com.b")),
+            Call::Uninstall(s("com.c")),
+            Call::StopPackage(s("com.d")),
+            Call::WallOffset,
+            Call::Clipboard,
+            Call::SetClipboard(s("")),
+            Call::SoundLoad(vec![1, 0xFFFF_FFFF, 3]),
+            Call::SoundUnload(4),
+            Call::SoundPlay(5, 0.5, true),
+            Call::SoundStop(6),
+            Call::SoundPlaying(7),
+            Call::HttpStart(
+                8,
+                Request {
+                    method: s("POST"),
+                    url: s("https://example.com/x"),
+                    headers: vec![(s("A"), s("b"))],
+                    body: vec![0, 1, 2],
+                    timeout_ms: 1000,
+                },
+            ),
+            Call::HttpCancel(9),
+            Call::HasVibrator,
+            Call::Vibrate(30),
+            Call::Send(3, -1, 2, Some(s("hi"))),
+            Call::Send(3, 0, 0, None),
+            Call::FileRead(s("com.a"), s("f.txt")),
+            Call::FileWrite(s("com.a"), s("f.txt"), vec![9; 300]),
+            Call::FileDelete(s("com.a"), s("f.txt")),
+            Call::FileList(s("com.a")),
+            Call::FileSize(s("com.a"), s("f.txt")),
+        ]
+    }
+
+    fn answers() -> Vec<Answer> {
+        vec![
+            Answer::Unit,
+            Answer::Bool(true),
+            Answer::U32(42),
+            Answer::OptU32(None),
+            Answer::OptU32(Some(1)),
+            Answer::I64(-5),
+            Answer::OptU64(Some(u64::MAX)),
+            Answer::OptStr(Some(s("x"))),
+            Answer::Strs(vec![s("a"), s("")]),
+            Answer::Package(Some(PackageInfo {
+                id: s("com.a"),
+                label: s("A"),
+                version: 3,
+                app: true,
+                window: 1,
+                permissions: 6,
+                requires: vec![(s("ferrite.framework"), 1)],
+                system: true,
+                installed: false,
+                size: 1234,
+                pids: vec![2, 5],
+            })),
+            Answer::Package(None),
+            Answer::Done(Ok(())),
+            Answer::Done(Err(s("no"))),
+            Answer::OptBytes(Some(vec![1, 2])),
+        ]
+    }
+
+    #[test]
+    fn round_trips() {
+        for c in calls() {
+            assert_eq!(Call::decode(&c.encode()), Some(c));
+        }
+        for a in answers() {
+            assert_eq!(Answer::decode(&a.encode()), Some(a));
+        }
+    }
+
+    #[test]
+    fn short_or_long_refused() {
+        for c in calls() {
+            let b = c.encode();
+            for n in 0..b.len() {
+                assert_eq!(Call::decode(&b[..n]), None, "{c:?} cut at {n}");
+            }
+            let mut longer = b.clone();
+            longer.push(0);
+            assert_eq!(Call::decode(&longer), None);
+        }
+        for a in answers() {
+            let b = a.encode();
+            for n in 0..b.len() {
+                assert_eq!(Answer::decode(&b[..n]), None);
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_bytes() {
+        // a count of 2^32 - 1 strings in a few bytes: refused, nothing allocated for it
+        assert_eq!(Answer::decode(&[7, 0xFF, 0xFF, 0xFF, 0xFF, 0]), None);
+        // not UTF-8
+        assert_eq!(Call::decode(&[0, 1, 0, 0, 0, 0xFF]), None);
+        // a bool that is neither
+        assert_eq!(Answer::decode(&[1, 2]), None);
+        assert_eq!(Call::decode(&[99]), None);
+        assert_eq!(Call::decode(&[]), None);
+    }
+}
