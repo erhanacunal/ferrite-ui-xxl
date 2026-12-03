@@ -710,6 +710,21 @@ phone follows once the tablet runs it (step 9).
 
 - The cost: a call's round trip (`svc`, the VFP saved) and the frame's
   copy, measured in step 2 and 4; the VFP saved lazily if it counts.
+  Step 1 measured the bare round trip: 452 ns (all of d0-d31 saved
+  and loaded each way).
+
+### Progress
+
+- 2026-12-03, step 1 done (the HAL's `user`, feature `user`;
+  `user_test`, passed on the tablet): the kernel's sections AP 01, the
+  window out of the kernel's table; `user::enter(&mut Context) -> Exit`
+  (`Call`, `Interrupt`, `Fault`): the exception stubs see an interrupted
+  user mode, close domain 1 (DACR), save the process into its context
+  and return from `enter` (an interrupt through `handle_irq` first);
+  `AddressSpace` (`map` unsafe: the page is the process's, `protect`,
+  `unmap`, `translate`, `activate`; ASID 0 reserved, switched through
+  it; dropped while active on another core panics). In the Non-secure
+  world `CPSR.F` stays masked in user mode (`SCR.FW`): no FIQs used.
 - FreeType twice (process and kernel) or measuring by a call.
 - The rules in `CLAUDE.md` once switched: "the VM must stay memory-safe
   on any module" protects a process from itself only; kept anyway.
