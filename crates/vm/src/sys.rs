@@ -140,6 +140,9 @@ impl System for Client {
     fn send(&self, to: u32, what: i32, arg: i32, text: Option<&str>) -> bool {
         self.bool(Call::Send(to, what, arg, text.map(String::from)))
     }
+    fn log(&self, _pid: u32, text: &str) {
+        self.unit(Call::Log(text.into()))
+    }
 }
 
 impl Files for Client {
@@ -204,6 +207,7 @@ pub fn serve(system: &dyn System, files: Option<&dyn Files>, pid: u32, bytes: &[
         Call::FileDelete(app, name) => Answer::Bool(files.is_some_and(|f| f.delete(&app, &name))),
         Call::FileList(app) => Answer::Strs(files.map(|f| f.list(&app)).unwrap_or_default()),
         Call::FileSize(app, name) => Answer::OptU64(files.and_then(|f| f.size(&app, &name))),
+        Call::Log(t) => (system.log(pid, &t), Answer::Unit).1,
     };
     a.encode()
 }

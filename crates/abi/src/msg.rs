@@ -11,7 +11,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use ferrite_net::Request;
+use ferrite_net::{Outcome, Request, Response};
 
 /// A package as `Ferrite.PackageManager` tells of it (`System::package`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -129,6 +129,20 @@ pub enum Call {
     FileList(String),
     /// `Files::size` (app, name): [`Answer::OptU64`].
     FileSize(String, String),
+    /// `System::log`: a line of `Ferrite.Debug`'s: [`Answer::Unit`].
+    Log(String),
+}
+
+/// What comes to a process from outside, for its looper (the board's mail): taken in a batch,
+/// [`Event::encode_all`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// a message (`Vm::deliver_at`): what, arg, text, when it came (µs)
+    Message(i32, i32, Option<String>, u64),
+    /// HTTP request `id`'s outcome (`Vm::http_done`)
+    Http(u32, Outcome),
+    /// its window: whether it is on the screen (frames come), its top inset
+    Window(bool, u32),
 }
 
 /// What a [`Call`] gets back (its variant says which).
@@ -343,6 +357,7 @@ impl Call {
             Call::FileDelete(app, name) => (w.u8(32), w.str(app), w.str(name)).2,
             Call::FileList(app) => (w.u8(33), w.str(app)).1,
             Call::FileSize(app, name) => (w.u8(34), w.str(app), w.str(name)).2,
+            Call::Log(t) => (w.u8(40), w.str(t)).1,
         }
         w.0
     }
@@ -381,6 +396,7 @@ impl Call {
             32 => Call::FileDelete(r.str()?, r.str()?),
             33 => Call::FileList(r.str()?),
             34 => Call::FileSize(r.str()?, r.str()?),
+            40 => Call::Log(r.str()?),
             _ => return None,
         };
         r.done().then_some(c)
@@ -431,6 +447,82 @@ impl Answer {
             _ => return None,
         };
         r.done().then_some(a)
+    }
+}
+
+fn response(w: &mut Writer, q: &Response) {
+    w.u16(q.status);
+    w.str(&q.url);
+    w.seq(&q.headers, |w, (k, v)| {
+        w.str(k);
+        w.str(v);
+    });
+    w.bytes(&q.body);
+}
+
+fn read_response(r: &mut Reader<'_>) -> Option<Response> {
+    Some(Response {
+        status: r.u16()?,
+        url: r.str()?,
+        headers: r.seq(8, |r| Some((r.str()?, r.str()?)))?,
+        body: r.bytes()?,
+    })
+}
+
+impl Event {
+    fn write(&self, w: &mut Writer) {
+        match self {
+            Event::Message(what, arg, text, at) => {
+                w.u8(0);
+                w.u32(*what as u32);
+                w.u32(*arg as u32);
+                w.opt(text.as_deref(), Writer::str);
+                w.u64(*at);
+            }
+            Event::Http(id, outcome) => {
+                w.u8(1);
+                w.u32(*id);
+                match outcome {
+                    Ok(q) => (w.u8(0), response(w, q)).1,
+                    Err(e) => (w.u8(1), w.str(e)).1,
+                }
+            }
+            Event::Window(shown, top) => (w.u8(2), w.bool(*shown), w.u32(*top)).2,
+        }
+    }
+
+    fn read(r: &mut Reader<'_>) -> Option<Event> {
+        Some(match r.u8()? {
+            0 => Event::Message(r.u32()? as i32, r.u32()? as i32, r.opt(Reader::str)?, r.u64()?),
+            1 => {
+                let id = r.u32()?;
+                Event::Http(
+                    id,
+                    match r.u8()? {
+                        0 => Ok(read_response(r)?),
+                        1 => Err(r.str()?),
+                        _ => return None,
+                    },
+                )
+            }
+            2 => Event::Window(r.bool()?, r.u32()?),
+            _ => return None,
+        })
+    }
+
+    /// `events`' bytes, in their order.
+    pub fn encode_all(events: &[Event]) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.seq(events, |w, e| e.write(w));
+        w.0
+    }
+
+    /// The events `bytes` are, all of them.
+    pub fn decode_all(bytes: &[u8]) -> Option<Vec<Event>> {
+        let mut r = Reader(bytes);
+        // (6 bytes an event at least)
+        let v = r.seq(6, Event::read)?;
+        r.done().then_some(v)
     }
 }
 
@@ -486,6 +578,7 @@ mod tests {
             Call::FileDelete(s("com.a"), s("f.txt")),
             Call::FileList(s("com.a")),
             Call::FileSize(s("com.a"), s("f.txt")),
+            Call::Log(s("a line")),
         ]
     }
 
@@ -547,6 +640,36 @@ mod tests {
                 assert_eq!(Answer::decode(&b[..n]), None);
             }
         }
+    }
+
+    fn events() -> Vec<Event> {
+        vec![
+            Event::Message(-1, 65, None, 12_345_678),
+            Event::Message(3, 4, Some(s("hé")), 0),
+            Event::Window(true, 24),
+            Event::Http(7, Err(s("Couldn't find host"))),
+            Event::Http(
+                8,
+                Ok(Response {
+                    status: 200,
+                    url: s("https://a/b"),
+                    headers: vec![(s("Content-Type"), s("text/plain"))],
+                    body: vec![1, 2, 3],
+                }),
+            ),
+        ]
+    }
+
+    #[test]
+    fn events_round_trip_and_cuts_are_refused() {
+        let b = Event::encode_all(&events());
+        assert_eq!(Event::decode_all(&b), Some(events()));
+        for n in 0..b.len() {
+            assert_eq!(Event::decode_all(&b[..n]), None);
+        }
+        assert_eq!(Event::decode_all(&Event::encode_all(&[])), Some(vec![]));
+        // a count of 2^32 - 1 in 5 bytes
+        assert_eq!(Event::decode_all(&[0xFF, 0xFF, 0xFF, 0xFF, 0]), None);
     }
 
     #[test]

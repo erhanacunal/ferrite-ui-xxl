@@ -689,6 +689,7 @@ dependencies = [
 name = "ferrite-cc"
 version = "0.1.0"
 dependencies = [
+ "ferrite-abi",
  "ferrite-audio",
  "ferrite-format",
  "ferrite-gfx",
@@ -710,6 +711,7 @@ dependencies = [
  "exynos_5410_ext4",
  "exynos_5410_rs",
  "exynos_5410_usc",
+ "ferrite-abi",
  "ferrite-audio",
  "ferrite-cc",
  "ferrite-format",

@@ -34,7 +34,14 @@ Working branch: `main`.
   (`raster.rs`), the GPU draws them, so the two agree to rounding. A
   path's fill (unless one convex contour) is exact coverage (`mask.rs`,
   font-rs's accumulation, non-zero / even-odd): blended in software, a
-  texture of the frame on the GPU. A SURFACE op draws a picture the
+  texture of the frame on the GPU. `wire.rs`: a frame as words across the
+  process boundary (`Encoder` / `Decoder`: unchanged node lists `KEEP`,
+  images once by id; the decoder checks everything, refuses SURFACE,
+  bounds node plays and layer area); a list is a process's, so the
+  players are bounded on any words (`PICTURE_DEPTH`, `PICTURE_PIXELS`,
+  `WORK_MAX`, `tess::TRIS_MAX`): `tests/fuzz.rs` (`FUZZ_ROUNDS`,
+  `FUZZ_SEED`, `bisect_seed`) plays random and broken ones; keep it
+  passing after any change to the player. A SURFACE op draws a picture the
   player has under an id (a window's pixels, for the compositor's lists):
   `List::play_over` takes the software player's, `gpu::Player::set_pictures`
   the GPU's. `cache.rs`: what a shape renders to
@@ -85,7 +92,8 @@ Working branch: `main`.
   (`svc #0`, r7 the number), their errors, the user window's layout, the
   shared page (`Shared`: the clocks), `elf` (a checked `ET_EXEC` reader),
   `msg` (feature `msg`: a VM process's `System` / `Files` calls and their
-  answers as bytes, `Call` / `Answer`, decoding checked; `PackageInfo`).
+  answers as bytes, `Call` / `Answer`, decoding checked; `PackageInfo`;
+  `Event`, its mail: messages, HTTP outcomes, its window's state).
 - `user/` — programs for user mode (their own workspace, the built-in
   `armv7a-none-eabihf`): `sys` (`ferrite-sys`: `_start`, the calls,
   `println!`, panics; `user.ld`), `tests` (`hello`, `spin`, `crash`),

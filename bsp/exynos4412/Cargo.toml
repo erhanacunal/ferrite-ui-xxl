@@ -15,7 +15,7 @@ bench = false
 default = ["user"]
 # Processes in user mode (docs/plan.md, "Processes isolated by the MMU"): `bsp/common/userland.rs`,
 # the programs of `user/` built into the image.
-user = ["dep:ferrite-abi", "exynos_4412_rs/user"]
+user = ["exynos_4412_rs/user"]
 # The VM's opcode profile, timed by the cycle counter (printed after the run).
 prof = ["ferrite-vm/prof"]
 
@@ -26,7 +26,7 @@ ferrite-gfx = { path = "../../crates/gfx" }
 ferrite-text = { path = "../../crates/text" }
 ferrite-wm = { path = "../../crates/wm" }
 ferrite-audio = { path = "../../crates/audio" }
-ferrite-abi = { path = "../../crates/abi", optional = true }
+ferrite-abi = { path = "../../crates/abi", features = ["msg"] }
 # HAL (MIT): startup, MMU, caches, console, timer, the TLSF heap.
 exynos_4412_rs = { path = "../../vendor/exynos_4412_rs/exynos_4412_rs", features = ["heap", "wifi-net"] }
 # USERDATA's journaled ext4 (`storage.rs`).

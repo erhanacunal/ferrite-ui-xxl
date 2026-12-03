@@ -392,6 +392,11 @@ pub trait System {
         let _ = (to, what, arg, text);
         false
     }
+    /// A line of process `pid`'s `Ferrite.Debug` (`Print`, `Log`: the
+    /// host's natives send it here), for the console.
+    fn log(&self, pid: u32, text: &str) {
+        let _ = (pid, text);
+    }
 }
 
 /// The most a clipboard holds (bytes of UTF-8).

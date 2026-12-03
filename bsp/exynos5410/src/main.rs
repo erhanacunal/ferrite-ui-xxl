@@ -298,6 +298,10 @@ impl ferrite_vm::System for BoardSystem {
         process::send_message(to, what, arg, text)
     }
 
+    fn log(&self, pid: u32, text: &str) {
+        process::log(pid, text);
+    }
+
     fn sound_stop(&self, pid: u32, id: u32) {
         audio::stop(pid, id);
     }

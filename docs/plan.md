@@ -543,7 +543,7 @@ Steps (each measured on the phone):
 
 ## Processes isolated by the MMU (design, 2026-12-03)
 
-Being built: phase 8 (steps 1-3 done, "Progress" at the end of this
+Being built: phase 8 (steps 1-4 done, "Progress" at the end of this
 section). Until it is done a process is isolated only by its bytecode
 being checked (`link.rs`); everything runs in SVC mode in one address
 space. To run native code (an app's own `.so`, Android's NDK) the
@@ -766,6 +766,38 @@ phone follows once the tablet runs it (step 9).
   files, tone and sends answered the same. Left for step 4: frames,
   the console (`Debug`'s natives) and the messages in (they are the
   host's pushes and pulls, not calls).
+- 2026-12-03, step 4 done: frames, images, mail and the console as
+  data. `ferrite_gfx::wire`: a frame as words, the process's `Encoder`
+  and the display's `Decoder` (one a process) each remembering what the
+  other has: a node whose list is the one sent before is `KEEP` (the
+  decoder's `Arc` again: the players' caches and layers hold), an image
+  sent once with its pixels then named by id, dropped when no list of
+  the process draws it (its `Weak` gone). The decoder trusts nothing:
+  counts against the words, an image's pixels against its size, at
+  most 16 Mpx of images a process (`PIXELS_MAX`), a SURFACE refused
+  (another window's pixels), the nodes' plays counted (a node drawing
+  itself twice is 2^64 plays: at most 16384, `NODE_PLAYS`), layers past
+  8 Mpx of boxes drawn as nodes. The players bounded on any list:
+  pictures (layers', CLIP_PATHs') at most 4 inside one another and 24
+  Mpx a render (`PICTURE_DEPTH`, `PICTURE_PIXELS`), a render's work
+  counted (coverage's pixels and rows, triangles, ops; past
+  `WORK_MAX`, 1M, nothing more drawn: the goldens' heaviest frame does
+  24 thousand), a mesh at most 256K triangles, a bent stroke's joins
+  as if magnified 1024 times at most, chords of a tiny arc capped, the
+  op reader's sums checked (32-bit `usize`). `crates/gfx/tests/fuzz.rs`:
+  random lists (sane and extreme operands, nodes drawing themselves,
+  layers, clip paths) through the decoder into every way a player plays
+  them, and real frames' words broken: no panic, no unbounded memory,
+  40000 of each in release, the worst some 0.15 s a render on the host
+  (a hostile frame's; `bisect_seed` finds what costs). The mail
+  (`ferrite_abi::msg::Event`: a message, an HTTP outcome, the window's
+  state) and `Ferrite.Debug`'s lines (`Call::Log`, `System::log`) as
+  bytes too. The board and the sim send every frame and their mail this
+  way: goldens unchanged; on the tablet the gallery (a 1600 x 1000
+  JPEG), layers at 58 frames a second as before, the phone the same.
+  Left for the switch (step 5): the frame copied by a call, images
+  decoded into pages both sides map; a process whose renders pass the
+  budget stopped (step 6).
 - FreeType twice (process and kernel) or measuring by a call.
 - The rules in `CLAUDE.md` once switched: "the VM must stay memory-safe
   on any module" protects a process from itself only; kept anyway.

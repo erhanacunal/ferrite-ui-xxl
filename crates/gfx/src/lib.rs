@@ -113,6 +113,7 @@ pub mod paint;
 mod raster;
 pub mod tess;
 mod turned;
+pub mod wire;
 
 use turned::Turned;
 
@@ -298,6 +299,21 @@ impl Node {
 /// any other).
 pub const LAYER_MAX: i32 = 2048;
 
+/// Pictures (layers', CLIP_PATHs') played inside one another at most: a
+/// layer deeper is drawn as any other node, what a CLIP_PATH deeper cuts
+/// isn't drawn.
+pub const PICTURE_DEPTH: usize = 4;
+
+/// The most pixels of pictures a render makes or keeps (one being made
+/// counts thrice: it is played over black and over white): past it, as
+/// too deep. A list is a process's: what it costs the player is bounded.
+pub const PICTURE_PIXELS: usize = 24 << 20;
+
+/// The most work a render does (pixels of coverage worked out, triangles
+/// made, ops): past it, nothing more is drawn. The system's apps' frames
+/// do at most some 24 thousand (the goldens', the first frame of each).
+pub const WORK_MAX: u64 = 1 << 20;
+
 /// A layer's picture as it was made ([`Scratch`]): what it was made of
 /// (the node, unplaced, then every node under it, in order) and the frame
 /// it was last drawn in.
@@ -366,7 +382,7 @@ pub const fn fade(color: u32, a: u8) -> u32 {
 }
 
 /// How deep nodes may nest (a node that draws itself stops there).
-const NODE_DEPTH: usize = 64;
+pub(crate) const NODE_DEPTH: usize = 64;
 
 /// A recorded frame.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -402,6 +418,19 @@ impl List {
             saves: Vec::new(),
             clip_paths: false,
         }
+    }
+
+    /// A list of `words` (ops) drawing `images` (IMAGE's index), as
+    /// another side recorded it ([`wire`]): read as any other, an op that
+    /// isn't one ending it.
+    pub fn of(words: Vec<u32>, images: Vec<Arc<Image>>) -> List {
+        let mut l = List {
+            words,
+            images,
+            ..List::new()
+        };
+        l.clip_paths = l.ops().any(|o| matches!(o, Op::ClipPath { .. }));
+        l
     }
 
     /// The images it draws (IMAGE's index).
@@ -728,6 +757,7 @@ impl List {
         sc.baked = None;
         sc.cache.begin();
         sc.frame += 1;
+        (sc.pictures, sc.picture_px, sc.work) = (0, 0, 0);
         let st = State {
             clip: screen,
             turned: Turned::default(),
@@ -855,6 +885,7 @@ impl List {
         sc.baked = None;
         sc.cache.begin();
         sc.frame += 1;
+        (sc.pictures, sc.picture_px, sc.work) = (0, 0, 0);
         let mut g = |d: Draw<'_>| f(d.moved(dx, dy));
         list.run(self, st, depth, sc, &mut g);
         sc.cache.store();
@@ -981,6 +1012,16 @@ impl List {
             {
                 continue;
             }
+            // (past its work, only the state: nothing more is drawn)
+            sc.work += 1;
+            if sc.work > WORK_MAX
+                && !matches!(
+                    op,
+                    Op::Save | Op::Restore | Op::ClipRect(_) | Op::Concat(_) | Op::Paint(_) | Op::Shader(_)
+                )
+            {
+                continue;
+            }
             // what the op draws is worked out in its own place, `rs`: the
             // matrix without the whole pixels of its translation, which
             // are added to what comes out (`g`). So what a shape renders
@@ -1031,7 +1072,7 @@ impl List {
             let mut shape: Option<(bool, f32)> = None;
             let mut line = false;
             sc.contour.clear();
-            let tol = tess::TOLERANCE / st.m.stretch().max(1e-6);
+            let tol = tess::TOLERANCE / bend(&st.m);
             match op {
                 Op::Clear(c) => {
                     // over black
@@ -1213,13 +1254,18 @@ impl List {
                             continue;
                         }
                         if !clip.is_empty() && inner.inv.is_some() && inner.alpha != 0 {
-                            let image = layer(root, id, n, depth, sc);
-                            draw_layer(sc, &inner, &image, n.width, n.height, &mut *f);
-                        } else if let Some(l) = sc.layers.get_mut(&id) {
-                            // (not shown this frame, kept: still drawn)
-                            l.used = sc.frame;
+                            if let Some(image) = layer(root, id, n, depth, sc) {
+                                draw_layer(sc, &inner, &image, n.width, n.height, &mut *f);
+                                continue;
+                            }
+                            // (too many pictures: drawn as any other node)
+                        } else {
+                            if let Some(l) = sc.layers.get_mut(&id) {
+                                // (not shown this frame, kept: still drawn)
+                                l.used = sc.frame;
+                            }
+                            continue;
                         }
-                        continue;
                     }
                     if !clip.is_empty() && inner.inv.is_some() && inner.alpha != 0 {
                         let saved = sc.stack.len();
@@ -1523,19 +1569,24 @@ fn layers_under(root: &List, list: &List, depth: usize, out: &mut Vec<PlayLayer>
 /// over black and over white (the software player blends over opaque
 /// pixels): where they differ, what was drawn lets the background through,
 /// which gives each pixel's alpha.
-fn layer(root: &List, id: u32, n: &Node, depth: usize, sc: &mut Scratch) -> Arc<Image> {
+fn layer(root: &List, id: u32, n: &Node, depth: usize, sc: &mut Scratch) -> Option<Arc<Image>> {
     let of = layer_of(root, n, depth);
     let frame = sc.frame;
     let elsewhere = sc.elsewhere;
+    let (w, h) = (n.width as usize, n.height as usize);
     if let Some(l) = sc.layers.get_mut(&id)
         && l.of.len() == of.len()
         && l.of.iter().zip(&of).all(|(a, b)| a.same(b))
         && (elsewhere || !l.image.is_elsewhere())
     {
         l.used = frame;
-        return l.image.clone();
+        let image = l.image.clone();
+        sc.picture_px = sc.picture_px.saturating_add(w * h);
+        return Some(image);
     }
-    let (w, h) = (n.width as usize, n.height as usize);
+    if !sc.picture(w * h) {
+        return None;
+    }
     let mut black = alloc::vec![0u32; w * h];
     let mut white = alloc::vec![0x00ff_ffffu32; w * h];
     {
@@ -1562,7 +1613,9 @@ fn layer(root: &List, id: u32, n: &Node, depth: usize, sc: &mut Scratch) -> Arc<
         };
         let saved = sc.stack.len();
         let baked = sc.baked.take();
+        sc.pictures += 1;
         n.list.run(root, st, depth + 1, sc, &mut both as &mut dyn FnMut(Draw<'_>));
+        sc.pictures -= 1;
         sc.cache.store();
         sc.stack.truncate(saved);
         sc.baked = baked;
@@ -1577,7 +1630,7 @@ fn layer(root: &List, id: u32, n: &Node, depth: usize, sc: &mut Scratch) -> Arc<
             used: frame,
         },
     );
-    image
+    Some(image)
 }
 
 /// Pixels played over black and over white (opaque) as straight ARGB:
@@ -1680,7 +1733,9 @@ fn clip_layer<'a>(
         && (elsewhere || !l.image.is_elsewhere())
     {
         l.used = frame;
-        return Some((l.image.clone(), l.rect));
+        let (image, rect) = (l.image.clone(), l.rect);
+        sc.picture_px = sc.picture_px.saturating_add(image.pixels().len());
+        return Some((image, rect));
     }
     // the path's coverage in the clip
     flatten(words, &st.m, mask::TOLERANCE, &mut sc.dev, &mut sc.ranges);
@@ -1690,7 +1745,10 @@ fn clip_layer<'a>(
         .map(|&(a, b, _)| &sc.dev[a..b])
         .filter(|c| c.len() >= 3)
         .collect();
-    let rect = cover(&fills, st.clip, even_odd, &mut sc.acc, &mut sc.mask)?;
+    let rect = cover(&fills, st.clip, even_odd, &mut sc.acc, &mut sc.mask, &mut sc.work)?;
+    if !sc.picture((rect.x1 - rect.x0) as usize * (rect.y1 - rect.y0) as usize) {
+        return None;
+    }
     if sc.dry {
         // for the player to play
         let mut ops = List::new();
@@ -1732,6 +1790,7 @@ fn clip_layer<'a>(
         };
         let saved = sc.stack.len();
         let baked = sc.baked.take();
+        sc.pictures += 1;
         list.run_range(
             root,
             inner,
@@ -1741,6 +1800,7 @@ fn clip_layer<'a>(
             range.0,
             range.1,
         );
+        sc.pictures -= 1;
         sc.cache.store();
         sc.stack.truncate(saved);
         sc.baked = baked;
@@ -1811,6 +1871,7 @@ fn emit_mesh(sc: &mut Scratch, st: &State, f: &mut impl FnMut(Draw<'_>)) {
     if sc.mesh.tris.is_empty() || st.clip.is_empty() {
         return;
     }
+    sc.work += sc.mesh.tris.len() as u64 / 3;
     let b = bounds(sc.mesh.tris.iter().map(|v| (v.x, v.y)));
     let inside = sc.mesh.inside.map_or(IRect::default(), |[x0, y0, x1, y1]| IRect { x0, y0, x1, y1 });
     let id = sc.cache.tris(&sc.mesh.tris, b, inside);
@@ -1893,11 +1954,18 @@ fn stroke_device(sc: &mut Scratch, st: &State, width: f32) {
 /// The stroke along `sc.contour`'s `sc.ranges` (the shape's coordinates)
 /// under a matrix that bends shapes: its exact outline there, moved to
 /// pixels, drawn as coverage ([`mask`]).
+/// How much a bent stroke is magnified, for its tolerance in its own
+/// coordinates: at most 1024 (past that its joins would be finer than
+/// anyone sees, and cost without bound).
+fn bend(m: &Matrix) -> f32 {
+    m.stretch().clamp(1e-6, 1024.0)
+}
+
 fn stroke_bent(sc: &mut Scratch, st: &State, f: &mut impl FnMut(Draw<'_>)) {
     let p = &st.paint;
     sc.mesh.clear();
     sc.mesh.fringe = 0.0;
-    sc.mesh.tol = tess::TOLERANCE / st.m.stretch().max(1e-6);
+    sc.mesh.tol = tess::TOLERANCE / bend(&st.m);
     for &(a, b, closed) in &sc.ranges {
         sc.mesh
             .stroke(&sc.contour[a..b], p.width, closed, p.cap, p.join);
@@ -1917,7 +1985,7 @@ fn stroke_bent(sc: &mut Scratch, st: &State, f: &mut impl FnMut(Draw<'_>)) {
     }
     sc.mesh.clear();
     let tris: Vec<&[tess::P]> = sc.dev.chunks_exact(3).collect();
-    if let Some(rect) = cover(&tris, st.clip, false, &mut sc.acc, &mut sc.mask) {
+    if let Some(rect) = cover(&tris, st.clip, false, &mut sc.acc, &mut sc.mask, &mut sc.work) {
         let id = sc.cache.mask(rect, &sc.mask);
         if let Some(fill) = fill_of(st, &mut sc.baked) {
             f(Draw::Mask {
@@ -1958,6 +2026,7 @@ fn cover(
     even_odd: bool,
     acc: &mut Vec<f32>,
     out: &mut Vec<u8>,
+    work: &mut u64,
 ) -> Option<IRect> {
     if contours.is_empty() {
         return None;
@@ -1966,6 +2035,10 @@ fn cover(
     if r.is_empty() {
         return None;
     }
+    let points: usize = contours.iter().map(|c| c.len()).sum();
+    // (each edge is worked out on the rows it crosses: at most all of them)
+    let rows = (r.y1 - r.y0) as u64;
+    *work += (r.x1 - r.x0) as u64 * rows + points as u64 * rows.min(64);
     mask::coverage(contours, r, even_odd, acc, out);
     Some(r)
 }
@@ -2341,7 +2414,7 @@ fn draw_path(
             sc.mesh.clear();
             sc.mesh.fill_convex(fills[0]);
             emit_mesh(sc, st, f);
-        } else if let Some(rect) = cover(&fills, st.clip, even_odd, &mut sc.acc, &mut sc.mask) {
+        } else if let Some(rect) = cover(&fills, st.clip, even_odd, &mut sc.acc, &mut sc.mask, &mut sc.work) {
             let id = sc.cache.mask(rect, &sc.mask);
             if let Some(fill) = fill_of(st, &mut sc.baked) {
                 f(Draw::Mask {
@@ -2363,7 +2436,7 @@ fn draw_path(
                 emit_mesh(sc, st, f);
             }
             None => {
-                let tol = mask::TOLERANCE / st.m.stretch().max(1e-6);
+                let tol = mask::TOLERANCE / bend(&st.m);
                 flatten(
                     words,
                     &Matrix::IDENTITY,
@@ -2690,9 +2763,30 @@ pub struct Scratch {
     dry: bool,
     to_play: Vec<PlayClip>,
     frame: u64,
+    /// pictures being made now, inside one another; their pixels this
+    /// render ([`PICTURE_DEPTH`], [`PICTURE_PIXELS`])
+    pictures: usize,
+    picture_px: usize,
+    /// the work done this render ([`WORK_MAX`])
+    work: u64,
 }
 
 impl Scratch {
+    /// Whether a picture of `px` pixels may be made now (counted if so).
+    fn picture(&mut self, px: usize) -> bool {
+        let n = self.picture_px.saturating_add(px.saturating_mul(3));
+        let ok = self.pictures < PICTURE_DEPTH && n <= PICTURE_PIXELS;
+        if ok {
+            self.picture_px = n;
+        }
+        ok
+    }
+
+    /// The work the last render did ([`WORK_MAX`]).
+    pub fn work(&self) -> u64 {
+        self.work
+    }
+
     pub fn cache(&self) -> &Cache {
         &self.cache
     }
@@ -2843,7 +2937,7 @@ impl<'a> Iterator for Ops<'a> {
             ),
             op::TEXT => {
                 let n = arg(5)? as usize;
-                let words = w.get(i + 6..i + 6 + n.div_ceil(4))?;
+                let words = w.get(i + 6..n.div_ceil(4).checked_add(i + 6)?)?;
                 // SAFETY: the words' own memory as bytes (little-endian:
                 // the packing's order), within them (n <= 4 x words).
                 let bytes = unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, n) };
@@ -2891,7 +2985,8 @@ impl<'a> Iterator for Ops<'a> {
                 0 => (Op::Shader(None), 2),
                 n => {
                     let [x0, y0, x1, y1] = fs(2)?;
-                    let stops = w.get(i + 6..i + 6 + 2 * n)?;
+                    // (checked: a count is anything, `usize` 32 bits on a board)
+                    let stops = w.get(i + 6..n.checked_mul(2)?.checked_add(i + 6)?)?;
                     if stops
                         .chunks_exact(2)
                         .any(|s| !f32::from_bits(s[1]).is_finite())
@@ -2925,7 +3020,7 @@ impl<'a> Iterator for Ops<'a> {
             op::LINE => (Op::Line(fs(1)?), 5),
             op::PATH | op::CLIP_PATH => {
                 let n = arg(2)? as usize;
-                let words = w.get(i + 3..i + 3 + n)?;
+                let words = w.get(i + 3..n.checked_add(i + 3)?)?;
                 let even_odd = arg(1)? & 1 != 0;
                 let op = match w[i] {
                     op::PATH => Op::Path { even_odd, words },

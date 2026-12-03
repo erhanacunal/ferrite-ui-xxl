@@ -678,6 +678,7 @@ dependencies = [
 name = "ferrite-cc"
 version = "0.1.0"
 dependencies = [
+ "ferrite-abi",
  "ferrite-audio",
  "ferrite-format",
  "ferrite-gfx",

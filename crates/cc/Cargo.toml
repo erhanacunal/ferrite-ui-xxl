@@ -16,6 +16,7 @@ path = "src/main.rs"
 ferrite-format = { path = "../format" }
 # `fr run --prof`: the opcode profile
 ferrite-vm = { path = "../vm", features = ["prof"] }
+ferrite-abi = { path = "../abi", features = ["msg"] }
 # `fr run --screen`: the last frame played into an image
 ferrite-gfx = { path = "../gfx" }
 # the sim (`sim.rs`, `fr sim`): the window manager and its compositor

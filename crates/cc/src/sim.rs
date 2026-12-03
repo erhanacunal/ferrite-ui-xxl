@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 
 use ferrite_format::{Module, window};
 use ferrite_gfx::{List, Picture, Scratch, Surface};
+use ferrite_abi::msg::Event;
+use ferrite_vm::System as _;
 use ferrite_vm::{Bases, Fault, FaultAt, Heap, Host, Limits, Native, Natives, PackageInfo, Slice, Vm};
 use ferrite_wm::{Anim, Manager, Scene};
 
@@ -171,6 +173,10 @@ struct Proc {
     /// its window's pixels (its kind's size) and the player's cache
     pixels: Vec<u32>,
     scratch: Scratch,
+    /// its frames as words, as the board's go ([`ferrite_gfx::wire`]):
+    /// the process's side, the display's
+    encoder: ferrite_gfx::wire::Encoder,
+    decoder: ferrite_gfx::wire::Decoder,
     shown: bool,
     inset: i32,
     /// it doesn't run: an app while the recent apps show (the board's
@@ -287,6 +293,9 @@ impl Sim {
         let (w, h) = self.wm.size(kind);
         vm.screen = (w as u32, h as u32);
         vm.start().map_err(|f| fault_text(&vm, f))?;
+        for line in system_view(|s| core::mem::take(&mut s.log)) {
+            self.say(format!("[{pid}] {line}"));
+        }
         self.procs.push(Proc {
             pid,
             app: id.into(),
@@ -299,6 +308,8 @@ impl Sim {
             window: false,
             pixels: vec![0; (w * h) as usize],
             scratch: Scratch::default(),
+            encoder: Default::default(),
+            decoder: Default::default(),
             shown: true,
             inset: 0,
             frozen: false,
@@ -465,27 +476,43 @@ impl Sim {
         p.vm.now = now;
         p.vm.vsync = self.next_vsync.saturating_sub(FRAME_US);
         p.vm.frame_us = FRAME_US;
-        for (what, arg, text) in p.mail.drain(..) {
-            p.vm.deliver(what, arg, text.as_deref());
+        // what came for it, as bytes (as the board's mail)
+        let events: Vec<Event> = (p.mail.drain(..))
+            .map(|(what, arg, text)| Event::Message(what, arg, text, now))
+            .chain(p.net.drain(..).map(|(id, outcome)| Event::Http(id, outcome)))
+            .collect();
+        if !events.is_empty() {
+            for e in Event::decode_all(&Event::encode_all(&events)).unwrap_or_default() {
+                match e {
+                    Event::Message(what, arg, text, at) => {
+                        p.vm.deliver_at(what, arg, text.as_deref(), at);
+                    }
+                    Event::Http(id, outcome) => {
+                        p.vm.http_done(id, outcome);
+                    }
+                    Event::Window(..) => {}
+                }
+            }
         }
-        for (id, outcome) in p.net.drain(..) {
-            p.vm.http_done(id, outcome);
-        }
-        let mut console = Console {
-            now,
-            log: Vec::new(),
-        };
+        let mut console = Console { now };
         let r = p.vm.resume(&mut console, SLICE);
+        let mut bad = None;
         if let Some(f) = p.vm.take_frame() {
-            p.frame = Some(f);
-            p.window = true;
+            match p.decoder.decode(&p.encoder.encode(&f)) {
+                Ok(f) => {
+                    p.frame = Some(f);
+                    p.window = true;
+                }
+                Err(e) => bad = Some(format!("its frame refused: {e:?}")),
+            }
         }
         let pid = p.pid;
-        for line in console.log {
+        for line in system_view(|s| core::mem::take(&mut s.log)) {
             self.say(format!("[{pid}] {line}"));
         }
         let p = &mut self.procs[i];
         let result = match r {
+            _ if let Some(b) = bad => b,
             Ok(Slice::Yield) => {
                 p.wake = now;
                 return;
@@ -722,6 +749,8 @@ struct SystemView {
     last_sound: u32,
     /// the process running now: who a call through [`SIM_CLIENT`] is from
     caller: u32,
+    /// its `Ferrite.Debug` lines this turn (`System::log`)
+    log: Vec<String>,
     mixed_at: u64,
     /// `Ferrite.Clipboard` (every app's)
     clip: Option<String>,
@@ -945,6 +974,10 @@ impl ferrite_vm::System for SimSystem {
         })
     }
 
+    fn log(&self, _pid: u32, text: &str) {
+        system_view(|s| s.log.push(text.into()));
+    }
+
     fn send(&self, to: u32, what: i32, arg: i32, text: Option<&str>) -> bool {
         system_view(|s| {
             let known = s.running.iter().any(|r| r.0 == to);
@@ -1076,11 +1109,10 @@ impl ferrite_vm::System for SimSystem {
     }
 }
 
-/// The natives of the sim's processes: `Ferrite.Debug`'s, into the log.
+/// The natives of the sim's processes: `Ferrite.Debug`'s, to the system ([`System::log`]).
 #[derive(Default)]
 struct Console {
     now: u64,
-    log: Vec<String>,
 }
 
 const PRINT: u32 = 1;
@@ -1102,7 +1134,7 @@ impl Host for Console {
     fn call(&mut self, id: u32, args: &[u32], heap: &mut Heap) -> Result<u32, Fault> {
         match id {
             PRINT => {
-                self.log.push((args[0] as i32).to_string());
+                SIM_CLIENT.log(0, &(args[0] as i32).to_string());
                 Ok(0)
             }
             LOG => {
@@ -1110,7 +1142,7 @@ impl Host for Console {
                     0 => Some(String::new()),
                     h => ferrite_vm::read_str(heap, h),
                 };
-                self.log.push(text.ok_or(Fault::BadAccess)?);
+                SIM_CLIENT.log(0, &text.ok_or(Fault::BadAccess)?);
                 Ok(0)
             }
             MICROS => Ok(self.now as u32),

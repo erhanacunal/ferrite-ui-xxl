@@ -19,6 +19,7 @@ use core::task::Poll;
 
 use embassy_executor::Spawner;
 use embassy_time::{Instant, Timer};
+use ferrite_abi::msg::Event;
 use ferrite_vm::{Fault, FaultAt, Heap, Host, Limits, Slice, Vm};
 
 use crate::hal::{Mct, SpinLock, cpu, cpufreq, soc};
@@ -34,6 +35,10 @@ struct Proc {
     vm: Vm,
     /// MCT counts spent in its slices
     busy: u64,
+    /// its frames as words ([`ferrite_gfx::wire`]): the process's side (to be in user mode), the
+    /// kernel's (what it has of the process's lists and images)
+    encoder: ferrite_gfx::wire::Encoder,
+    decoder: ferrite_gfx::wire::Decoder,
 }
 
 /// The clipboard (`Ferrite.Clipboard`): every app's, any core's.
@@ -136,7 +141,6 @@ async fn process_task(mut p: Proc, mct: Mct, at: usize) {
     // the MCT's count (embassy's `Instant` is it in µs)
     let mut t = mct.count();
     let result = loop {
-        let tagged = RUNNING.load(Ordering::Relaxed) > 1;
         // (no await from here to the next turn: no other process runs on this core meanwhile)
         set_caller(p.pid);
         p.vm.now = t / COUNTS_PER_US;
@@ -152,22 +156,31 @@ async fn process_task(mut p: Proc, mct: Mct, at: usize) {
             t = mct.count();
             continue;
         }
+        // its mail as bytes (what the process will take by a call): its window's state first
         let mail = procs::take(p.pid, &mut seen);
-        if let Some((shown, top)) = mail.state {
-            // its window on the screen or not, and what covers its top
-            p.vm.hold_frames(!shown);
-            if p.vm.insets[1] != top {
-                p.vm.insets[1] = top;
-                p.vm.deliver(INSETS, top as i32, None);
-            }
-        }
-        for m in mail.msgs {
-            match m.http {
-                Some((id, outcome)) => {
-                    p.vm.http_done(id, outcome);
-                }
-                None => {
-                    p.vm.deliver_at(m.what, m.arg, m.text.as_deref(), m.at);
+        let events: Vec<Event> = (mail.state.map(|(shown, top)| Event::Window(shown, top)).into_iter())
+            .chain(mail.msgs.into_iter().map(|m| match m.http {
+                Some((id, outcome)) => Event::Http(id, outcome),
+                None => Event::Message(m.what, m.arg, m.text, m.at),
+            }))
+            .collect();
+        if !events.is_empty() {
+            for e in Event::decode_all(&Event::encode_all(&events)).unwrap_or_default() {
+                match e {
+                    Event::Window(shown, top) => {
+                        // its window on the screen or not, and what covers its top
+                        p.vm.hold_frames(!shown);
+                        if p.vm.insets[1] != top {
+                            p.vm.insets[1] = top;
+                            p.vm.deliver(INSETS, top as i32, None);
+                        }
+                    }
+                    Event::Http(id, outcome) => {
+                        p.vm.http_done(id, outcome);
+                    }
+                    Event::Message(what, arg, text, at) => {
+                        p.vm.deliver_at(what, arg, text.as_deref(), at);
+                    }
                 }
             }
         }
@@ -175,12 +188,15 @@ async fn process_task(mut p: Proc, mct: Mct, at: usize) {
         p.vm.vsync = procs::VSYNC_US.load(Ordering::Acquire);
         p.vm.frame_us = u64::from(procs::FRAME_US.load(Ordering::Relaxed));
         let r =
-            p.vm.resume(&mut Console { pid: p.pid, tagged }, procs::CHUNK);
+            p.vm.resume(&mut Console, procs::CHUNK);
         let end = mct.count();
         p.busy += end - t;
         t = end;
         if let Some(frame) = p.vm.take_frame() {
-            procs::show(p.pid, frame);
+            match p.decoder.decode(&p.encoder.encode(&frame)) {
+                Ok(frame) => procs::show(p.pid, frame),
+                Err(e) => break alloc::format!("its frame refused: {e:?}"),
+            }
         }
         if p.vm.idle_collections != idle {
             idle = p.vm.idle_collections;
@@ -362,6 +378,8 @@ fn spawn(pid: u32, app: &str, mct: Mct) -> Result<Proc, String> {
         app: app.into(),
         vm,
         busy: 0,
+        encoder: Default::default(),
+        decoder: Default::default(),
     })
 }
 
@@ -419,20 +437,23 @@ fn print_profile(vm: &Vm) {
     }
 }
 
-/// `Ferrite.Debug` on the console and the log ring (`apps::Board` resolves
-/// them), for process `pid` (its lines tagged when `tagged`).
-struct Console {
-    pid: u32,
-    tagged: bool,
-}
+/// `Ferrite.Debug` (`apps::Board` resolves them): its lines to the system ([`log`]).
+struct Console;
 
 impl Console {
     fn line(&self, text: core::fmt::Arguments<'_>) {
-        if self.tagged {
-            say!("[{}] {text}", self.pid);
-        } else {
-            say!("{text}");
-        }
+        use ferrite_vm::System;
+        CLIENT.log(0, &alloc::format!("{text}"));
+    }
+}
+
+/// A line of process `pid`'s `Ferrite.Debug`: on the console and in the log ring, tagged `[pid]`
+/// while several run.
+pub fn log(pid: u32, text: &str) {
+    if RUNNING.load(Ordering::Relaxed) > 1 {
+        say!("[{pid}] {text}");
+    } else {
+        say!("{text}");
     }
 }
 

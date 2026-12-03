@@ -91,7 +91,7 @@ pub fn inscribed(poly: &[P]) -> Option<[i32; 4]> {
         if r - l < 16.0 {
             continue;
         }
-        let area = (r - l) as i64 * (yb - ya) as i64;
+        let area = ((r - l) as i64).saturating_mul((yb - ya) as i64);
         if area > most {
             most = area;
             best = Some([l as i32, ya as i32, r as i32, yb as i32]);
@@ -105,7 +105,7 @@ pub fn inscribed(poly: &[P]) -> Option<[i32; 4]> {
 pub fn segments(r: f32, sweep: f32, tol: f32) -> usize {
     let sweep = sweep.abs();
     if r <= tol {
-        return ((sweep / (core::f32::consts::PI / 2.0)) as usize).max(1);
+        return ((sweep / (core::f32::consts::PI / 2.0)) as usize).clamp(1, 1024);
     }
     let step = 2.0 * acosf(1.0 - tol / r);
     (ceilf(sweep / step) as usize).clamp(1, 1024)
@@ -297,6 +297,9 @@ fn join_steps(join: Join, a: P, b: P, r: f32, tol: f32) -> usize {
     }
 }
 
+/// The most triangles a mesh takes.
+pub const TRIS_MAX: usize = 256 * 1024;
+
 /// Triangles in `tris` (three [`Vtx`] each), with scratch room.
 #[derive(Debug)]
 pub struct Mesh {
@@ -342,7 +345,16 @@ impl Mesh {
         self.inside = None;
     }
 
+    /// It has as many triangles as it takes ([`TRIS_MAX`]).
+    pub fn full(&self) -> bool {
+        self.tris.len() >= 3 * TRIS_MAX
+    }
+
     fn tri(&mut self, a: Vtx, b: Vtx, c: Vtx) {
+        // (a shape of more is a list's mistake, or its malice: cut short)
+        if self.tris.len() >= 3 * TRIS_MAX {
+            return;
+        }
         self.tris.extend_from_slice(&[a, b, c]);
     }
 
@@ -563,6 +575,9 @@ impl Mesh {
         }
         // the joints' outsides: a fan from the inside corner
         for i in 0..n {
+            if self.full() {
+                break;
+            }
             let Some((na, nb, o)) = joint(i) else {
                 continue;
             };
