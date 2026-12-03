@@ -543,7 +543,8 @@ Steps (each measured on the phone):
 
 ## Processes isolated by the MMU (design, 2026-12-03)
 
-Not built: phase 8. Today a process is isolated only by its bytecode
+Being built: phase 8 (steps 1-2 done, "Progress" at the end of this
+section). Until it is done a process is isolated only by its bytecode
 being checked (`link.rs`); everything runs in SVC mode in one address
 space. To run native code (an app's own `.so`, Android's NDK) the
 isolation has to be the hardware's, as Android's is: each process in
@@ -725,6 +726,26 @@ phone follows once the tablet runs it (step 9).
   `unmap`, `translate`, `activate`; ASID 0 reserved, switched through
   it; dropped while active on another core panics). In the Non-secure
   world `CPSR.F` stays masked in user mode (`SCR.FW`): no FIQs used.
+- 2026-12-03, step 2 done (tablet, feature `user`): `crates/abi` (the
+  calls, the layout: the image at `0x2000_0000`, the stack under
+  `0x3FF0_0000`, the shared page at `0x3FFF_F000`; `Shared`, the clocks
+  under a sequence count; `elf`, a checked `ET_EXEC` reader, host tests);
+  `user/` (its own workspace: `ferrite-sys`, a program's start, the
+  calls, `println!`, panics; `user.ld` puts code, constants and data on
+  pages of their own; the test programs `hello`, `spin`, `crash`), built
+  by the firmware's `build.rs` (a cargo of its own, the firmware's
+  environment taken off) into `PROGRAMS`; `bsp/common/userland.rs`: a
+  page pool (16 MiB pieces of the heap), `Space` (the HAL's table and
+  the pages it owns; `copy_in` / `copy_out` by the physical pages, only
+  what the process could itself), the loader, the calls (`EXIT`, `LOG`,
+  `TIME`, `SLEEP`, `YIELD`, `MAP`, `UNMAP`, `PROTECT`: made executable,
+  the caches synced), the clocks written at each vsync, the local
+  timer's 2 ms tick on CPU1-2 while user code runs (a 5 ms turn), the
+  process in `procs`' table (`Run::program`), `POST /api/exec?name=`.
+  On the tablet: `hello` all its checks (code written then run, twice),
+  loaded in ~0.4 ms; `crash` stopped alone (a data abort at the
+  kernel's address); `spin` 3 s without a call beside the status bar on
+  CPU1, which went on, the API answering.
 - FreeType twice (process and kernel) or measuring by a call.
 - The rules in `CLAUDE.md` once switched: "the VM must stay memory-safe
   on any module" protects a process from itself only; kept anyway.

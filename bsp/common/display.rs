@@ -306,6 +306,8 @@ pub fn vsync_began(t: u64) -> bool {
         let p = procs::FRAME_US.load(Ordering::Relaxed);
         procs::FRAME_US.store((p * 7 + dt as u32 + 4) / 8, Ordering::Relaxed);
     }
+    #[cfg(feature = "user")]
+    crate::userland::publish_clocks();
     VSYNC.signal(());
     let second = (t / 1_000_000) as u32;
     if STORM_FROM.swap(second, Ordering::Relaxed) != second {

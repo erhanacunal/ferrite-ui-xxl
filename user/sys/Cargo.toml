@@ -1,0 +1,9 @@
+[package]
+name = "ferrite-sys"
+description = "A user-mode program's start, its calls to the kernel, printing, panics"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+ferrite-abi = { path = "../../crates/abi" }

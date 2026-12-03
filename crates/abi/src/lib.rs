@@ -1,0 +1,209 @@
+//! What a process in user mode and the kernel agree on (docs/plan.md, "Processes isolated by
+//! the MMU"): where things are in a process's addresses, the calls (`svc #0`), their errors,
+//! the page the kernel shares with every process, and the programs' format (ELF, [`elf`]).
+//!
+//! # A call
+//!
+//! The number in r7, the arguments in r0-r5, `svc #0`; the result in r0 (r1 too for 64 bits),
+//! every other register as it was. A result below 0 is an error ([`Error`]), as Linux's EABI.
+
+#![no_std]
+
+pub mod elf;
+
+/// A page of a process's memory.
+pub const PAGE_SIZE: usize = 4096;
+/// The user window, where a process's pages are (the HAL's `mmu::USER_START` / `USER_END`).
+pub const USER_START: usize = 0x2000_0000;
+/// Its end.
+pub const USER_END: usize = 0x4000_0000;
+/// Where a program's image is linked: the window's start.
+pub const IMAGE_START: usize = USER_START;
+/// The page the kernel shares with every process, read only ([`Shared`]): the window's last.
+pub const SHARED_VA: usize = USER_END - PAGE_SIZE;
+/// The stack's top: the stack pointer a program starts with. The page under it is mapped, the
+/// one above unmapped (a guard), as is the one under the stack's bottom.
+pub const STACK_TOP: usize = 0x3FF0_0000;
+/// The stack's size, mapped when the program starts.
+pub const STACK_SIZE: usize = 256 * 1024;
+/// What a process may map with [`call::MAP`] at most, in all.
+pub const MAP_LIMIT: usize = 256 * 1024 * 1024;
+
+/// The calls: their numbers (r7).
+pub mod call {
+    /// Ends the process: r0 its exit code. Doesn't return.
+    pub const EXIT: u32 = 1;
+    /// A line (or several) for the log: r0 the bytes' address, r1 their count (at most 4096).
+    pub const LOG: u32 = 2;
+    /// The time since boot in µs: r0 the low word, r1 the high.
+    pub const TIME: u32 = 3;
+    /// Waits until the time (µs since boot) r0 (low), r1 (high), or a message.
+    pub const SLEEP: u32 = 4;
+    /// Lets the others on its core run first.
+    pub const YIELD: u32 = 5;
+    /// Maps fresh zeroed pages: r0 the address (a page's), r1 the length (whole pages), r2 the
+    /// access ([`super::prot`]). None of them may be mapped already.
+    pub const MAP: u32 = 6;
+    /// Unmaps pages it mapped: r0 the address, r1 the length.
+    pub const UNMAP: u32 = 7;
+    /// Changes what it may do with its pages: r0 the address, r1 the length, r2 the access.
+    /// Made executable, they are the instruction caches' from then on (written data reaches
+    /// the code).
+    pub const PROTECT: u32 = 8;
+}
+
+/// A page's access for [`call::MAP`] and [`call::PROTECT`]: read always; write or run, never
+/// both.
+pub mod prot {
+    /// Read only.
+    pub const READ: u32 = 0;
+    /// Read and write.
+    pub const WRITE: u32 = 1;
+    /// Read and run.
+    pub const EXEC: u32 = 2;
+}
+
+/// A call's error: its result, below 0 (Linux's numbers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum Error {
+    /// Too little memory, or more than the process may have.
+    NoMemory = -12,
+    /// An address the process can't read (or write, where the call writes).
+    Fault = -14,
+    /// A page is mapped there already, or isn't where it must be.
+    Exists = -17,
+    /// An argument out of range.
+    Invalid = -22,
+    /// No such call.
+    NoCall = -38,
+}
+
+impl Error {
+    /// The error a call's result is, if it is one.
+    pub fn of(result: i32) -> Option<Error> {
+        Some(match result {
+            -12 => Error::NoMemory,
+            -14 => Error::Fault,
+            -17 => Error::Exists,
+            -22 => Error::Invalid,
+            -38 => Error::NoCall,
+            _ => return None,
+        })
+    }
+}
+
+/// The page every process reads at [`SHARED_VA`] and the kernel writes: the clocks, read
+/// without a call. Its words change together: `seq` is odd while they change, and changed
+/// after; a reader reads again while it was odd or not the same before and after
+/// ([`Shared::read`]).
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct Shared {
+    /// Odd while the kernel writes.
+    pub seq: u32,
+    /// The time from one frame to the next (µs).
+    pub frame_us: u32,
+    /// When the last vsync began (µs since boot; 0: none known), low word.
+    pub vsync_lo: u32,
+    /// The high word.
+    pub vsync_hi: u32,
+    /// The wall clock's offset from the time since boot (µs; since 2000-01-01 UTC, the system's epoch), low word.
+    pub wall_lo: u32,
+    /// The high word.
+    pub wall_hi: u32,
+}
+
+/// What [`Shared`] says, read whole.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Clocks {
+    /// The time from one frame to the next (µs).
+    pub frame_us: u32,
+    /// When the last vsync began (µs since boot; 0: none known).
+    pub vsync_us: u64,
+    /// The wall clock: the time since boot plus this is µs since 2000-01-01 UTC (the system's epoch, `clock.rs`).
+    pub wall_offset_us: i64,
+}
+
+impl Shared {
+    /// Reads `page`'s words, consistent with each other.
+    ///
+    /// # Safety
+    ///
+    /// `page` points at a [`Shared`] that stays mapped.
+    pub unsafe fn read(page: *const Shared) -> Clocks {
+        use core::ptr::{addr_of, read_volatile};
+        use core::sync::atomic::{Ordering, fence};
+        loop {
+            // SAFETY: the caller's.
+            unsafe {
+                let seq = read_volatile(addr_of!((*page).seq));
+                fence(Ordering::Acquire);
+                let c = Clocks {
+                    frame_us: read_volatile(addr_of!((*page).frame_us)),
+                    vsync_us: u64::from(read_volatile(addr_of!((*page).vsync_lo)))
+                        | u64::from(read_volatile(addr_of!((*page).vsync_hi))) << 32,
+                    wall_offset_us: (u64::from(read_volatile(addr_of!((*page).wall_lo)))
+                        | u64::from(read_volatile(addr_of!((*page).wall_hi))) << 32)
+                        as i64,
+                };
+                fence(Ordering::Acquire);
+                if seq & 1 == 0 && read_volatile(addr_of!((*page).seq)) == seq {
+                    return c;
+                }
+            }
+        }
+    }
+
+    /// Writes `c` into `page`. One writer at a time.
+    ///
+    /// # Safety
+    ///
+    /// `page` points at a [`Shared`] only this writes.
+    pub unsafe fn write(page: *mut Shared, c: Clocks) {
+        use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
+        use core::sync::atomic::{Ordering, fence};
+        // SAFETY: the caller's.
+        unsafe {
+            let seq = read_volatile(addr_of!((*page).seq)) | 1;
+            write_volatile(addr_of_mut!((*page).seq), seq);
+            fence(Ordering::Release);
+            write_volatile(addr_of_mut!((*page).frame_us), c.frame_us);
+            write_volatile(addr_of_mut!((*page).vsync_lo), c.vsync_us as u32);
+            write_volatile(addr_of_mut!((*page).vsync_hi), (c.vsync_us >> 32) as u32);
+            write_volatile(addr_of_mut!((*page).wall_lo), c.wall_offset_us as u32);
+            write_volatile(addr_of_mut!((*page).wall_hi), (c.wall_offset_us as u64 >> 32) as u32);
+            fence(Ordering::Release);
+            write_volatile(addr_of_mut!((*page).seq), seq.wrapping_add(1));
+        }
+    }
+}
+
+const _: () = assert!(size_of::<Shared>() <= PAGE_SIZE);
+const _: () = assert!(STACK_TOP + PAGE_SIZE <= SHARED_VA && STACK_TOP - STACK_SIZE > USER_START);
+const _: () = assert!(STACK_TOP.is_multiple_of(PAGE_SIZE) && STACK_SIZE.is_multiple_of(PAGE_SIZE));
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_round_trip() {
+        let mut s = Shared::default();
+        let c = Clocks { frame_us: 16_667, vsync_us: 0x1_2345_6789, wall_offset_us: -5 };
+        // SAFETY: a local page.
+        unsafe { Shared::write(&mut s, c) };
+        assert_eq!(s.seq % 2, 0);
+        // SAFETY: as above.
+        assert_eq!(unsafe { Shared::read(&s) }, c);
+    }
+
+    #[test]
+    fn errors() {
+        for e in [Error::NoMemory, Error::Fault, Error::Exists, Error::Invalid, Error::NoCall] {
+            assert_eq!(Error::of(e as i32), Some(e));
+        }
+        assert_eq!(Error::of(0), None);
+    }
+
+}

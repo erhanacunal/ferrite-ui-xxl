@@ -1,0 +1,8 @@
+[package]
+name = "ferrite-abi"
+description = "What a process in user mode and the kernel agree on: calls, addresses, the shared page, ELF"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]

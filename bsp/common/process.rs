@@ -52,7 +52,18 @@ pub async fn control_task(spawner: Spawner, core: usize) {
     spawner.spawn(standby::park_task(core).unwrap());
     let mct = Mct::new();
     loop {
-        let procs::Run { pid, app } = procs::RUNS[at].receive().await;
+        let procs::Run { pid, app, program } = procs::RUNS[at].receive().await;
+        if program {
+            #[cfg(feature = "user")]
+            let r = crate::userland::spawn(spawner, pid, &app, at);
+            #[cfg(not(feature = "user"))]
+            let r: Result<(), String> = Err(String::from("no user mode on this board"));
+            if let Err(e) = r {
+                say!("[{pid}] {e}");
+                procs::ended(pid, 0, e);
+            }
+            continue;
+        }
         let r = spawn(pid, &app, mct)
             .and_then(|p| process_task(p, mct, at).map_err(|_| String::from("too many processes")));
         match r {
@@ -194,7 +205,7 @@ async fn process_task(mut p: Proc, mct: Mct, at: usize) {
 const INSETS: i32 = -6;
 
 /// Until `t` (µs; MAX: no time), a message for process `pid` or its kill.
-async fn wake(pid: u32, t: u64) {
+pub(crate) async fn wake(pid: u32, t: u64) {
     let mut timer = (t != u64::MAX).then(|| Timer::at(Instant::from_micros(t)));
     core::future::poll_fn(|cx| {
         if procs::poll_wake(pid, cx.waker()) {
@@ -257,7 +268,7 @@ impl ferrite_vm::Files for BoardFiles {
 static FILES: BoardFiles = BoardFiles;
 
 /// Wakes itself once: the task goes to the end of the run queue.
-async fn yield_now() {
+pub(crate) async fn yield_now() {
     let mut yielded = false;
     core::future::poll_fn(|cx| {
         if yielded {

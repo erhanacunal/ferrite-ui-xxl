@@ -11,10 +11,15 @@
 // bundle.bin: count u32, then each module (dependencies first, the
 // system's, the app last): length u32 + its `.frx` bytes.
 //
+// With feature `user`: the programs of `user/` (built for user mode by a
+// cargo of their own) into `programs.rs`, `PROGRAMS` (name, ELF bytes):
+// what `POST /api/exec?name=` runs (`userland.rs`).
+//
 // Then the board's own step (`board`, defined by the BSP's `build.rs`
 // before it includes this): the phone's GPU programs and blobs.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::{env, fs};
 
 use ferrite_cc::package::{Libraries, build_package, requires_ids};
@@ -91,7 +96,53 @@ fn main() {
         "cargo:rustc-env=FERRITE_APP_ID={} v{} ({label})",
         man.id, man.version
     );
+    if env::var_os("CARGO_FEATURE_USER").is_some() {
+        user_programs(&root, &out);
+    }
     board(&out);
+}
+
+/// `user/`'s programs built (release, their own target directory under
+/// `out`), listed in `programs.rs`.
+fn user_programs(root: &Path, out: &Path) {
+    let user = root.join("user");
+    println!("cargo:rerun-if-changed={}", user.display());
+    println!("cargo:rerun-if-changed={}", root.join("crates/abi").display());
+    let target = out.join("user");
+    let mut cargo = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cargo
+        .current_dir(&user)
+        .args(["build", "--release", "--target-dir"])
+        .arg(&target);
+    // (none of the firmware's own build: its target, flags, build-std)
+    for (k, _) in env::vars_os() {
+        let k = k.to_string_lossy().into_owned();
+        if k.starts_with("CARGO_") && k != "CARGO_HOME" || k == "RUSTFLAGS" || k.starts_with("RUSTC") {
+            cargo.env_remove(&k);
+        }
+    }
+    let status = cargo.status().expect("run cargo for user/");
+    if !status.success() {
+        fail(format!("user/ didn't build ({status})"));
+    }
+    let bins = target.join("armv7a-none-eabihf/release");
+    let mut names: Vec<String> = fs::read_dir(user.join("tests/src/bin"))
+        .expect("user/tests/src/bin")
+        .filter_map(|e| {
+            let p = e.ok()?.path();
+            (p.extension()? == "rs").then(|| p.file_stem().unwrap().to_string_lossy().into_owned())
+        })
+        .collect();
+    names.sort();
+    let mut src = String::from(
+        "/// The programs of `user/` (build.rs): name, ELF.\npub static PROGRAMS: &[(&str, &[u8])] = &[\n",
+    );
+    for n in &names {
+        let elf = bins.join(n).display().to_string();
+        src += &format!("    ({n:?}, include_bytes!({elf:?})),\n");
+    }
+    src += "];\n";
+    fs::write(out.join("programs.rs"), src).expect("write programs.rs");
 }
 
 fn fail(e: String) -> ! {

@@ -1,0 +1,21 @@
+# Programs that run in user mode on the boards (docs/plan.md, "Processes isolated by the MMU"):
+# their own workspace, built for the board only (.cargo/config.toml), by the firmware's build
+# script, which carries them in its image.
+[workspace]
+resolver = "3"
+members = ["sys", "tests"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = false
+
+[profile.dev]
+panic = "abort"

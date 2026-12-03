@@ -1,0 +1,7 @@
+# User programs: the built-in target (its prebuilt core), linked at the user window's start by
+# sys/user.ld (sys's build script puts it on the linker's search path).
+[build]
+target = "armv7a-none-eabihf"
+
+[target.armv7a-none-eabihf]
+rustflags = ["-Clink-arg=-Tuser.ld", "-Ctarget-cpu=cortex-a9"]

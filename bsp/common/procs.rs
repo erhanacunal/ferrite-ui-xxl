@@ -56,10 +56,12 @@ const HISTORY: usize = 16;
 /// The cores processes run on.
 pub const CORES: [usize; 2] = [1, 2];
 
-/// Start package `app` as process `pid`.
+/// Start package `app` as process `pid` (or, `program`, the image's
+/// user-mode program of that name: `userland`).
 pub struct Run {
     pub pid: u32,
     pub app: String,
+    pub program: bool,
 }
 
 /// Per core of [`CORES`]: the runs its control task receives.
@@ -262,6 +264,17 @@ static SHARED: SpinLock<Shared> = SpinLock::new(Shared {
 /// Asks for package `app` to run: its pid, or None when [`MAX`] run or
 /// the requests are full.
 pub fn run(app: &str) -> Option<u32> {
+    start(app, false)
+}
+
+/// Asks for the image's user-mode program `name` to run (`userland`), as
+/// [`run`].
+#[cfg(feature = "user")]
+pub fn run_program(name: &str) -> Option<u32> {
+    start(name, true)
+}
+
+fn start(app: &str, program: bool) -> Option<u32> {
     let mut s = SHARED.lock();
     if s.procs.iter().filter(|p| p.running).count() >= MAX {
         return None;
@@ -273,6 +286,7 @@ pub fn run(app: &str) -> Option<u32> {
         .try_send(Run {
             pid,
             app: app.into(),
+            program,
         })
         .ok()?;
     s.last_pid = pid;

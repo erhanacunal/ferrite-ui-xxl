@@ -24,6 +24,7 @@
 //! | `PUT /api/packages/<id>` | installs a module (`.frx`): read, linked with what it requires (as a run would), saved |
 //! | `DELETE /api/packages/<id>` | removes an installed one (`apps::uninstall`: its processes stopped; refused while another requires it) |
 //! | `POST /api/run?app=<id>` | starts it as a new process (the others keep running); JSON `{"pid": n, "log": position}` |
+//! | `POST /api/exec?name=<program>` | runs one of the image's user-mode programs (`userland`, the tablet's) as a new process; JSON `{"pid": n, "log": position}` |
 //! | `POST /api/stop[?pid=<n>]` | ends that process (or every one) |
 //! | `POST /api/send[?pid=<n>&what=<n>&arg=<n>]` | a message for that process's looper (default: the app in front, a touch the window under it; `what`, `arg` 0), the body its text (none if empty) |
 //! | `POST /api/front?pid=<n>[&anim=slide\|fade\|scale\|none]` | puts that app's window in front (the window manager's `raise`; default: it slides in) |
@@ -1348,6 +1349,7 @@ const SEND_MAX: usize = 4096;
 const USAGE: &str = "GET /api/status | /api/packages | /api/log?from=N | /api/screen[?scale=N]\n\
 PUT /api/packages/<id> (a .frx) | DELETE /api/packages/<id>\n\
 POST /api/run?app=<id> | /api/stop[?pid=N] | /api/boot?app=<id> | /api/restart[?fastboot=1]\n\
+POST /api/exec?name=<program> (a user-mode program of the image)\n\
 POST /api/send[?pid=N&what=N&arg=N] (the body: the text)\n\
 POST /api/front?pid=N[&anim=slide|fade|scale|none] (an app's window in front)\n\
 POST /api/recents (the recent apps; again: back)\n\
@@ -1490,6 +1492,20 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
             }
             let log = out::position();
             match procs::run(&id) {
+                Some(pid) => json(socket, &format!("{{\"pid\": {pid}, \"log\": {log}}}")).await,
+                None => text(socket, "503 Service Unavailable", "too many processes\n").await,
+            }
+        }
+        #[cfg(feature = "user")]
+        ("POST", "/api/exec") => {
+            let name = query(q, "name").unwrap_or("");
+            if !crate::userland::exists(name) {
+                let names: alloc::vec::Vec<&str> = crate::userland::names().collect();
+                let usage = format!("POST /api/exec?name=<program>: {}\n", names.join(", "));
+                return text(socket, "400 Bad Request", &usage).await;
+            }
+            let log = out::position();
+            match procs::run_program(name) {
                 Some(pid) => json(socket, &format!("{{\"pid\": {pid}, \"log\": {log}}}")).await,
                 None => text(socket, "503 Service Unavailable", "too many processes\n").await,
             }

@@ -10,7 +10,10 @@ use exynos_4412_rs::drivers::max77686::Rtc;
 pub use exynos_4412_ext4::ext4_rs;
 pub use exynos_4412_rs::drivers::power::BootMode;
 pub use exynos_4412_rs::drivers::display::Framebuffer;
-pub use exynos_4412_rs::drivers::timer::Mct;
+pub use exynos_4412_rs::drivers::gic::Gic;
+pub use exynos_4412_rs::drivers::timer::{LocalTimer, Mct};
+#[cfg(feature = "user")]
+pub use exynos_4412_rs::{mmu, user};
 pub use exynos_4412_rs::smp::SpinLock;
 pub use exynos_4412_rs::time::DateTime;
 pub use exynos_4412_rs::{cpu, cpufreq, crypto, embassy, heap, print, smp, soc, wpa};

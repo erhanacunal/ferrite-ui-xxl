@@ -62,6 +62,9 @@ mod touch;
 mod wifi;
 #[path = "../../common/version.rs"]
 mod version;
+#[cfg(feature = "user")]
+#[path = "../../common/userland.rs"]
+mod userland;
 #[path = "../../common/battery.rs"]
 mod battery;
 mod buttons;
@@ -96,7 +99,11 @@ extern "C" fn handle_irq(frame: &mut ExceptionFrame) {
     };
     // the display's frame interrupt; CPU0's sampling timer; the MCT
     // (embassy time: every core's timers), the WiFi host wake, …
-    if !screen::on_interrupt(irq.id()) && !sampler::on_interrupt(irq.id(), frame) {
+    #[cfg(feature = "user")]
+    let user_tick = userland::on_interrupt(irq.id());
+    #[cfg(not(feature = "user"))]
+    let user_tick = false;
+    if !user_tick && !screen::on_interrupt(irq.id()) && !sampler::on_interrupt(irq.id(), frame) {
         embassy::on_interrupt(irq.id());
     }
     gic.end_of_interrupt(irq);

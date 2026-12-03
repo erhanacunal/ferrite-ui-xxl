@@ -12,6 +12,8 @@ test = false
 bench = false
 
 [features]
+# Processes in user mode: not yet on the phone (its HAL has no `user`; docs/plan.md, step 9).
+user = []
 # The VM's opcode profile, timed by the cycle counter (printed after the run).
 prof = ["ferrite-vm/prof"]
 

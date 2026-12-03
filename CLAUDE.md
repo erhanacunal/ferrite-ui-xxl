@@ -80,6 +80,14 @@ Working branch: `main`.
   one connection a request. A board's randomness is its own
   (`bsp/common/random.rs`, getrandom's custom backend: the BSPs'
   `.cargo/config.toml` set `getrandom_backend="custom"`).
+- `crates/abi` — what a process in user mode and the kernel agree on
+  (`no_std`; docs/plan.md, "Processes isolated by the MMU"): the calls
+  (`svc #0`, r7 the number), their errors, the user window's layout, the
+  shared page (`Shared`: the clocks), `elf` (a checked `ET_EXEC` reader).
+- `user/` — programs for user mode (their own workspace, the built-in
+  `armv7a-none-eabihf`): `sys` (`ferrite-sys`: `_start`, the calls,
+  `println!`, panics; `user.ld`), `tests` (`hello`, `spin`, `crash`),
+  built by the firmware's `build.rs` into `PROGRAMS` (feature `user`).
 - `crates/vm` — loader / checks (`link.rs`), small methods inlined at
   load (`inline.rs`: straight or branching forward, up to 10
   instructions; faults reported at the module's offsets,
@@ -136,6 +144,10 @@ Working branch: `main`.
   app in front (`ferrite_wm::keys`), F1 home, F2 the recent apps, F3 back; `--release` for the real pace).
 - `bsp/common` — what the boards' firmware share, each BSP including it
   by `#[path]` (`out`, `version`, `build.rs`, `files`: USERDATA's files,
+  `userland` (feature `user`, the tablet's for now: processes in user
+  mode, the HAL's `user`: a page pool, `Space`, the ELF loader, the
+  calls, the clocks' shared page, CPU1-2's tick while user code runs;
+  `POST /api/exec?name=`),
   `apps`, `procs`, `process`: the processes' tasks and `BoardFiles`,
   `clock`, `standby`, `battery` (the board's `fuel.rs` reads), `display`: the tablet's below, the window manager,
   the surfaces, the frames, the planes; `net`, `settings`: the tablet's
