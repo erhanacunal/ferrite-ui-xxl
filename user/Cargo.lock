@@ -73,6 +73,7 @@ dependencies = [
  "ferrite-format",
  "ferrite-gfx",
  "ferrite-sys",
+ "ferrite-text",
  "ferrite-vm",
  "rlsf",
 ]

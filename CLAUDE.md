@@ -171,7 +171,10 @@ Working branch: `main`.
   mode, the HAL's `user`: a page pool (16 MiB pieces, given back when
   empty), `Space`, the ELF loader, the calls, the clocks' shared page,
   CPU1-2's tick while user code runs; `POST /api/exec?name=`;
-  `spawn_vm`: an app run by `RUNTIME` when `process.isolated` is on,
+  `spawn_vm`: an app run by `RUNTIME` when `process.isolated` is on, a
+  copy of the zygote (pid 0: the runtime with the framework linked,
+  frozen at its `ZYGOTE` call; `Space::fork`, pages shared until
+  written, `write_fault`; else `load_vm`),
   the default with user mode (else `process.rs`'s VM in the kernel, the
   phone's): its `BOOT`, its frames decoded, its files only its own
   app's, its calls' time in its busy time and by number at its end),

@@ -14,6 +14,7 @@ ferrite-sys = { path = "../sys" }
 ferrite-abi = { path = "../../crates/abi", features = ["msg"] }
 ferrite-vm = { path = "../../crates/vm" }
 ferrite-gfx = { path = "../../crates/gfx" }
+ferrite-text = { path = "../../crates/text" }
 ferrite-format = { path = "../../crates/format" }
 # TLSF (MIT / Apache-2.0), as the kernel's heap: over pages the process maps
 rlsf = { version = "0.2", default-features = false }

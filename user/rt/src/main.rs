@@ -22,7 +22,7 @@ use ferrite_format::Module;
 use ferrite_sys::abi::call;
 use ferrite_sys::{println, result, syscall4};
 use ferrite_vm::sys::Client;
-use ferrite_vm::{Bases, Fault, Heap, Host, Images, Limits, Native, Natives, Slice, System, Vm};
+use ferrite_vm::{Bases, Fault, Heap, Host, Images, Limits, Native, Natives, Program, Slice, System, Vm};
 
 ferrite_sys::entry!(main);
 
@@ -110,23 +110,86 @@ fn end(result: String, steps: u64) -> ! {
     ferrite_sys::exit(0)
 }
 
-fn main() -> i32 {
-    let t0 = ferrite_sys::time_us();
-    let Some(boot) = Boot::decode(&ask(call::BOOT, 0, 0)) else {
-        end("its boot didn't decode".into(), 0)
-    };
+/// Its `BOOT`, decoded.
+fn boot() -> Boot {
+    match Boot::decode(&ask(call::BOOT, 0, 0)) {
+        Some(b) => b,
+        None => end("its boot didn't decode".into(), 0),
+    }
+}
+
+/// `bytes` as modules.
+fn modules(bytes: &[Vec<u8>]) -> Vec<Module> {
     let mut mods = Vec::new();
-    for b in &boot.modules {
+    for b in bytes {
         match Module::read(b) {
             Ok(m) => mods.push(m),
             Err(e) => end(alloc::format!("a module didn't read: {e:?}"), 0),
         }
     }
-    let had_image = boot.image.is_some();
+    mods
+}
+
+/// The zygote (its `BOOT` names no app): the framework linked, the text engine's face loaded,
+/// then copied by the kernel for each app; in a copy, the app's program on that base and its
+/// `BOOT`.
+fn zygote(boot: Boot) -> (Program, Boot, u64) {
+    let t0 = ferrite_sys::time_us();
+    let first = modules(&boot.modules).into_iter().next().unwrap_or_else(|| end("no framework".into(), 0));
     let mut image = Image { stamp: boot.stamp.clone(), image: boot.image };
-    let prog = match Bases::new().link_with(mods, &mut Console, Some(&mut image)) {
-        Ok(p) => p,
+    let base = match Bases::new().base_of(first, &mut Console, Some(&mut image)) {
+        Ok(b) => b,
         Err(e) => end(e, 0),
+    };
+    // (the default font's face and its usual sizes' metrics: every app draws text)
+    ferrite_text::with(|e| {
+        for px in [12, 14, 16, 20, 24] {
+            e.width("Ferrite 0123456789", px * boot.density as i32);
+        }
+    });
+    println!(
+        "zygote: the framework linked in {} us (heap {} KiB)",
+        ferrite_sys::time_us() - t0,
+        heap::mapped() / 1024
+    );
+    // (returns in each copy)
+    ferrite_sys::syscall(call::ZYGOTE, [0; 3]);
+    let t0 = ferrite_sys::time_us();
+    let boot = boot_app();
+    let mut prog = Program::on(&base);
+    for m in modules(&boot.modules) {
+        let name = m.str(m.name).to_string();
+        if let Err(e) = prog.load(m, &mut Console) {
+            end(alloc::format!("load {name}: {e:?}"), 0);
+        }
+    }
+    (prog, boot, t0)
+}
+
+/// A copy's own `BOOT` (an app's).
+fn boot_app() -> Boot {
+    let b = boot();
+    if b.app.is_empty() {
+        end("a copy without an app".into(), 0);
+    }
+    b
+}
+
+fn main() -> i32 {
+    let t0 = ferrite_sys::time_us();
+    let boot = boot();
+    let (prog, boot, t0, how) = if boot.app.is_empty() {
+        let (prog, boot, t0) = zygote(boot);
+        (prog, boot, t0, "a copy of the zygote")
+    } else {
+        let mods = modules(&boot.modules);
+        let had_image = boot.image.is_some();
+        let mut image = Image { stamp: boot.stamp.clone(), image: boot.image.clone() };
+        let prog = match Bases::new().link_with(mods, &mut Console, Some(&mut image)) {
+            Ok(p) => p,
+            Err(e) => end(e, 0),
+        };
+        (prog, boot, t0, if had_image { "the base read from its image" } else { "the base linked here" })
     };
     let mut vm = Vm::new(prog, Limits::default());
     vm.pid = boot.pid;
@@ -139,10 +202,9 @@ fn main() -> i32 {
         end(text, vm.steps);
     }
     println!(
-        "{} loaded in user mode in {} us (the base {}; heap {} KiB)",
+        "{} loaded in user mode in {} us ({how}; heap {} KiB)",
         boot.app,
         ferrite_sys::time_us() - t0,
-        if had_image { "read from its image" } else { "linked here" },
         heap::mapped() / 1024
     );
     let mut encoder = ferrite_gfx::wire::Encoder::default();

@@ -20,13 +20,14 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::alloc::Layout;
 use core::num::NonZeroU8;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use embassy_executor::Spawner;
-use embassy_time::Instant;
+use embassy_time::{Duration, Instant, Timer};
 use ferrite_abi::msg::{Answer, Boot, Call, Event};
 use ferrite_abi::{self as abi, Clocks, Error, Shared, call, elf, prot};
 
@@ -204,10 +205,41 @@ struct Space {
     // (in this order: the table's entries gone and its TLB entries forgotten before the pages
     // go back to the pool and the ASID to others)
     table: AddressSpace,
-    pages: BTreeMap<usize, Page>,
+    pages: BTreeMap<usize, Held>,
     _asid: Asid,
     /// Bytes mapped by `MAP`.
     mapped: usize,
+}
+
+/// A page of a process: its own, or shared with the zygote and the zygote's other copies
+/// (step 7): mapped read-only while shared even if the process may write it, copied at its
+/// first write ([`Space::write_fault`]).
+struct Held {
+    page: Arc<Page>,
+    /// what the process may do with it
+    access: Access,
+}
+
+impl Held {
+    fn new(page: Page, access: Access) -> Held {
+        Held { page: Arc::new(page), access }
+    }
+
+    fn shared(&self) -> bool {
+        Arc::strong_count(&self.page) > 1
+    }
+
+    /// What its table entry allows: no writing while it is shared.
+    fn mapped(&self) -> Access {
+        match self.access.write && self.shared() {
+            true => Access::READ,
+            false => self.access,
+        }
+    }
+
+    fn pa(&self) -> usize {
+        self.page.0
+    }
 }
 
 fn access(p: u32) -> Option<Access> {
@@ -255,7 +287,7 @@ impl Space {
                 self.unmap(range.start..va);
                 return Err(Error::Invalid);
             }
-            self.pages.insert(va, page);
+            self.pages.insert(va, Held::new(page, access));
         }
         Ok(())
     }
@@ -283,11 +315,15 @@ impl Space {
         Ok(out)
     }
 
-    /// `data` written at `va`, if the process could write all of it itself.
-    fn copy_out(&self, va: usize, data: &[u8]) -> Result<(), Error> {
+    /// `data` written at `va`, if the process could write all of it itself (a shared page
+    /// copied first, as its own write would).
+    fn copy_out(&mut self, va: usize, data: &[u8]) -> Result<(), Error> {
         let mut spans = Vec::new();
         let (mut at, mut done) = (va, 0);
         while done < data.len() {
+            if self.table.translate(at).is_some_and(|(_, a)| !a.write) {
+                self.write_fault(at);
+            }
             let (pa, a) = self.table.translate(at).ok_or(Error::Fault)?;
             if !a.write {
                 return Err(Error::Fault);
@@ -302,6 +338,53 @@ impl Space {
             unsafe { core::ptr::copy_nonoverlapping(data[from..].as_ptr(), pa as *mut u8, n) };
         }
         Ok(())
+    }
+
+    /// A write to `va` the table refused: if the process may write the page, it is made its
+    /// own (copied if another still has it) and writable; whether it was so.
+    fn write_fault(&mut self, va: usize) -> bool {
+        let va = va & !(PAGE - 1);
+        let Some(held) = self.pages.get_mut(&va) else {
+            return false;
+        };
+        if !held.access.write {
+            return false;
+        }
+        if held.shared() {
+            let Some(copy) = Page::new() else {
+                return false;
+            };
+            // SAFETY: two pages of the pool, the new one no one's yet.
+            unsafe { core::ptr::copy_nonoverlapping(held.pa() as *const u8, copy.0 as *mut u8, PAGE) };
+            self.table.unmap(va);
+            // SAFETY: the copy is this process's alone from now (`pages` owns it).
+            if unsafe { self.table.map(va, copy.0, held.access) }.is_err() {
+                return false;
+            }
+            held.page = Arc::new(copy);
+        } else if self.table.protect(va, held.access).is_err() {
+            return false;
+        }
+        true
+    }
+
+    /// A copy of the zygote's: its pages shared (read-only until written), in an address
+    /// space of its own.
+    fn fork(z: &Zygote) -> Option<Space> {
+        let mut s = Space::new()?;
+        for (&va, h) in &z.pages {
+            let held = Held { page: h.page.clone(), access: h.access };
+            // SAFETY: the zygote's page, never written again but by a copy of it.
+            unsafe { s.table.map(va, held.pa(), held.mapped()) }.ok()?;
+            s.pages.insert(va, held);
+        }
+        s.mapped = z.mapped;
+        Some(s)
+    }
+
+    /// Pages that are its alone.
+    fn own(&self) -> usize {
+        self.pages.values().filter(|h| !h.shared()).count()
     }
 
     /// The program in `file` mapped, its stack too: where it starts.
@@ -328,7 +411,7 @@ impl Space {
             let mut done = 0;
             while done < bytes.len() {
                 let at = s.vaddr as usize + done;
-                let pa = self.pages[&(at & !(PAGE - 1))].0 + at % PAGE;
+                let pa = self.pages[&(at & !(PAGE - 1))].pa() + at % PAGE;
                 let n = (PAGE - at % PAGE).min(bytes.len() - done);
                 // SAFETY: a page just mapped for this segment, `n` bytes within it.
                 unsafe { core::ptr::copy_nonoverlapping(bytes[done..].as_ptr(), pa as *mut u8, n) };
@@ -336,7 +419,7 @@ impl Space {
             }
             if s.exec {
                 for va in range.step_by(PAGE) {
-                    user::sync_code(self.pages[&va].0, PAGE);
+                    user::sync_code(self.pages[&va].pa(), PAGE);
                 }
             }
         }
@@ -399,19 +482,57 @@ pub fn spawn(spawner: Spawner, pid: u32, name: &str, at: usize) -> Result<(), St
         t.elapsed().as_micros(),
         space.pages.len()
     );
-    let p = Box::new(Proc { pid, name: name.into(), space, context, busy_us: 0, calls: [(0, 0); 16], vm: None });
-    spawner.spawn(task(p, at).map_err(|_| String::from("too many processes"))?);
+    let p = Box::new(Proc::new(pid, name.into(), space, context, None));
+    spawner.spawn(task(Start::Run(p), at).map_err(|_| String::from("too many processes"))?);
     Ok(())
 }
 
+/// The zygote (docs/plan.md, step 7; Android's): the runtime with the framework linked and
+/// nothing of an app's, frozen at its `ZYGOTE` call; an app's process is a copy of it
+/// ([`Space::fork`]): its pages shared until written, its start without loading the runtime
+/// or linking the framework. Kept while the framework is the one of its module's key.
+struct Zygote {
+    key: u64,
+    pages: BTreeMap<usize, Held>,
+    /// at its `ZYGOTE` call, r0 its answer to a copy (0)
+    context: Context,
+    mapped: usize,
+}
+
+enum ZygoteState {
+    None,
+    /// being made, for the framework of this key
+    Starting(u64),
+    Ready(Arc<Zygote>),
+    /// it didn't come up for this key: apps start without it
+    Failed(u64),
+}
+
+static ZYGOTE: SpinLock<ZygoteState> = SpinLock::new(ZygoteState::None);
+
+/// An app's process to start: who, its app, its window, its modules (the framework's first).
+struct Launch {
+    pid: u32,
+    app: String,
+    permissions: u32,
+    screen: (u32, u32),
+    density: u32,
+    mods: Vec<ferrite_format::Module>,
+}
+
+/// How a task's process comes to be.
+enum Start {
+    /// loaded
+    Run(Box<Proc>),
+    /// a copy of the zygote of the framework of this key, once it is ready (else loaded)
+    Launch(Launch, u64),
+}
+
 /// Process `pid`: app `app` run by the runtime (`RUNTIME`, `user/rt`) in user mode on this
-/// core, its task spawned: what it is to run ready for its `BOOT` (its modules, the framework's
-/// base as an image, its window). Or why not.
+/// core, its task spawned: a copy of the zygote (made first if this framework has none),
+/// else the runtime loaded and the framework linked in it (step 5's way). Or why not.
 pub fn spawn_vm(spawner: Spawner, pid: u32, app: &str, at: usize) -> Result<(), String> {
-    let t = Instant::now();
     let mods = crate::apps::modules(app, None)?;
-    let first = mods.first().ok_or("no modules")?;
-    let (image, stamp) = crate::apps::base_image(first)?;
     // (the window and the permissions its manifest asks: the link in the process checks them
     // too, but it is the process's)
     let app_mod = mods.last().ok_or("no modules")?;
@@ -429,12 +550,91 @@ pub fn spawn_vm(spawner: Spawner, pid: u32, app: &str, at: usize) -> Result<(), 
     let (w, h) = crate::display::window_size(kind);
     let d = crate::display::DENSITY;
     procs::set_kind(pid, kind);
-    let boot = Boot {
+    let key = ferrite_vm::Bases::key(&mods[0]);
+    let launch = Launch {
         pid,
         app: app.into(),
+        permissions,
         screen: ((w / d) as u32, (h / d) as u32),
         density: d as u32,
-        modules: mods.iter().map(|m| m.write()).collect(),
+        mods,
+    };
+    let start_zygote = {
+        let mut z = ZYGOTE.lock();
+        match &*z {
+            ZygoteState::Ready(zy) if zy.key == key => false,
+            ZygoteState::Starting(k) | ZygoteState::Failed(k) if *k == key => false,
+            _ => {
+                *z = ZygoteState::Starting(key);
+                true
+            }
+        }
+    };
+    if start_zygote && let Err(e) = spawn_zygote(spawner, key, &launch.mods[0], at) {
+        say!("zygote: {e}; the apps start without it");
+        *ZYGOTE.lock() = ZygoteState::Failed(key);
+    }
+    spawner.spawn(task(Start::Launch(launch, key), at).map_err(|_| String::from("too many processes"))?);
+    Ok(())
+}
+
+/// The zygote of framework module `first` (its key `key`) loaded, its task spawned on this
+/// core: pid 0, never a window; its `BOOT` names only the framework (and its base's image).
+fn spawn_zygote(spawner: Spawner, key: u64, first: &ferrite_format::Module, at: usize) -> Result<(), String> {
+    let (image, stamp) = crate::apps::base_image(first)?;
+    let boot = Boot {
+        pid: 0,
+        app: String::new(),
+        screen: (0, 0),
+        density: crate::display::DENSITY as u32,
+        modules: alloc::vec![first.write()],
+        image: Some((*image).clone()),
+        stamp,
+    };
+    let mut space = Space::new().ok_or("no address space")?;
+    let entry = space.load(RUNTIME)?;
+    let context = Context::new(entry, abi::STACK_TOP as u32);
+    let vm = VmProc::new(boot, 0, Some(key));
+    let p = Box::new(Proc::new(0, "zygote".into(), space, context, Some(vm)));
+    spawner.spawn(task(Start::Run(p), at).map_err(|_| String::from("too many processes"))?);
+    Ok(())
+}
+
+/// App `l`'s process as a copy of zygote `z` (None: no memory).
+fn fork(l: &Launch, z: &Zygote) -> Option<Box<Proc>> {
+    let t = Instant::now();
+    let space = Space::fork(z)?;
+    let boot = Boot {
+        pid: l.pid,
+        app: l.app.clone(),
+        screen: l.screen,
+        density: l.density,
+        modules: l.mods[1..].iter().map(|m| m.write()).collect(),
+        image: None,
+        stamp: String::from(crate::version::get()),
+    };
+    say!(
+        "[{}] {}: a copy of the zygote on CPU{} in {} us: {} pages shared",
+        l.pid,
+        l.app,
+        cpu::id(),
+        t.elapsed().as_micros(),
+        space.pages.len()
+    );
+    let vm = VmProc::new(boot, l.permissions, None);
+    Some(Box::new(Proc::new(l.pid, l.app.clone(), space, z.context.clone(), Some(vm))))
+}
+
+/// App `l`'s process with the runtime loaded and the framework linked in it (step 5's way).
+fn load_vm(l: &Launch) -> Result<Box<Proc>, String> {
+    let t = Instant::now();
+    let (image, stamp) = crate::apps::base_image(&l.mods[0])?;
+    let boot = Boot {
+        pid: l.pid,
+        app: l.app.clone(),
+        screen: l.screen,
+        density: l.density,
+        modules: l.mods.iter().map(|m| m.write()).collect(),
         image: Some((*image).clone()),
         stamp,
     };
@@ -442,24 +642,31 @@ pub fn spawn_vm(spawner: Spawner, pid: u32, app: &str, at: usize) -> Result<(), 
     let entry = space.load(RUNTIME)?;
     let context = Context::new(entry, abi::STACK_TOP as u32);
     say!(
-        "[{pid}] {app}: the runtime loaded on CPU{} in {} us: {} pages",
+        "[{}] {}: the runtime loaded on CPU{} in {} us: {} pages",
+        l.pid,
+        l.app,
         cpu::id(),
         t.elapsed().as_micros(),
         space.pages.len()
     );
-    let vm = VmProc {
-        boot: Some(boot.encode()),
-        decoder: Default::default(),
-        kept: None,
-        seen: u32::MAX,
-        steps: 0,
-        permissions,
-        ended: None,
-    };
-    let p = Box::new(Proc { pid, name: app.into(), space, context, busy_us: 0, calls: [(0, 0); 16], vm: Some(Box::new(vm)) });
-    spawner.spawn(task(p, at).map_err(|_| String::from("too many processes"))?);
-    crate::process::RUNNING.fetch_add(1, Ordering::Relaxed);
-    Ok(())
+    let vm = VmProc::new(boot, l.permissions, None);
+    Ok(Box::new(Proc::new(l.pid, l.app.clone(), space, context, Some(vm))))
+}
+
+/// App `l`'s process: a copy of the zygote of framework `key` once it is up (waiting for it
+/// meanwhile), else loaded.
+async fn launch(l: Launch, key: u64) -> Result<Box<Proc>, String> {
+    loop {
+        let z = match &*ZYGOTE.lock() {
+            ZygoteState::Ready(z) if z.key == key => Some(z.clone()),
+            ZygoteState::Starting(k) if *k == key => None,
+            _ => return load_vm(&l),
+        };
+        match z {
+            Some(z) => return fork(&l, &z).ok_or(()).or_else(|()| load_vm(&l)),
+            None => Timer::after(Duration::from_millis(1)).await,
+        }
+    }
 }
 
 struct Proc {
@@ -473,6 +680,12 @@ struct Proc {
     calls: [(u32, u64); 16],
     /// a VM's process (the runtime): what the kernel keeps of it
     vm: Option<Box<VmProc>>,
+}
+
+impl Proc {
+    fn new(pid: u32, name: String, space: Space, context: Context, vm: Option<VmProc>) -> Proc {
+        Proc { pid, name, space, context, busy_us: 0, calls: [(0, 0); 16], vm: vm.map(Box::new) }
+    }
 }
 
 /// What the kernel keeps of a VM's process ([`spawn_vm`]).
@@ -491,6 +704,23 @@ struct VmProc {
     permissions: u32,
     /// how it said it ended (`msg::Call::Ended`)
     ended: Option<(String, u64)>,
+    /// the zygote of the framework of this key
+    zygote: Option<u64>,
+}
+
+impl VmProc {
+    fn new(boot: Boot, permissions: u32, zygote: Option<u64>) -> VmProc {
+        VmProc {
+            boot: Some(boot.encode()),
+            decoder: Default::default(),
+            kept: None,
+            seen: u32::MAX,
+            steps: 0,
+            permissions,
+            ended: None,
+            zygote,
+        }
+    }
 }
 
 /// What a call leaves the task to do.
@@ -501,15 +731,36 @@ enum Then {
     Exit(i32),
     /// the process stopped by the kernel: why
     Fail(String),
+    /// the zygote ready to be copied
+    Zygote,
 }
 
-#[embassy_executor::task(pool_size = 8)]
-async fn task(mut p: Box<Proc>, at: usize) {
+#[embassy_executor::task(pool_size = 17)]
+async fn task(start: Start, at: usize) {
+    let mut p = match start {
+        Start::Run(p) => p,
+        Start::Launch(l, key) => {
+            let pid = l.pid;
+            match launch(l, key).await {
+                Ok(p) => p,
+                Err(e) => {
+                    say!("[{pid}] {e}");
+                    procs::ended(pid, 0, e);
+                    return;
+                }
+            }
+        }
+    };
+    let zygote = p.vm.as_ref().and_then(|v| v.zygote);
+    if zygote.is_none() && p.vm.is_some() {
+        crate::process::RUNNING.fetch_add(1, Ordering::Relaxed);
+    }
+    let born = Instant::now();
     let mct = Mct::new();
     let us = |c: u64| c / (soc::MCT_CLOCK_HZ as u64 / 1_000_000);
     let mut turn = mct.count();
     let result = loop {
-        if procs::frozen(p.pid) {
+        if zygote.is_none() && procs::frozen(p.pid) {
             tick_off();
             procs::wait(p.pid, Some(u64::MAX));
             wake(p.pid, u64::MAX).await;
@@ -540,6 +791,10 @@ async fn task(mut p: Box<Proc>, at: usize) {
                 p.calls[n].1 += t;
                 then
             }
+            // a page it shares, written: its own now
+            Exit::Fault(f) if f.kind == FaultKind::Data && f.write() && p.space.write_fault(f.address as usize) => {
+                Then::Go
+            }
             Exit::Fault(f) => {
                 let kind = match f.kind {
                     FaultKind::Undefined => "undefined instruction",
@@ -559,10 +814,11 @@ async fn task(mut p: Box<Proc>, at: usize) {
             Then::Go => continue,
             Then::Exit(code) => break format!("exit {code}"),
             Then::Fail(why) => break why,
+            Then::Zygote => break String::from("zygote"),
             Then::Yield | Then::Sleep(_) => {}
         }
         tick_off();
-        if procs::progress(p.pid, p.vm.as_ref().map_or(0, |v| v.steps), p.busy_us) {
+        if zygote.is_none() && procs::progress(p.pid, p.vm.as_ref().map_or(0, |v| v.steps), p.busy_us) {
             break String::from("killed");
         }
         match then {
@@ -576,8 +832,32 @@ async fn task(mut p: Box<Proc>, at: usize) {
         turn = mct.count();
     };
     tick_off();
+    // the zygote: frozen where it is, for copies (or apps start without it)
+    if let Some(key) = zygote {
+        let mut z = ZYGOTE.lock();
+        let ours = matches!(*z, ZygoteState::Starting(k) if k == key);
+        if result != "zygote" {
+            drop(z);
+            say!("zygote: ended: {result}; the apps start without it");
+            if ours {
+                *ZYGOTE.lock() = ZygoteState::Failed(key);
+            }
+            return;
+        }
+        p.context.r[0] = 0;
+        let pages = p.space.pages.len();
+        let zy = Zygote { key, pages: core::mem::take(&mut p.space.pages), context: p.context.clone(), mapped: p.space.mapped };
+        if ours {
+            *z = ZygoteState::Ready(Arc::new(zy));
+        }
+        drop(z);
+        drop(p);
+        say!("zygote: ready in {} ms: {pages} pages", born.elapsed().as_millis());
+        return;
+    }
     let (pid, name, busy) = (p.pid, p.name.clone(), p.busy_us);
     let pages = p.space.pages.len();
+    let own = p.space.own();
     let calls: String = (p.calls.iter().enumerate())
         .filter(|(_, c)| c.0 > 0)
         .map(|(n, c)| format!(" {n}: {} in {} us", c.0, c.1 / (soc::MCT_CLOCK_HZ as u64 / 1_000_000)))
@@ -599,7 +879,7 @@ async fn task(mut p: Box<Proc>, at: usize) {
     }
     drop(p);
     let (used, all) = pool_pages();
-    say!("[{pid}] {name} ended: {result} [{busy} us in user mode, {pages} pages; pool {used} of {all} in use]");
+    say!("[{pid}] {name} ended: {result} [{busy} us in user mode, {pages} pages ({own} its own); pool {used} of {all} in use]");
     procs::ended(pid, steps, result);
     if let Some(n) = notice {
         procs::notice(n);
@@ -608,7 +888,7 @@ async fn task(mut p: Box<Proc>, at: usize) {
 
 /// An answer of bytes: copied to `at` if it fits in `cap` bytes, else kept for `TAKE`; its
 /// length (or why not).
-fn reply(space: &Space, vm: &mut VmProc, bytes: Vec<u8>, at: usize, cap: usize) -> u32 {
+fn reply(space: &mut Space, vm: &mut VmProc, bytes: Vec<u8>, at: usize, cap: usize) -> u32 {
     let len = bytes.len();
     if len <= cap {
         if let Err(e) = space.copy_out(at, &bytes) {
@@ -632,7 +912,7 @@ fn answer_vm(p: &mut Proc, n: u32) -> Option<(u32, Then)> {
     let (a0, a1, a2, a3) = (r[0] as usize, r[1] as usize, r[2] as usize, r[3] as usize);
     let pid = p.pid;
     let name = p.name.clone();
-    let space = &p.space;
+    let space = &mut p.space;
     let vm = p.vm.as_deref_mut()?;
     let err = |e: Error| e as i32 as u32;
     Some(match n {
@@ -640,6 +920,7 @@ fn answer_vm(p: &mut Proc, n: u32) -> Option<(u32, Then)> {
             let boot = vm.boot.take().unwrap_or_default();
             (reply(space, vm, boot, a2, a3), Then::Go)
         }
+        call::ZYGOTE if vm.zygote.is_some() => (0, Then::Zygote),
         call::CALL => {
             if a1 > CALL_MAX {
                 return Some((err(Error::Invalid), Then::Go));
@@ -770,11 +1051,14 @@ fn answer(p: &mut Proc) -> Then {
                     return Err(Error::Invalid);
                 }
                 for va in range.step_by(PAGE) {
+                    let held = p.space.pages.get_mut(&va).expect("checked above");
                     if access.exec {
                         // what was written is what runs, on every core
-                        user::sync_code(p.space.pages[&va].0, PAGE);
+                        user::sync_code(held.pa(), PAGE);
                     }
-                    p.space.table.protect(va, access).map_err(|_| Error::Invalid)?;
+                    held.access = access;
+                    let mapped = held.mapped();
+                    p.space.table.protect(va, mapped).map_err(|_| Error::Invalid)?;
                 }
                 Ok(())
             })());

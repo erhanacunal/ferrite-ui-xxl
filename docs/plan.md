@@ -543,7 +543,7 @@ Steps (each measured on the phone):
 
 ## Processes isolated by the MMU (design, 2026-12-03)
 
-Being built: phase 8 (steps 1-6 done, "Progress" at the end of this
+Being built: phase 8 (steps 1-7 done, "Progress" at the end of this
 section). Until it is done a process is isolated only by its bytecode
 being checked (`link.rs`); everything runs in SVC mode in one address
 space. To run native code (an app's own `.so`, Android's NDK) the
@@ -648,8 +648,8 @@ intrinsics on calls, an allocator (TLSF) over pages it maps, the looper.
 An ELF linked at the window's start for the firmware's target (the
 built-in `armv7a-none-eabihf` without frame pointers, build-std; no
 privileged instructions), built by the firmware's `build.rs` and carried
-in its image (`RUNTIME`); its code pages to be shared read-only by every
-process (step 7: each loads its own copy now). The kernel's loader maps
+in its image (`RUNTIME`); its pages shared by every process (step 7:
+each a copy of the zygote). The kernel's loader maps
 its segments (`ET_EXEC`, fixed addresses: a few lines, no relocations).
 
 ### Native libraries (the goal)
@@ -859,6 +859,30 @@ phone follows once the tablet runs it (step 9).
   ms), "Costly has stopped"; canvas, paint, matrix, motion, layers,
   text, widgets, views, animation, gestures, freecell, list ran on; the
   phone (VMs in the kernel) the same.
+- 2026-12-03, step 7 done: the zygote, Android's way rather than the
+  base in pages of its own (which would have needed a `Base` without
+  `Arc` counts written): the kernel starts the runtime once (pid 0, no
+  window) with a `BOOT` that names no app, only the framework; it links
+  the base (from its image), loads the default font's face and its
+  usual sizes, and calls `ZYGOTE`, where the kernel freezes it: its
+  pages (`Held`: an `Arc<Page>` and what the process may do with it) and
+  registers kept (`ZygoteState::Ready`, by the framework module's key;
+  made again when another framework is used). An app's process is a
+  copy (`Space::fork`): the same pages, a writable one mapped read-only
+  while shared and copied at its first write (`Space::write_fault`, from
+  the data abort; the kernel's own writes into it, `copy_out`, the
+  same); it returns from `ZYGOTE`, asks its own `BOOT` (its app's
+  modules, the framework's not) and links them on the base it has.
+  Apps asked for before the zygote is up wait for it; if it fails they
+  start step 5's way (`load_vm`). On the tablet: the zygote ready 33 ms
+  into its start, 1402 pages; an app a copy in 1.3-4.6 ms and linked in
+  1-4 ms (Settings 25 ms: its module is 70 KB), against 40 ms loading
+  the runtime and 22 ms reading the base before; `hello`, `bench` 57
+  pages of their own, Settings 260, the crash 41 (1400 each before):
+  the status bar, the launcher and the zygote 1569 pages together where
+  two processes took 2800; `examples/bench` 1880 ms (1903 in step 5,
+  1858 in the kernel), the animation 653 ms of CPU in 20 s (657, 646);
+  the gallery, a fault's notice as before.
 - FreeType twice (process and kernel) or measuring by a call.
 - The rules in `CLAUDE.md` once switched: "the VM must stay memory-safe
   on any module" protects a process from itself only; kept anyway.

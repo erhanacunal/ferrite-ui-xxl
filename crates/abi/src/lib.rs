@@ -72,6 +72,10 @@ pub mod call {
     pub const MAIL: u32 = 12;
     /// What it is to run (`msg::Boot`'s bytes): asked first.
     pub const BOOT: u32 = 13;
+    /// The zygote (a runtime whose `BOOT` named no app: the framework linked, nothing of an
+    /// app's yet) is ready to be copied: it never returns in it; each copy, an app's process
+    /// (docs/plan.md, step 7), returns from it with 0 and asks its own `BOOT`.
+    pub const ZYGOTE: u32 = 14;
 }
 
 /// A page's access for [`call::MAP`] and [`call::PROTECT`]: read always; write or run, never

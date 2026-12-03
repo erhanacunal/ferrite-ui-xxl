@@ -138,6 +138,8 @@ pub enum Call {
 }
 
 /// What a VM's process is to run ([`crate::call::BOOT`]): who it is, its window, its modules.
+/// The zygote's names no app (`app` empty): only the framework, to link and be copied
+/// ([`crate::call::ZYGOTE`]); a copy's then has its app's modules without the framework's.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Boot {
     pub pid: u32,
