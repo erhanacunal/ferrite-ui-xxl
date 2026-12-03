@@ -479,6 +479,16 @@ Steps (each measured on the phone):
      1.0 V, SBOOT's; below 20 °C the cold offset stays capped at it);
      set at boot (`main.rs`'s `MHZ`), the thermal governor's ceiling
      after. The bench 1.77 -> 1.25 s (35 -> 50 instructions a µs).
+   - The VM's share of a real app's frames (2026-12-03, 1100 MHz;
+     `/api/status`'s `busy_us`, flings sent as touches): `examples/scroll`
+     6 flings, 238 frames: the VM 89.6 ms in all (0.38 ms a frame, 0.7 %
+     of a core, 240 K instructions); `examples/list` (RecyclerView, rows
+     bound as they come in) 6 flings: 34.8 ms, 397 K instructions. A
+     frame is the display's: 6.3 ms on CPU0, 4.5 of it the SGX's run.
+     The interpreter's cost per instruction (the bench: a call and its
+     return ~145 cycles, nine registers saved and four spilled in
+     `call`; `new` ~260; `getf` four dependent loads and five checks)
+     matters for apps that compute, not yet for the UI's frames.
 
 ## Progress
 
