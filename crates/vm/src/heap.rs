@@ -130,7 +130,15 @@ impl Heap {
             *p = h;
             *p.add(1) = class;
             *p.add(2) = slots as u32;
-            core::ptr::write_bytes(p.add(HDR), 0, slots);
+            if slots <= 8 {
+                // (an object's few: no call to memset; volatile, or the
+                // loop becomes one)
+                for i in 0..slots {
+                    p.add(HDR + i).write_volatile(0);
+                }
+            } else {
+                core::ptr::write_bytes(p.add(HDR), 0, slots);
+            }
         }
         self.top += HDR + slots;
         self.table[h as usize] = at as u32;
@@ -139,6 +147,7 @@ impl Heap {
     }
 
     /// Arena offset of a live object.
+    #[inline(always)]
     fn at(&self, h: u32) -> Option<usize> {
         match self.table.get(h as usize) {
             Some(&off) if h != 0 && off != FREE => Some(off as usize),
@@ -150,8 +159,10 @@ impl Heap {
         self.at(h).is_some()
     }
 
+    #[inline(always)]
     pub fn class_of(&self, h: u32) -> Option<u32> {
-        self.at(h).map(|at| self.arena[at + 1])
+        // SAFETY: a live handle's header lies in the arena (as `get`'s)
+        self.at(h).map(|at| unsafe { *self.arena.get_unchecked(at + 1) })
     }
 
     pub fn slots_of(&self, h: u32) -> Option<usize> {
@@ -223,17 +234,32 @@ impl Heap {
         true
     }
 
+    /// Slot `slot` of object `h`; None if `h` isn't live or hasn't it.
+    #[inline(always)]
     pub fn get(&self, h: u32, slot: usize) -> Option<u32> {
         let at = self.at(h)?;
-        (slot < self.arena[at + 2] as usize).then(|| self.arena[at + HDR + slot])
+        // SAFETY: a live handle's block (header and slots) lies in
+        // `arena[..top]` (`alloc`, `collect` keep it so), and its slot
+        // count is the header's
+        unsafe {
+            let p = self.arena.as_ptr().add(at);
+            (slot < *p.add(2) as usize).then(|| *p.add(HDR + slot))
+        }
     }
 
+    /// Sets slot `slot` of object `h`; false if `h` isn't live or hasn't
+    /// it.
+    #[inline(always)]
     pub fn set(&mut self, h: u32, slot: usize, v: u32) -> bool {
         let Some(at) = self.at(h) else { return false };
-        if slot >= self.arena[at + 2] as usize {
-            return false;
+        // SAFETY: as `get`'s
+        unsafe {
+            let p = self.arena.as_mut_ptr().add(at);
+            if slot >= *p.add(2) as usize {
+                return false;
+            }
+            *p.add(HDR + slot) = v;
         }
-        self.arena[at + HDR + slot] = v;
         true
     }
 

@@ -440,7 +440,9 @@ fn new(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
     // only when it fits: a collection (or growing) is `step`'s, so it
     // happens at the same instruction either way
     let class = u16_at!(pc, 2);
-    let slots = vm.prog.classes[class].slots as usize;
+    // SAFETY: a checked class index (`link::check_code`: below the
+    // classes' count, which `slots` has)
+    let slots = unsafe { *vm.slots.get_unchecked(class) } as usize;
     match vm.heap.alloc(class as u32, slots) {
         Some(h) => op_reg!(r, pc, 1) = h,
         None => slow!(vm, pc, r, n),
@@ -698,41 +700,35 @@ fn call<const KIND: u8>(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
     let callee_regs = cm.regs as usize;
     let code = cm.code;
     let depth = vm.frames.len();
-    let next_pc = offset(vm, pc) + 5 + argc as u32;
-    // SAFETY: a frame runs; `r` points into `regs`.
-    let top = unsafe { vm.frames.last_mut().unwrap_unchecked() };
-    let base = unsafe { r.offset_from(vm.regs.as_ptr()) as usize };
-    let callee_base = top.end as usize;
-    let need = callee_base + callee_regs;
-    if depth >= vm.limits.max_frames || need > vm.limits.max_regs {
+    if depth >= vm.limits.max_frames {
         slow!(vm, pc, r, n);
     }
-    top.pc = next_pc;
-    if vm.regs.len() < need {
-        grow_regs(vm, need);
-    }
-    // arguments in, the rest zeroed (references null); plain loops, as a
-    // frame is a few registers (volatile: not turned into memmove / memset
-    // calls)
-    // SAFETY: both ranges inside `regs` (grown above), apart (the callee's
-    // frame starts past the caller's).
-    let regs = vm.regs.as_mut_ptr();
-    let (src, to) = unsafe { (regs.add(base), regs.add(callee_base)) };
-    for i in 0..argc {
-        let a = byte!(pc, 5 + i);
-        unsafe { to.add(i).write_volatile(*src.add(a)) };
-    }
-    for i in argc..callee_regs {
-        unsafe { to.add(i).write_volatile(0) };
-    }
+    // SAFETY: a frame runs.
+    let callee_base = unsafe { vm.frames.last().unwrap_unchecked() }.end as usize;
+    let need = callee_base + callee_regs;
+    // (`regs` never grows past `max_regs`: one comparison while it fits)
+    let r = if need > vm.regs.len() {
+        if need > vm.limits.max_regs {
+            slow!(vm, pc, r, n);
+        }
+        grow_regs(vm, need, r)
+    } else {
+        r
+    };
+    let next_pc = offset(vm, pc) + 5 + argc as u32;
+    // SAFETY: `r` points into `regs` (a frame's registers).
+    let base = unsafe { r.offset_from(vm.regs.as_ptr()) } as u32;
     let ret_to = if dst == op::NO_REG as usize {
         NO_RET
     } else {
-        (base + dst) as u32
+        base + dst as u32
     };
-    // SAFETY: `frames` holds `max_frames` (`Vm::new`), more than `depth`.
+    // SAFETY: a frame runs; `frames` holds `max_frames` (`Vm::new`), more
+    // than `depth`.
     unsafe {
-        vm.frames.as_mut_ptr().add(depth).write(Frame {
+        let frames = vm.frames.as_mut_ptr();
+        (*frames.add(depth - 1)).pc = next_pc;
+        frames.add(depth).write(Frame {
             method: callee as u32,
             pc: 0,
             base: callee_base as u32,
@@ -742,14 +738,31 @@ fn call<const KIND: u8>(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
         vm.frames.set_len(depth + 1);
     }
     vm.code = code;
-    // SAFETY: reserved above.
-    let r = unsafe { vm.regs.as_mut_ptr().add(callee_base) };
-    next!(vm, code, r, n)
+    // arguments in from the caller's registers (`r`), the rest zeroed
+    // (references null); plain loops, as a frame is a few registers
+    // (volatile: not turned into memmove / memset calls)
+    // SAFETY: both inside `regs` (grown above), apart (the callee's frame
+    // starts past the caller's).
+    let to = unsafe { vm.regs.as_mut_ptr().add(callee_base) };
+    for i in 0..argc {
+        let a = byte!(pc, 5 + i);
+        unsafe { to.add(i).write_volatile(*r.add(a)) };
+    }
+    for i in argc..callee_regs {
+        unsafe { to.add(i).write_volatile(0) };
+    }
+    next!(vm, code, to, n)
 }
 
+/// `regs` grown to `len` (at most `max_regs`); `r`, a frame's registers
+/// in it, where they are after.
 #[cold]
-fn grow_regs(vm: &mut Vm, len: usize) {
+fn grow_regs(vm: &mut Vm, len: usize, r: *mut u32) -> *mut u32 {
+    // SAFETY: `r` points into `regs`.
+    let base = unsafe { r.offset_from(vm.regs.as_ptr()) } as usize;
     vm.regs.resize(len, 0);
+    // SAFETY: below the old length, so inside
+    unsafe { vm.regs.as_mut_ptr().add(base) }
 }
 
 fn call_static(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {

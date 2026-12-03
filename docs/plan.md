@@ -489,6 +489,20 @@ Steps (each measured on the phone):
      return ~145 cycles, nine registers saved and four spilled in
      `call`; `new` ~260; `getf` four dependent loads and five checks)
      matters for apps that compute, not yet for the UI's frames.
+   - Cheaper `new`, fields and calls (2026-12-03): `tc`'s `new` reads
+     the class's slots from `Vm::slots` (one read; `Table::get` went
+     through the base's patches) and zeroes a small object inline (was
+     a `memclr` call); `Heap::get` / `set` / `class_of` without the
+     arena's bounds checks (a live handle's block lies in the arena,
+     which only grows); `call` copies the arguments from the caller's
+     registers, one comparison while `regs` fits (it never grows past
+     `max_regs`; growing is cold), the frame written before the loops
+     (~90 -> ~75 instructions, fewer spilled). Phone at 1100 MHz: `new`
+     189 -> 152 ns, `new[2]` 115 -> 92, `field` 46 -> 43, `virtual` 126
+     -> 119, `string+` 584 -> 527; `frame` 127-144 (as before, by the
+     build's layout); the bench 1.25 -> 1.17 s. What a call costs now is
+     its frame through memory (`Vm::frames`, `Vm::code` written and read
+     again): a change of the frame's form, not of the handler.
 
 ## Progress
 

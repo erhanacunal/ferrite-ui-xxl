@@ -576,6 +576,8 @@ pub struct Vm {
     prog: Program,
     /// per method, what the interpreter's calls read (`Rt`)
     rt: Vec<Rt>,
+    /// per class, its objects' slots (`tc`'s `new`: one read)
+    slots: Vec<u32>,
     pub heap: Heap,
     regs: Vec<u32>,
     frames: Vec<Frame>,
@@ -779,9 +781,11 @@ impl Vm {
                 flags: m.flags,
             })
             .collect();
+        let slots = prog.classes.iter().map(|c| c.slots as u32).collect();
         Vm {
             prog,
             rt,
+            slots,
             heap: Heap::new(limits.heap_initial_words, limits.heap_limit_words),
             regs: Vec::new(),
             // `tc`'s call writes frames up to it in place
