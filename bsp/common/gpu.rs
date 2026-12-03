@@ -1086,11 +1086,18 @@ impl Player {
         self.play_clips(list, of)
     }
 
-    /// After a frame (of the `Retained` swapped in): the layers' buffers
-    /// gfx no longer draws dropped, the clips' kept as spares.
+    /// After a frame (of the `Retained` swapped in): the layers' and the
+    /// clips' buffers gfx no longer draws kept as spares (a layer off and
+    /// on again plays into the one it had: the SGX's runtime keeps what
+    /// it makes for each buffer it renders into, by its address).
     fn tidy(&mut self) {
         let sc = &self.scratch;
-        self.layers.retain(|id, _| sc.holds_layer(*id));
+        let gone: Vec<u32> = self.layers.keys().copied().filter(|id| !sc.holds_layer(*id)).collect();
+        for id in gone {
+            if let Some(g) = self.layers.remove(&id) {
+                self.spare.push(g);
+            }
+        }
         let mut k = 0;
         while k < self.clips.len() {
             if self.clips[k].0.strong_count() == 0 {
@@ -1180,7 +1187,19 @@ impl Player {
             let (bw, bh) = (w.next_multiple_of(TILE), h.next_multiple_of(TILE));
             let mut layer = match self.layers.remove(&l.id) {
                 Some(g) if (g.width, g.height) == (bw, bh) => g,
-                _ => GpuLayer::new(bw, bh)?,
+                other => {
+                    self.spare.extend(other);
+                    match self.spare.iter().position(|g| (g.width, g.height) == (bw, bh)) {
+                        // (what it held is another picture's: all of it played)
+                        Some(k) => {
+                            let mut g = self.spare.swap_remove(k);
+                            g.kept = Retained::default();
+                            g.kept.damage.lost(g.texels.addr());
+                            g
+                        }
+                        None => GpuLayer::new(bw, bh)?,
+                    }
+                }
             };
             let dest = Dest {
                 address: layer.texels.addr(),
