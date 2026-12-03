@@ -1,0 +1,168 @@
+namespace PlasmaDemo;
+
+using Ferrite;
+
+// The package's native library (native/, Rust: `fr_PlasmaDemo_Native_*`;
+// docs/plan.md "Native libraries"): bound when the app loads, in user
+// mode on the board.
+class Native {
+    // the plasma at time `t` into `pixels` (`width` x `height`), its
+    // colours `palette`'s, its waves `sine`'s
+    public static extern void Fill(int[] pixels, int width, int height, int t, int[] palette, int[] sine, float scale);
+    public static extern string Greet(string name);
+    public static extern float Average(float[] values);
+    // `v`, or an exception when it is negative
+    public static extern int Checked(int v);
+    // a write where nothing is: the kernel ends the process
+    public static extern void Crash();
+    // never returns: the kernel stops the process
+    public static extern void Hang();
+}
+
+// The picture, drawn scaled to the view.
+class Picture : View {
+    public Image Image;
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(maxWidth, maxHeight);
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        if (Image != null) {
+            canvas.DrawImageScaled(Image, 0, 0, Width, Height);
+        }
+    }
+}
+
+// A plasma, a picture made pixel by pixel each frame: by the native
+// library or, to compare, by the same code in the VM (the switch). The
+// buttons make the native fault or hang: the system ends the app (a
+// fault at once; a hang once it hasn't looked at its mail for 5 s).
+// Message 1 does what button `arg` does (0 crash, 1 hang, 2 the switch);
+// key q (or message 0) quits.
+class Program {
+    int W = 256;
+    int H = 160;
+
+    Window window;
+    Picture picture;
+    TextView info;
+    Switch which;
+    int[] pixels = new int[256 * 160];
+    int[] palette = new int[256];
+    int[] sine = new int[256];
+    Image image;
+    bool native = true;
+    int t;
+    int frames;
+    int spent;
+    int started;
+
+    // the same as the native's Fill
+    void FillHere(int[] px, int width, int height, int t, int[] pal, int[] sin, float scale) {
+        for (int y = 0; y < height; y++) {
+            int ys = (int)(y * scale);
+            int a = sin[(ys * 2 - t * 2) & 255];
+            int b = ys * ys;
+            int row = y * width;
+            for (int x = 0; x < width; x++) {
+                int xs = (int)(x * scale);
+                int v = sin[(xs * 3 + t) & 255] + a + sin[((xs + ys) * 2 + t) & 255]
+                    + sin[(((xs * xs + b) >> 6) + t * 3) & 255];
+                px[row + x] = pal[((v >> 2) + t) & 255];
+            }
+        }
+    }
+
+    void Step() {
+        int t0 = Debug.Micros();
+        if (native) {
+            Native.Fill(pixels, W, H, t, palette, sine, 0.75);
+        } else {
+            FillHere(pixels, W, H, t, palette, sine, 0.75);
+        }
+        spent += Debug.Micros() - t0;
+        frames++;
+        image.SetPixels(pixels);
+        picture.Invalidate();
+        t++;
+        int now = Looper.Millis();
+        if (now - started >= 1000) {
+            string who = native ? "native" : "VM";
+            info.Text = $"{who}: {spent / frames} us a frame ({W} x {H}), {frames} frames a second";
+            Debug.Log($"plasma: {who} {spent / frames} us a frame, {frames} frames in {now - started} ms");
+            frames = 0;
+            spent = 0;
+            started = now;
+        }
+        Looper.PostFrame(Step);
+    }
+
+    void Act(int what) {
+        if (what == 0) {
+            Native.Crash();
+        } else if (what == 1) {
+            Native.Hang();
+        } else if (what == 2) {
+            // (its handler sets `native`)
+            which.Checked = !which.Checked;
+        }
+    }
+
+    void On(int what, int arg, string text) {
+        if (what == 1) {
+            Act(arg);
+        } else if (what == 0 || (Input.IsKey(what) && arg == 'q')) {
+            Looper.Quit();
+        }
+    }
+
+    // What the natives can do besides: strings, floats, an exception.
+    void Try() {
+        Debug.Log(Native.Greet("Plasma"));
+        float[] values = new float[] { 1.5, 2.5, 4.0, 8.0 };
+        Debug.Log($"average {Native.Average(values)}");
+        Debug.Log($"checked {Native.Checked(42)}");
+        try {
+            Native.Checked(-1);
+            Debug.Log("checked -1: no exception");
+        } catch (Exception e) {
+            Debug.Log($"checked -1: {e.Message}");
+        }
+    }
+
+    void Main() {
+        for (int i = 0; i < 256; i++) {
+            float a = i * 6.2831853 / 256;
+            sine[i] = (int)(127.5 + 127.5 * Math.Sin(a));
+            int r = (int)(128 + 127 * Math.Sin(a));
+            int g = (int)(128 + 127 * Math.Sin(a + 2.094));
+            int b = (int)(128 + 127 * Math.Sin(a + 4.189));
+            palette[i] = (0xff << 24) | (r << 16) | (g << 8) | b;
+        }
+        Try();
+        image = Image.FromPixels(pixels, W, H);
+        picture = new Picture();
+        picture.Image = image;
+        info = new TextView(Native.Greet("Plasma"), size: 20, color: 0xffb0bec5);
+        which = new Switch("Native", true, on => { native = on; });
+        View bar = new Row(
+            spacing: 12,
+            children: new View[] {
+                which,
+                new Expanded(info),
+                new Button("Crash", v => { Act(0); }, padding: 12),
+                new Button("Hang", v => { Act(1); }, padding: 12)
+            });
+        window = new Window(new Container(
+            color: 0xff11171a,
+            padding: 16,
+            child: new Column(
+                crossAxis: CrossAxis.Stretch,
+                spacing: 12,
+                children: new View[] { bar, new Expanded(picture) })));
+        window.Handler = On;
+        started = Looper.Millis();
+        Looper.PostFrame(Step);
+    }
+}

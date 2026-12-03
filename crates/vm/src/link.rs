@@ -361,6 +361,14 @@ impl Native {
 /// Resolves native methods (class full name + method name) at load time.
 pub trait Natives {
     fn resolve(&mut self, class: &str, method: &str) -> Option<Native>;
+
+    /// The same, knowing the method's signature (its parameters, the receiver first for an
+    /// instance method, and its return): a host that calls code of another language needs it
+    /// (the runtime's native libraries, docs/plan.md "Native libraries").
+    fn resolve_method(&mut self, class: &str, method: &str, def: &MethodDef) -> Option<Native> {
+        let _ = def;
+        self.resolve(class, method)
+    }
 }
 
 impl Layout for Program {
@@ -903,7 +911,7 @@ impl Program {
             },
             Some(_) => return Err(LoadError::BadMethod { method: gi }),
             None => natives
-                .resolve(class, name)
+                .resolve_method(class, name, m)
                 .ok_or_else(|| LoadError::MissingNative(alloc::format!("{class}.{name}")))?,
         })
     }

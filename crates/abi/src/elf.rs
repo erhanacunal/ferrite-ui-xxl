@@ -7,7 +7,7 @@
 pub enum Error {
     /// Not ELF, or not 32-bit little-endian version 1.
     NotElf,
-    /// Not an ARM executable (`ET_EXEC`, `EM_ARM`).
+    /// Not an ARM executable (`ET_EXEC`, `EM_ARM`; a library: `ET_DYN`).
     NotArmExecutable,
     /// A header or segment outside the file, or sizes that don't add up.
     Malformed,
@@ -50,19 +50,61 @@ pub struct Program<'a> {
     phnum: usize,
 }
 
-const PT_LOAD: u32 = 1;
-const PF_X: u32 = 1;
-const PF_W: u32 = 2;
+pub(crate) const PT_LOAD: u32 = 1;
+pub(crate) const PF_X: u32 = 1;
+pub(crate) const PF_W: u32 = 2;
 const ET_EXEC: u16 = 2;
-const EM_ARM: u16 = 40;
-const PHENTSIZE: usize = 32;
+pub(crate) const EM_ARM: u16 = 40;
+pub(crate) const PHENTSIZE: usize = 32;
 
-fn u16_at(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
+pub(crate) fn u16_at(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(b.get(at..at.checked_add(2)?)?.try_into().ok()?))
 }
 
-fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+pub(crate) fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(at..at.checked_add(4)?)?.try_into().ok()?))
+}
+
+/// `file`'s ELF identity (32-bit, little-endian, version 1), its type and machine; the program
+/// headers' place and count, all inside the file.
+pub(crate) fn headers(file: &[u8], kind: u16) -> Result<(usize, usize), Error> {
+    if file.len() < 52 || &file[..4] != b"ELF" || file[4] != 1 || file[5] != 1 || file[6] != 1
+    {
+        return Err(Error::NotElf);
+    }
+    let m = Error::Malformed;
+    if u16_at(file, 16) != Some(kind) || u16_at(file, 18) != Some(EM_ARM) {
+        return Err(Error::NotArmExecutable);
+    }
+    let phoff = u32_at(file, 28).ok_or(m)? as usize;
+    let phentsize = u16_at(file, 42).ok_or(m)? as usize;
+    let phnum = u16_at(file, 44).ok_or(m)? as usize;
+    if phnum > 0 && phentsize != PHENTSIZE {
+        return Err(m);
+    }
+    let end = phnum.checked_mul(PHENTSIZE).and_then(|n| n.checked_add(phoff)).ok_or(m)?;
+    if end > file.len() {
+        return Err(m);
+    }
+    Ok((phoff, phnum))
+}
+
+/// Program header `i` (of those [`headers`] checked): its type and segment, the segment
+/// checked (its bytes in the file, its end in the address space).
+pub(crate) fn header(file: &[u8], phoff: usize, i: usize) -> (u32, Result<Segment, Error>) {
+    let h = phoff + i * PHENTSIZE;
+    let word = |k: usize| u32_at(file, h + 4 * k).expect("in the file: headers checked");
+    let s = Segment {
+        offset: word(1),
+        vaddr: word(2),
+        filesz: word(4),
+        memsz: word(5),
+        write: word(6) & PF_W != 0,
+        exec: word(6) & PF_X != 0,
+    };
+    let in_file = (s.offset as usize).checked_add(s.filesz as usize).is_some_and(|e| e <= file.len());
+    let fits = s.vaddr.checked_add(s.memsz).is_some();
+    (word(0), if in_file && fits && s.filesz <= s.memsz { Ok(s) } else { Err(Error::Malformed) })
 }
 
 /// Reads `file`'s headers: every `PT_LOAD` segment's bytes in the file, its sizes
@@ -103,28 +145,9 @@ impl<'a> Program<'a> {
     /// Its `PT_LOAD` segments, each checked.
     pub fn segments(&self) -> impl Iterator<Item = Result<Segment, Error>> + 'a {
         let (file, phoff) = (self.file, self.phoff);
-        (0..self.phnum).filter_map(move |i| {
-            let h = phoff + i * PHENTSIZE;
-            let word = |k: usize| u32_at(file, h + 4 * k).expect("in the file: parse checked");
-            (word(0) == PT_LOAD).then(|| {
-                let s = Segment {
-                    offset: word(1),
-                    vaddr: word(2),
-                    filesz: word(4),
-                    memsz: word(5),
-                    write: word(6) & PF_W != 0,
-                    exec: word(6) & PF_X != 0,
-                };
-                let in_file = (s.offset as usize)
-                    .checked_add(s.filesz as usize)
-                    .is_some_and(|e| e <= file.len());
-                let fits = s.vaddr.checked_add(s.memsz).is_some();
-                if in_file && fits && s.filesz <= s.memsz {
-                    Ok(s)
-                } else {
-                    Err(Error::Malformed)
-                }
-            })
+        (0..self.phnum).filter_map(move |i| match header(file, phoff, i) {
+            (PT_LOAD, s) => Some(s),
+            _ => None,
         })
     }
 

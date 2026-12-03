@@ -129,9 +129,10 @@ pub async fn control_task(spawner: Spawner, core: usize) {
             }
             continue;
         }
-        // an app in user mode, run by the runtime (`process.isolated`)
+        // an app in user mode, run by the runtime (`process.isolated`; always one with native
+        // libraries)
         #[cfg(feature = "user")]
-        if crate::settings::ISOLATED.load(Ordering::Relaxed) {
+        if crate::settings::ISOLATED.load(Ordering::Relaxed) || crate::apps::has_natives(&app) {
             if let Err(e) = crate::userland::spawn_vm(spawner, pid, &app, at) {
                 say!("[{pid}] {e}");
                 procs::ended(pid, 0, e);

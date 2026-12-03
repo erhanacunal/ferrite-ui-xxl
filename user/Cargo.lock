@@ -62,6 +62,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrite-ndk"
+version = "0.1.0"
+dependencies = [
+ "ferrite-abi",
+]
+
+[[package]]
 name = "ferrite-net"
 version = "0.1.0"
 

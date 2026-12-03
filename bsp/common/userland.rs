@@ -43,6 +43,10 @@ const PAGE: usize = abi::PAGE_SIZE;
 const _: () = assert!(PAGE == user::PAGE_SIZE);
 const _: () = assert!(abi::USER_START == mmu::USER_START && abi::USER_END == mmu::USER_END);
 
+/// A VM's process that runs this long (its own time in user mode) without asking for its mail
+/// or waiting isn't responding (Android's ANR, its input's 5 s): its looper is stuck (a native
+/// that never returns), and the kernel ends it.
+const ANR_US: u64 = 5_000_000;
 /// A turn in user mode: ~5 ms (the VMs' `procs::SLICE`).
 const SLICE_US: u64 = 5_000;
 /// The tick while user code runs.
@@ -706,6 +710,9 @@ struct VmProc {
     ended: Option<(String, u64)>,
     /// the zygote of the framework of this key
     zygote: Option<u64>,
+    /// its time in user mode since it last asked for its mail or waited: past [`ANR_US`], it
+    /// isn't responding (a native that never returns)
+    quiet_us: u64,
 }
 
 impl VmProc {
@@ -719,6 +726,7 @@ impl VmProc {
             permissions,
             ended: None,
             zygote,
+            quiet_us: 0,
         }
     }
 }
@@ -774,7 +782,17 @@ async fn task(start: Start, at: usize) {
         let exit = user::enter(&mut p.context);
         let now = mct.count();
         p.busy_us += us(now - t0);
+        if let Some(vm) = p.vm.as_deref_mut() {
+            vm.quiet_us += us(now - t0);
+        }
         let then = match exit {
+            Exit::Interrupt if p.vm.as_ref().is_some_and(|v| v.zygote.is_none() && v.quiet_us > ANR_US) => {
+                Then::Fail(format!(
+                    "not responding: {} s without looking at its mail (at {:#010x})",
+                    ANR_US / 1_000_000,
+                    p.context.pc
+                ))
+            }
             Exit::Interrupt => {
                 if us(now - turn) >= SLICE_US || procs::woken(at, us(now)) {
                     Then::Yield
@@ -953,6 +971,7 @@ fn answer_vm(p: &mut Proc, n: u32) -> Option<(u32, Then)> {
         },
         call::MAIL => {
             vm.steps = u64::from(r[0]) | u64::from(r[1]) << 32;
+            vm.quiet_us = 0;
             let mail = procs::take(pid, &mut vm.seen);
             let events: Vec<Event> = (mail.state.map(|(shown, top)| Event::Window(shown, top)).into_iter())
                 .chain(mail.msgs.into_iter().map(|m| match m.http {
@@ -1018,7 +1037,12 @@ fn answer(p: &mut Proc) -> Then {
             let t = Instant::now().as_micros();
             (r0, r1) = (t as u32, (t >> 32) as u32);
         }
-        call::SLEEP => then = Then::Sleep(u64::from(r[0]) | u64::from(r[1]) << 32),
+        call::SLEEP => {
+            if let Some(vm) = p.vm.as_deref_mut() {
+                vm.quiet_us = 0;
+            }
+            then = Then::Sleep(u64::from(r[0]) | u64::from(r[1]) << 32)
+        }
         call::YIELD => then = Then::Yield,
         call::MAP => {
             r0 = ok((|| {

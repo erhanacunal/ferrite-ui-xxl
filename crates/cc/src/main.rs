@@ -245,7 +245,10 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             let mut host = Console;
             let mut prog = Program::new();
-            for m in libs.closure(&requires_ids(&app))? {
+            let deps = libs.closure(&requires_ids(&app))?;
+            ferrite_cc::package::no_natives(&deps)?;
+            ferrite_cc::package::no_natives(std::slice::from_ref(&app))?;
+            for m in deps {
                 let id = m.str(m.name).to_string();
                 prog.load(m, &mut host)
                     .map_err(|e| format!("load {id}: {e:?}"))?;

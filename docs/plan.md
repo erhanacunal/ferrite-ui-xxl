@@ -543,7 +543,7 @@ Steps (each measured on the phone):
 
 ## Processes isolated by the MMU (design, 2026-12-03)
 
-Being built: phase 8 (steps 1-7 done, "Progress" at the end of this
+Being built: phase 8 (steps 1-8 done, "Progress" at the end of this
 section). Until it is done a process is isolated only by its bytecode
 being checked (`link.rs`); everything runs in SVC mode in one address
 space. To run native code (an app's own `.so`, Android's NDK) the
@@ -883,6 +883,63 @@ phone follows once the tablet runs it (step 9).
   two processes took 2800; `examples/bench` 1880 ms (1903 in step 5,
   1858 in the kernel), the animation 653 ms of CPU in 20 s (657, 646);
   the gallery, a fault's notice as before.
+- 2026-12-03, step 8 done (tablet): native libraries. A package's
+  `lib/*.so`, and its `native/` Rust crate built by `fr build` (cargo
+  in it, its `.cargo/config.toml` naming the NDK's target), go into its
+  module (format version 10: `libraries`, as `res/`'s files; 9 still
+  read). `ferrite_abi::dylib`: an `ET_DYN` read without trusting it,
+  copied into an image at any base, `RELATIVE` / `ABS32` / `REL32` /
+  `GLOB_DAT` / `JUMP_SLOT` applied, a symbol it uses and doesn't define
+  refused (but a weak one), no `DT_NEEDED`, TLS, `TEXTREL`, `RELA`,
+  `RELR`; each page's access from its segments (code read and run, data
+  read and write, `GNU_RELRO`'s whole pages read only; a page both
+  written and run refused), its exported functions, its initializers
+  (host tests: a library built by hand, every byte of it changed, and
+  lld's). The runtime (`user/rt/src/native.rs`) loads a module's
+  libraries before linking it, one after another from `0x3800_0000`
+  (`LIBRARIES_START`: above the heap's 256 MiB): mapped writable,
+  loaded, each run of pages `PROTECT`ed (the kernel syncs the caches
+  for code), initializers called. An `extern` method the system
+  doesn't implement is bound to `fr_Namespace_Class_Method`
+  (`ferrite_abi::native::symbol`, JNI's names; `Natives::resolve_method`
+  gives the runtime its signature) and called by a trampoline as AAPCS
+  says (the `Env` in r0, words in r0-r3 then the stack, floats in
+  s0-s15; r0 or s0 back; a handle returned checked live and of its
+  kind). `Env` (`ferrite_abi::native::Env`, version 1; `user/ndk`'s
+  `Env` for Rust, `include/ferrite.h` for C): an array's length, its
+  words or bytes in place (each array once a call: no aliasing), a
+  string's text in place, new strings and arrays (`ferrite_vm::hosted`:
+  the arena grown, never collected during a host's call, so pointers
+  stay until the native allocates), `throw` (a `Ferrite.Exception` with
+  its message where it was called), `log`. `user/ndk` (`ferrite-ndk`):
+  the target spec (`armv7a-ferrite-ndk.json`: PIC, a shared object, 4
+  KiB pages), safe wrappers (slices borrow the `Env`, allocating takes
+  it `&mut`), the kernel's calls, a panic handler (logged, exit 101).
+  An app with native libraries runs in user mode whatever
+  `process.isolated` says; a host that can't (the sim, `fr run`, a VM
+  in the kernel) refuses it by name; an install checks its links,
+  leaving its own natives to the process. The kernel ends a runtime
+  process that runs 5 s of its own time without asking for its mail or
+  waiting (`ANR_US`, Android's ANR): a native that never returns.
+  `Image.FromPixels` / `SetPixels` (Android's `Bitmap.setPixels`) for a
+  picture made by code. On the tablet (1000 MHz), `examples/plasma`:
+  `libplasma.so` (13 KB, Rust) loaded in 150 us, 6 natives bound; a
+  string made by the native, a float array's average, an exception
+  caught in the app; the plasma (256 x 160) filled by the native in
+  2.1 ms a frame, 58-60 frames a second, the same code in the VM 33.9
+  ms (16x), 29; its Crash button: "Plasma has stopped / data abort
+  (write) at 0x38001798, address 0x00000000" (libplasma.so + 0x1798,
+  in `Crash`), the launcher and the status bar on; its Hang: ended 5 s
+  later ("not responding", its pc in `Hang`), the status bar and the
+  API answering meanwhile; with `process.isolated` off it still ran in
+  user mode. Sending its picture each frame costs `SHOW` 1.6 ms (160
+  KB of pixels copied and decoded): images in pages both sides map
+  would take it off (step 4's open point).
+- Left for later (step 10): a native calling the VM's methods (JNI's
+  `Call*Method`) and the VM's fields, an allocator for natives (the
+  runtime's TLSF through `Env`), libraries that need each other, the
+  fault's report naming the library (the kernel doesn't know where the
+  runtime put them), C built in `fr build` (the header is there).
 - FreeType twice (process and kernel) or measuring by a call.
 - The rules in `CLAUDE.md` once switched: "the VM must stay memory-safe
   on any module" protects a process from itself only; kept anyway.

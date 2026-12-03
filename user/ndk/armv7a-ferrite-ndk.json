@@ -1,0 +1,33 @@
+{
+  "abi": "eabihf",
+  "arch": "arm",
+  "c-enum-min-bits": 8,
+  "cpu": "cortex-a9",
+  "crt-objects-fallback": "false",
+  "data-layout": "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64",
+  "dll-prefix": "lib",
+  "dll-suffix": ".so",
+  "dynamic-linking": true,
+  "emit-debug-gdb-scripts": false,
+  "features": "+v7,+vfp3,+neon,+thumb2,+strict-align",
+  "frame-pointer": "may-omit",
+  "has-thumb-interworking": true,
+  "linker": "rust-lld",
+  "linker-flavor": "gnu-lld",
+  "llvm-floatabi": "hard",
+  "llvm-target": "armv7a-none-eabihf",
+  "max-atomic-width": 64,
+  "metadata": {
+    "description": "A native library for ferrite-ui-xxl's apps: Armv7-A, hard float, position independent, a shared object (docs/plan.md, \"Native libraries\")",
+    "host_tools": false,
+    "std": false,
+    "tier": 3
+  },
+  "panic-strategy": "abort",
+  "position-independent-executables": true,
+  "pre-link-args": {
+    "gnu-lld": ["-z", "max-page-size=4096", "-z", "noexecstack", "--hash-style=both"]
+  },
+  "relocation-model": "pic",
+  "target-pointer-width": 32
+}

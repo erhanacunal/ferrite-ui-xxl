@@ -216,6 +216,12 @@ pub fn modules(id: &str, extra: Option<(&str, &[u8])>) -> Result<Vec<Module>, St
     modules_from(id, extra, false)
 }
 
+/// Whether `id` or what it requires has native libraries (it runs in user mode, whatever
+/// `process.isolated` says).
+pub fn has_natives(id: &str) -> bool {
+    modules(id, None).is_ok_and(|mods| mods.iter().any(|m| !m.libraries.is_empty()))
+}
+
 /// The framework linked once, every process's program on it (shared, read
 /// only: `ferrite_vm::Base`); made again when another framework is used.
 static BASES: SpinLock<Bases> = SpinLock::new(Bases::new());
@@ -224,7 +230,13 @@ static BASES: SpinLock<Bases> = SpinLock::new(Bases::new());
 /// on the framework's base; if they don't link, the image's ones where it
 /// has them (an installed framework older than the image's system apps).
 pub fn program(id: &str) -> Result<Program, String> {
-    let on_base = |mods: Vec<Module>| BASES.lock().link_with(mods, &mut Board, Some(&mut BaseImage));
+    let on_base = |mods: Vec<Module>| {
+        // (a VM in the kernel runs no native code: the runtime in user mode does)
+        if mods.iter().any(|m| !m.libraries.is_empty()) {
+            return Err(format!("{id}: its native libraries run in user mode only"));
+        }
+        BASES.lock().link_with(mods, &mut Board, Some(&mut BaseImage))
+    };
     modules(id, None).and_then(on_base).or_else(|e| {
         let p = modules_from(id, None, true).and_then(on_base).map_err(|_| e.clone())?;
         crate::out::say!("{e}: the image's modules instead");
@@ -318,15 +330,27 @@ fn modules_from(id: &str, extra: Option<(&str, &[u8])>, image: bool) -> Result<V
     Ok(out)
 }
 
-/// A program of `mods` (dependencies first), linked.
+/// A program of `mods` (dependencies first), linked: to check them (an install). A module with
+/// native libraries leaves the `extern` methods the system hasn't for its process's runtime to
+/// bind ([`Unbound`]): such a program is never run here.
 pub fn link(mods: Vec<Module>) -> Result<Program, String> {
     let mut prog = Program::new();
     for m in mods {
         let id = m.str(m.name).to_string();
-        prog.load(m, &mut Board)
-            .map_err(|e| format!("load {id}: {e:?}"))?;
+        let r = if m.libraries.is_empty() { prog.load(m, &mut Board) } else { prog.load(m, &mut Unbound) };
+        r.map_err(|e| format!("load {id}: {e:?}"))?;
     }
     Ok(prog)
+}
+
+/// The system's natives, and any other one taken as its native libraries' (bound by the
+/// runtime in its process, docs/plan.md "Native libraries"; an id `Board` hasn't).
+struct Unbound;
+
+impl Natives for Unbound {
+    fn resolve(&mut self, class: &str, method: &str) -> Option<Native> {
+        Board.resolve(class, method).or(Some(Native::open(u32::MAX)))
+    }
 }
 
 /// The board's natives (`main::Console` runs them).

@@ -12,13 +12,14 @@
 extern crate alloc;
 
 mod heap;
+mod native;
 
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
 use ferrite_abi::msg::{Boot, Call, Event};
-use ferrite_format::Module;
+use ferrite_format::{MethodDef, Module};
 use ferrite_sys::abi::call;
 use ferrite_sys::{println, result, syscall4};
 use ferrite_vm::sys::Client;
@@ -57,14 +58,18 @@ fn transport(bytes: &[u8]) -> Vec<u8> {
 
 static CLIENT: Client = Client(transport);
 
-/// `Ferrite.Debug`: lines through the system (`System::log`), the time by the kernel's.
-struct Console;
+/// The host of the VM's natives: `Ferrite.Debug` (lines through the system, `System::log`;
+/// the time by the kernel's), and the app's native libraries' ([`native`]).
+#[derive(Default)]
+struct Runtime {
+    natives: native::Natives,
+}
 
 const PRINT: u32 = 1;
 const LOG: u32 = 2;
 const MICROS: u32 = 3;
 
-impl Natives for Console {
+impl Natives for Runtime {
     fn resolve(&mut self, class: &str, method: &str) -> Option<Native> {
         match (class, method) {
             ("Ferrite.Debug", "Print") => Some(Native::open(PRINT)),
@@ -73,10 +78,17 @@ impl Natives for Console {
             _ => None,
         }
     }
+
+    fn resolve_method(&mut self, class: &str, method: &str, def: &MethodDef) -> Option<Native> {
+        self.resolve(class, method).or_else(|| self.natives.bind(class, method, def))
+    }
 }
 
-impl Host for Console {
+impl Host for Runtime {
     fn call(&mut self, id: u32, args: &[u32], heap: &mut Heap) -> Result<u32, Fault> {
+        if id & native::BOUND != 0 {
+            return self.natives.call(id & !native::BOUND, args, heap);
+        }
         match id {
             PRINT => CLIENT.log(0, &(args[0] as i32).to_string()),
             LOG if args[0] == 0 => CLIENT.log(0, ""),
@@ -133,11 +145,11 @@ fn modules(bytes: &[Vec<u8>]) -> Vec<Module> {
 /// The zygote (its `BOOT` names no app): the framework linked, the text engine's face loaded,
 /// then copied by the kernel for each app; in a copy, the app's program on that base and its
 /// `BOOT`.
-fn zygote(boot: Boot) -> (Program, Boot, u64) {
+fn zygote(boot: Boot, rt: &mut Runtime) -> (Program, Boot, u64) {
     let t0 = ferrite_sys::time_us();
     let first = modules(&boot.modules).into_iter().next().unwrap_or_else(|| end("no framework".into(), 0));
     let mut image = Image { stamp: boot.stamp.clone(), image: boot.image };
-    let base = match Bases::new().base_of(first, &mut Console, Some(&mut image)) {
+    let base = match Bases::new().base_of(first, rt, Some(&mut image)) {
         Ok(b) => b,
         Err(e) => end(e, 0),
     };
@@ -157,13 +169,37 @@ fn zygote(boot: Boot) -> (Program, Boot, u64) {
     let t0 = ferrite_sys::time_us();
     let boot = boot_app();
     let mut prog = Program::on(&base);
-    for m in modules(&boot.modules) {
+    for mut m in modules(&boot.modules) {
         let name = m.str(m.name).to_string();
-        if let Err(e) = prog.load(m, &mut Console) {
-            end(alloc::format!("load {name}: {e:?}"), 0);
+        load_libraries(rt, &mut m);
+        if let Err(e) = prog.load(m, rt) {
+            end(load_error(&name, e), 0);
         }
     }
     (prog, boot, t0)
+}
+
+/// `m`'s native libraries loaded (taken out of it: the module needn't keep them).
+fn load_libraries(rt: &mut Runtime, m: &mut Module) {
+    let files = core::mem::take(&mut m.libraries);
+    if let Err(e) = rt.natives.load(&files) {
+        end(e, 0);
+    }
+}
+
+/// Why module `name` didn't load, as the user is told.
+fn load_error(name: &str, e: ferrite_vm::LoadError) -> String {
+    match e {
+        ferrite_vm::LoadError::MissingNative(m) => {
+            let (class, method) = m.rsplit_once('.').unwrap_or(("", &m));
+            let symbol: Vec<u8> = ferrite_abi::native::symbol(class, method).collect();
+            alloc::format!(
+                "{name}: no native {m} (neither the system's nor `{}` in its libraries)",
+                String::from_utf8_lossy(&symbol)
+            )
+        }
+        e => alloc::format!("load {name}: {e:?}"),
+    }
 }
 
 /// A copy's own `BOOT` (an app's).
@@ -178,19 +214,27 @@ fn boot_app() -> Boot {
 fn main() -> i32 {
     let t0 = ferrite_sys::time_us();
     let boot = boot();
+    let mut rt = Runtime::default();
     let (prog, boot, t0, how) = if boot.app.is_empty() {
-        let (prog, boot, t0) = zygote(boot);
+        let (prog, boot, t0) = zygote(boot, &mut rt);
         (prog, boot, t0, "a copy of the zygote")
     } else {
-        let mods = modules(&boot.modules);
+        let mut mods = modules(&boot.modules);
+        for m in &mut mods {
+            load_libraries(&mut rt, m);
+        }
         let had_image = boot.image.is_some();
         let mut image = Image { stamp: boot.stamp.clone(), image: boot.image.clone() };
-        let prog = match Bases::new().link_with(mods, &mut Console, Some(&mut image)) {
+        let prog = match Bases::new().link_with(mods, &mut rt, Some(&mut image)) {
             Ok(p) => p,
             Err(e) => end(e, 0),
         };
         (prog, boot, t0, if had_image { "the base read from its image" } else { "the base linked here" })
     };
+    rt.natives.set_program(&prog);
+    if let Some(s) = rt.natives.summary() {
+        println!("{}: natives {s}", boot.app);
+    }
     let mut vm = Vm::new(prog, Limits::default());
     vm.pid = boot.pid;
     vm.system = Some(&CLIENT);
@@ -233,7 +277,7 @@ fn main() -> i32 {
                 }
             }
         }
-        let r = vm.resume(&mut Console, CHUNK);
+        let r = vm.resume(&mut rt, CHUNK);
         if let Some(frame) = vm.take_frame() {
             let words = encoder.encode(&frame);
             // (a frame it refuses: the kernel ends the process)

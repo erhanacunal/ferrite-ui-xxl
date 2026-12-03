@@ -1,7 +1,9 @@
 //! Packages on disk: a directory with `package.toml` and `.fr` files,
 //! compiled against the libraries it requires (`fr`, the firmware's
-//! build script), and its files under `res/` (images and the like: the
-//! module's resources, by their path there).
+//! build script), its files under `res/` (images and the like: the
+//! module's resources, by their path there), and its native libraries
+//! (`lib/*.so`, and its `native/` Rust crate built: the module's
+//! libraries, docs/plan.md "Native libraries").
 
 use std::path::{Path, PathBuf};
 
@@ -120,7 +122,104 @@ pub fn build_package(dir: &Path, libs: Option<&Libraries>) -> Result<(Module, Ma
         collect_resources(&res, "", &mut m.resources)?;
         m.resources.sort_by(|a, b| a.name.cmp(&b.name));
     }
+    m.libraries = native_libraries(dir)?;
     Ok((m, man))
+}
+
+/// Refuses modules with native libraries on a host that can't run them (ARM code, in user
+/// mode: the board's runtime alone).
+pub fn no_natives(mods: &[Module]) -> Result<(), String> {
+    match mods.iter().find(|m| !m.libraries.is_empty()) {
+        None => Ok(()),
+        Some(m) => {
+            let names: Vec<&str> = m.libraries.iter().map(|l| l.name.as_str()).collect();
+            Err(format!(
+                "{}: its native libraries ({}) run on the board only (`fr run --host`)",
+                m.str(m.name),
+                names.join(", ")
+            ))
+        }
+    }
+}
+
+/// The target a package's `native/` crate is built for (`user/ndk`'s spec): where cargo puts
+/// what it builds.
+pub const NDK_TARGET: &str = "armv7a-ferrite-ndk";
+
+/// The package's native libraries: what its `native/` crate builds (a Rust `cdylib`, its
+/// `.cargo/config.toml` naming the NDK's target), then its `lib/*.so`, by file name.
+fn native_libraries(dir: &Path) -> Result<Vec<ferrite_format::module::Resource>, String> {
+    let mut files = vec![];
+    let native = dir.join("native");
+    if native.join("Cargo.toml").is_file() {
+        files.extend(build_native(&native)?);
+    }
+    let lib = dir.join("lib");
+    if lib.is_dir() {
+        for e in std::fs::read_dir(&lib).map_err(|e| format!("{}: {e}", lib.display()))? {
+            let p = e.map_err(|e| e.to_string())?.path();
+            if p.is_file() && p.extension().is_some_and(|e| e == "so") {
+                files.push(p);
+            }
+        }
+    }
+    let mut out: Vec<ferrite_format::module::Resource> = vec![];
+    for p in files {
+        let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if out.iter().any(|r| r.name == name) {
+            return Err(format!("{}: two native libraries named {name}", dir.display()));
+        }
+        let data = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        if ferrite_abi::dylib::parse(&data).is_err() {
+            return Err(format!("{}: not an ARM shared object", p.display()));
+        }
+        out.push(ferrite_format::module::Resource { name, data });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+/// `cargo build --release` in a package's `native/` crate: the shared objects it made.
+fn build_native(native: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut cargo = std::process::Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cargo
+        .current_dir(native)
+        .args(["build", "--release", "--message-format=json-render-diagnostics"])
+        .stderr(std::process::Stdio::inherit());
+    // (none of a cargo's that runs this: its target, flags, build-std)
+    for (k, _) in std::env::vars_os() {
+        let k = k.to_string_lossy().into_owned();
+        if k.starts_with("CARGO_") && k != "CARGO_HOME" || k == "RUSTFLAGS" || k.starts_with("RUSTC") {
+            cargo.env_remove(&k);
+        }
+    }
+    let out = cargo.output().map_err(|e| format!("{}: cargo: {e}", native.display()))?;
+    if !out.status.success() {
+        return Err(format!("{}: its native crate didn't build ({})", native.display(), out.status));
+    }
+    // the artifacts' file names (`"filenames":[...]` of each `compiler-artifact` message)
+    let mut found = vec![];
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if !line.contains("\"reason\":\"compiler-artifact\"") {
+            continue;
+        }
+        let Some(list) = line.split("\"filenames\":[").nth(1).and_then(|r| r.split(']').next()) else {
+            continue;
+        };
+        for name in list.split(',') {
+            let name = name.trim().trim_matches('"').replace("\\\\", "\\");
+            if name.ends_with(".so") && name.contains(NDK_TARGET) {
+                found.push(PathBuf::from(name));
+            }
+        }
+    }
+    if found.is_empty() {
+        return Err(format!(
+            "{}: built no shared object (a `cdylib` for {NDK_TARGET}?)",
+            native.display()
+        ));
+    }
+    Ok(found)
 }
 
 /// Every file under `dir`, named by its path from `res/` (`/`-separated).

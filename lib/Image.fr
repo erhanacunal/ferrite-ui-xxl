@@ -1,7 +1,8 @@
 namespace Ferrite;
 
 // A picture: a PNG or JPEG of the app's package (its `res/` directory; a
-// library's too), decoded once, in software. Draw it with Screen.DrawImage.
+// library's too), decoded once, in software, or pixels the app made
+// (`FromPixels`). Draw it with Screen.DrawImage.
 // Its pixels go when it is no longer referenced (a frame on the screen keeps
 // its own).
 public class Image {
@@ -25,6 +26,24 @@ public class Image {
         return image;
     }
 
+    // an image of `width` x `height` from `pixels` (ARGB, a row after
+    // another; Android's Bitmap.createBitmap(colors, ...)); null unless
+    // there are as many (sides up to 8192)
+    public static Image FromPixels(int[] pixels, int width, int height) {
+        Image image = new Image();
+        if (!SetPixelsOf(image, pixels, width, height)) {
+            return null;
+        }
+        return image;
+    }
+
+    // its pixels replaced by `pixels` (as many as it has; Android's
+    // Bitmap.setPixels): whether they were; a frame drawn after shows
+    // them
+    public bool SetPixels(int[] pixels) {
+        return SetPixelsOf(this, pixels, Width, Height);
+    }
+
     public int Width { get { return WidthOf(this); } }
     public int Height { get { return HeightOf(this); } }
 
@@ -32,6 +51,7 @@ public class Image {
 
     private static extern bool Decode(Image image, string name);
     private static extern bool DecodeBytes(Image image, byte[] data);
+    private static extern bool SetPixelsOf(Image image, int[] pixels, int width, int height);
     private static extern int WidthOf(Image image);
     private static extern int HeightOf(Image image);
 }

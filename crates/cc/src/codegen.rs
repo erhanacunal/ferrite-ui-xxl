@@ -372,6 +372,7 @@ pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
         window: opts.window,
         requires,
         resources: Vec::new(),
+        libraries: Vec::new(),
     };
     relocate_imports(&mut m)?;
     Ok(m)

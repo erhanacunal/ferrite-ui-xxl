@@ -1,0 +1,25 @@
+# The plasma's native library (docs/plan.md, "Native libraries"): a Rust `cdylib` for the
+# NDK's target, built by `fr build` (cargo build --release here) and packed into the package.
+[package]
+name = "plasma"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ferrite-ndk = { path = "../../../user/ndk" }
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true
+codegen-units = 1
+
+[profile.dev]
+panic = "abort"
+
+# its own workspace: built for the board's NDK target only
+[workspace]

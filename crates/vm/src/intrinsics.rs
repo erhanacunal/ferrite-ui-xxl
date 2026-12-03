@@ -14,6 +14,9 @@ use ferrite_format::{Kind, MethodDef, TypeRef};
 
 use crate::{Fault, Number, Vm, builtin, format_number, read_str};
 
+/// The longest side of an image made of pixels (`Image.FromPixels`).
+const IMAGE_SIDE: i32 = 8192;
+
 /// Set in `Native::id` for an intrinsic (the rest: its index in `TABLE`).
 pub const BIT: u32 = 0x8000_0000;
 
@@ -93,6 +96,7 @@ enum Op {
     LineHeight,
     ImageDecode,
     ImageDecodeBytes,
+    ImagePixels,
     ResourceRead,
     ImageWidth,
     ImageHeight,
@@ -295,6 +299,7 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (VIEW, "ShowNode", Op::ViewShow, &[R], V),
     (IMAGE, "Decode", Op::ImageDecode, &[R, S], B),
     (IMAGE, "DecodeBytes", Op::ImageDecodeBytes, &[R, BS], B),
+    (IMAGE, "SetPixelsOf", Op::ImagePixels, &[R, IS, I, I], B),
     ("Ferrite.Resource", "Read", Op::ResourceRead, &[S], BS),
     (IMAGE, "WidthOf", Op::ImageWidth, &[R], I),
     (IMAGE, "HeightOf", Op::ImageHeight, &[R], I),
@@ -827,6 +832,23 @@ impl Vm {
                     s.vibrate(self.pid, ms);
                 }
                 0
+            }
+            Op::ImagePixels => {
+                if a(0) == 0 || a(1) == 0 {
+                    return Err(Fault::NullReference);
+                }
+                let (w, h) = (a(2) as i32, a(3) as i32);
+                let n = self.array_len(a(1))?;
+                // (as large as a decoded one may be: the decoders' limit)
+                let fits = w > 0 && h > 0 && w <= IMAGE_SIDE && h <= IMAGE_SIDE;
+                if !fits || n != w as usize * h as usize {
+                    return Ok(0);
+                }
+                let px = self.heap.words(a(1)).ok_or(Fault::BadAccess)?.to_vec();
+                let img = ferrite_gfx::Image::new(w as u32, h as u32, px);
+                // (a new picture: a frame drawing it sends its pixels again)
+                self.images.insert(a(0), alloc::sync::Arc::new(img));
+                1
             }
             Op::ImageWidth | Op::ImageHeight => {
                 if a(0) == 0 {

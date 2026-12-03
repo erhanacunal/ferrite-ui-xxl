@@ -282,6 +282,7 @@ impl Sim {
     fn spawn(&mut self, pid: u32, id: &str) -> Result<(), String> {
         self.last_pid = self.last_pid.max(pid);
         let mods = self.packages.modules(id)?;
+        crate::package::no_natives(&mods)?;
         let prog = self.bases.link(mods, &mut Console::default())?;
         let mut vm = Vm::new(prog, Limits::default());
         vm.pid = pid;

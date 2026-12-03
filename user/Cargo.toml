@@ -3,7 +3,7 @@
 # script, which carries them in its image.
 [workspace]
 resolver = "3"
-members = ["sys", "tests", "rt"]
+members = ["sys", "tests", "rt", "ndk"]
 
 [workspace.package]
 edition = "2024"

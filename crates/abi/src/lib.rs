@@ -1,6 +1,7 @@
 //! What a process in user mode and the kernel agree on (docs/plan.md, "Processes isolated by
 //! the MMU"): where things are in a process's addresses, the calls (`svc #0`), their errors,
-//! the page the kernel shares with every process, and the programs' format (ELF, [`elf`]).
+//! the page the kernel shares with every process, the programs' format (ELF, [`elf`]), native
+//! libraries' ([`dylib`]) and what they and the runtime agree on ([`native`]).
 //!
 //! # A call
 //!
@@ -12,7 +13,9 @@
 #[cfg(feature = "msg")]
 extern crate alloc;
 
+pub mod dylib;
 pub mod elf;
+pub mod native;
 #[cfg(feature = "msg")]
 pub mod msg;
 
@@ -31,6 +34,11 @@ pub const SHARED_VA: usize = USER_END - PAGE_SIZE;
 pub const STACK_TOP: usize = 0x3FF0_0000;
 /// The stack's size, mapped when the program starts.
 pub const STACK_SIZE: usize = 256 * 1024;
+/// Where the runtime loads an app's native libraries (`dylib`), one after another: above its
+/// heap's addresses (`0x2800_0000` and [`MAP_LIMIT`] more).
+pub const LIBRARIES_START: usize = 0x3800_0000;
+/// Their end.
+pub const LIBRARIES_END: usize = 0x3C00_0000;
 /// What a process may map with [`call::MAP`] at most, in all.
 pub const MAP_LIMIT: usize = 256 * 1024 * 1024;
 
@@ -206,6 +214,7 @@ impl Shared {
 }
 
 const _: () = assert!(size_of::<Shared>() <= PAGE_SIZE);
+const _: () = assert!(LIBRARIES_END <= STACK_TOP - STACK_SIZE - PAGE_SIZE);
 const _: () = assert!(STACK_TOP + PAGE_SIZE <= SHARED_VA && STACK_TOP - STACK_SIZE > USER_START);
 const _: () = assert!(STACK_TOP.is_multiple_of(PAGE_SIZE) && STACK_SIZE.is_multiple_of(PAGE_SIZE));
 

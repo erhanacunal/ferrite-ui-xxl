@@ -37,6 +37,9 @@ pub fn module(m: &Module) -> String {
     for r in &m.requires {
         writeln!(out, "requires {} v{}", m.str(r.name), r.version).unwrap();
     }
+    for l in &m.libraries {
+        writeln!(out, "native library {} ({} bytes)", l.name, l.data.len()).unwrap();
+    }
     for &c in &m.import_classes {
         writeln!(out, "import class {}", m.str(c)).unwrap();
     }

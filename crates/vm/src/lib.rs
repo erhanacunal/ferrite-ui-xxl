@@ -11,6 +11,7 @@
 extern crate alloc;
 
 pub mod heap;
+pub mod hosted;
 mod image;
 mod inline;
 pub mod table;

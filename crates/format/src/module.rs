@@ -35,6 +35,8 @@
 //!                 handlers: count u16, each: start u16, end u16, target
 //!                 u16, class u32 (NONE: any), reg u8
 //! resources:      count u32, each: name len u16 + UTF-8, data len u32 + bytes
+//! libraries:      count u32, each: name len u16 + UTF-8, data len u32 + bytes
+//!                 (version 10; a version 9 module has none)
 //! type = kind u8 + class u32 (a Ref's class, else NONE) + array dims u8
 //! ```
 //!
@@ -45,7 +47,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const MAGIC: [u8; 4] = *b"FRX\0";
-pub const VERSION: u16 = 9;
+pub const VERSION: u16 = 10;
+/// The oldest version read (a module without native libraries).
+pub const VERSION_MIN: u16 = 9;
 pub const NONE: u32 = u32::MAX;
 
 /// Method flags.
@@ -329,7 +333,8 @@ impl MethodDef {
     }
 }
 
-/// A file of the package (`res/NAME`: images and the like), carried as is.
+/// A file of the package (`res/NAME`: images and the like; `lib/NAME`: a native library),
+/// carried as is.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Resource {
     /// its path under `res/`, `/`-separated (`photo.jpg`, `icons/home.png`)
@@ -361,6 +366,9 @@ pub struct Module {
     pub requires: Vec<Require>,
     /// its files, by name
     pub resources: Vec<Resource>,
+    /// its native libraries (`lib/*.so`: ARM ELF shared objects), by file name; bound to its
+    /// classes' `extern` methods by the runtime in user mode (docs/plan.md, "Native libraries")
+    pub libraries: Vec<Resource>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -482,12 +490,14 @@ impl Module {
                 w.push(h.reg);
             }
         }
-        put32(&mut w, self.resources.len() as u32);
-        for r in &self.resources {
-            put16(&mut w, r.name.len() as u16);
-            w.extend_from_slice(r.name.as_bytes());
-            put32(&mut w, r.data.len() as u32);
-            w.extend_from_slice(&r.data);
+        for files in [&self.resources, &self.libraries] {
+            put32(&mut w, files.len() as u32);
+            for r in files {
+                put16(&mut w, r.name.len() as u16);
+                w.extend_from_slice(r.name.as_bytes());
+                put32(&mut w, r.data.len() as u32);
+                w.extend_from_slice(&r.data);
+            }
         }
         w
     }
@@ -497,7 +507,8 @@ impl Module {
         if r.bytes(4)? != MAGIC {
             return Err(ReadError::Magic);
         }
-        if r.u16()? != VERSION {
+        let version = r.u16()?;
+        if !(VERSION_MIN..=VERSION).contains(&version) {
             return Err(ReadError::Version);
         }
         let flags = r.u16()?;
@@ -612,14 +623,9 @@ impl Module {
                 handlers,
             });
         }
-        for _ in 0..r.u32()? {
-            let n = r.u16()? as usize;
-            let name = core::str::from_utf8(r.bytes(n)?).map_err(|_| ReadError::Utf8)?;
-            let n = r.u32()? as usize;
-            m.resources.push(Resource {
-                name: String::from(name),
-                data: r.bytes(n)?.to_vec(),
-            });
+        m.resources = r.files()?;
+        if version >= 10 {
+            m.libraries = r.files()?;
         }
         if r.at != b.len() {
             return Err(ReadError::Trailing);
@@ -649,10 +655,8 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn bytes(&mut self, n: usize) -> Result<&'a [u8], ReadError> {
-        let s = self
-            .b
-            .get(self.at..self.at + n)
-            .ok_or(ReadError::Truncated)?;
+        let end = self.at.checked_add(n).ok_or(ReadError::Truncated)?;
+        let s = self.b.get(self.at..end).ok_or(ReadError::Truncated)?;
         self.at += n;
         Ok(s)
     }
@@ -666,6 +670,20 @@ impl<'a> Reader<'a> {
     fn u32(&mut self) -> Result<u32, ReadError> {
         let s = self.bytes(4)?;
         Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+    /// Files: a count, each a name and its bytes.
+    fn files(&mut self) -> Result<Vec<Resource>, ReadError> {
+        let mut out = Vec::new();
+        for _ in 0..self.u32()? {
+            let n = self.u16()? as usize;
+            let name = core::str::from_utf8(self.bytes(n)?).map_err(|_| ReadError::Utf8)?;
+            let n = self.u32()? as usize;
+            out.push(Resource {
+                name: String::from(name),
+                data: self.bytes(n)?.to_vec(),
+            });
+        }
+        Ok(out)
     }
     fn ty(&mut self) -> Result<TypeRef, ReadError> {
         let kind = Kind::from_u8(self.u8()?).ok_or(ReadError::Kind)?;
@@ -745,8 +763,19 @@ mod tests {
                 name: "icons/a.png".into(),
                 data: vec![1, 2, 3],
             }],
+            libraries: vec![Resource {
+                name: "libdemo.so".into(),
+                data: vec![0x7f, b'E', b'L', b'F'],
+            }],
         };
         assert_eq!(Module::read(&m.write()), Ok(m.clone()));
+        // a version 9 module (as installed before native libraries): none
+        let mut old = Module { libraries: vec![], ..m.clone() }.write();
+        old.truncate(old.len() - 4);
+        old[4..6].copy_from_slice(&9u16.to_le_bytes());
+        assert_eq!(Module::read(&old), Ok(Module { libraries: vec![], ..m.clone() }));
+        old[4..6].copy_from_slice(&8u16.to_le_bytes());
+        assert_eq!(Module::read(&old), Err(ReadError::Version));
         assert_eq!(m.class_name(1), "Ferrite.Debug");
         assert_eq!(m.method_ref(1), Some(MemberRef { class: 1, name: 1 }));
     }

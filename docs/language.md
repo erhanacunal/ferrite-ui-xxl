@@ -620,7 +620,11 @@ carry no state).
 - **Methods:** no overloading (a name is unique along the class chain,
   except overrides). Calls: `F()` (own or inherited; static or on `this`),
   `obj.F()`, `Class.F()` (static), `base.F()`. `extern` methods (no body) are
-  natives implemented by the host, resolved by `Class.Method` at load.
+  natives implemented by the host, resolved by `Class.Method` at load;
+  an app's own are bound to its package's native libraries
+  (`lib/*.so`, its `native/` crate: the function
+  `fr_Namespace_Class_Method`, docs/plan.md "Native libraries"), on the
+  board in user mode only.
 - **Optional and named arguments:** a parameter may have a default,
   `int F(int a, int b = 2, string s = null)`: a constant of its type (a
   number, also negative, a char, a string, `true`, `false`, `null`; an int

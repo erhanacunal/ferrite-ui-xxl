@@ -1,0 +1,9 @@
+# A native library: the NDK's target (position independent, a shared object for the
+# Cortex-A9), core built for it.
+[build]
+target = "../../../user/ndk/armv7a-ferrite-ndk.json"
+
+[unstable]
+json-target-spec = true
+build-std = ["core"]
+build-std-features = ["compiler-builtins-mem"]

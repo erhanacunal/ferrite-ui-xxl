@@ -5,7 +5,7 @@ it, the VM reads it. This page explains; the code is the reference.
 
 ## Module (`.frx`)
 
-Little-endian. Header `FRX\0`, version (8), flags (bits 0-3: an app's
+Little-endian. Header `FRX\0`, version (10; 9 is still read, without libraries), flags (bits 0-3: an app's
 window, `window::NAMES`: 0 an app's, 1 the status bar; the others 0),
 package id (string),
 package version, entry class (an own class, `Program`, or `NONE` =
@@ -33,10 +33,14 @@ id string + minimum version). Then the tables:
   register (u8)): an exception thrown by an instruction in `start..end`
   that is a `class` goes into the register and the code goes on at
   `target`; the first that takes it, in order (the compiler puts inner
-  `try`s' first). A constructor is named `.ctor`. (Format version 9.)
+  `try`s' first). A constructor is named `.ctor`.
 - **resources:** the package's files under `res/` (images and the like):
   name (its path there, `/`-separated; length u16 + UTF-8), data (length
   u32 + bytes), as they are.
+- **libraries:** its native libraries (`lib/*.so`, ARM ELF shared objects,
+  docs/plan.md "Native libraries"), the same way: name (the file's), data.
+  The runtime in user mode loads them and binds its classes' `extern`
+  methods to their symbols; a host without one refuses the package.
 
 A type is a kind, for `Ref` a class, and array dimensions (`int[][]` = Int,
 2). Kinds: `Void` 0, `Int` 1, `Bool` 2, `Float` 3, `Ref` 4, `Str` 5, `Char` 6 (a code point), `Byte` 7 (0..=255; an array of them is packed). Types

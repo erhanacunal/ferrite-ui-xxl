@@ -1,0 +1,14 @@
+[package]
+name = "ferrite-ndk"
+description = "Native libraries for ferrite-ui-xxl's apps in Rust: the Env a native gets, the kernel's calls, a panic handler"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+ferrite-abi = { path = "../../crates/abi" }
+
+[features]
+default = ["panic-handler"]
+# a panic logged, then the process ended (exit code 101); off for a library with its own
+panic-handler = []

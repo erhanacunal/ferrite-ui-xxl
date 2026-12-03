@@ -3880,6 +3880,52 @@ fn images_from_resources() {
 }
 
 #[test]
+fn images_from_pixels() {
+    let fw = framework();
+    let app = build_app(
+        r#"
+        class Program {
+            void Main() {
+                int[] px = new int[] { 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff, 0xff000000, 0xff808080 };
+                Image a = Image.FromPixels(px, 3, 2);
+                Debug.Print(a.Width * 10 + a.Height);
+                if (Image.FromPixels(px, 4, 2) == null) { Debug.Print(1); }
+                if (Image.FromPixels(px, 0, 6) == null) { Debug.Print(2); }
+                if (Image.FromPixels(px, -3, -2) == null) { Debug.Print(3); }
+                Screen.Clear(0xff000000);
+                Screen.DrawImage(a, 0, 0);
+                Screen.Show();
+                px[0] = 0xff123456;
+                if (a.SetPixels(px)) { Debug.Print(4); }
+                if (!a.SetPixels(new int[5])) { Debug.Print(5); }
+                Screen.Clear(0xff000000);
+                Screen.DrawImage(a, 0, 0);
+                Screen.Show();
+                Image b = Image.FromPixels(null, 1, 1);
+            }
+        }
+        "#,
+        std::slice::from_ref(&fw),
+    )
+    .unwrap();
+    let mut vm = Vm::new(load(vec![fw, app]).unwrap(), Limits::default());
+    vm.screen = (3, 2);
+    let mut h = Rec::default();
+    vm.start().unwrap();
+    let r = vm.resume(&mut h, u64::MAX);
+    assert!(matches!(r.unwrap_err().fault, Fault::Thrown(_)), "null pixels: a NullReferenceException");
+    assert_eq!(h.out, [32, 1, 2, 3, 4, 5]);
+    let play = |f: &ferrite_gfx::List| {
+        let mut px = vec![0u32; 6];
+        f.play(&mut ferrite_gfx::Surface::new(&mut px, 3, 2, 3).unwrap());
+        px
+    };
+    // the newest frame: the pixels set after the first
+    let f = vm.take_frame().unwrap();
+    assert_eq!(play(&f), [0x123456, 0x00ff00, 0x0000ff, 0xffffff, 0x000000, 0x808080]);
+}
+
+#[test]
 fn canvas_shapes() {
     let fw = framework();
     let app = build_app(
