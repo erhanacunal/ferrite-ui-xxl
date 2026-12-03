@@ -1,0 +1,4 @@
+id = "com.example.http"
+version = 1
+label = "HTTP"
+permissions = ["internet"]

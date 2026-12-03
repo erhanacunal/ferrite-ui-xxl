@@ -1,0 +1,24 @@
+[package]
+name = "ferrite-net"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# HTTP/1.1 client (`Ferrite.Http`): URLs, requests and their answers
+# (always), and with `client` the fetch over any connection a host gives,
+# HTTPS by rustls (pure Rust crypto: RustCrypto, Mozilla's roots).
+# `no_std` + alloc: the VM uses the types, the boards and the host the
+# client.
+[lib]
+name = "ferrite_net"
+
+[features]
+client = ["dep:rustls", "dep:rustls-rustcrypto", "dep:webpki-roots"]
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["tls12"], optional = true }
+# RustCrypto's algorithms for rustls (MIT / Apache-2.0); its randomness is
+# getrandom's: the host's OS, a board's own (`--cfg getrandom_backend="custom"`)
+rustls-rustcrypto = { version = "0.1.0-pre.0", default-features = false, features = ["alloc", "tls12"], optional = true }
+# Mozilla's root certificates (CDLA-Permissive-2.0)
+webpki-roots = { version = "1", optional = true }

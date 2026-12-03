@@ -407,6 +407,19 @@ pub trait System {
         let _ = id;
         false
     }
+    /// Starts process `pid`'s HTTP request `id` (`Ferrite.Http`, with the
+    /// permission `internet`): its outcome comes back by [`Vm::http_done`]
+    /// with the same id, later, on the process's own thread. False: this
+    /// system has no network.
+    fn http_start(&self, pid: u32, id: u32, request: ferrite_net::Request) -> bool {
+        let _ = (pid, id, request);
+        false
+    }
+    /// Process `pid` no longer waits for request `id`: its outcome may be
+    /// dropped.
+    fn http_cancel(&self, pid: u32, id: u32) {
+        let _ = (pid, id);
+    }
     /// Whether this system has a vibration motor (`Ferrite.Vibrator`).
     fn has_vibrator(&self) -> bool {
         false
@@ -478,6 +491,18 @@ enum Work {
         at: u64,
     },
 }
+
+/// An HTTP request of the app's (`Vm::http`).
+pub(crate) struct HttpCall {
+    pub(crate) id: u32,
+    /// posted when the outcome comes (`HttpCall`'s own)
+    pub(crate) action: u32,
+    /// None: still on its way
+    pub(crate) outcome: Option<ferrite_net::Outcome>,
+}
+
+/// HTTP requests a process may have at once.
+pub const HTTP_MAX: usize = 32;
 
 /// What `resume` runs next when the frames are empty.
 enum Entry {
@@ -653,6 +678,10 @@ pub struct Vm {
     invoke_slot: u32,
     /// `Looper.SetHandler`'s `MessageHandler` (0: none), a root
     handler: u32,
+    /// HTTP requests (`Ferrite.HttpCall`): waiting for their outcome, or
+    /// with it until the call takes it; their actions are roots
+    http: Vec<HttpCall>,
+    http_last: u32,
     /// `Ferrite.MessageHandler.Invoke`'s vtable slot, as `invoke_slot`
     handler_slot: u32,
     /// this program's process id (`Process.Id()`; the host sets it)
@@ -824,6 +853,8 @@ impl Vm {
             invoke_slot: NONE,
             handler: 0,
             handler_slot: NONE,
+            http: Vec::new(),
+            http_last: 0,
             pid: 1,
             send: None,
             system: None,
@@ -1103,6 +1134,89 @@ impl Vm {
         self.quit = true;
         self.handler = 0;
         self.messages.clear();
+        for c in core::mem::take(&mut self.http) {
+            if c.outcome.is_none()
+                && let Some(s) = self.system
+            {
+                s.http_cancel(self.pid, c.id);
+            }
+        }
+    }
+
+    /// Request `id`'s outcome has come (the host's [`System::http_start`]):
+    /// the call's action runs on the looper. False: the app no longer
+    /// waits for it.
+    pub fn http_done(&mut self, id: u32, outcome: ferrite_net::Outcome) -> bool {
+        let now = self.now;
+        if self.quit {
+            return false;
+        }
+        let Some(c) = self.http.iter_mut().find(|c| c.id == id && c.outcome.is_none()) else {
+            return false;
+        };
+        c.outcome = Some(outcome);
+        let action = c.action;
+        self.posted += 1;
+        self.messages.push(Message {
+            due: now,
+            seq: self.posted,
+            frame: false,
+            work: Work::Action(action),
+        });
+        true
+    }
+
+    /// Whether a request waits for its outcome (the looper waits for it).
+    pub fn http_waiting(&self) -> bool {
+        self.http.iter().any(|c| c.outcome.is_none())
+    }
+
+    /// `HttpCall.Begin`: `request` started, `action` to run when its
+    /// outcome comes; its id. With no network (or too many at once), the
+    /// outcome is an error at once.
+    pub(crate) fn http_begin(&mut self, action: u32, request: Result<ferrite_net::Request, String>) -> Result<u32, Fault> {
+        let class = self.heap.class_of(action).ok_or(Fault::NullReference)?;
+        let action_class = self.prog.class(ACTION).ok_or(Fault::BadAccess)?;
+        if !self.prog.is_instance(class, action_class) || self.invoke_slot == NONE {
+            return Err(Fault::InvalidCast);
+        }
+        self.http_last = self.http_last.wrapping_add(1).max(1);
+        let id = self.http_last;
+        self.http.push(HttpCall {
+            id,
+            action,
+            outcome: None,
+        });
+        let failed = match request {
+            Err(e) => Some(e),
+            Ok(_) if self.http.len() > HTTP_MAX => Some(String::from("Too many requests at once")),
+            Ok(r) => match self.system {
+                Some(s) if s.http_start(self.pid, id, r) => None,
+                _ => Some(String::from("There is no network here")),
+            },
+        };
+        if let Some(e) = failed {
+            self.http_done(id, Err(e));
+        }
+        Ok(id)
+    }
+
+    /// `HttpCall.End`: the call is done with request `id` (cancelled if it
+    /// is still on its way).
+    pub(crate) fn http_end(&mut self, id: u32) {
+        if let Some(i) = self.http.iter().position(|c| c.id == id) {
+            let c = self.http.remove(i);
+            if c.outcome.is_none()
+                && let Some(s) = self.system
+            {
+                s.http_cancel(self.pid, id);
+            }
+        }
+    }
+
+    /// Request `id`'s outcome, if it has come.
+    pub(crate) fn http_outcome(&self, id: u32) -> Option<&ferrite_net::Outcome> {
+        self.http.iter().find(|c| c.id == id)?.outcome.as_ref()
     }
 
     /// What to run when the frames are empty: the constructor, `Main`,
@@ -1122,7 +1236,7 @@ impl Vm {
             return Err(Slice::Done);
         }
         let Some((i, due)) = next else {
-            return Err(if self.handler != 0 {
+            return Err(if self.handler != 0 || self.http_waiting() {
                 Slice::Wait(u64::MAX)
             } else {
                 Slice::Done
@@ -1839,6 +1953,7 @@ impl Vm {
             literals,
             messages,
             handler,
+            http,
             images,
             sounds,
             nodes,
@@ -1865,6 +1980,7 @@ impl Vm {
                 .chain(core::iter::once(*handler))
                 .chain(literals)
                 .chain(posted)
+                .chain(http.iter().map(|c| c.action))
                 .chain(frame_refs),
             &*prog,
         );

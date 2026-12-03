@@ -13,7 +13,8 @@ json-target-spec = true
 build-std = ["core", "alloc"]
 build-std-features = ["compiler-builtins-mem"]
 
+# getrandom's randomness is the firmware's (`bsp/common/random.rs`: TLS).
 # link.x comes from exynos_5410_rs, memory.x from this crate (build.rs puts
 # it on the linker's search path).
 [target.armv7a-ferrite-eabihf]
-rustflags = ["-Clink-arg=-Tlink.x", "-Ctarget-cpu=cortex-a15", "-Ctarget-feature=+neon"]
+rustflags = ["--cfg", "getrandom_backend=\"custom\"", "-Clink-arg=-Tlink.x", "-Ctarget-cpu=cortex-a15", "-Ctarget-feature=+neon"]

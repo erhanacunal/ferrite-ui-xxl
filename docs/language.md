@@ -288,7 +288,21 @@ carry no state).
   object's handle as an image's pixels (`Vm::sounds`); played by the
   system (`System::sound_play` / `sound_stop` / `sound_playing`: the
   board's `audio.rs`, the sim's mixer that nobody hears). Lang test
-  `sounds`, `examples/sounds`. A frame is the whole picture. Shapes as Android's Canvas (float pixels,
+  `sounds`, `examples/sounds`.
+  `Http` (OkHttp's way, `lib/Http.fr`, the permission `internet`):
+  `Http.Get(url, onResponse, onError)`, `Http.Post(url, contentType,
+  body, ...)`, `Http.Send(request, ...)` with an `HttpRequest` (`Method`,
+  `Url`, `Body`, `TimeoutMs`, `.Header(name, value)`, `.Text(text,
+  contentType)`) give an `HttpCall` (`Cancel()`, `Done`); one callback
+  runs on the looper: an `HttpResponse` (`Status`, `Ok`, `Url` after the
+  redirects, `Body`, `Text`, `Header(name)`) or the error's text (no
+  network, a host not found, a refused certificate, `Timed out`). The
+  app doesn't end while a request is on its way. The VM keeps each call
+  (`Vm::http`: its action a root) and asks the system
+  (`System::http_start` / `http_cancel`; `Vm::http_done` brings the
+  outcome); `crates/net` is the client (the board's `net.rs`, the
+  host's `crates/cc/src/net.rs`). Lang test `http_requests`,
+  `examples/http`. A frame is the whole picture. Shapes as Android's Canvas (float pixels,
   anti-aliased): `Screen.DrawRect` / `DrawRoundRect(l, t, r, b, rx, ry)` /
   `DrawCircle` / `DrawOval` / `DrawArc(l, t, r, b, start, sweep,
   useCenter)` / `DrawLine(x0, y0, x1, y1)`, each with a `Paint`: `Color`,

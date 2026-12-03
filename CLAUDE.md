@@ -69,6 +69,17 @@ Working branch: `main`.
   the output's 48 kHz (`Pcm`: frames packed as I2S0 takes them), the
   `Mixer` that plays several at once (`Ferrite.Sound`: the board's
   `audio.rs`, the sim's unheard).
+- `crates/net` — HTTP for `Ferrite.Http` (`no_std`): `Request` /
+  `Response` / `Outcome` (the VM's types: `System::http_start`, the
+  outcome back by `Vm::http_done`), `url.rs`, `http.rs` (a request's
+  head, an answer read: `Content-Length`, chunked, to the end); feature
+  `client`: `client::fetch` over a host's connections (`Net` / `Io`:
+  embassy-net's TCP and `net.rs`'s DNS on the boards, std's sockets on
+  the host, `crates/cc/src/net.rs`), HTTPS by rustls' unbuffered client
+  (`rustls-rustcrypto`, pure Rust; `webpki-roots`), redirects followed,
+  one connection a request. A board's randomness is its own
+  (`bsp/common/random.rs`, getrandom's custom backend: the BSPs'
+  `.cargo/config.toml` set `getrandom_backend="custom"`).
 - `crates/vm` — loader / checks (`link.rs`), small methods inlined at
   load (`inline.rs`: straight or branching forward, up to 10
   instructions; faults reported at the module's offsets,
@@ -129,7 +140,10 @@ Working branch: `main`.
   `clock`, `standby`, `battery` (the board's `fuel.rs` reads), `display`: the tablet's below, the window manager,
   the surfaces, the frames, the planes; `net`, `settings`: the tablet's
   below, the chip from the BSP's `wifi.rs`: power, `bring_up`, the host
-  wake line); the names that differ come from
+  wake line; `net`'s `client_task`s: the apps' HTTP requests, two at a
+  time, each outcome to its process's mailbox, `procs::http_done`;
+  `random`: TLS's randomness, a SHA-256 pool seeded from
+  `xxl/random.seed`, the MAC, the scan, timer jitter); the names that differ come from
   the BSP's `hal.rs`, the screen's from its `screen.rs` (the panel up,
   `WIDTH` / `HEIGHT` / `BAR_HEIGHT`, the frame interrupt into
   `display::vsync_began`, `set_plane` on a FIMD window, `standby`). Moved here as the phone needs them (docs/plan.md, "The second
@@ -324,7 +338,7 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   view's `InputConnection.fr`, Android's; a strip of learned words) (the focused view kept in sight above it:
   `View.RequestRectangle`, a ScrollView scrolls); keys with modifiers
   (`Input.Shift` / `Ctrl` / `Alt`), a terminal's bytes into keys:
-  `ferrite_wm::keys::Decoder` (the board's console); `Snackbar.fr`: Material's snackbar; `Sound.fr`: sounds (SoundPool's); `Vibrator.fr`: the motor (`System::vibrate`, a long press's buzz);
+  `ferrite_wm::keys::Decoder` (the board's console); `Snackbar.fr`: Material's snackbar; `Sound.fr`: sounds (SoundPool's); `Http.fr`: HTTP / HTTPS (OkHttp's way: `Http.Get` / `Post` / `Send`, the callbacks on the looper, `HttpCall.Cancel`; permission `internet`; the VM keeps the calls, `Vm::http`, their actions roots; `examples/http`); `Vibrator.fr`: the motor (`System::vibrate`, a long press's buzz);
   `Dialog.fr`: modal dialogs over a scrim (`Cancelable`,
   `CanceledOnTouchOutside`, `ShouldCancel`), the standard ones with an
   icon (`Dialog.Error` / `Info` / ..., `DialogIcon`); the system's

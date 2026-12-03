@@ -22,4 +22,6 @@ ferrite-gfx = { path = "../gfx" }
 ferrite-wm = { path = "../wm" }
 # the sim's sounds (`Ferrite.Sound`: mixed, unheard)
 ferrite-audio = { path = "../audio" }
+# `Ferrite.Http`: the requests (the host fetches them: `net.rs`)
+ferrite-net = { path = "../net", features = ["client"] }
 minifb = "0.29.0"

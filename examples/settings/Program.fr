@@ -1349,7 +1349,9 @@ class Program {
                 + "copyright © The FreeType Project (www.freetype.org)")),
             InfoPref("Roboto", Summary("SIL Open Font License 1.1")),
             InfoPref("zune-png, zune-jpeg", Summary("MIT, Apache 2.0, Zlib")),
-            InfoPref("Embassy", Summary("MIT or Apache 2.0"))
+            InfoPref("Embassy", Summary("MIT or Apache 2.0")),
+            InfoPref("rustls, RustCrypto", Summary("MIT or Apache 2.0 (rustls: or ISC)")),
+            InfoPref("webpki-roots", Summary("Mozilla's root certificates: CDLA Permissive 2.0"))
         });
     }
 

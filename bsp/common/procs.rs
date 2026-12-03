@@ -96,13 +96,21 @@ pub struct Msg {
     pub text: Option<String>,
     /// when it came (µs, embassy's `Instant`: the MCT's): `Input.Time`
     pub at: u64,
+    /// an HTTP request's outcome (`Vm::http_done`) instead: its id
+    pub http: Option<(u32, ferrite_net::Outcome)>,
 }
 
 impl Msg {
     /// A message coming now.
     pub fn new(what: i32, arg: i32, text: Option<String>) -> Msg {
         let at = embassy_time::Instant::now().as_micros();
-        Msg { what, arg, text, at }
+        Msg {
+            what,
+            arg,
+            text,
+            at,
+            http: None,
+        }
     }
 }
 
@@ -450,6 +458,25 @@ pub fn send(pid: Option<u32>, msg: Msg) -> Result<u32, &'static str> {
         w.wake();
     }
     Ok(pid)
+}
+
+/// Process `pid`'s HTTP request `id` has its outcome (`net`'s clients):
+/// to its mailbox, however full (the app waits for it).
+pub fn http_done(pid: u32, id: u32, outcome: ferrite_net::Outcome) {
+    let waker = {
+        let mut s = SHARED.lock();
+        let Some(b) = s.mailbox(pid) else { return };
+        let mut msg = Msg::new(0, 0, None);
+        msg.http = Some((id, outcome));
+        b.msgs.push_back(msg);
+        SENT.fetch_add(1, Ordering::Release);
+        let (at, waker) = (b.at, b.waker.take());
+        s.rewake(at);
+        waker
+    };
+    if let Some(w) = waker {
+        w.wake();
+    }
 }
 
 /// Process `pid` showed `frame`.

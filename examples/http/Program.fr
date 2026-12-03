@@ -1,0 +1,68 @@
+namespace HttpDemo;
+
+using Ferrite;
+
+// Fetches a URL (Ferrite.Http): its status, headers and the start of its
+// body. It fetches the first at once and logs what came (`fr run
+// examples/http`); a line typed (a message's text) is fetched as another.
+class Program {
+    Window window;
+    TextField url;
+    TextView status;
+    TextView body;
+    HttpCall call;
+
+    void Fetch() {
+        if (call != null) { call.Cancel(); }
+        string target = url.Text.Trim();
+        status.Text = "Fetching " + target + " ...";
+        body.Text = "";
+        int started = Looper.Millis();
+        call = Http.Get(target, r => {
+            int ms = Looper.Millis() - started;
+            string line = r.Status + " " + r.Url + ", " + r.Body.Length + " bytes in " + ms + " ms";
+            Debug.Log(line);
+            status.Text = line;
+            string text = "";
+            for (int i = 0; i < r.HeaderCount; i++) {
+                text = text + r.HeaderName(i) + ": " + r.HeaderValue(i) + "\n";
+            }
+            string content = r.Text;
+            if (content.Length > 4000) { content = content.Substring(0, 4000) + "\n..."; }
+            body.Text = text + "\n" + content;
+        }, error => {
+            Debug.Log("failed: " + error);
+            status.Text = error;
+        });
+    }
+
+    void On(int what, int arg, string text) {
+        if (text != null && text.Length > 0) {
+            url.Text = text;
+            Fetch();
+        }
+    }
+
+    void Main() {
+        url = new TextField("https://example.com/", onSubmit: t => Fetch());
+        status = new TextView("", size: 24, color: 0xffb0bec5);
+        body = new TextView("", size: 20, color: 0xffe0e0e0);
+        window = new Window(new Container(
+            color: 0xff11171a,
+            padding: 24,
+            child: new Column(
+                crossAxis: CrossAxis.Stretch,
+                spacing: 16,
+                children: new View[] {
+                    new TextView("HTTP", size: 48),
+                    new Ferrite.Row(spacing: 16, children: new View[] {
+                        new Expanded(url),
+                        new Button("Fetch", v => Fetch())
+                    }),
+                    status,
+                    new Expanded(new ScrollView(body))
+                })));
+        window.Handler = On;
+        Fetch();
+    }
+}

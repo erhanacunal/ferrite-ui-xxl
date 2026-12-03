@@ -9,6 +9,7 @@ pub mod dis;
 pub mod files;
 pub mod lexer;
 pub mod manifest;
+pub mod net;
 pub mod package;
 pub mod parser;
 pub mod sim;

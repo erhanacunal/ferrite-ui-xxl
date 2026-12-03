@@ -254,6 +254,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 .map_err(|e| format!("load: {e:?}"))?;
             let mut vm = Vm::new(prog, Limits::default());
             vm.files = Some(&ferrite_cc::files::HOST_FILES);
+            vm.system = Some(&ferrite_cc::net::NET_ONLY);
             if let Some(d) = &a.data {
                 ferrite_cc::files::use_dir(d.clone());
             }
@@ -449,60 +450,73 @@ fn nanos() -> u32 {
         .as_nanos() as u32
 }
 
+/// What `run_real_time` waits for.
+enum Event {
+    /// a line of stdin
+    Line(String),
+    /// stdin's end
+    Eof,
+    /// an HTTP request's outcome (`ferrite_cc::net`)
+    Net,
+}
+
 /// `start`, then `resume` with the real clock: a looper's wait sleeps, or
-/// takes a line of stdin as a message (read once the app first waits).
+/// takes a line of stdin as a message, or an HTTP request's outcome.
 fn run_real_time(vm: &mut Vm, host: &mut Console) -> Result<(), ferrite_vm::FaultAt> {
-    use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+    use std::sync::mpsc::channel;
     use std::time::{Duration, Instant};
     let t0 = Instant::now();
-    let mut lines: Option<Receiver<String>> = None;
-    // stdin's end: only the posted messages are left
+    let (tx, rx) = channel();
+    let net = std::sync::Mutex::new(tx.clone());
+    ferrite_cc::net::on_done(Box::new(move || {
+        let _ = net.lock().unwrap().send(Event::Net);
+    }));
+    let mut stdin = Some(tx);
+    // stdin's end: only the posted messages and the requests are left
     let mut eof = false;
     vm.start()?;
     loop {
         vm.now = t0.elapsed().as_micros() as u64;
+        for d in ferrite_cc::net::take(Some(vm.pid)) {
+            vm.http_done(d.id, d.outcome);
+        }
         let wait = match vm.resume(host, 1 << 24)? {
             Slice::Yield => None,
             Slice::Wait(t) => Some(t),
             Slice::Done => return Ok(()),
         };
-        let rx = lines.get_or_insert_with(stdin_lines);
+        if let Some(tx) = stdin.take() {
+            stdin_lines(tx);
+        }
         let got = match wait {
-            None => rx.try_recv().map_err(|e| e == TryRecvError::Disconnected),
-            Some(u64::MAX) if eof => return Ok(()),
-            Some(t) if eof => {
-                std::thread::sleep(Duration::from_micros(t.saturating_sub(vm.now)));
-                continue;
-            }
-            Some(u64::MAX) => rx.recv().map_err(|_| true),
-            Some(t) => {
-                let d = Duration::from_micros(t.saturating_sub(vm.now));
-                rx.recv_timeout(d)
-                    .map_err(|e| e == RecvTimeoutError::Disconnected)
-            }
+            None => rx.try_recv().ok(),
+            Some(u64::MAX) if eof && !vm.http_waiting() => return Ok(()),
+            // a sender is ours: it never disconnects
+            Some(u64::MAX) => rx.recv().ok(),
+            Some(t) => rx.recv_timeout(Duration::from_micros(t.saturating_sub(vm.now))).ok(),
         };
         match got {
-            Ok(line) => {
+            Some(Event::Line(line)) => {
                 vm.now = t0.elapsed().as_micros() as u64;
                 vm.deliver(0, 0, Some(&line));
             }
-            Err(disconnected) => eof |= disconnected,
+            Some(Event::Eof) => eof = true,
+            Some(Event::Net) | None => {}
         }
     }
 }
 
-/// Stdin's lines, from a thread.
-fn stdin_lines() -> std::sync::mpsc::Receiver<String> {
-    let (tx, rx) = std::sync::mpsc::channel();
+/// Stdin's lines to `tx`, from a thread, then its end.
+fn stdin_lines(tx: std::sync::mpsc::Sender<Event>) {
     std::thread::spawn(move || {
         for line in std::io::stdin().lines() {
             let Ok(line) = line else { break };
-            if tx.send(line).is_err() {
-                break;
+            if tx.send(Event::Line(line)).is_err() {
+                return;
             }
         }
+        let _ = tx.send(Event::Eof);
     });
-    rx
 }
 
 fn micros() -> u32 {

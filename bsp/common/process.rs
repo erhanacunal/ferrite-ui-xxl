@@ -105,7 +105,14 @@ async fn process_task(mut p: Proc, mct: Mct, at: usize) {
             }
         }
         for m in mail.msgs {
-            p.vm.deliver_at(m.what, m.arg, m.text.as_deref(), m.at);
+            match m.http {
+                Some((id, outcome)) => {
+                    p.vm.http_done(id, outcome);
+                }
+                None => {
+                    p.vm.deliver_at(m.what, m.arg, m.text.as_deref(), m.at);
+                }
+            }
         }
         // the frame clock: the display's
         p.vm.vsync = procs::VSYNC_US.load(Ordering::Acquire);

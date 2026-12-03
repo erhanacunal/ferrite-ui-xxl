@@ -73,7 +73,8 @@ platform port, so the render tree is ported once, onto the new view model.
    a display list per window, playback per window on CPU2, compositor,
    input dispatch (touch → gestures → focused window), animations, keyboard.
    Milestone: a launcher and two apps, switching; golden tests per window.
-6. **Services + system apps**: files, settings, net / HTTP, audio, GPS,
+6. **Services + system apps**: files, settings, net / HTTP (the apps'
+   requests: `Ferrite.Http`, 2026-12-03), audio, GPS,
    package manager (install = verify + optimize), permissions, status bar,
    Settings, setup.
 7. **Performance** (ongoing): inline caches, quickening, threaded code,
@@ -2044,6 +2045,29 @@ Steps (each measured on the phone):
   MHz, a boot that reads it: status bar 104 -> 70 ms, launcher 111 -> 62
   (hello after them 35-40); the first boot of a firmware writes it
   (166 / 172 ms, once).
+
+- 2026-12-03: HTTP and HTTPS for the apps (`Ferrite.Http`, OkHttp's
+  way: a request, its answer or error on the looper; permission
+  `internet`). `crates/net`: URLs, HTTP/1.1 (chunked, by length, to the
+  end; redirects, 5 at most; `Connection: close`; 8 MB a body), and the
+  fetch over a host's connections, TLS 1.2 / 1.3 by rustls' unbuffered
+  client with RustCrypto's algorithms and Mozilla's roots (all pure
+  Rust, MIT / Apache / ISC / CDLA-Permissive), the certificates' dates
+  the wall clock. The VM: `HttpCall`'s intrinsics, the calls kept
+  (`Vm::http`, actions as roots), the looper waits while one is on its
+  way; `System::http_start` / `http_cancel`, `Vm::http_done`. The
+  boards: two `client_task`s on CPU3 (embassy-net's TCP, our DNS),
+  outcomes through the mailboxes (`procs::http_done`); randomness from
+  `random.rs` (SHA-256 pool: a seed file kept on USERDATA, the MAC, the
+  scan, timer jitter, events' times; getrandom's custom backend). The
+  firmware grows 2.5 MB -> 3.8 MB (tablet). The host: `fr run` / `fr sim`
+  fetch on threads (std's sockets, the same client and TLS); tests: the
+  crate's (a fake connection: redirects, errors), the host's against a
+  local server, `fetches_over_https` (ignored: needs the internet:
+  example.com, an expired certificate refused), lang `http_requests`.
+  `examples/http`. Not yet on a board (both were off): to try,
+  `fr firmware` first (an older firmware can't link the new framework's
+  `HttpCall` natives), then `fr run --host BOARD examples/http`.
 
 ## Next steps
 

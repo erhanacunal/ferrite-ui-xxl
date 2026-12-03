@@ -18,4 +18,6 @@ ferrite-gfx = { path = "../gfx" }
 ferrite-text = { path = "../text" }
 ferrite-image = { path = "../image" }
 ferrite-audio = { path = "../audio" }
+# `Ferrite.Http`'s requests and answers (the types: the host fetches)
+ferrite-net = { path = "../net" }
 libm = "0.2"

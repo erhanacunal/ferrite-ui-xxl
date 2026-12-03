@@ -49,6 +49,8 @@ mod out;
 mod process;
 #[path = "../../common/procs.rs"]
 mod procs;
+#[path = "../../common/random.rs"]
+mod random;
 mod sampler;
 #[path = "../../common/settings.rs"]
 mod settings;
@@ -287,6 +289,14 @@ impl ferrite_vm::System for BoardSystem {
 
     fn sound_playing(&self, id: u32) -> bool {
         audio::playing(id)
+    }
+
+    fn http_start(&self, pid: u32, id: u32, request: ferrite_net::Request) -> bool {
+        net::http_start(pid, id, request)
+    }
+
+    fn http_cancel(&self, pid: u32, id: u32) {
+        net::http_cancel(pid, id);
     }
 
     fn wall_offset_us(&self) -> i64 {

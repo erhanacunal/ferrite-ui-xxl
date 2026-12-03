@@ -5677,3 +5677,107 @@ fn base_image_checked() {
     assert!(!read(&image[..image.len() - 1], key, "2026.11.27.1"), "cut short");
     assert!(!read(&[], key, "2026.11.27.1"), "empty");
 }
+
+/// A request `HttpSystem` was given: (pid, id, request).
+type HttpSent = (u32, u32, ferrite_net::Request);
+
+/// What `http_requests` sent, and the cancelled ids.
+static HTTP_SENT: std::sync::Mutex<(Vec<HttpSent>, Vec<u32>)> = std::sync::Mutex::new((Vec::new(), Vec::new()));
+
+struct HttpSystem;
+
+impl ferrite_vm::System for HttpSystem {
+    fn start(&self, _: &str) -> Option<u32> {
+        None
+    }
+    fn front(&self, _: u32) -> bool {
+        false
+    }
+    fn home(&self) {}
+    fn recents(&self) {}
+    fn http_start(&self, pid: u32, id: u32, request: ferrite_net::Request) -> bool {
+        HTTP_SENT.lock().unwrap().0.push((pid, id, request));
+        true
+    }
+    fn http_cancel(&self, _: u32, id: u32) {
+        HTTP_SENT.lock().unwrap().1.push(id);
+    }
+}
+
+#[test]
+fn http_requests() {
+    let src = r#"class Program {
+        void Main() {
+            HttpRequest req = new HttpRequest("post", "http://h/x").Header("X-A", "1").Text("hé", "text/plain");
+            req.TimeoutMs = 500;
+            Http.Send(req, r => {
+                Debug.Print(r.Status);
+                Debug.Log(r.Text);
+                Debug.Log(r.Header("content-type"));
+                Debug.Log(r.Url);
+                Debug.Print(r.Ok ? 1 : 0);
+                Debug.Print(r.HeaderCount);
+            }, e => Debug.Log("error " + e));
+            HttpCall c = Http.Get("http://h/cancelled", r => Debug.Log("no"), e => Debug.Log("no"));
+            c.Cancel();
+            Debug.Print(c.Done ? 1 : 0);
+            Http.Get("ftp://x/", r => Debug.Log("no"), e => Debug.Log("bad " + e));
+            try {
+                new HttpRequest("GET", "http://h/").Header("A:b", "c");
+            } catch (ArgumentException e) {
+                Debug.Log(e.Message);
+            }
+        }
+    }"#;
+    let fw = framework();
+    let app = build_pkg("com.app", src, std::slice::from_ref(&fw), permissions::INTERNET, &[]).unwrap();
+    // with no network: the error, on the looper
+    let mut vm = Vm::new(load(vec![fw.clone(), app.clone()]).unwrap(), Limits::default());
+    let mut host = Rec::default();
+    vm.run_main(&mut host).unwrap();
+    assert_eq!(host.out, [1]);
+    assert_eq!(
+        host.log,
+        [
+            "bad header: A:b",
+            "error There is no network here",
+            "bad Not an http:// or https:// URL: ftp://x/"
+        ]
+    );
+    // a system that sends: the app waits for the answer
+    let mut vm = Vm::new(load(vec![fw.clone(), app]).unwrap(), Limits::default());
+    vm.system = Some(&HttpSystem);
+    vm.pid = 5;
+    let mut host = Rec::default();
+    vm.start().unwrap();
+    assert_eq!(vm.resume(&mut host, u64::MAX).unwrap(), Slice::Wait(u64::MAX));
+    let (sent, cancelled) = std::mem::take(&mut *HTTP_SENT.lock().unwrap());
+    assert_eq!(sent.len(), 2);
+    let (pid, id, req) = &sent[0];
+    assert_eq!((*pid, req.method.as_str(), req.url.as_str(), req.timeout_ms), (5, "POST", "http://h/x", 500));
+    assert_eq!(
+        req.headers,
+        [("X-A".into(), "1".into()), ("Content-Type".into(), "text/plain".into())]
+    );
+    assert_eq!(req.body, "hé".as_bytes());
+    assert_eq!(cancelled, [sent[1].1]);
+    // the cancelled one's answer is dropped; the first's runs its callback
+    assert!(!vm.http_done(sent[1].1, Err("late".into())));
+    let answer = ferrite_net::Response {
+        status: 201,
+        url: "http://h/y".into(),
+        headers: vec![("Content-Type".into(), "text/plain; charset=utf-8".into()), ("X-B".into(), "2".into())],
+        body: "çok iyi".as_bytes().to_vec(),
+    };
+    assert!(vm.http_done(*id, Ok(answer)));
+    assert_eq!(vm.resume(&mut host, u64::MAX).unwrap(), Slice::Done);
+    assert_eq!(host.out, [1, 201, 1, 2]);
+    assert_eq!(
+        host.log[2..],
+        ["çok iyi", "text/plain; charset=utf-8", "http://h/y"]
+    );
+    // without the permission: the request faults
+    let app = build_pkg("com.app", src, std::slice::from_ref(&fw), 0, &[]).unwrap();
+    let mut vm = Vm::new(load(vec![fw, app]).unwrap(), Limits::default());
+    assert_eq!(vm.run_main(&mut Rec::default()).map_err(|f| f.fault), Err(Fault::PermissionDenied));
+}

@@ -105,6 +105,13 @@ enum Op {
     SoundPlaying,
     VibratorHas,
     Vibrate,
+    HttpBegin,
+    HttpStatus,
+    HttpError,
+    HttpHeaders,
+    HttpBody,
+    HttpUrl,
+    HttpEnd,
     DrawImage,
     DrawImageScaled,
     SetPaint,
@@ -161,6 +168,7 @@ const IMAGE: &str = "Ferrite.Image";
 const VIEW: &str = "Ferrite.View";
 const SOUND: &str = "Ferrite.Sound";
 const VIBRATOR: &str = "Ferrite.Vibrator";
+const HTTP: &str = "Ferrite.HttpCall";
 
 /// class, method, op, parameters, return
 const TABLE: &[(&str, &str, Op, &[T], T)] = &[
@@ -299,12 +307,20 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (SOUND, "StreamPlaying", Op::SoundPlaying, &[I], B),
     (VIBRATOR, "HasVibrator", Op::VibratorHas, &[], B),
     (VIBRATOR, "Run", Op::Vibrate, &[I], V),
+    (HTTP, "Begin", Op::HttpBegin, &[R, S, S, S, BS, I], I),
+    (HTTP, "StatusOf", Op::HttpStatus, &[I], I),
+    (HTTP, "ErrorOf", Op::HttpError, &[I], S),
+    (HTTP, "HeadersOf", Op::HttpHeaders, &[I], S),
+    (HTTP, "BodyOf", Op::HttpBody, &[I], BS),
+    (HTTP, "UrlOf", Op::HttpUrl, &[I], S),
+    (HTTP, "End", Op::HttpEnd, &[I], V),
 ];
 
 /// The permission intrinsic `id` (with `BIT`) needs: `Ferrite.System`'s
-/// `apps`, changing a setting `settings`.
+/// `apps`, changing a setting `settings`, an HTTP request `internet`.
 pub fn permission(id: u32) -> u32 {
     match TABLE.get((id & !BIT) as usize) {
+        Some((HTTP, _, Op::HttpBegin, ..)) => ferrite_format::permissions::INTERNET,
         Some((SYSTEM, ..)) => ferrite_format::permissions::APPS,
         Some((SETTINGS, _, Op::SettingSet, ..)) => ferrite_format::permissions::SETTINGS,
         Some((PACKAGES, _, Op::PackageUninstall | Op::PackageClear | Op::PackageStop, ..)) => {
@@ -743,6 +759,52 @@ impl Vm {
                 0
             }
             Op::SoundMillis => self.sounds.get(&a(0)).map_or(0, |p| p.millis()),
+            Op::HttpBegin => {
+                let method = self.text(a(1))?;
+                let url = self.text(a(2))?;
+                let headers = if a(3) == 0 { String::new() } else { self.text(a(3))? };
+                let body = if a(4) == 0 { Vec::new() } else { self.bytes_of(a(4))? };
+                let timeout = (a(5) as i32).max(0) as u32;
+                // the URL checked here: its error the call's at once
+                let request = ferrite_net::url::Url::parse(&url).map(|_| ferrite_net::Request {
+                    method: method.to_ascii_uppercase(),
+                    url,
+                    headers: ferrite_net::headers_from_text(&headers),
+                    body,
+                    timeout_ms: timeout,
+                });
+                self.http_begin(a(0), request)?
+            }
+            Op::HttpStatus => match self.http_outcome(a(0)) {
+                Some(Ok(r)) => u32::from(r.status),
+                _ => 0,
+            },
+            Op::HttpError | Op::HttpHeaders | Op::HttpUrl => {
+                let text = match (op, self.http_outcome(a(0))) {
+                    (Op::HttpError, Some(Err(e))) => Some(e.clone()),
+                    (Op::HttpHeaders, Some(Ok(r))) => Some(ferrite_net::headers_to_text(&r.headers)),
+                    (Op::HttpUrl, Some(Ok(r))) => Some(r.url.clone()),
+                    _ => None,
+                };
+                match text {
+                    Some(t) => self.new_string(t.as_bytes())?,
+                    None => 0,
+                }
+            }
+            Op::HttpBody => {
+                // taken once: the call keeps it as a byte[]
+                let body = match self.http.iter_mut().find(|c| c.id == a(0)) {
+                    Some(crate::HttpCall {
+                        outcome: Some(Ok(r)), ..
+                    }) => core::mem::take(&mut r.body),
+                    _ => return Ok(0),
+                };
+                self.new_bytes(&body)?
+            }
+            Op::HttpEnd => {
+                self.http_end(a(0));
+                0
+            }
             Op::SoundPlay => {
                 let volume = f32::from_bits(a(1));
                 match (self.system, self.sounds.get(&a(0))) {

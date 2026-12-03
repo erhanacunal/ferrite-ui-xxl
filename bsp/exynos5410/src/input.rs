@@ -142,6 +142,7 @@ pub fn send(what: i32, arg: i32, at: u64) -> Result<u32, &'static str> {
         arg: x | y << 12 | (finger as i32) << 24,
         text: None,
         at,
+        http: None,
     };
     procs::send(Some(pid), msg)
 }

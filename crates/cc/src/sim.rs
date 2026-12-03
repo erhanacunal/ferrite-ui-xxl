@@ -160,6 +160,8 @@ struct Proc {
     kind: u16,
     vm: Vm,
     mail: VecDeque<(i32, i32, Option<String>)>,
+    /// its HTTP requests' outcomes come (`crate::net`): mail too
+    net: Vec<(u32, ferrite_net::Outcome)>,
     /// when it is to run again (MAX: when mail comes)
     wake: u64,
     /// its newest frame, not played yet
@@ -289,6 +291,7 @@ impl Sim {
             kind,
             vm,
             mail: VecDeque::new(),
+            net: Vec::new(),
             wake: self.now,
             frame: None,
             window: false,
@@ -417,9 +420,18 @@ impl Sim {
 
     /// The processes due now (or with mail), until none is.
     fn run_due(&mut self) {
+        // the network's answers, by the real clock: to their processes
+        for d in crate::net::take(None) {
+            if let Some(p) = self.procs.iter_mut().find(|p| p.pid == d.pid) {
+                p.net.push((d.id, d.outcome));
+            }
+        }
         for _ in 0..64 {
             let due: Vec<usize> = (0..self.procs.len())
-                .filter(|&i| !self.procs[i].frozen && (self.procs[i].wake <= self.now || !self.procs[i].mail.is_empty()))
+                .filter(|&i| {
+                    let p = &self.procs[i];
+                    !p.frozen && (p.wake <= self.now || !p.mail.is_empty() || !p.net.is_empty())
+                })
                 .collect();
             if due.is_empty() {
                 return;
@@ -452,6 +464,9 @@ impl Sim {
         p.vm.frame_us = FRAME_US;
         for (what, arg, text) in p.mail.drain(..) {
             p.vm.deliver(what, arg, text.as_deref());
+        }
+        for (id, outcome) in p.net.drain(..) {
+            p.vm.http_done(id, outcome);
         }
         let mut console = Console {
             now,
@@ -893,6 +908,13 @@ impl ferrite_vm::System for SimSystem {
 
     fn sound_stop(&self, pid: u32, id: u32) {
         system_view(|s| s.mixer.stop(pid, id));
+    }
+
+    /// Over the host's network (`crate::net`), by the real clock: an app
+    /// that uses it isn't the same twice.
+    fn http_start(&self, pid: u32, id: u32, request: ferrite_net::Request) -> bool {
+        crate::net::start(pid, id, request);
+        true
     }
 
     fn sound_playing(&self, id: u32) -> bool {

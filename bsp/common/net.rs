@@ -34,6 +34,12 @@
 //! | `POST /api/restart[?fastboot=1]` | restarts the board |
 //! | `PUT /api/firmware` | a firmware `.bin` saved as `ferrite/ferrite.bin`, which uart_boot boots (the one there before kept as `ferrite/ferrite.old`); optional `X-CRC32` |
 //!
+//! The apps' own requests (`Ferrite.Http`: [`http_start`], from any core)
+//! go out from here too, [`CLIENTS`] at a time, by `ferrite_net`'s client
+//! over embassy-net's TCP and [`resolve`] (HTTPS by rustls, its randomness
+//! `random.rs`'s, the certificates' dates the wall clock); each outcome to
+//! its process's mailbox (`procs::http_done`).
+//!
 //! The processes run on CPU1-2 (`procs`: requests, their table and
 //! mailboxes); this side only reads and writes storage (its lock) and that
 //! shared state.
@@ -77,8 +83,9 @@ const COUNTS_PER_MS: u64 = soc::MCT_CLOCK_HZ as u64 / 1000;
 
 const RX_FRAMES: usize = 16;
 const TX_FRAMES: usize = 16;
-/// HTTP servers, DHCP, the DNS and SNTP clients' sockets and a spare.
-const SOCKETS: usize = 7;
+/// HTTP servers, DHCP, the DNS and SNTP clients' sockets and a spare;
+/// each app request's TCP and DNS sockets.
+const SOCKETS: usize = 7 + 2 * CLIENTS;
 const HTTP_PORT: u16 = 80;
 const SERVERS: usize = 2;
 const SERVER_RX: usize = 32 * 1024;
@@ -86,6 +93,11 @@ const SERVER_TX: usize = 8 * 1024;
 const HEAD_MAX: usize = 2048;
 const TCP_TIMEOUT: Duration = Duration::from_secs(10);
 const LINGER: Duration = Duration::from_secs(1);
+/// The apps' HTTP requests (`Ferrite.Http`) going at once, each with its
+/// buffers; more wait in [`REQUESTS`].
+const CLIENTS: usize = 2;
+const CLIENT_RX: usize = 32 * 1024;
+const CLIENT_TX: usize = 8 * 1024;
 
 static mut WIFI_STATE: wifi::State<RX_FRAMES, TX_FRAMES> = wifi::State::new();
 static mut RESOURCES: StackResources<SOCKETS> = StackResources::new();
@@ -607,6 +619,8 @@ fn join(
     *FOUND.lock() = found;
     SCANS.fetch_add(1, Ordering::AcqRel);
     SCANNING.store(false, Ordering::Release);
+    // the networks' signals and the times they came: TLS's randomness too
+    crate::random::stir(u64::from_le_bytes(pool[..8].try_into().unwrap()));
     scanned?;
     let Some(target) = target else {
         say!("net: network {ssid} not found (or not in its band)");
@@ -675,6 +689,7 @@ fn cpu3(_core: usize) -> ! {
     };
     CHIP.store(true, Ordering::Release);
     let own = own();
+    crate::random::seed(&own);
     let pool = Hmac::new(&own).sign(&[&mct.count().to_le_bytes()[..]]);
     let mut seed = [0; 8];
     crypto::prf(&pool, b"Stack seed", &mct.count().to_le_bytes(), &mut seed);
@@ -704,6 +719,10 @@ fn cpu3(_core: usize) -> ! {
             spawner.spawn(http_task(stack).unwrap());
         }
         spawner.spawn(sntp_task(stack).unwrap());
+        let tls: &'static _ = Box::leak(Box::new(ferrite_net::client::tls_config(unix_seconds)));
+        for _ in 0..CLIENTS {
+            spawner.spawn(client_task(stack, tls).unwrap());
+        }
     })
 }
 
@@ -1033,6 +1052,149 @@ async fn dhcp_task(stack: Stack<'static>) {
         if STATE.load(Ordering::Acquire) == State::Up as u8 {
             STATE.store(State::Joining as u8, Ordering::Release);
         }
+    }
+}
+
+// --- the apps' requests --------------------------------------------------------------------------
+
+/// A process's request (`Ferrite.Http`).
+struct Job {
+    pid: u32,
+    id: u32,
+    request: ferrite_net::Request,
+}
+
+static REQUESTS: embassy_sync::channel::Channel<CriticalSectionRawMutex, Job, 64> =
+    embassy_sync::channel::Channel::new();
+/// Requests their processes no longer wait for: (pid, id), the newest last.
+static CANCELLED: SpinLock<Vec<(u32, u32)>> = SpinLock::new(Vec::new());
+
+/// Process `pid`'s request `id` (any core): its outcome comes to its
+/// mailbox. False: no WiFi chip, or too many waiting.
+pub fn http_start(pid: u32, id: u32, request: ferrite_net::Request) -> bool {
+    crate::random::stir(u64::from(pid) << 32 | u64::from(id));
+    CHIP.load(Ordering::Acquire) && REQUESTS.try_send(Job { pid, id, request }).is_ok()
+}
+
+/// Process `pid` no longer waits for request `id` (any core): not sent if
+/// it hasn't gone yet.
+pub fn http_cancel(pid: u32, id: u32) {
+    let mut c = CANCELLED.lock();
+    if c.len() >= 64 {
+        c.remove(0);
+    }
+    c.push((pid, id));
+}
+
+fn cancelled(pid: u32, id: u32) -> bool {
+    let mut c = CANCELLED.lock();
+    let i = c.iter().position(|&x| x == (pid, id));
+    i.map(|i| c.remove(i)).is_some()
+}
+
+/// The wall clock in Unix seconds, for the certificates' dates.
+fn unix_seconds() -> Option<u64> {
+    // 2000-01-01 in Unix seconds
+    const UNIX_2000: i64 = 946_684_800;
+    u64::try_from(crate::clock::now_us() / 1_000_000 + UNIX_2000).ok()
+}
+
+/// Takes the apps' requests one at a time, each on a connection of its
+/// own, bounded by its time.
+#[embassy_executor::task(pool_size = CLIENTS)]
+async fn client_task(stack: Stack<'static>, tls: &'static alloc::sync::Arc<ferrite_net::client::ClientConfig>) {
+    let mut net = BoardNet {
+        stack,
+        rx: alloc::vec![0u8; CLIENT_RX],
+        tx: alloc::vec![0u8; CLIENT_TX],
+    };
+    loop {
+        let job = REQUESTS.receive().await;
+        if cancelled(job.pid, job.id) {
+            continue;
+        }
+        let ms = match job.request.timeout_ms {
+            0 => ferrite_net::TIMEOUT_MS,
+            ms => ms,
+        };
+        let begin = embassy_time::Instant::now();
+        let outcome = if !stack.is_config_up() {
+            Err(String::from("Not connected to a network"))
+        } else {
+            let fetch = ferrite_net::client::fetch(&mut net, Some(tls), &job.request);
+            match with_timeout(Duration::from_millis(u64::from(ms)), fetch).await {
+                Ok(o) => o,
+                Err(_) => Err(String::from("Timed out")),
+            }
+        };
+        crate::random::stir(begin.as_ticks());
+        let took = (embassy_time::Instant::now() - begin).as_millis();
+        match &outcome {
+            Ok(r) => say!("[{}] http {} {} {}: {} bytes, {took} ms", job.pid, job.request.method, r.url, r.status, r.body.len()),
+            Err(e) => say!("[{}] http {} {}: {e} ({took} ms)", job.pid, job.request.method, job.request.url),
+        }
+        if !cancelled(job.pid, job.id) {
+            procs::http_done(job.pid, job.id, outcome);
+        }
+    }
+}
+
+/// Connections for `ferrite_net`'s client: [`resolve`], embassy-net's TCP
+/// in buffers of the task's.
+struct BoardNet {
+    stack: Stack<'static>,
+    rx: Vec<u8>,
+    tx: Vec<u8>,
+}
+
+struct BoardIo<'a> {
+    socket: TcpSocket<'a>,
+}
+
+impl ferrite_net::client::Net for BoardNet {
+    type Io<'a> = BoardIo<'a>;
+
+    async fn connect(&mut self, host: &str, port: u16) -> Result<BoardIo<'_>, String> {
+        use embassy_net::tcp::ConnectError;
+        let ip = match host.parse::<embassy_net::Ipv4Address>() {
+            Ok(ip) => ip,
+            Err(_) => resolve(self.stack, host)
+                .await
+                .map_err(|why| format!("Couldn't find host {host} ({why})"))?,
+        };
+        let mut socket = TcpSocket::new(self.stack, &mut self.rx, &mut self.tx);
+        socket.set_timeout(Some(Duration::from_secs(20)));
+        socket
+            .connect((embassy_net::IpAddress::Ipv4(ip), port))
+            .await
+            .map_err(|e| match e {
+                ConnectError::ConnectionReset => format!("{host} refused the connection"),
+                ConnectError::TimedOut => String::from("Timed out"),
+                ConnectError::NoRoute => format!("No route to {host}"),
+                ConnectError::InvalidState => format!("Couldn't connect to {host}"),
+            })?;
+        Ok(BoardIo { socket })
+    }
+}
+
+impl ferrite_net::client::Io for BoardIo<'_> {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+        self.socket
+            .read(buf)
+            .await
+            .map_err(|_| String::from("The server closed the connection"))
+    }
+
+    async fn write(&mut self, data: &[u8]) -> Result<(), String> {
+        write_all(&mut self.socket, data)
+            .await
+            .map_err(|_| String::from("The server closed the connection"))
+    }
+
+    async fn close(&mut self) {
+        self.socket.close();
+        let _ = with_timeout(LINGER, self.socket.flush()).await;
+        self.socket.abort();
     }
 }
 

@@ -32,6 +32,12 @@ embassy-futures = "0.1"
 embassy-time = "0.5"
 embassy-sync = "0.8"
 embassy-net = { version = "0.9", features = ["medium-ethernet", "proto-ipv4", "dhcpv4", "dhcpv4-hostname", "tcp", "udp"] }
+# The apps' HTTP and HTTPS (`net.rs`'s clients): rustls, RustCrypto,
+# Mozilla's roots; their randomness `random.rs`'s, by getrandom's custom
+# backend (`.cargo/config.toml`)
+ferrite-net = { path = "../../crates/net", features = ["client"] }
+getrandom = "0.4"
+sha2 = { version = "0.11", default-features = false }
 
 # The app and the framework are compiled on the host by the build script.
 [build-dependencies]
