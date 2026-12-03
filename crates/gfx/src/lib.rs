@@ -1014,6 +1014,7 @@ impl List {
             }
             // (past its work, only the state: nothing more is drawn)
             sc.work += 1;
+            sc.over |= sc.work > WORK_MAX;
             if sc.work > WORK_MAX
                 && !matches!(
                     op,
@@ -2769,6 +2770,9 @@ pub struct Scratch {
     picture_px: usize,
     /// the work done this render ([`WORK_MAX`])
     work: u64,
+    /// a render has passed its work since [`Scratch::take_over`] (kept
+    /// across renders: a layer's, a clip's, the frame's)
+    over: bool,
 }
 
 impl Scratch {
@@ -2785,6 +2789,13 @@ impl Scratch {
     /// The work the last render did ([`WORK_MAX`]).
     pub fn work(&self) -> u64 {
         self.work
+    }
+
+    /// Whether a render passed [`WORK_MAX`] (and drew no more) since the
+    /// last time this was asked: a list made to cost, whose process the
+    /// host may stop.
+    pub fn take_over(&mut self) -> bool {
+        core::mem::take(&mut self.over)
     }
 
     pub fn cache(&self) -> &Cache {
@@ -4863,5 +4874,23 @@ mod tests {
         let mut f = frame.clone();
         f.set_nodes(tree(true, 255, &child));
         assert_eq!(f.layers_to_play(Of::Frame { width: 12, height: 10 }, &mut sc).len(), 1);
+    }
+
+    #[test]
+    fn a_render_past_its_work_is_told_once() {
+        let mut sc = Scratch::default();
+        let mut l = List::new();
+        l.fill_rect(0, 0, 4, 4, 0xffff_0000);
+        l.render(8, 8, &mut sc, |_| {});
+        assert!(!sc.take_over());
+        let mut l = List::new();
+        for _ in 0..=WORK_MAX {
+            l.fill_rect(0, 0, 1, 1, 0xffff_0000);
+        }
+        l.render(8, 8, &mut sc, |_| {});
+        assert!(sc.work() > WORK_MAX);
+        assert!(sc.take_over());
+        // (asked: gone)
+        assert!(!sc.take_over());
     }
 }

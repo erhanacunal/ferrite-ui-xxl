@@ -412,7 +412,20 @@ pub fn spawn_vm(spawner: Spawner, pid: u32, app: &str, at: usize) -> Result<(), 
     let mods = crate::apps::modules(app, None)?;
     let first = mods.first().ok_or("no modules")?;
     let (image, stamp) = crate::apps::base_image(first)?;
-    let kind = mods.last().map_or(0, |m| m.window);
+    // (the window and the permissions its manifest asks: the link in the process checks them
+    // too, but it is the process's)
+    let app_mod = mods.last().ok_or("no modules")?;
+    let (kind, permissions) = (app_mod.window, app_mod.permissions);
+    {
+        use ferrite_format::{permissions as p, window};
+        if permissions & !p::ALL != 0
+            || window::name(kind).is_none()
+            || kind != window::APP && permissions & p::WINDOWS == 0
+        {
+            return Err(format!("{app}: its window or permissions refused"));
+        }
+    }
+    procs::set_permissions(pid, permissions);
     let (w, h) = crate::display::window_size(kind);
     let d = crate::display::DENSITY;
     procs::set_kind(pid, kind);
@@ -440,6 +453,7 @@ pub fn spawn_vm(spawner: Spawner, pid: u32, app: &str, at: usize) -> Result<(), 
         kept: None,
         seen: u32::MAX,
         steps: 0,
+        permissions,
         ended: None,
     };
     let p = Box::new(Proc { pid, name: app.into(), space, context, busy_us: 0, calls: [(0, 0); 16], vm: Some(Box::new(vm)) });
@@ -473,8 +487,10 @@ struct VmProc {
     seen: u32,
     /// the instructions it has run, as it says (`MAIL`)
     steps: u64,
+    /// its app's permissions (its manifest's): what its calls may ask
+    permissions: u32,
     /// how it said it ended (`msg::Call::Ended`)
-    ended: Option<(String, u64, Option<String>)>,
+    ended: Option<(String, u64)>,
 }
 
 /// What a call leaves the task to do.
@@ -567,12 +583,16 @@ async fn task(mut p: Box<Proc>, at: usize) {
         .map(|(n, c)| format!(" {n}: {} in {} us", c.0, c.1 / (soc::MCT_CLOCK_HZ as u64 / 1_000_000)))
         .collect();
     say!("[{pid}] its calls (number: how many, the kernel's time):{calls}");
-    // a VM's: how it said it ended (unless it was stopped)
+    // a VM's: how it said it ended (unless it was stopped); the user told of a fault (the
+    // VM's, or the process's own: an abort, a panic's exit)
     let (mut steps, mut notice) = (0, None);
     let mut result = result;
     if let Some(vm) = p.vm.take() {
-        if let (Some((r, s, n)), true) = (vm.ended, result == "exit 0") {
-            (result, steps, notice) = (r, s, n);
+        if let (Some((r, s)), true) = (vm.ended, result == "exit 0") {
+            (result, steps) = (r, s);
+        }
+        if result != "ok" && result != "killed" {
+            notice = Some(procs::stopped_notice(&name, &result));
         }
         crate::process::forget_sounds(pid);
         crate::process::RUNNING.fetch_sub(1, Ordering::Relaxed);
@@ -628,28 +648,19 @@ fn answer_vm(p: &mut Proc, n: u32) -> Option<(u32, Then)> {
                 Ok(b) => b,
                 Err(e) => return Some((err(e), Then::Go)),
             };
-            let serve = |c: &Call| {
-                ferrite_vm::sys::serve(&crate::SYSTEM, Some(&crate::process::FILES), pid, &c.encode())
-            };
-            // (its files are its own app's whatever it names; a name is a file's, not a path)
-            let own = || name.clone();
-            let bad = |n: &str| n.is_empty() || n.contains('/') || n.contains('\\') || n == "." || n == "..";
+            // (what its app's permissions allow: `permit`; its files its own app's)
             let answer = match Call::decode(&bytes) {
-                Some(Call::Ended(result, steps, notice)) => {
-                    vm.ended = Some((result, steps, notice));
-                    Answer::Unit.encode()
+                Some(Call::Ended(result, steps)) => {
+                    vm.ended = Some((result, steps));
+                    Answer::Unit
                 }
-                Some(Call::FileRead(_, n)) if bad(&n) => Answer::OptBytes(None).encode(),
-                Some(Call::FileSize(_, n)) if bad(&n) => Answer::OptU64(None).encode(),
-                Some(Call::FileWrite(_, n, _) | Call::FileDelete(_, n)) if bad(&n) => Answer::Bool(false).encode(),
-                Some(Call::FileRead(_, n)) => serve(&Call::FileRead(own(), n)),
-                Some(Call::FileWrite(_, n, d)) => serve(&Call::FileWrite(own(), n, d)),
-                Some(Call::FileDelete(_, n)) => serve(&Call::FileDelete(own(), n)),
-                Some(Call::FileList(_)) => serve(&Call::FileList(own())),
-                Some(Call::FileSize(_, n)) => serve(&Call::FileSize(own(), n)),
-                Some(c) => serve(&c),
-                None => Answer::Unit.encode(),
-            };
+                Some(c) => match ferrite_vm::sys::permit(c, &name, vm.permissions) {
+                    Ok(c) => ferrite_vm::sys::serve_call(&crate::SYSTEM, Some(&crate::process::FILES), pid, c),
+                    Err(a) => a,
+                },
+                None => Answer::Unit,
+            }
+            .encode();
             (reply(space, vm, answer, a2, a3), Then::Go)
         }
         call::TAKE => match vm.kept.take() {

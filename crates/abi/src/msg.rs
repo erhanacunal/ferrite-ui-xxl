@@ -132,9 +132,9 @@ pub enum Call {
     /// `System::log`: a line of `Ferrite.Debug`'s: [`Answer::Unit`].
     Log(String),
     /// The process is ending (the runtime's last call before `EXIT`): how (`ok`, a fault's
-    /// text, ...), the instructions it ran, the notice for the app in front if any:
-    /// [`Answer::Unit`].
-    Ended(String, u64, Option<String>),
+    /// text, ...), the instructions it ran: [`Answer::Unit`]. (What the user is told is the
+    /// kernel's to say.)
+    Ended(String, u64),
 }
 
 /// What a VM's process is to run ([`crate::call::BOOT`]): who it is, its window, its modules.
@@ -408,11 +408,10 @@ impl Call {
             Call::FileList(app) => (w.u8(33), w.str(app)).1,
             Call::FileSize(app, name) => (w.u8(34), w.str(app), w.str(name)).2,
             Call::Log(t) => (w.u8(40), w.str(t)).1,
-            Call::Ended(result, steps, notice) => {
+            Call::Ended(result, steps) => {
                 w.u8(41);
                 w.str(result);
                 w.u64(*steps);
-                w.opt(notice.as_deref(), Writer::str);
             }
         }
         w.0
@@ -453,7 +452,7 @@ impl Call {
             33 => Call::FileList(r.str()?),
             34 => Call::FileSize(r.str()?, r.str()?),
             40 => Call::Log(r.str()?),
-            41 => Call::Ended(r.str()?, r.u64()?, r.opt(Reader::str)?),
+            41 => Call::Ended(r.str()?, r.u64()?),
             _ => return None,
         };
         r.done().then_some(c)
@@ -636,7 +635,7 @@ mod tests {
             Call::FileList(s("com.a")),
             Call::FileSize(s("com.a"), s("f.txt")),
             Call::Log(s("a line")),
-            Call::Ended(s("ok"), 12345, Some(s("App stopped"))),
+            Call::Ended(s("uncaught X"), 12345),
         ]
     }
 

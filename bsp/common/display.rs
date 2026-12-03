@@ -435,6 +435,12 @@ impl Display {
             w.frame.play_with(&mut Fb(fb), s.kept.scratch());
             fb.flush();
         }
+        // a list made to cost (past the players' work: nothing more of it
+        // drawn): its process stopped, the user told
+        if s.kept.scratch().take_over() {
+            say!("display: [{}]'s frame passed the players' budget", w.pid);
+            procs::kill_for(w.pid, alloc::string::String::from("its frame passed the players' budget"));
+        }
         Some((i, true))
     }
 

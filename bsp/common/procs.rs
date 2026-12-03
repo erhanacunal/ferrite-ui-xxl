@@ -29,6 +29,7 @@
 //! the recent apps close (Android's apps behind Overview are paused).
 
 use alloc::collections::VecDeque;
+use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -211,6 +212,12 @@ pub struct Info {
     pub kind: u16,
     /// asked to end: its task ends after the slice it is in
     kill: bool,
+    /// its app's permissions (`ferrite_format::permissions`): what its
+    /// calls may ask (`ferrite_vm::sys::permit`)
+    permissions: u32,
+    /// why, if the system stopped it (else the user or a caller did:
+    /// "killed", no notice)
+    why: Option<String>,
 }
 
 struct Shared {
@@ -313,11 +320,27 @@ fn start(app: &str, program: bool) -> Option<u32> {
         result: String::new(),
         kind: window::APP,
         kill: false,
+        permissions: 0,
+        why: None,
     });
     Some(pid)
 }
 
 /// Process `pid`'s app is loaded: its window is of `kind`.
+/// Process `pid`'s app has `permissions` (its manifest's): set when it is
+/// loaded, before its first call.
+pub fn set_permissions(pid: u32, permissions: u32) {
+    if let Some(p) = SHARED.lock().procs.iter_mut().find(|p| p.pid == pid) {
+        p.permissions = permissions;
+    }
+}
+
+/// Process `pid`'s app and its permissions (none: not a process).
+pub fn grants(pid: u32) -> Option<(String, u32)> {
+    let s = SHARED.lock();
+    s.procs.iter().find(|p| p.pid == pid).map(|p| (p.app.clone(), p.permissions))
+}
+
 pub fn set_kind(pid: u32, kind: u16) {
     let mut s = SHARED.lock();
     if let Some(p) = s.procs.iter_mut().find(|p| p.pid == pid) {
@@ -414,6 +437,29 @@ fn changed(s: &Shared, cores: u32) {
 
 /// Ends process `pid` (None: every app; what isn't one, the status bar,
 /// only by its pid) after its current slice, or at once if it waits.
+/// Process `pid` stopped by the system for `why` (its frames past the
+/// players' budget, ...): it ends with that as its result, and the user is
+/// told as of a fault.
+pub fn kill_for(pid: u32, why: String) {
+    {
+        let mut s = SHARED.lock();
+        if let Some(p) = s.procs.iter_mut().find(|p| p.pid == pid && p.running && !p.kill) {
+            p.why = Some(why);
+        }
+    }
+    kill(Some(pid));
+}
+
+/// What the user is told when app `app` stops by `result` (a fault, an
+/// exception no handler took, the system's reason): made here, from its
+/// package's label, not by the process.
+pub fn stopped_notice(app: &str, result: &str) -> String {
+    let label = crate::apps::info(app).map(|p| p.label).filter(|l| !l.is_empty()).unwrap_or_else(|| app.into());
+    let reason = result.strip_prefix("uncaught ").unwrap_or(result);
+    format!("{label} has stopped
+{reason}")
+}
+
 pub fn kill(pid: Option<u32>) {
     let mut wake = Vec::new();
     {
@@ -605,12 +651,22 @@ pub fn progress(pid: u32, steps: u64, busy_us: u64) -> bool {
 }
 
 /// CPU0: process `pid` has ended with `result`.
+///
+/// Killed by the system ([`kill_for`]): its reason is the result, and the
+/// user is told.
 pub fn ended(pid: u32, steps: u64, result: String) {
     let mut s = SHARED.lock();
+    let mut told = None;
     if let Some(p) = s.procs.iter_mut().find(|p| p.pid == pid) {
         p.running = false;
         p.steps = steps;
-        p.result = result;
+        p.result = match p.why.take() {
+            Some(why) if result == "killed" => {
+                told = Some((p.app.clone(), why.clone()));
+                why
+            }
+            _ => result,
+        };
     }
     if let Some(i) = s.boxes.iter().position(|b| b.pid == pid) {
         let b = s.boxes.remove(i);
@@ -622,6 +678,10 @@ pub fn ended(pid: u32, steps: u64, result: String) {
     while s.procs.iter().filter(|p| !p.running).count() > HISTORY {
         let i = s.procs.iter().position(|p| !p.running).unwrap();
         s.procs.remove(i);
+    }
+    drop(s);
+    if let Some((app, why)) = told {
+        notice(stopped_notice(&app, &why));
     }
 }
 

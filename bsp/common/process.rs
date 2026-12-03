@@ -47,11 +47,20 @@ pub static CLIPBOARD: SpinLock<String> = SpinLock::new(String::new());
 /// The processes' sounds (`System::sound_load`): id → (pid, frames).
 static SOUNDS: SpinLock<BTreeMap<u32, (u32, Arc<ferrite_audio::Pcm>)>> = SpinLock::new(BTreeMap::new());
 static LAST_SOUND: AtomicU32 = AtomicU32::new(0);
+/// The most frames of sounds a process may have loaded (32 MiB: some 3 minutes).
+const SOUND_FRAMES_MAX: usize = 8 << 20;
 
 /// Process `pid`'s sound kept: its id.
 pub fn sound_load(pid: u32, pcm: ferrite_audio::Pcm) -> u32 {
+    let mut sounds = SOUNDS.lock();
+    // (the kernel's memory a process may hold in sounds: refused past it, id 0)
+    let held: usize = sounds.values().filter(|v| v.0 == pid).map(|v| v.1.frames.len()).sum();
+    if held + pcm.frames.len() > SOUND_FRAMES_MAX {
+        say!("[{pid}] a sound refused: its sounds past {} MiB", SOUND_FRAMES_MAX * 4 >> 20);
+        return 0;
+    }
     let id = LAST_SOUND.fetch_add(1, Ordering::Relaxed) + 1;
-    SOUNDS.lock().insert(id, (pid, Arc::new(pcm)));
+    sounds.insert(id, (pid, Arc::new(pcm)));
     id
 }
 
@@ -88,7 +97,8 @@ static CLIENT: ferrite_vm::sys::Client = ferrite_vm::sys::Client(call);
 
 fn call(bytes: &[u8]) -> Vec<u8> {
     let pid = CALLER[cpu::id()].load(Ordering::Relaxed);
-    ferrite_vm::sys::serve(&crate::SYSTEM, Some(&FILES), pid, bytes)
+    let (app, permissions) = procs::grants(pid).unwrap_or_default();
+    ferrite_vm::sys::serve_permitted(&crate::SYSTEM, Some(&FILES), pid, &app, permissions, bytes)
 }
 
 /// The packages run at boot besides the app: the status bar, the launcher.
@@ -378,6 +388,7 @@ fn spawn(pid: u32, app: &str, mct: Mct) -> Result<Proc, String> {
     let d = display::DENSITY;
     (vm.screen, vm.density) = (((w / d) as u32, (h / d) as u32), d as u32);
     procs::set_kind(pid, kind);
+    procs::set_permissions(pid, vm.prog().permissions);
     #[cfg(feature = "prof")]
     {
         vm.prof.clock = Some(cpu::read_cycle_counter);
@@ -428,7 +439,7 @@ fn report(p: &Proc, result: &str) {
     // stopped by a fault or an exception: the user is told (after its
     // window has gone: the app in front then gets it)
     if result != "ok" && result != "killed" {
-        procs::notice(vm.stopped_notice(&p.app, result));
+        procs::notice(procs::stopped_notice(&p.app, result));
     }
 }
 

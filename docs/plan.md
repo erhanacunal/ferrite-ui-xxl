@@ -543,7 +543,7 @@ Steps (each measured on the phone):
 
 ## Processes isolated by the MMU (design, 2026-12-03)
 
-Being built: phase 8 (steps 1-5 done, "Progress" at the end of this
+Being built: phase 8 (steps 1-6 done, "Progress" at the end of this
 section). Until it is done a process is isolated only by its bytecode
 being checked (`link.rs`); everything runs in SVC mode in one address
 space. To run native code (an app's own `.so`, Android's NDK) the
@@ -833,6 +833,32 @@ phone follows once the tablet runs it (step 9).
   bar, the launcher, every app; Settings, the gallery's JPEG, HTTPS,
   a fault's notice the same); off, the VM in the kernel as before. The
   old path stays for the phone until step 9, then goes.
+- 2026-12-03, step 6 done: the kernel checks what a process asks.
+  `ferrite_vm::sys::permit` (host tests): a call against its app's
+  permissions, as the VM's own checks (`apps` to start, bring in front,
+  home, the recent apps; `settings` to change one; `packages` to remove
+  or stop another app, never itself; `internet` for HTTP), a message to
+  another process never of the system's kinds (`what` negative: keys,
+  touches, notices), files its own app's (a name, not a path), another
+  app's only listed, sized and deleted with `packages` (Settings'
+  storage), `Ended` the kernel's alone; `serve_permitted` / `serve_call`.
+  Every path goes through it: a process in user mode, the board's VMs in
+  the kernel (`procs::set_permissions` / `grants`), the sim's (goldens
+  unchanged). At spawn the kernel checks the app's window kind against
+  `windows` itself (the link that did is the process's now). What the
+  user is told when an app stops is the kernel's: `procs::stopped_notice`
+  from the package's label (a process can't put words in a dialog), for
+  a VM's fault, an exception, and in user mode a fault of the runtime's
+  own or a panic's exit too. Limits: a process's pages (256 MiB, step 2),
+  its sounds in the kernel (32 MiB of frames: a load past it refused),
+  its frames' images in the kernel (16 Mpx, step 4); a process whose
+  frame passes the players' budget is stopped (`Scratch::take_over`,
+  sticky across a frame's layers and clips; `procs::kill_for`: its
+  reason the result, the user told): on the tablet an app of four
+  screen-sized self-crossing paths stopped after its first frame (82
+  ms), "Costly has stopped"; canvas, paint, matrix, motion, layers,
+  text, widgets, views, animation, gestures, freecell, list ran on; the
+  phone (VMs in the kernel) the same.
 - FreeType twice (process and kernel) or measuring by a call.
 - The rules in `CLAUDE.md` once switched: "the VM must stay memory-safe
   on any module" protects a process from itself only; kept anyway.

@@ -41,7 +41,9 @@ Working branch: `main`.
   players are bounded on any words (`PICTURE_DEPTH`, `PICTURE_PIXELS`,
   `WORK_MAX`, `tess::TRIS_MAX`): `tests/fuzz.rs` (`FUZZ_ROUNDS`,
   `FUZZ_SEED`, `bisect_seed`) plays random and broken ones; keep it
-  passing after any change to the player. A SURFACE op draws a picture the
+  passing after any change to the player; a render past `WORK_MAX`
+  (`Scratch::take_over`) has its process stopped by the display
+  (`procs::kill_for`, the user told). A SURFACE op draws a picture the
   player has under an id (a window's pixels, for the compositor's lists):
   `List::play_over` takes the software player's, `gpu::Player::set_pictures`
   the GPU's. `cache.rs`: what a shape renders to
@@ -132,7 +134,8 @@ Working branch: `main`.
   `sys.rs`: the VM's `System` and `Files` as `msg` bytes (`Client`
   through a transport; `serve`, the host's side, for the caller the
   transport names: the board's per-core `CALLER`, the sim's running
-  process; sounds loaded by id, `Process.Send` a `System::send`),
+  process; `permit` first, every host: a call against its app's
+  permissions, its files its own app's, `what` < 0 the system's; sounds loaded by id, `Process.Send` a `System::send`),
   heap + GC (`heap.rs`; a collection also when the looper is idle 51 ms
   with the heap over half full, `Vm::idle`, Flutter's `NotifyIdle`),
   interpreter: threaded handlers (`tc.rs`, `become`; `Dispatch`: an

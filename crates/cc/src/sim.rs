@@ -287,7 +287,8 @@ impl Sim {
         vm.pid = pid;
         vm.system = Some(&SIM_CLIENT);
         vm.files = Some(&SIM_CLIENT);
-        system_view(|s| s.caller = pid);
+        let grants = (id.to_string(), vm.prog().permissions);
+        system_view(|s| (s.caller, s.grants) = (pid, grants));
         vm.now = self.now;
         let kind = vm.prog().window;
         let (w, h) = self.wm.size(kind);
@@ -464,6 +465,7 @@ impl Sim {
             s.next_pid = self.last_pid + 1;
             s.now = self.now;
             s.caller = self.procs[i].pid;
+            s.grants = (self.procs[i].app.clone(), self.procs[i].vm.prog().permissions);
             // the sounds as far as now
             let frames = (self.now.saturating_sub(s.mixed_at) * u64::from(ferrite_audio::RATE) / 1_000_000) as usize;
             if frames > 0 {
@@ -747,8 +749,10 @@ struct SystemView {
     /// the processes' sounds (`System::sound_load`): id → (pid, frames)
     sounds: std::collections::BTreeMap<u32, (u32, std::sync::Arc<ferrite_audio::Pcm>)>,
     last_sound: u32,
-    /// the process running now: who a call through [`SIM_CLIENT`] is from
+    /// the process running now: who a call through [`SIM_CLIENT`] is from;
+    /// its app and its permissions (what its calls may ask, `sys::permit`)
     caller: u32,
+    grants: (String, u32),
     /// its `Ferrite.Debug` lines this turn (`System::log`)
     log: Vec<String>,
     mixed_at: u64,
@@ -777,8 +781,8 @@ static SIM_SYSTEM: SimSystem = SimSystem;
 static SIM_CLIENT: ferrite_vm::sys::Client = ferrite_vm::sys::Client(sim_call);
 
 fn sim_call(call: &[u8]) -> Vec<u8> {
-    let pid = system_view(|s| s.caller);
-    ferrite_vm::sys::serve(&SIM_SYSTEM, Some(&crate::files::HOST_FILES), pid, call)
+    let (pid, (app, permissions)) = system_view(|s| (s.caller, s.grants.clone()));
+    ferrite_vm::sys::serve_permitted(&SIM_SYSTEM, Some(&crate::files::HOST_FILES), pid, &app, permissions, call)
 }
 
 impl ferrite_vm::System for SimSystem {

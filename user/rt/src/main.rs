@@ -105,28 +105,28 @@ impl Images for Image {
 }
 
 /// Tells the kernel how it ended, then ends.
-fn end(result: String, steps: u64, notice: Option<String>) -> ! {
-    let _ = transport(&Call::Ended(result, steps, notice).encode());
+fn end(result: String, steps: u64) -> ! {
+    let _ = transport(&Call::Ended(result, steps).encode());
     ferrite_sys::exit(0)
 }
 
 fn main() -> i32 {
     let t0 = ferrite_sys::time_us();
     let Some(boot) = Boot::decode(&ask(call::BOOT, 0, 0)) else {
-        end("its boot didn't decode".into(), 0, None)
+        end("its boot didn't decode".into(), 0)
     };
     let mut mods = Vec::new();
     for b in &boot.modules {
         match Module::read(b) {
             Ok(m) => mods.push(m),
-            Err(e) => end(alloc::format!("a module didn't read: {e:?}"), 0, None),
+            Err(e) => end(alloc::format!("a module didn't read: {e:?}"), 0),
         }
     }
     let had_image = boot.image.is_some();
     let mut image = Image { stamp: boot.stamp.clone(), image: boot.image };
     let prog = match Bases::new().link_with(mods, &mut Console, Some(&mut image)) {
         Ok(p) => p,
-        Err(e) => end(e, 0, None),
+        Err(e) => end(e, 0),
     };
     let mut vm = Vm::new(prog, Limits::default());
     vm.pid = boot.pid;
@@ -136,7 +136,7 @@ fn main() -> i32 {
     vm.now = ferrite_sys::time_us();
     if let Err(f) = vm.start() {
         let text = vm.fault_text(f);
-        end(text, vm.steps, None);
+        end(text, vm.steps);
     }
     println!(
         "{} loaded in user mode in {} us (the base {}; heap {} KiB)",
@@ -194,6 +194,5 @@ fn main() -> i32 {
         st.collections,
         heap::mapped() / 1024
     );
-    let notice = (result != "ok").then(|| vm.stopped_notice(&boot.app, &result));
-    end(result, vm.steps, notice)
+    end(result, vm.steps)
 }
