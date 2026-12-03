@@ -87,6 +87,10 @@ use exynos_5410_rs::{BootArgs, chipid, console, cpu, cpufreq, embassy, heap, irq
 use out::say;
 use process::{CLIPBOARD, LAUNCHER, STATUS_BAR, control_task};
 
+/// The A15s' clock (the user's choice, 2026-12-03; SBOOT leaves 800 MHz):
+/// set only if this chip runs it on no more than SBOOT's voltage.
+const MHZ: u32 = 1100;
+
 exynos_5410_rs::entry!(main);
 exynos_5410_rs::global_heap!();
 
@@ -117,6 +121,16 @@ fn main(_args: BootArgs) -> ! {
     match cpufreq::enable_voltage_scaling(&Asv::read()) {
         Ok(s) => say!("cpufreq: voltage scaling, {} -> {} mV", s.boot_uv / 1000, s.now_uv / 1000),
         Err(e) => say!("cpufreq: no voltage scaling: {e:?}"),
+    }
+    // past SBOOT's rate where this chip needs no more than SBOOT's voltage
+    // (the thermal governor, started after, takes it as its ceiling)
+    match cpufreq::raise_ceiling(MHZ).and_then(|_| cpufreq::set_mhz(MHZ)) {
+        Ok(()) => say!(
+            "cpufreq: {} MHz at {} mV",
+            cpufreq::arm_hz() / 1_000_000,
+            cpufreq::arm_microvolts() / 1000
+        ),
+        Err(e) => say!("cpufreq: {MHZ} MHz not set: {e:?}"),
     }
 
     clock::init();

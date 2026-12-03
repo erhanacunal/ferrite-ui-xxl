@@ -473,6 +473,12 @@ Steps (each measured on the phone):
      interpreter has no fault of the A15's own to fix; what would help
      both boards is fewer instructions (the inliner, the threaded
      handlers), measured as before.
+   - 1100 MHz (the user's choice, 2026-12-03): the HAL's
+     `cpufreq::raise_ceiling` allows a level past SBOOT's only where
+     this chip's ASV voltage is no more than SBOOT's (1100 MHz here at
+     1.0 V, SBOOT's; below 20 °C the cold offset stays capped at it);
+     set at boot (`main.rs`'s `MHZ`), the thermal governor's ceiling
+     after. The bench 1.77 -> 1.25 s (35 -> 50 instructions a µs).
 
 ## Progress
 
