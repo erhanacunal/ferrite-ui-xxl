@@ -85,7 +85,7 @@ async fn process_task(mut p: Proc, mct: Mct, at: usize) {
         p.vm.now = t / COUNTS_PER_US;
         // frozen while the recent apps show: until it goes on (or is killed)
         if procs::frozen(p.pid) {
-            if procs::progress(p.pid, p.vm.steps) {
+            if procs::progress(p.pid, p.vm.steps, p.busy / COUNTS_PER_US) {
                 break String::from("killed");
             }
             procs::wait(p.pid, Some(u64::MAX));
@@ -155,7 +155,7 @@ async fn process_task(mut p: Proc, mct: Mct, at: usize) {
             }
         }
         used = 0;
-        if procs::progress(p.pid, p.vm.steps) {
+        if procs::progress(p.pid, p.vm.steps, p.busy / COUNTS_PER_US) {
             break String::from("killed");
         }
         match wait {

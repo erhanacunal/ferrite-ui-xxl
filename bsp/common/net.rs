@@ -14,7 +14,7 @@
 //!
 //! | Request | Does |
 //! |---|---|
-//! | `GET /api/status` | JSON: the firmware's version, the processes (running ones, the last ended ones: pid, app, instructions, result), the apps' windows (`apps`: pids, the one in front last), the heap (`heap`: used, peak, size, KB) |
+//! | `GET /api/status` | JSON: the firmware's version, the processes (running ones, the last ended ones: pid, app, instructions, the time run in µs, result), the apps' windows (`apps`: pids, the one in front last), the heap (`heap`: used, peak, size, KB) |
 //! | `GET /api/screen[?scale=<n>]` | what the panel shows, a BMP (every `n`th pixel each way; no frame played meanwhile) |
 //! | `POST /api/gpu?on=0\|1[&damage=0\|1]` | frames by the GPU or in software; `damage=0`: every tile rendered every frame |
 //! | `POST /api/sample?us=<n>` | CPU0 sampled every `n` µs from now (`sampler`; 0: stopped) |
@@ -1555,12 +1555,13 @@ fn status_json() -> String {
         .iter()
         .map(|p| {
             format!(
-                "{{\"pid\": {}, \"app\": {}, \"core\": {}, \"running\": {}, \"steps\": {}, \"result\": {}}}",
+                "{{\"pid\": {}, \"app\": {}, \"core\": {}, \"running\": {}, \"steps\": {}, \"busy_us\": {}, \"result\": {}}}",
                 p.pid,
                 json_str(&p.app),
                 p.core,
                 p.running,
                 p.steps,
+                p.busy_us,
                 json_str(&p.result)
             )
         })

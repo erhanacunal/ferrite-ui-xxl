@@ -193,6 +193,8 @@ pub struct Info {
     pub core: usize,
     pub running: bool,
     pub steps: u64,
+    /// the time it has run, µs
+    pub busy_us: u64,
     /// "" while it runs; then "ok", "killed", a fault or a load error
     pub result: String,
     /// its window's kind (an app's until it is loaded)
@@ -285,6 +287,7 @@ pub fn run(app: &str) -> Option<u32> {
         core: CORES[at],
         running: true,
         steps: 0,
+        busy_us: 0,
         result: String::new(),
         kind: window::APP,
         kill: false,
@@ -546,13 +549,14 @@ pub fn restart_requested() -> Option<BootMode> {
     }
 }
 
-/// CPU0: process `pid` has run `steps` instructions so far; whether it is
-/// to end.
-pub fn progress(pid: u32, steps: u64) -> bool {
+/// Process `pid` has run `steps` instructions in `busy_us` so far;
+/// whether it is to end.
+pub fn progress(pid: u32, steps: u64, busy_us: u64) -> bool {
     let mut s = SHARED.lock();
     match s.procs.iter_mut().find(|p| p.pid == pid) {
         Some(p) => {
             p.steps = steps;
+            p.busy_us = busy_us;
             p.kill
         }
         None => true,
