@@ -28,7 +28,7 @@ global variables, no low-end targets.
 
 | Android | here |
 |---|---|
-| Linux processes, threads | one executor per core; a process = VM + heap + looper. Isolation by verified bytecode, not the MMU (single address space, software-isolated processes). |
+| Linux processes, threads | one executor per core; a process = VM + heap + looper. Isolation by verified bytecode, not the MMU (single address space, software-isolated processes); moving to the MMU's (phase 8). |
 | DEX + Dalvik / ART | typed, register-based bytecode (`crates/format`), load-time verifier, later quickening / threaded code |
 | ART GC | per-process heap, precise mark-compact; a GC stops only its own process |
 | Zygote + boot image | framework classes loaded once, shared read-only |
@@ -79,6 +79,9 @@ platform port, so the render tree is ported once, onto the new view model.
    Settings, setup.
 7. **Performance** (ongoing): inline caches, quickening, threaded code,
    generational / concurrent GC, AOT to ARM.
+8. **Processes isolated by the MMU** (2026-12-03): each process in user
+   mode with its own page tables, the firmware a kernel; then native
+   libraries. "Processes isolated by the MMU" below.
 
 ## Windows and the compositor (design, 2026-11-25)
 
@@ -537,6 +540,179 @@ Steps (each measured on the phone):
      at 600 MHz, the SGX at 177, every frame at its vsync (8.7 ms to
      draw instead of 4.8); the layers demo 60 frames a second, the SGX
      mostly at 266.
+
+## Processes isolated by the MMU (design, 2026-12-03)
+
+Not built: phase 8. Today a process is isolated only by its bytecode
+being checked (`link.rs`); everything runs in SVC mode in one address
+space. To run native code (an app's own `.so`, Android's NDK) the
+isolation has to be the hardware's, as Android's is: each process in
+user mode (USR) with its own page tables, the firmware a kernel it
+reaches only by `svc`. Native code is the goal; the step there is
+moving the whole process (VM, heap, framework, app) into user mode,
+Android's way (ART lives in the app's process, not in the kernel).
+
+### The split
+
+| kernel (SVC, privileged, the firmware) | a process (USR, its own address space) |
+|---|---|
+| drivers, storage, net stack, TLS + HTTP (first; later sockets only) | the VM, its heap and GC, the app's modules |
+| the process table, mailboxes, the scheduler, page allocator | the framework (`Base`: first loaded per process from `framework.img`, later shared pages, the zygote) |
+| the window manager, surfaces, the players (software, GPU), compositor | recording display lists, measuring text (its own FreeType) |
+| the audio mixer, settings, packages, permissions | decoding images (PNG / JPEG) and sounds (WAV): untrusted bytes, so not in the kernel |
+| FreeType for the players' TEXT | later: the app's native libraries, its threads |
+
+The boundary is the one the VM already has: `ferrite_vm::System`,
+`Files`, `Host` and what `bsp/common/process.rs` / `procs.rs` do for a
+process (mail, waits, `show`, HTTP, sounds, the clipboard). Each becomes
+a call; the sim keeps calling them directly, so golden tests stay as
+they are.
+
+### Memory
+
+- **The user window:** `0x2000_0000..0x4000_0000` (512 MiB of virtual
+  addresses a process), on both boards: unused there (the SFRs end
+  below; to check against both manuals in step 1). The kernel's map
+  stays the identity it is; that range becomes fault in it.
+- **Page tables:** a process's L1 table (16 KiB) is a copy of the
+  kernel's (global entries) plus its own coarse L2 tables (4 KiB pages,
+  non-global, its ASID) over the window, as Linux on ARMv7 without LPAE.
+  ASID = the process's slot (16 processes, 8-bit ASIDs: no rollover).
+  The switch: Linux's `cpu_v7_switch_mm` (`proc-v7-2level.S`).
+- **Kernel memory privileged:** the kernel's sections from AP full
+  access to privileged only (AP 01). The A9 has no PXN / PAN: the user
+  window in domain 1, the DACR at no access while in the kernel, client
+  while in user mode (Linux's `CPU_SW_DOMAIN_PAN`), so the kernel can't
+  run or touch user pages by mistake. It reaches them on purpose by
+  walking the process's table to the physical page and its identity
+  address (`copy_in` / `copy_out`, ranges checked first).
+- **Pages:** a page allocator (4 KiB frames) over memory taken from the
+  global heap at boot; a process maps by asking (`map`, `unmap`,
+  `protect`), a limit each. W^X: a page writable or executable, never
+  both; `protect` to executable cleans the D-cache and invalidates the
+  I-cache (inner shareable) itself.
+- **A process stays on its core** (it does already): its TLB entries
+  are that core's, a change to its map invalidates by ASID there.
+
+### Running a process
+
+- **Entering user mode from an embassy task:** a process's task calls
+  `enter_user(&mut Context)`: saves the kernel's callee-saved registers
+  and stack, restores the process's (r0-r15, CPSR, VFP d0-d31, FPSCR),
+  `rfe`. Any exception from USR (SVC, IRQ, abort, undefined) saves the
+  process's registers into its context and returns from `enter_user`
+  with the reason. The task then handles a call (awaiting if it has to:
+  a wait for mail is the task sleeping, as now), kills on a fault, or
+  yields when its time is up. The executors, the IRQ handling and every
+  kernel task stay as they are.
+- **Preemption by time:** the core's timer (MCT) ends a turn after
+  ~5 ms of user time, as `SLICE` does by instructions now; a woken
+  process takes the core sooner (`procs::woken`). The VM's instruction
+  slices stay for the sim (the same inputs, the same pixels).
+- **Calls:** `svc #0`, the number in r7, arguments r0-r5, results r0-r1
+  (Linux's EABI). Numbers and the structures passed in a crate of their
+  own, `crates/abi` (`no_std`), shared by the kernel and the runtime.
+  The clock (`VSYNC_US`, `FRAME_US`, the wall offset) on a read-only
+  page mapped into every process (Linux's vDSO data page): no call for
+  the time.
+- **A fault in a process** (abort, undefined, a call with a bad
+  pointer) kills it with a notice and its registers in the log, as a
+  VM fault does now; never the kernel.
+- **Permissions are the kernel's:** native code can make any call, so
+  `settings`, `internet`, ... are checked at the call, not in the VM.
+
+### Frames, images, text
+
+- **A frame:** the list's `u32` words, its nodes (box, matrix, alpha,
+  the node's list) and the images it draws by id, copied into the
+  kernel at `show` (a few KiB a frame), as the frame is today an
+  `Arc<List>`. A list's nodes then reference kernel copies, kept while
+  unchanged (the layers' and the players' caches stay keyed as they
+  are).
+- **A list is hostile input now:** `List::render` and both players
+  must not panic, loop or allocate without bound on any words (depth
+  of nodes, clips, layers; sizes): fuzzed on the host (cargo-fuzz)
+  before the switch.
+- **Images:** decoded in the process into a buffer the kernel gave it
+  (pages mapped in both), sealed read-only at the first `show` that
+  draws it: no copy of pixels per frame.
+- **Text:** measured in the process (its own FreeType and glyph cache,
+  the fonts' pages shared read-only), drawn by the kernel's.
+
+### The runtime
+
+`crates/rt`: the user-space program a process starts as (Android's
+`app_process`): the VM, the framework image read, the intrinsics on
+calls, an allocator (TLSF) over pages it maps, the looper. An ELF linked
+at the window's start for a USR target (`armv7a-none-eabihf`, no
+privileged instructions), built by the firmware's `build.rs` and carried
+in its image; its code pages shared read-only by every process. The
+kernel's loader maps its segments (`ET_EXEC`, fixed addresses: a few
+lines, no relocations).
+
+### Native libraries (the goal)
+
+A package's `lib/*.so` (`ET_DYN`, `-fPIC`): loaded by the runtime in
+user space (its own small linker: `R_ARM_RELATIVE`, `ABS32`,
+`GLOB_DAT`, `JUMP_SLOT`), mapped RW, relocated, `protect` RX. An
+`extern` method of the app's classes bound to a symbol of its `.so`
+(JNI's `RegisterNatives` by name, as natives are resolved now); the
+native gets an `Env` (calls back into the VM) and handles, never heap
+addresses (the GC moves objects); arrays pinned for the call. A crate
+`ferrite-ndk` for natives in Rust, a header for C. A native that hangs
+is preempted; one that faults kills its process.
+
+### Steps
+
+Each step ends working on the tablet, the sim and goldens unchanged; the
+phone follows once the tablet runs it (step 9).
+
+1. **User mode in the HAL** (`vendor/exynos_4412_rs`): `mmu`: kernel
+   sections privileged, the window fault, per-process L1 tables, L2
+   tables, ASIDs, domains / DACR; `user`: `Context`, `enter_user`, the
+   exception stubs' path from USR (the banked SP / LR, VFP), the reason
+   back. A HAL test (`user_test`): a function copied to a user page
+   loops, calls `svc`, is preempted by the timer, reads kernel memory
+   and is stopped, while the console keeps going.
+2. **Address spaces in the firmware:** the page allocator,
+   `AddressSpace` (`map`, `unmap`, `protect`, `copy_in`, `copy_out`,
+   drop), the `ET_EXEC` loader, the call table, a vDSO page. A Rust
+   test program for USR prints by a call and exits.
+3. **The boundary on the host, before the switch:** `crates/abi`; every
+   thing a process asks of the host through one interface (the calls'
+   requests and answers), in-process for the sim and for today's
+   firmware. A refactor only: goldens and the board as they are.
+4. **Frames and images across it:** the frame copied in as above,
+   image buffers by id, the lists fuzzed and hardened. Still in-process.
+5. **`crates/rt` and the switch:** the runtime in user mode on the
+   tablet, the VM's processes started as ELF processes; both kinds side
+   by side behind a setting (`process.isolated`, like the GPU's switch)
+   until the new one is as fast (`examples/bench`, the scroll and
+   launcher measured both ways). Then the old path goes.
+6. **Permissions and limits in the kernel:** every call checked by the
+   caller's permissions, each process's pages limited, a fault's report.
+7. **The shared framework (zygote):** the `Base` built once into pages
+   mapped read-only into every process at the same address (no `Arc`
+   counts written there): a process's start and its memory as now.
+8. **Native libraries:** the runtime's loader, `extern` methods bound,
+   `Env`, the package's `lib/`, `fr build` packing them, `ferrite-ndk`,
+   an example (a native that fills a pixel buffer), a native that
+   faults or hangs in a test.
+9. **The phone:** the same in `vendor/exynos_5410_rs` (the A15 keeps
+   the short descriptors; its PXN used besides the domains), then its
+   firmware.
+10. **Later:** threads in a process (several contexts on one address
+    space: natives will want them), TLS and HTTP in the process over
+    the kernel's sockets, IPC between processes with shared pages
+    (Binder's), the instruction budget gone from the board's VM.
+
+### Open
+
+- The cost: a call's round trip (`svc`, the VFP saved) and the frame's
+  copy, measured in step 2 and 4; the VFP saved lazily if it counts.
+- FreeType twice (process and kernel) or measuring by a call.
+- The rules in `CLAUDE.md` once switched: "the VM must stay memory-safe
+  on any module" protects a process from itself only; kept anyway.
 
 ## Progress
 
