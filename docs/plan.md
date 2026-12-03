@@ -2065,9 +2065,14 @@ Steps (each measured on the phone):
   crate's (a fake connection: redirects, errors), the host's against a
   local server, `fetches_over_https` (ignored: needs the internet:
   example.com, an expired certificate refused), lang `http_requests`.
-  `examples/http`. Not yet on a board (both were off): to try,
-  `fr firmware` first (an older firmware can't link the new framework's
-  `HttpCall` natives), then `fr run --host BOARD examples/http`.
+  `examples/http`. A board needs `fr firmware` before the framework (an
+  older firmware can't link `HttpCall`'s natives). On the phone: every
+  fetch took 3.4 s, plain HTTP too: the network's DHCP gives a DNS
+  server that never answers (8.2.2.4) first, and `resolve` asked one
+  after another, 3 s each. Now every server at once, the first answer
+  taken, and answers cached for their TTL (30 s to an hour, 32 names):
+  https://example.com 0.36 s, http 0.19 s, https://www.google.com (88
+  KB) 0.5 s; an expired certificate refused.
 
 ## Next steps
 

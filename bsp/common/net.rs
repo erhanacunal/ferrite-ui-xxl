@@ -880,13 +880,31 @@ fn dns_servers(stack: Stack<'static>) -> Vec<embassy_net::Ipv4Address> {
         .unwrap_or_default()
 }
 
-/// `name`'s IPv4 address (an A record), asking [`dns_servers`] one after
-/// another (RFC 1035; our own client, so the servers can be chosen).
+/// Names looked up: (name, address, until when: µs, embassy's `Instant`).
+static DNS_CACHE: SpinLock<Vec<(String, embassy_net::Ipv4Address, u64)>> = SpinLock::new(Vec::new());
+/// Names kept, and how long an answer is kept (its TTL, within these).
+const DNS_CACHED: usize = 32;
+const DNS_TTL_MIN: u32 = 30;
+const DNS_TTL_MAX: u32 = 3600;
+
+/// `name`'s IPv4 address (an A record): the cache's while its TTL lasts,
+/// else every one of [`dns_servers`] asked at once, the first answer taken
+/// (a server that doesn't answer costs nothing while another does; RFC
+/// 1035, our own client, so the servers can be chosen).
 async fn resolve(
     stack: Stack<'static>,
     name: &str,
 ) -> Result<embassy_net::Ipv4Address, &'static str> {
     use embassy_net::udp::{PacketMetadata, UdpSocket};
+    let name = name.to_ascii_lowercase();
+    let now = embassy_time::Instant::now().as_micros();
+    {
+        let mut cache = DNS_CACHE.lock();
+        cache.retain(|e| e.2 > now);
+        if let Some(e) = cache.iter().find(|e| e.0 == name) {
+            return Ok(e.1);
+        }
+    }
     let servers = dns_servers(stack);
     if servers.is_empty() {
         return Err("no DNS servers");
@@ -905,34 +923,61 @@ async fn resolve(
     }
     // the root, type A, class IN
     ask.extend_from_slice(&[0, 0, 1, 0, 1]);
-    let mut rx_meta = [PacketMetadata::EMPTY; 2];
-    let mut tx_meta = [PacketMetadata::EMPTY; 2];
-    let mut rx = [0; 512];
-    let mut tx = [0; 300];
+    let mut rx_meta = [PacketMetadata::EMPTY; 4];
+    let mut tx_meta = [PacketMetadata::EMPTY; 4];
+    let mut rx = [0; 1024];
+    let mut tx = [0; 600];
     let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
     socket.bind(0).map_err(|_| "no port")?;
-    let mut why = "no answer";
-    for server in servers {
+    let mut asked = 0;
+    for &server in &servers {
         let to = (embassy_net::IpAddress::Ipv4(server), 53);
-        if socket.send_to(&ask, to).await.is_err() {
-            continue;
+        if socket.send_to(&ask, to).await.is_ok() {
+            asked += 1;
         }
+    }
+    if asked == 0 {
+        return Err("not sent");
+    }
+    // the first answer; one that says the name isn't known waits for the
+    // others' till the time is up
+    let mut why = "no answer";
+    let mut answered = 0;
+    let end = embassy_time::Instant::now() + DNS_WAIT;
+    while answered < asked {
+        let left = end.saturating_duration_since(embassy_time::Instant::now());
         let mut answer = [0u8; 512];
-        let Ok(Ok((n, _))) = with_timeout(DNS_WAIT, socket.recv_from(&mut answer)).await else {
-            say!("net: DNS {server}: no answer");
-            continue;
+        let Ok(Ok((n, from))) = with_timeout(left, socket.recv_from(&mut answer)).await else {
+            break;
         };
         match dns_answer(&answer[..n], id) {
-            Some(Ok(ip)) => return Ok(ip),
-            Some(Err(e)) => why = e,
+            Some(Ok((ip, ttl))) => {
+                let until = embassy_time::Instant::now().as_micros()
+                    + u64::from(ttl.clamp(DNS_TTL_MIN, DNS_TTL_MAX)) * 1_000_000;
+                let mut cache = DNS_CACHE.lock();
+                if cache.len() >= DNS_CACHED {
+                    cache.remove(0);
+                }
+                cache.push((name, ip, until));
+                return Ok(ip);
+            }
+            Some(Err(e)) => {
+                answered += 1;
+                why = e;
+                say!("net: DNS {}: {e}", from.endpoint.addr);
+            }
             None => {}
         }
+    }
+    if answered == 0 {
+        say!("net: DNS: no server answered for {name}");
     }
     Err(why)
 }
 
-/// An answer's first A record (None: not the answer to `id`).
-fn dns_answer(a: &[u8], id: u16) -> Option<Result<embassy_net::Ipv4Address, &'static str>> {
+/// An answer's first A record and its TTL in seconds (None: not the
+/// answer to `id`).
+fn dns_answer(a: &[u8], id: u16) -> Option<Result<(embassy_net::Ipv4Address, u32), &'static str>> {
     let word = |at: usize| a.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
     if word(0)? != id || a[2] & 0x80 == 0 {
         return None;
@@ -961,10 +1006,12 @@ fn dns_answer(a: &[u8], id: u16) -> Option<Result<embassy_net::Ipv4Address, &'st
     for _ in 0..answers {
         at = skip(at)?;
         let (kind, length) = (word(at)?, usize::from(word(at + 8)?));
+        let ttl = u32::from(word(at + 4)?) << 16 | u32::from(word(at + 6)?);
         let data = a.get(at + 10..at + 10 + length)?;
         if kind == 1 && length == 4 {
-            return Some(Ok(embassy_net::Ipv4Address::new(
-                data[0], data[1], data[2], data[3],
+            return Some(Ok((
+                embassy_net::Ipv4Address::new(data[0], data[1], data[2], data[3]),
+                ttl,
             )));
         }
         at += 10 + length;
