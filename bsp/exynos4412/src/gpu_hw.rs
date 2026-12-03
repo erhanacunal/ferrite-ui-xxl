@@ -10,7 +10,7 @@ use exynos_4412_rs::drivers::timer::Mct;
 use exynos_4412_rs::heap;
 
 pub use exynos_4412_rs::drivers::mali::{Filter, TexelFormat};
-pub use exynos_4412_rs::gpu::{Area, Blend, Error, Gpu, Shaders, Target};
+pub use exynos_4412_rs::gpu::{Area, Blend, Draw, Error, Gpu, MeshBuilder, Shaders, Target};
 pub use exynos_4412_rs::mmu;
 
 use crate::gpu::Player;
@@ -49,6 +49,24 @@ const FAST_MICROVOLTS: u32 = 1_025_000;
 /// What the tablet's GPU needs to come up: the clock, the PMIC (its
 /// supply).
 pub type Board = (Mct, Max77686);
+
+/// No depth for the Mali's draws (the SGX's hidden surface removal).
+pub const DEPTH: Option<usize> = None;
+
+/// `d` as it is (no depth here).
+pub fn depth<'f, 'g>(d: Draw<'f, 'g>, _test: Option<bool>) -> Draw<'f, 'g> {
+    d
+}
+
+/// `b` as it is (no depth here).
+pub fn with_depth<'a>(b: MeshBuilder<'a>, _n: usize, _z: impl Fn(usize) -> f32) -> MeshBuilder<'a> {
+    b
+}
+
+/// (measuring) the SGX runtime's counts: none here.
+pub fn stats() -> Option<[u32; 4]> {
+    None
+}
 
 /// `format` with red and blue the other way round.
 pub fn swapped(format: TexelFormat) -> TexelFormat {

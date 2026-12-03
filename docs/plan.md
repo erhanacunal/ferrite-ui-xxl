@@ -503,6 +503,25 @@ Steps (each measured on the phone):
      build's layout); the bench 1.25 -> 1.17 s. What a call costs now is
      its frame through memory (`Vm::frames`, `Vm::code` written and read
      again): a change of the frame's form, not of the handler.
+   - The GPU hides what opaque draws cover (2026-12-03). Measured first
+     (`gpu_hw::stats`): a scroll frame is one render of ~18 meshes, the
+     SGX 5.1 ms for ~2800 tiles, 4.2 ms for a whole empty screen (the
+     background object's texel each pixel); at 266 MHz 6.4 ms: ~80 % of
+     it the cores' (350 MHz, the driver's default). The draws carried no
+     depth, so the ISP shaded every layer of every pixel. Now (the SGX:
+     `gpu_hw::DEPTH`) each item has a depth by its place in the list,
+     the opaque plain triangles (all three alphas 1; the clear's
+     rectangle) go first in one mesh, `Blend::Off`, writing depth
+     (`LessEqual`), the rest in the list's order testing it (the HAL's
+     `Draw::depth`, the programs' `depth` at pa2): PowerVR's hidden
+     surface removal runs no pixel program under an opaque one. Only
+     when the frame is one render (`MAX_MESHES`, 64; a second render
+     starts from the background's depth). Phone, `examples/scroll`
+     flung: the SGX 5.1 -> 2.5 ms a frame, the CPU's frame 7.2 -> 4.8
+     ms; the launcher and Settings the same as the software player's
+     but for the clock and the battery's figure changing between the
+     shots, the layers scene and the recent apps as they were. Next:
+     the SGX at up to 533 MHz (its voltage as the A15's).
 
 ## Progress
 

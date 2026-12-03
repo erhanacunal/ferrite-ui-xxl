@@ -936,6 +936,8 @@ struct Corner {
     p: [f32; 2],
     c: [f32; 4],
     t: [f32; 2],
+    /// the depth (`hw::DEPTH`; one a triangle)
+    z: f32,
 }
 
 impl Corner {
@@ -952,7 +954,22 @@ impl Corner {
                 l(self.c[3], o.c[3]),
             ],
             t: [l(self.t[0], o.t[0]), l(self.t[1], o.t[1])],
+            z: l(self.z, o.z),
         }
+    }
+}
+
+/// The corners' attributes into a mesh (`uv`: the texel coordinates too).
+fn from_list<'a>(builder: hw::MeshBuilder<'a>, list: &[Corner], uv: bool) -> hw::MeshBuilder<'a> {
+    let n = list.len();
+    let builder = builder
+        .attribute_with("pos", n, |out| out.iter_mut().zip(list).for_each(|(o, c)| *o = c.p))
+        .attribute_with("color", n, |out| out.iter_mut().zip(list).for_each(|(o, c)| *o = c.c));
+    let builder = hw::with_depth(builder, n, |i| list[i].z);
+    if uv {
+        builder.attribute_with("uv", n, |out| out.iter_mut().zip(list).for_each(|(o, c)| *o = c.t))
+    } else {
+        builder
     }
 }
 
@@ -1032,6 +1049,9 @@ impl Player {
     pub fn report(&mut self, frames: u32) {
         let t = core::mem::take(&mut self.times);
         say!("display: {} GPU frames: GP {} us, PP {} us", t.frames, t.gp_us, t.pp_us);
+        if let Some(s) = hw::stats() {
+            say!("display: (sgx) {} frames, {} renders, {} meshes, {} kpixels", s[0], s[1], s[2], s[3] / 1000);
+        }
         if t.frames == 0 {
             return;
         }
@@ -2390,62 +2410,87 @@ impl Player {
             corners([l, t], [r, t], [l, b], [r, b]),
             [premultiplied(self.clear); 6],
         );
-        if cut_to.is_some() {
-            // (opaque: the clear exactly, as the background object leaves it)
-            let drawn = frame
-                .mesh(&self.plain)
-                .attribute("pos", &blank.0)
-                .attribute("color", &blank.1)
-                .build()
-                .map(|mesh| {
-                    frame.draw(&mesh).uniform("scale", &scale).blend(Blend::Off);
-                });
+        // The SGX hides what opaque draws cover (`hw::DEPTH`): each item a
+        // depth by its place in the list (later nearer), the opaque plain
+        // triangles (and the clear's rectangle) drawn first writing it,
+        // the rest in the list's order tested against it. One render only
+        // (a second starts from the background's depth): else as before.
+        let depth = hw::DEPTH.is_some_and(|most| s.runs.len() + 2 <= most && s.verts + 6 < 65535);
+        let n_items = items.len() as f32;
+        let z_of = |k: usize| 1.0 - (k as f32 + 2.0) / (n_items + 3.0);
+        let mut opaque: Vec<Corner> = Vec::new();
+        // each run's vertices cut to the blocks, or those not opaque (else
+        // streamed as they are)
+        let mut lists: Vec<Vec<Corner>> = Vec::new();
+        if cut_to.is_some() || (depth && s.runs.is_empty()) {
+            let z = 1.0 - 1.0 / (n_items + 3.0);
+            opaque.extend(blank.0.iter().zip(&blank.1).map(|(&p, &c)| Corner {
+                p,
+                c,
+                t: [0.0; 2],
+                z,
+            }));
+        }
+        if depth || cut_to.is_some() {
+            let mut tri: Vec<Corner> = Vec::new();
+            for run in &s.runs {
+                let plain = run.tex == Tex::None;
+                let mut list = Vec::new();
+                for p in &s.pieces[run.from..run.to] {
+                    let v = of(p);
+                    let [ox, oy] = items[p.item].off;
+                    let oy = oy - top;
+                    let z = if depth { z_of(p.item) } else { 0.0 };
+                    let corner = |i: usize| Corner {
+                        p: [v.pos[i][0] + ox, v.pos[i][1] + oy],
+                        c: v.color[i],
+                        t: if plain { [0.0; 2] } else { v.uv[i] },
+                        z,
+                    };
+                    for i in (p.from..p.to).step_by(3) {
+                        let t = [corner(i), corner(i + 1), corner(i + 2)];
+                        tri.clear();
+                        match cut_to {
+                            Some(rect) => cut(t, rect, &mut tri),
+                            None => tri.extend_from_slice(&t),
+                        }
+                        for t in tri.chunks_exact(3) {
+                            if depth && plain && t.iter().all(|c| c.c[3] >= 1.0) {
+                                opaque.extend_from_slice(t);
+                            } else {
+                                list.extend_from_slice(t);
+                            }
+                        }
+                    }
+                }
+                lists.push(list);
+            }
+        }
+        if !opaque.is_empty() {
+            // (opaque: Blend::Off is the premultiplied blend of alpha 1; the
+            // clear exactly, as the background object leaves it)
+            let drawn = from_list(frame.mesh(&self.plain), &opaque, false).build().map(|mesh| {
+                let d = frame.draw(&mesh).uniform("scale", &scale).blend(Blend::Off);
+                hw::depth(d, depth.then_some(true));
+            });
             if let Err(e) = drawn {
                 result = Err(Fail::Gpu(e));
             }
         }
-        // a run's vertices cut to the blocks (else streamed as they are)
-        let mut cut_run: Vec<Corner> = Vec::new();
+        // what the others test their depth with
+        let test = depth.then_some(false);
         for i in 0..s.runs.len().max(1) {
             let run = s.runs.get(i);
             let tex = run.map_or(Tex::None, |r| r.tex);
             let plain = tex == Tex::None;
             // the vertices straight into the frame's memory
             let builder = frame.mesh(if plain { &self.plain } else { &self.flat });
-            let builder = match (run, cut_to) {
-                (Some(run), Some(rect)) => {
-                    cut_run.clear();
-                    for p in &s.pieces[run.from..run.to] {
-                        let v = of(p);
-                        let [ox, oy] = items[p.item].off;
-                        let oy = oy - top;
-                        let corner = |i: usize| Corner {
-                            p: [v.pos[i][0] + ox, v.pos[i][1] + oy],
-                            c: v.color[i],
-                            t: if plain { [0.0; 2] } else { v.uv[i] },
-                        };
-                        for i in (p.from..p.to).step_by(3) {
-                            cut([corner(i), corner(i + 1), corner(i + 2)], rect, &mut cut_run);
-                        }
-                    }
-                    if cut_run.is_empty() {
+            let builder = match (run, lists.get(i)) {
+                (Some(_), Some(list)) => {
+                    if list.is_empty() {
                         continue;
                     }
-                    let n = cut_run.len();
-                    let builder = builder
-                        .attribute_with("pos", n, |out| {
-                            out.iter_mut().zip(&cut_run).for_each(|(o, c)| *o = c.p)
-                        })
-                        .attribute_with("color", n, |out| {
-                            out.iter_mut().zip(&cut_run).for_each(|(o, c)| *o = c.c)
-                        });
-                    if plain {
-                        builder
-                    } else {
-                        builder.attribute_with("uv", n, |out| {
-                            out.iter_mut().zip(&cut_run).for_each(|(o, c)| *o = c.t)
-                        })
-                    }
+                    from_list(builder, list, !plain)
                 }
                 (Some(run), None) => {
                     let pieces = &s.pieces[run.from..run.to];
@@ -2470,6 +2515,7 @@ impl Player {
                         .attribute_with("color", run.verts, |out| {
                             fill(out, pieces, |p| &of(p).color[p.from..p.to])
                         });
+                    let builder = hw::with_depth(builder, run.verts, |_| 0.0);
                     if plain {
                         builder
                     } else {
@@ -2478,17 +2524,21 @@ impl Player {
                         })
                     }
                 }
-                (None, _) => builder
-                    .attribute("pos", &blank.0)
-                    .attribute("color", &blank.1),
+                // nothing at all: the clear (drawn above as the opaque)
+                (None, _) if !opaque.is_empty() => continue,
+                (None, _) => {
+                    let b = builder.attribute("pos", &blank.0).attribute("color", &blank.1);
+                    hw::with_depth(b, 6, |_| 0.0)
+                }
             };
             let built = builder.build();
             if plain {
                 let drawn = built.map(|mesh| {
-                    frame
+                    let d = frame
                         .draw(&mesh)
                         .uniform("scale", &scale)
                         .blend(Blend::Premultiplied);
+                    hw::depth(d, test);
                 });
                 if let Err(e) = drawn {
                     result = Err(Fail::Gpu(e));
@@ -2562,7 +2612,7 @@ impl Player {
             // frames).
             let drawn = built.and_then(|mesh| {
                 unsafe { frame.texture_at(addr, tw, th, stride, format, filter) }.map(|texture| {
-                    frame
+                    let d = frame
                         .draw(&mesh)
                         .uniform("scale", &scale)
                         .texture("t", &texture)
@@ -2571,6 +2621,7 @@ impl Player {
                         } else {
                             Blend::Premultiplied
                         });
+                    hw::depth(d, test);
                 })
             });
             if let Err(e) = drawn {
@@ -2671,9 +2722,8 @@ impl Player {
                 .mesh(&self.flat)
                 .attribute("pos", &quad(y, y + 2.0))
                 .attribute("uv", &uvs(u0, u1))
-                .attribute("color", &[color; 6])
-                .build()
-                .map_err(|_| "mesh")?;
+                .attribute("color", &[color; 6]);
+            let mesh = hw::with_depth(mesh, 6, |_| 0.0).build().map_err(|_| "mesh")?;
             frame
                 .draw(&mesh)
                 .uniform("scale", &scale)

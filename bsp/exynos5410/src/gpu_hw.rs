@@ -17,7 +17,9 @@ use exynos_5410_rs::drivers::sgx_mmu::Page;
 use exynos_5410_rs::drivers::sgx_ui::{Attribute, Program, Uniform};
 use exynos_5410_rs::drivers::sgx_uk::Blobs;
 
-pub use exynos_5410_rs::drivers::sgx_ui::{Area, Blend, Error, Filter, Gpu, PARTIAL, PP_COUNT, Shaders, TILE, Target, TexelFormat};
+pub use exynos_5410_rs::drivers::sgx_ui::{
+    Area, Blend, Draw, Error, Filter, Gpu, MeshBuilder, PARTIAL, PP_COUNT, Shaders, TILE, Target, TexelFormat,
+};
 
 use crate::hal::Framebuffer;
 use crate::out::say;
@@ -61,6 +63,37 @@ const PAGES: usize = 640;
 /// Nothing more than the framebuffer.
 pub type Board = ();
 
+/// The ISP hides what an opaque draw covers (PowerVR's hidden surface
+/// removal: no pixel program runs for it) when the draws carry depth: at
+/// most this many draws a frame (one render; past it a render starts
+/// again from the background's depth).
+pub const DEPTH: Option<usize> = Some(exynos_5410_rs::drivers::sgx_ui::MAX_MESHES);
+
+/// `d` tested against the depth the frame's draws left (nearer or equal
+/// passes), and writing its own if `write`; `None`: no test.
+pub fn depth<'f, 'g>(d: Draw<'f, 'g>, test: Option<bool>) -> Draw<'f, 'g> {
+    use exynos_5410_rs::drivers::sgx_ui::{Compare, Depth};
+    d.depth(match test {
+        None => Depth::OFF,
+        Some(write) => Depth { compare: Compare::LessEqual, write },
+    })
+}
+
+/// The vertices' depths (0 near to 1 far; the programs' `depth`).
+pub fn with_depth<'a>(b: MeshBuilder<'a>, n: usize, z: impl Fn(usize) -> f32) -> MeshBuilder<'a> {
+    b.attribute_with("depth", n, |out: &mut [[f32; 1]]| {
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = [z(i)];
+        }
+    })
+}
+
+/// (measuring) the runtime's counts since the last call: frames, renders, meshes, pixels.
+pub fn stats() -> Option<[u32; 4]> {
+    use exynos_5410_rs::drivers::sgx_ui::STATS;
+    Some(STATS.each_ref().map(|s| s.swap(0, core::sync::atomic::Ordering::Relaxed)))
+}
+
 macro_rules! blob {
     ($name:literal) => {
         include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".bin"))
@@ -91,11 +124,13 @@ static BLOBS: Blobs<'static> = Blobs {
 static PIXEL_EVENT: &[u8] = blob!("g_pui32PDSPixelEvent");
 
 /// The position in pixels, the premultiplied colour, the texel
-/// coordinates (`build.rs`'s programs read them at pa0, pa4, pa8).
-const FLAT_ATTRIBUTES: [Attribute; 3] = [
+/// coordinates, the depth (`build.rs`'s programs read them at pa0, pa4,
+/// pa8, pa2).
+const FLAT_ATTRIBUTES: [Attribute; 4] = [
     Attribute { name: "pos", size: 2, register: 0 },
     Attribute { name: "color", size: 4, register: 4 },
     Attribute { name: "uv", size: 2, register: 8 },
+    Attribute { name: "depth", size: 1, register: 2 },
 ];
 /// 2 / the frame's size, at sa0, sa1.
 const SCALE: [Uniform; 1] = [Uniform { name: "scale", at: 0, size: 2 }];
@@ -114,7 +149,7 @@ static UI_FLAT: Program = Program {
 static UI_SOLID: Program = Program {
     vertex: shaders::SOLID_VERTEX,
     pixel: shaders::SOLID_PIXEL,
-    attributes: &[FLAT_ATTRIBUTES[0], FLAT_ATTRIBUTES[1]],
+    attributes: &[FLAT_ATTRIBUTES[0], FLAT_ATTRIBUTES[1], FLAT_ATTRIBUTES[3]],
     varyings: &[4],
     uniforms: &SCALE,
     samplers: &[],

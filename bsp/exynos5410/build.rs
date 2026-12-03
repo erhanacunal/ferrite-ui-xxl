@@ -33,16 +33,17 @@ const SGX_FILES: [&str; 18] = [
 ];
 
 /// The vertex programs (`gpu.rs`'s attributes: the position in pixels at
-/// pa0, pa1, the premultiplied colour at pa4..pa7, the texel coordinates
-/// at pa8, pa9; the uniform `scale`, 2 / the frame's size, at sa0, sa1):
-/// to clip space with +y up (the frame's first line), the colour, then
-/// the texel coordinates, as the tablet's `ui_flat.vert` / `ui_solid.vert`.
+/// pa0, pa1, its depth at pa2, the premultiplied colour at pa4..pa7, the
+/// texel coordinates at pa8, pa9; the uniform `scale`, 2 / the frame's
+/// size, at sa0, sa1): to clip space with +y up (the frame's first line),
+/// the colour, then the texel coordinates, as the tablet's `ui_flat.vert`
+/// / `ui_solid.vert`; the depth for the ISP's test (`gpu_hw::depth`).
 const FLAT_VERTEX: &str = "
     let s = sa0: vec2;
     let p = pa0: vec2;
     o0 = p.x * s.x - 1.0;
     o1 = 1.0 - p.y * s.y;
-    o2 = 0.0;
+    o2 = pa2: float;
     o3 = 1.0;
     o4 = pa4: vec4;
     o8 = pa8: vec2;
@@ -52,7 +53,7 @@ const SOLID_VERTEX: &str = "
     let p = pa0: vec2;
     o0 = p.x * s.x - 1.0;
     o1 = 1.0 - p.y * s.y;
-    o2 = 0.0;
+    o2 = pa2: float;
     o3 = 1.0;
     o4 = pa4: vec4;
 ";

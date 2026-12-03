@@ -143,7 +143,9 @@ Working branch: `main`.
   `gpu_hw.rs`, the HAL's `sgx_ui`, programs compiled by `build.rs`, the
   stock microkernel from the ignored `firmware/sgx/`, only the 32-pixel
   blocks that changed (the player cuts its draws to them: `BLOCK`);
-  density 3: the apps see
+  the opaque plain triangles drawn first writing depth, the rest testing
+  it, so the ISP shades nothing they cover (`gpu_hw::DEPTH`, one render
+  a frame only); density 3: the apps see
   360 x 640; `input.rs`: the HAL's `input::Input`, touches as the
   tablet's, home / menu (the recent apps) / back (out of the recent apps,
   else `Input.KeyBack`: `Window.Back` cancels a dialog, hides the
