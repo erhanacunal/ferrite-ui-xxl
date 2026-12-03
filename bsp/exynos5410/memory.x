@@ -13,8 +13,13 @@
  */
 MEMORY
 {
-    RAM : ORIGIN = 0x40008000, LENGTH = 0x7FCF8000
+    RAM : ORIGIN = 0x40008000, LENGTH = 0x7FBF8000
 }
+
+/*
+ * (RAM ends a MiB short of the ATAGS' 0xBFD00000: the HAL's `pstore` keeps
+ * its record there across a restart.)
+ */
 
 __heap_size = 1900M;
 

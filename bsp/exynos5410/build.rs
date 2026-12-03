@@ -10,6 +10,10 @@ include!("../common/build.rs");
 
 use std::fmt::Write;
 
+/// The cores `user/`'s programs are tuned for (the runtime as fast as the
+/// firmware's VM: `examples/bench` 8 % slower tuned for the A9).
+const USER_CPU: &str = "cortex-a15";
+
 /// The SGX's blobs (`tools/sgx_blobs.py` of the HAL).
 const SGX_FILES: [&str; 18] = [
     "pbuKernelProgram.bin",

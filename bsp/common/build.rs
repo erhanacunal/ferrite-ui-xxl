@@ -120,7 +120,10 @@ fn user_programs(root: &Path, out: &Path) {
         cargo
             .current_dir(&user)
             .args(["build", "--release", "-p", package, "--target-dir"])
-            .arg(&target);
+            .arg(&target)
+            // tuned for the board's cores (after user/'s own flags: the last one counts)
+            .arg("--config")
+            .arg(format!("target.armv7a-ferrite-eabihf.rustflags=[\"-Ctarget-cpu={USER_CPU}\"]"));
         // (none of the firmware's own build: its target, flags, build-std)
         for (k, _) in env::vars_os() {
             let k = k.to_string_lossy().into_owned();

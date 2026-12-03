@@ -12,8 +12,10 @@ test = false
 bench = false
 
 [features]
-# Processes in user mode: not yet on the phone (its HAL has no `user`; docs/plan.md, step 9).
-user = []
+default = ["user"]
+# Processes in user mode (docs/plan.md, "Processes isolated by the MMU"): `bsp/common/userland.rs`,
+# the programs of `user/` built into the image.
+user = ["exynos_5410_rs/user"]
 # The VM's opcode profile, timed by the cycle counter (printed after the run).
 prof = ["ferrite-vm/prof"]
 

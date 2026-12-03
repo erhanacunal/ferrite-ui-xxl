@@ -32,7 +32,7 @@ use ferrite_abi::msg::{Answer, Boot, Call, Event};
 use ferrite_abi::{self as abi, Clocks, Error, Shared, call, elf, prot};
 
 use crate::hal::user::{self, Access, AddressSpace, Context, Exit, FaultKind};
-use crate::hal::{Gic, LocalTimer, Mct, SpinLock, cpu, mmu, soc};
+use crate::hal::{LocalTimer, Mct, SpinLock, cpu, mmu, soc};
 use crate::out::say;
 use crate::process::{wake, yield_now};
 use crate::{clock, procs};
@@ -442,8 +442,8 @@ static TICK_READY: [AtomicBool; soc::CPU_COUNT] = [const { AtomicBool::new(false
 fn tick_on() {
     let core = cpu::id();
     if !TICK_READY[core].swap(true, Ordering::Relaxed) {
-        // (a PPI: enabled by the core it is for)
-        Gic::new().enable(soc::MCT_LOCAL_IRQ);
+        // (by the core it is for: the tablet's a PPI, the phone's an SPI routed here)
+        crate::hal::tick_enable();
     }
     if !TICKING[core].swap(true, Ordering::Relaxed) {
         LocalTimer::this_cpu().start_periodic(soc::MCT_CLOCK_HZ / 1_000_000 * TICK_US);
@@ -458,9 +458,10 @@ fn tick_off() {
     }
 }
 
-/// The board's `handle_irq`: the tick of CPU1-3 (CPU0's is the sampler's). Whether it was.
+/// The board's `handle_irq`: the tick of CPU1-3 (CPU0's is the sampler's, or the audio's).
+/// Whether it was.
 pub fn on_interrupt(id: u16) -> bool {
-    if id != soc::MCT_LOCAL_IRQ || cpu::id() == 0 {
+    if cpu::id() == 0 || id != crate::hal::tick_irq() {
         return false;
     }
     LocalTimer::this_cpu().clear_interrupt();

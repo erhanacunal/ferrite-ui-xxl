@@ -18,6 +18,19 @@ pub use exynos_4412_rs::smp::SpinLock;
 pub use exynos_4412_rs::time::DateTime;
 pub use exynos_4412_rs::{cpu, cpufreq, crypto, embassy, heap, print, smp, soc, wpa};
 
+/// The MCT local timer's interrupt on this core: user mode's tick (`userland`), a PPI.
+#[cfg(feature = "user")]
+pub fn tick_irq() -> u16 {
+    soc::MCT_LOCAL_IRQ
+}
+
+/// Enables [`tick_irq`] at the GIC, on this core (the board's `handle_irq` hands it to
+/// `userland::on_interrupt`).
+#[cfg(feature = "user")]
+pub fn tick_enable() {
+    Gic::new().enable(soc::MCT_LOCAL_IRQ);
+}
+
 /// The restart into the bootloader's loader (`procs::restart`).
 pub const LOADER: BootMode = BootMode::Fastboot;
 

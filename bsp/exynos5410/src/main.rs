@@ -70,6 +70,9 @@ mod standby;
 mod storage;
 #[path = "../../common/version.rs"]
 mod version;
+#[cfg(feature = "user")]
+#[path = "../../common/userland.rs"]
+mod userland;
 mod vibrator;
 mod wifi;
 // (the shared code's name for the touch screen's module)
@@ -84,7 +87,7 @@ use exynos_5410_rs::drivers::hsi2c::{self, Hsi2c};
 use exynos_5410_rs::drivers::mct::Mct;
 use exynos_5410_rs::drivers::pmu::{self, BootMode};
 use exynos_5410_rs::asv::Asv;
-use exynos_5410_rs::{BootArgs, chipid, console, cpu, cpufreq, embassy, heap, irq, mmu, smp, soc};
+use exynos_5410_rs::{BootArgs, chipid, console, cpu, cpufreq, embassy, heap, irq, mmu, pstore, smp, soc};
 
 use out::say;
 use process::{CLIPBOARD, LAUNCHER, STATUS_BAR, control_task};
@@ -109,6 +112,13 @@ fn main(_args: BootArgs) -> ! {
     match heap::init() {
         Ok(size) => say!("heap: {} MiB", size >> 20),
         Err(e) => stop(&format!("heap::init: {e:?}")),
+    }
+    // what the previous program left (a HAL test's report: `user_test`)
+    if let Some(text) = pstore::take() {
+        say!("pstore: the previous program's report:");
+        for line in String::from_utf8_lossy(text).lines() {
+            say!("| {line}");
+        }
     }
     // the PMIC's bus (S2MPS11: the RTC, the supplies)
     Hsi2c::new(soc::PMIC_I2C).init(hsi2c::DEFAULT_SPEED_HZ);

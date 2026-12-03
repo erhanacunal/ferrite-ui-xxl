@@ -543,7 +543,7 @@ Steps (each measured on the phone):
 
 ## Processes isolated by the MMU (design, 2026-12-03)
 
-Being built: phase 8 (steps 1-8 done, "Progress" at the end of this
+Being built: phase 8 (steps 1-9 done, "Progress" at the end of this
 section). Until it is done a process is isolated only by its bytecode
 being checked (`link.rs`); everything runs in SVC mode in one address
 space. To run native code (an app's own `.so`, Android's NDK) the
@@ -832,7 +832,8 @@ phone follows once the tablet runs it (step 9).
   default where the firmware has user mode (the tablet: the status
   bar, the launcher, every app; Settings, the gallery's JPEG, HTTPS,
   a fault's notice the same); off, the VM in the kernel as before. The
-  old path stays for the phone until step 9, then goes.
+  old path stays for the phone until step 9, then goes (step 9: kept
+  while user mode is slower there).
 - 2026-12-03, step 6 done: the kernel checks what a process asks.
   `ferrite_vm::sys::permit` (host tests): a call against its app's
   permissions, as the VM's own checks (`apps` to start, bring in front,
@@ -935,6 +936,32 @@ phone follows once the tablet runs it (step 9).
   user mode. Sending its picture each frame costs `SHOW` 1.6 ms (160
   KB of pixels copied and decoded): images in pages both sides map
   would take it off (step 4's open point).
+- 2026-12-03, step 9 done: the phone. Its HAL's `user` is the tablet's
+  (the same stubs, `Context`, `AddressSpace`), the user window's page
+  tables PXN besides the closed domain (the A15 has it, `ID_MMFR0`
+  0x10201105): a user page run by the kernel with the domain open is a
+  permission fault. Its `user_test` passes as the tablet's; a call there
+  and back 1177 ns at SBOOT's 800 MHz (942 cycles; the A9 452 ns at
+  1000). A HAL test sent over WiFi has no console, so it leaves its
+  report in the HAL's `pstore` (the last MiB of DRAM, which a restart
+  keeps; the firmware's RAM ends short of it) and restarts; the
+  firmware logs it at boot. The firmware's `user` on by default as the
+  tablet's: `userland`'s tick by the board's `hal::tick_irq` /
+  `tick_enable` (the tablet's a PPI, the phone's each core's own SPI
+  through the HAL's `irq::register`); `user/` built for each board's
+  cores (`USER_CPU`, `--config` after `user/`'s flags: tuned for the
+  A9, the runtime ran `examples/bench` 8 % slower than the kernel's VM
+  on the phone, for the A15 4.5 %: 1223 ms against 1163-1180). On the
+  phone at 1100 MHz: the zygote ready in 43 ms (1409 pages), an app a
+  copy of it in ~3-8 ms; `hello`, `spin` (preempted, the core shared)
+  and `crash` (a data abort, only it ended) as on the tablet;
+  `examples/plasma`: `libplasma.so` loaded in 171-185 us, the plasma by
+  the native 0.97 ms a frame at 60 frames a second, the VM 23 ms at
+  43; Crash ended it ("data abort (write) at 0x38001798, address
+  0x00000000"), Hang 5 s later ("not responding"), the rest of the
+  system on; with `process.isolated` off a VM in the kernel and plasma
+  still in user mode. The old path (a VM in the kernel) stays while
+  user mode is the slower on the phone.
 - Left for later (step 10): a native calling the VM's methods (JNI's
   `Call*Method`) and the VM's fields, an allocator for natives (the
   runtime's TLSF through `Env`), libraries that need each other, the

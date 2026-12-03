@@ -179,16 +179,16 @@ Working branch: `main`.
   app in front (`ferrite_wm::keys`), F1 home, F2 the recent apps, F3 back; `--release` for the real pace).
 - `bsp/common` — what the boards' firmware share, each BSP including it
   by `#[path]` (`out`, `version`, `build.rs`, `files`: USERDATA's files,
-  `userland` (feature `user`, the tablet's for now: processes in user
+  `userland` (feature `user`, both boards': processes in user
   mode, the HAL's `user`: a page pool (16 MiB pieces, given back when
   empty), `Space`, the ELF loader, the calls, the clocks' shared page,
-  CPU1-2's tick while user code runs; `POST /api/exec?name=`;
+  CPU1-2's tick while user code runs (the BSP's `hal::tick_irq` /
+  `tick_enable`); `POST /api/exec?name=`;
   `spawn_vm`: an app run by `RUNTIME` when `process.isolated` is on, a
   copy of the zygote (pid 0: the runtime with the framework linked,
   frozen at its `ZYGOTE` call; `Space::fork`, pages shared until
   written, `write_fault`; else `load_vm`),
-  the default with user mode (else `process.rs`'s VM in the kernel, the
-  phone's): its `BOOT`, its frames decoded, its files only its own
+  the default with user mode (else `process.rs`'s VM in the kernel): its `BOOT`, its frames decoded, its files only its own
   app's, its calls' time in its busy time and by number at its end),
   `apps`, `procs`, `process`: the processes' tasks and `BoardFiles`,
   `clock`, `standby`, `battery` (the board's `fuel.rs` reads), `display`: the tablet's below, the window manager,
@@ -204,8 +204,11 @@ Working branch: `main`.
   board").
 - `bsp/exynos5410` — the Galaxy S4's firmware (GT-I9500, its own
   workspace as the tablet's, tuned for the Cortex-A15, `memory.x`: a
-  2000 MiB heap): so far the console, USERDATA (ours only: label
-  `exynos5410`), the processes on CPU1-2, the screen (`screen.rs`: the
+  heap up to the HAL's `pstore`, the last MiB, whose record (a HAL
+  test's report: `user_test`) it logs at boot): so far the console, USERDATA (ours only: label
+  `exynos5410`), the processes on CPU1-2 (in user mode as the tablet's,
+  feature `user`; `user/` built for the A15: the BSP's `USER_CPU`, the
+  tablet's the A9), the screen (`screen.rs`: the
   S6E8FA0 on FIMD1, the HAL's `fimd::set_window`; `framebuffer.rs`; frames
   played by the shared GPU player, `bsp/common/gpu.rs`, on the SGX:
   `gpu_hw.rs`, the HAL's `sgx_ui`, programs compiled by `build.rs`, the
@@ -334,7 +337,9 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   ferrite-ui-xl's). Its `jpeg` / `mfc` crates are GPL: never depend on them.
 - `vendor/exynos_5410_rs` — the phone's HAL (git submodule, the user's
   `exynos-5410-rs`, MIT; changed there, its `main` pushed, then the
-  pointer here).
+  pointer here). Its `user` is the tablet's, its page tables PXN too;
+  a HAL test sent over WiFi has no console: it leaves its report in
+  `pstore` and restarts, the firmware logs it (`GET /api/log`).
 - `vendor/freetype` — FreeType (git submodule, tag VER-2-13-3), used under
   the FreeType License (FTL, credit in the docs), not its GPL option.
 - `lib/*.fr` — the framework (namespace `Ferrite`), its own library module
