@@ -3,15 +3,35 @@ namespace Echo;
 using Ferrite;
 
 // Messages from outside: prints each one; a "ping" (what 1) is answered
-// to the process in `arg` (what 2, the same text). Ends on the text
-// "quit" or the key q.
+// to the process in `arg` (what 2, the same text). A region (what 3, a
+// SharedMemory: word 0 how many ints, from byte 64 the ints) is summed
+// where it is, the sum written in its word 4, and answered (what 4); one
+// given only to read (what 5) is answered with whether it may write it
+// (what 6). Ends on the text "quit" or the key q.
 class Program {
     int count;
+    int[] values;
 
     void On(int what, int arg, string text) {
         count++;
         if (what == 1) {
             Process.Send(arg, 2, Process.Id(), text);
+            return;
+        }
+        if (what == 3) {
+            SharedMemory m = Process.Received();
+            int n = m.GetInt(0);
+            if (values == null || values.Length != n) { values = new int[n]; }
+            m.ReadInts(64, values, 0, n);
+            int sum = 0;
+            for (int i = 0; i < n; i++) { sum += values[i]; }
+            m.SetInt(4, sum);
+            Process.Send(arg, 4, Process.Id(), null);
+            return;
+        }
+        if (what == 5) {
+            SharedMemory m = Process.Received();
+            Process.Send(arg, 6, m.Writable ? 1 : 0, null);
             return;
         }
         if (what == -1) {

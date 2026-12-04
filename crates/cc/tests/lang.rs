@@ -5931,3 +5931,71 @@ fn http_requests() {
     let mut vm = Vm::new(load(vec![fw, app]).unwrap(), Limits::default());
     assert_eq!(vm.run_main(&mut Rec::default()).map_err(|f| f.fault), Err(Fault::PermissionDenied));
 }
+
+/// `SharedMemory` (docs/plan.md, step 11): made, its bytes and words, arrays in and out,
+/// given with a message to the process itself (`Process.SendShared`, `Received`), only to
+/// read (never made writable again; writing it a fault no program catches, as a write to a
+/// page mapped read only), kept while referenced across collections, bounds checked; the
+/// host's `Shares` none here (a `HeapMemory`).
+#[test]
+fn shared_memory() {
+    let (h, r, _) = run_src(
+        r#"
+        class Program {
+            void On(int what, int arg, string text) {
+                SharedMemory m = Process.Received();
+                if (what == 1) {
+                    Debug.Log("got " + text + " " + m.Size + " " + m.Writable + " " + m.GetInt(0) + " " + m.GetByte(5));
+                    m.SetInt(4, 77);
+                    Debug.Log("again " + (Process.Received() == null));
+                    Process.SendShared(Process.Id(), 2, 0, null, m, false);
+                } else if (what == 2) {
+                    Debug.Log("read only " + m.Writable + " " + m.GetInt(4));
+                    Process.SendShared(Process.Id(), 3, 0, null, m, true);
+                } else if (what == 3) {
+                    Debug.Log("still " + m.Writable);
+                    try { m.GetInt(2); } catch (Exception e) { Debug.Log("unaligned"); }
+                    try { m.GetByte(4096); } catch (Exception e) { Debug.Log("past its end"); }
+                    Debug.Log("none " + (Process.Received() == null));
+                    m.SetByte(0, 1);
+                }
+            }
+            void Main() {
+                Looper.SetHandler(On);
+                SharedMemory m = SharedMemory.Create(10);
+                Debug.Log("size " + m.Size + " " + (SharedMemory.Create(0) == null) + " " + (Process.Received() == null));
+                m.SetInt(0, 12345678);
+                m.SetByte(5, 200);
+                byte[] b = new byte[8];
+                m.Read(0, b, 2, 6);
+                int[] xs = new int[] { 1, 2, 3 };
+                m.WriteInts(8, xs, 0, 3);
+                int[] ys = new int[4];
+                m.ReadInts(8, ys, 1, 3);
+                byte[] w = new byte[] { 9, 8, 7 };
+                m.Write(100, w, 1, 2);
+                Debug.Log(b[7] + " " + b[2] + " " + ys[3] + " " + m.GetByte(100) + " " + m.GetByte(101) + " " + m.GetByte(102));
+                // (collections while only the message holds it)
+                string junk = "";
+                for (int i = 0; i < 20000; i++) { junk = "x" + i; }
+                Process.SendShared(Process.Id(), 1, 0, "x", m, true);
+            }
+        }
+        "#,
+    );
+    assert_eq!(r.unwrap_err().fault, Fault::PermissionDenied);
+    assert_eq!(
+        h.log,
+        [
+            "size 4096 true true",
+            "200 78 3 8 7 0",
+            "got x 4096 true 12345678 200",
+            "again true",
+            "read only false 77",
+            "still false",
+            "unaligned",
+            "past its end",
+            "none true",
+        ]
+    );
+}

@@ -227,6 +227,26 @@ carry no state).
   other processes, `fr send` (`POST /api/send`), the board's console keys
   (to the newest process), a local `fr run`'s stdin lines (`what` 0).
   `examples/echo`, `examples/ping`.
+- **Shared memory** (`SharedMemory.fr`, Android's SharedMemory / ashmem):
+  `SharedMemory.Create(size)` (1 byte to 64 MiB, rounded up to 4096;
+  zeroed; null out of range), `Size`, `Writable`, `GetByte` / `SetByte`,
+  `GetInt` / `SetInt` (at a multiple of 4, little-endian; a write seen
+  after every write before it: a flag the other process waits on),
+  `Read` / `Write` (a `byte[]`'s span), `ReadInts` / `WriteInts` (an
+  `int[]`'s). `Process.SendShared(pid, what, arg, text, memory,
+  writable)` sends it with a message (to read and write, or only to
+  read; what a process may only read it gives only to read); the
+  handler takes it by `Process.Received()` (null: none, or taken).
+  Nothing is copied: on the board in user mode the kernel maps the same
+  pages into both processes; elsewhere (`fr run`, the sim, a VM in the
+  kernel) the bytes are in the heap, given between the sim's processes,
+  to itself only otherwise. Out of range: `IndexOutOfRangeException`;
+  writing one given only to read: the app stops (`PermissionDenied`, as
+  a write to a page mapped read only). Its memory goes when no object
+  in any process has it (`Vm::regions`, dropped after the collection
+  that frees one). `examples/ping` / `echo` (a megabyte of ints summed
+  by the echo where it is); the lang test `shared_memory`, the golden
+  `shared_memory_between_processes`.
 - **The system's services** (`System`, the permission `apps`; a launcher
   and the status bar's buttons): `System.Apps()` the package ids of the
   apps there are to start, `System.Label(id)` one's label,

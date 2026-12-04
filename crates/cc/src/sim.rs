@@ -162,6 +162,8 @@ struct Proc {
     kind: u16,
     vm: Vm,
     mail: VecDeque<(i32, i32, Option<String>)>,
+    /// messages with a region (`Process.SendShared`): handed over as they are, not as bytes
+    shared: VecDeque<(i32, i32, Option<String>, ferrite_vm::memory::Region)>,
     /// its HTTP requests' outcomes come (`crate::net`): mail too
     net: Vec<(u32, ferrite_net::Outcome)>,
     /// when it is to run again (MAX: when mail comes)
@@ -287,6 +289,7 @@ impl Sim {
         let mut vm = Vm::new(prog, Limits::default());
         vm.pid = pid;
         vm.system = Some(&SIM_CLIENT);
+        vm.shares = Some(&SIM_SHARES);
         vm.files = Some(&SIM_CLIENT);
         let grants = (id.to_string(), vm.prog().permissions);
         system_view(|s| (s.caller, s.grants) = (pid, grants));
@@ -304,6 +307,7 @@ impl Sim {
             kind,
             vm,
             mail: VecDeque::new(),
+            shared: VecDeque::new(),
             net: Vec::new(),
             wake: self.now,
             frame: None,
@@ -445,7 +449,7 @@ impl Sim {
             let due: Vec<usize> = (0..self.procs.len())
                 .filter(|&i| {
                     let p = &self.procs[i];
-                    !p.frozen && (p.wake <= self.now || !p.mail.is_empty() || !p.net.is_empty())
+                    !p.frozen && (p.wake <= self.now || !p.mail.is_empty() || !p.net.is_empty() || !p.shared.is_empty())
                 })
                 .collect();
             if due.is_empty() {
@@ -484,6 +488,9 @@ impl Sim {
             .map(|(what, arg, text)| Event::Message(what, arg, text, now))
             .chain(p.net.drain(..).map(|(id, outcome)| Event::Http(id, outcome)))
             .collect();
+        for (what, arg, text, region) in p.shared.drain(..) {
+            p.vm.deliver_with(what, arg, text.as_deref(), now, Some(region));
+        }
         if !events.is_empty() {
             for e in Event::decode_all(&Event::encode_all(&events)).unwrap_or_default() {
                 match e {
@@ -493,7 +500,7 @@ impl Sim {
                     Event::Http(id, outcome) => {
                         p.vm.http_done(id, outcome);
                     }
-                    Event::Window(..) => {}
+                    Event::Window(..) | Event::Shared(..) => {}
                 }
             }
         }
@@ -579,6 +586,11 @@ impl Sim {
                 Ask::Recents => self.recents(),
                 Ask::Send(pid, what, arg, text) => {
                     self.send(Some(pid), what, arg, text.as_deref());
+                }
+                Ask::SendShared(pid, what, arg, text, region) => {
+                    if let Some(p) = self.procs.iter_mut().find(|p| p.pid == pid) {
+                        p.shared.push_back((what, arg, text, region));
+                    }
                 }
                 Ask::Stop(id) => self.stop_package(&id),
                 Ask::Uninstall(id) => {
@@ -689,6 +701,7 @@ enum Ask {
     ToBack(u32),
     Recents,
     Send(u32, i32, i32, Option<String>),
+    SendShared(u32, i32, i32, Option<String>, ferrite_vm::memory::Region),
     /// a package's processes ended
     Stop(String),
     /// those, and the package removed (its own files too)
@@ -770,6 +783,36 @@ thread_local! {
 
 fn system_view<R>(f: impl FnOnce(&mut SystemView) -> R) -> R {
     SYSTEM.with(|s| f(&mut s.borrow_mut()))
+}
+
+/// `Ferrite.SharedMemory` between the sim's processes: regions in the heap, handed over.
+struct SimShares;
+
+static SIM_SHARES: SimShares = SimShares;
+
+impl ferrite_vm::memory::Shares for SimShares {
+    fn create(&self, len: usize) -> Option<std::sync::Arc<dyn ferrite_vm::memory::Memory>> {
+        Some(std::sync::Arc::new(ferrite_vm::memory::HeapMemory::new(len)))
+    }
+
+    fn send(
+        &self,
+        to: u32,
+        what: i32,
+        arg: i32,
+        text: Option<&str>,
+        memory: &std::sync::Arc<dyn ferrite_vm::memory::Memory>,
+        writable: bool,
+    ) -> bool {
+        system_view(|s| {
+            let known = s.running.iter().any(|r| r.0 == to);
+            if known {
+                let region = ferrite_vm::memory::Region { memory: memory.clone(), writable };
+                s.asks.push(Ask::SendShared(to, what, arg, text.map(String::from), region));
+            }
+            known
+        })
+    }
 }
 
 /// `Ferrite.System` in the sim: asks it of the sim on this thread.

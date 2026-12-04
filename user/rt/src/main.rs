@@ -14,6 +14,7 @@ extern crate alloc;
 mod heap;
 mod http;
 mod native;
+mod shares;
 
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -53,7 +54,7 @@ fn ask(n: u32, a0: u32, a1: u32) -> Vec<u8> {
 }
 
 /// What the VM asks of the system, as `msg` bytes through [`call::CALL`].
-fn transport(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn transport(bytes: &[u8]) -> Vec<u8> {
     // (its HTTP is its own)
     if let Some(answer) = http::intercept(bytes) {
         return answer;
@@ -252,6 +253,7 @@ fn main() -> i32 {
     vm.pid = boot.pid;
     vm.system = Some(&CLIENT);
     vm.files = Some(&CLIENT);
+    vm.shares = Some(&shares::KERNEL);
     (vm.screen, vm.density) = (boot.screen, boot.density);
     vm.now = ferrite_sys::time_us();
     if let Err(f) = vm.start() {
@@ -287,6 +289,11 @@ fn main() -> i32 {
                     }
                     Event::Message(what, arg, text, at) => {
                         vm.deliver_at(what, arg, text.as_deref(), at);
+                    }
+                    // (a region it can't map: the message without it)
+                    Event::Shared(what, arg, text, at, handle, len, writable) => {
+                        let region = shares::received(handle, len, writable);
+                        vm.deliver_with(what, arg, text.as_deref(), at, region);
                     }
                 }
             }

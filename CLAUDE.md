@@ -108,7 +108,7 @@ Working branch: `main`.
   target spec without frame pointers, build-std, `opt-level` 3: as fast
   as the kernel's code): `sys` (`ferrite-sys`: `_start`, the calls,
   `println!`, panics, the firmware's `divide.rs`; `user.ld`), `tests`
-  (`hello`, `spin`, `crash`, `threads`, `net`), `rt` (`ferrite-rt`, Android's
+  (`hello`, `spin`, `crash`, `threads`, `net`, `share`), `rt` (`ferrite-rt`, Android's
   `app_process`: a VM's process; `BOOT` its modules and the framework's
   base image, the looper on `MAIL` / `SHOW` / `SLEEP` / `CALL` (`msg`
   bytes), a TLSF heap over pages it maps; `native.rs`: a module's
@@ -191,7 +191,8 @@ Working branch: `main`.
   inputs give the same pixels. `tests/golden.rs` drives it (launcher, two
   apps, switching, the recent apps, a close) against hashes of the screen
   and the windows in `tests/golden/<test>.txt` (`switching`, `scroll`,
-  `recycler`, `errors`, `dialogs`, `freecell`, `settings`, `apps`); a
+  `recycler`, `errors`, `dialogs`, `freecell`, `settings`, `apps`,
+  `shared_memory_between_processes`); a
   difference writes the pictures into `target/golden/<test>/`,
   `FERRITE_BLESS=1` takes new ones (look first).
   `fr sim` shows it in a window (`minifb`; mouse = finger, keys to the
@@ -207,7 +208,10 @@ Working branch: `main`.
   core, a futex's `WAIT` / `WAKE`; the first thread's the looper, the
   ANR's, the mail's), its connections (`CONNECT` / `SEND` / `RECV` /
   `CLOSE`: `net.rs`'s `conn_task`s on CPU3, the thread parked till
-  `procs::poke`; `RANDOM`; `POKE`),
+  `procs::poke`; `RANDOM`; `POKE`), shared regions (`SHARE_NEW` /
+  `SHARE_MAP` / `SHARE_CLOSE`: `Region`'s pages in every process that
+  maps it, never copied; given with a message, `msg::Call::SendShared`
+  → `Event::Shared`),
   `spawn_vm`: an app run by `RUNTIME` when `process.isolated` is on, a
   copy of the zygote (pid 0: the runtime with the framework linked,
   frozen at its `ZYGOTE` call; `Space::fork`, pages shared until
@@ -377,7 +381,9 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   (the system's settings by key: `System::setting` / `set_setting`, the
   permission `settings` to change one), `Device.fr` (facts by key:
   `System::info`, the WiFi's from `net::info`, the storage's from
-  `storage::usage` / `tree_size`), `Wifi.fr` (Android's
+  `storage::usage` / `tree_size`), `SharedMemory.fr` (Android's SharedMemory: bytes two processes see,
+  `Process.SendShared` / `Received`; `crates/vm/src/memory.rs`: the
+  host's `Shares`, `Vm::regions`), `Wifi.fr` (Android's
   WifiManager on those keys: scan, networks, connect, forget),
   `PackageManager.fr` (Android's: `System::packages` / `package` /
   `uninstall` / `stop`, the board's `apps.rs`; `System.Apps` is built on

@@ -1,0 +1,68 @@
+namespace Ferrite;
+
+// Bytes two processes see at once (Android's SharedMemory): made here,
+// given to another app's process with a message (Process.SendShared, to
+// read and write or only to read), which takes it in its handler
+// (Process.Received). Nothing is copied: on the board the kernel maps the
+// same pages into both. The other process may write them meanwhile: the
+// two agree on what is where (a word as a flag, GetInt / SetInt, whose
+// writes are seen in order). Its memory goes when neither still has it.
+public class SharedMemory {
+    // a region of `size` bytes (rounded up to 4096), zeroed, to read and
+    // write; null if `size` is out of range (1 to 64 MiB) or there is no
+    // room
+    public static SharedMemory Create(int size) {
+        SharedMemory m = new SharedMemory();
+        if (!MakeOf(m, size)) {
+            return null;
+        }
+        return m;
+    }
+
+    // the SharedMemory the message being handled came with
+    // (Process.Received)
+    public static SharedMemory Received() {
+        SharedMemory m = new SharedMemory();
+        if (!TakeReceived(m)) {
+            return null;
+        }
+        return m;
+    }
+
+    // its bytes
+    public int Size { get { return SizeOf(this); } }
+    // false: given only to read; writing it faults
+    public bool Writable { get { return WritableOf(this); } }
+
+    // the byte at `i` (0 to 255)
+    public int GetByte(int i) { return GetByteOf(this, i); }
+    public void SetByte(int i, int value) { SetByteOf(this, i, value); }
+    // the 4 bytes at `i` (a multiple of 4) as an int, little-endian; a
+    // write is seen after every write before it
+    public int GetInt(int i) { return GetIntOf(this, i); }
+    public void SetInt(int i, int value) { SetIntOf(this, i, value); }
+
+    // `count` bytes from `at` into `to` from `start`
+    public void Read(int at, byte[] to, int start, int count) { ReadOf(this, at, to, start, count); }
+    // `count` bytes of `from` from `start` to `at`
+    public void Write(int at, byte[] from, int start, int count) { WriteOf(this, at, from, start, count); }
+    // `count` ints from `at` (a multiple of 4) into `to` from `start`
+    public void ReadInts(int at, int[] to, int start, int count) { ReadIntsOf(this, at, to, start, count); }
+    // `count` ints of `from` from `start` to `at` (a multiple of 4)
+    public void WriteInts(int at, int[] from, int start, int count) { WriteIntsOf(this, at, from, start, count); }
+
+    private SharedMemory() { }
+
+    private static extern bool MakeOf(SharedMemory m, int size);
+    private static extern bool TakeReceived(SharedMemory m);
+    private static extern int SizeOf(SharedMemory m);
+    private static extern bool WritableOf(SharedMemory m);
+    private static extern int GetByteOf(SharedMemory m, int i);
+    private static extern void SetByteOf(SharedMemory m, int i, int value);
+    private static extern int GetIntOf(SharedMemory m, int i);
+    private static extern void SetIntOf(SharedMemory m, int i, int value);
+    private static extern void ReadOf(SharedMemory m, int at, byte[] to, int start, int count);
+    private static extern void WriteOf(SharedMemory m, int at, byte[] from, int start, int count);
+    private static extern void ReadIntsOf(SharedMemory m, int at, int[] to, int start, int count);
+    private static extern void WriteIntsOf(SharedMemory m, int at, int[] from, int start, int count);
+}

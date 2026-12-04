@@ -880,3 +880,23 @@ fn apps() {
     g.step(&s, "8-home", &[]);
     g.finish();
 }
+
+/// `SharedMemory` between two of the sim's processes (`examples/ping`, `echo`): the round
+/// trips, a megabyte of ints summed by the echo where it is, the same region given only to
+/// read.
+#[test]
+fn shared_memory_between_processes() {
+    let packages = Dirs::examples(&["statusbar", "launcher", "echo", "ping"]).unwrap();
+    let mut s = Sim::new(Box::new(packages));
+    s.boot(&["com.example.echo"]).unwrap();
+    s.settle(SECOND);
+    s.start("com.example.ping").unwrap();
+    s.settle(SECOND);
+    let (echo, ping) = (s.pid("com.example.echo").unwrap(), s.pid("com.example.ping").unwrap());
+    assert!(s.send(Some(ping), 0, 0, Some(&echo.to_string())));
+    s.run_for(30 * SECOND);
+    let log = s.log.join("\n");
+    assert!(log.contains("100 round trips to"), "{log}");
+    assert!(log.contains("shared 1028 KiB 20 times"), "{log}");
+    assert!(log.contains("given only to read: the echo may not write it"), "{log}");
+}

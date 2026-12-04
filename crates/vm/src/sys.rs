@@ -49,6 +49,8 @@ pub fn permit(call: Call, app: &str, permissions: u32) -> Result<Call, Answer> {
         Call::FileWrite(_, n, d) => Call::FileWrite(own(), n, d),
         // (the system's own, not a process's)
         Call::Ended(..) | Call::Libraries(_) => return Err(Answer::Unit),
+        // (a region is the board's kernel's: its userland answers it before this)
+        Call::SendShared(..) => return Err(Answer::Bool(false)),
         c => c,
     })
 }
@@ -272,6 +274,7 @@ pub fn serve_call(system: &dyn System, files: Option<&dyn Files>, pid: u32, call
         Call::Log(t) => (system.log(pid, &t), Answer::Unit).1,
         // (the kernel's own, about the process: not the system's)
         Call::Ended(..) | Call::Libraries(_) => Answer::Unit,
+        Call::SendShared(..) => Answer::Bool(false),
     }
 }
 

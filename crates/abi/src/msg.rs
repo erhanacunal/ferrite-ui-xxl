@@ -138,6 +138,9 @@ pub enum Call {
     /// Where the process's native libraries are (name, start, past the end), for the kernel
     /// to name a fault's place: [`Answer::Unit`].
     Libraries(Vec<(String, u32, u32)>),
+    /// `Process.SendShared`: as [`Call::Send`], with region handle `.4` (`call::SHARE_NEW`'s,
+    /// or one received) to read and write (`.5`) or only to read: [`Answer::Bool`].
+    SendShared(u32, i32, i32, Option<String>, u32, bool),
 }
 
 /// What a VM's process is to run ([`crate::call::BOOT`]): who it is, its window, its modules.
@@ -198,6 +201,9 @@ pub enum Event {
     Http(u32, Outcome),
     /// its window: whether it is on the screen (frames come), its top inset
     Window(bool, u32),
+    /// a message with a region (`Process.SendShared`): what, arg, text, when it came, the
+    /// region's handle in this process, its bytes, whether it may write it
+    Shared(i32, i32, Option<String>, u64, u32, u32, bool),
 }
 
 /// What a [`Call`] gets back (its variant says which).
@@ -426,6 +432,15 @@ impl Call {
                     w.u32(*end);
                 });
             }
+            Call::SendShared(to, what, arg, text, handle, writable) => {
+                w.u8(43);
+                w.u32(*to);
+                w.u32(*what as u32);
+                w.u32(*arg as u32);
+                w.opt(text.as_deref(), Writer::str);
+                w.u32(*handle);
+                w.bool(*writable);
+            }
         }
         w.0
     }
@@ -467,6 +482,7 @@ impl Call {
             40 => Call::Log(r.str()?),
             41 => Call::Ended(r.str()?, r.u64()?),
             42 => Call::Libraries(r.seq(12, |r| Some((r.str()?, r.u32()?, r.u32()?)))?),
+            43 => Call::SendShared(r.u32()?, r.u32()? as i32, r.u32()? as i32, r.opt(Reader::str)?, r.u32()?, r.bool()?),
             _ => return None,
         };
         r.done().then_some(c)
@@ -558,6 +574,16 @@ impl Event {
                 }
             }
             Event::Window(shown, top) => (w.u8(2), w.bool(*shown), w.u32(*top)).2,
+            Event::Shared(what, arg, text, at, handle, len, writable) => {
+                w.u8(3);
+                w.u32(*what as u32);
+                w.u32(*arg as u32);
+                w.opt(text.as_deref(), Writer::str);
+                w.u64(*at);
+                w.u32(*handle);
+                w.u32(*len);
+                w.bool(*writable);
+            }
         }
     }
 
@@ -576,6 +602,15 @@ impl Event {
                 )
             }
             2 => Event::Window(r.bool()?, r.u32()?),
+            3 => Event::Shared(
+                r.u32()? as i32,
+                r.u32()? as i32,
+                r.opt(Reader::str)?,
+                r.u64()?,
+                r.u32()?,
+                r.u32()?,
+                r.bool()?,
+            ),
             _ => return None,
         })
     }
@@ -625,6 +660,7 @@ mod tests {
             Call::SetClipboard(s("")),
             Call::SoundLoad(vec![1, 0xFFFF_FFFF, 3]),
             Call::SoundUnload(4),
+            Call::SendShared(9, 1, -1, None, 2, true),
             Call::SoundPlay(5, 0.5, true),
             Call::SoundStop(6),
             Call::SoundPlaying(7),
@@ -719,6 +755,7 @@ mod tests {
             Event::Message(-1, 65, None, 12_345_678),
             Event::Message(3, 4, Some(s("hé")), 0),
             Event::Window(true, 24),
+            Event::Shared(5, -2, Some(s("x")), 99, 3, 4096, false),
             Event::Http(7, Err(s("Couldn't find host"))),
             Event::Http(
                 8,

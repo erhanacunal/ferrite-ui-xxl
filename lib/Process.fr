@@ -9,4 +9,21 @@ public class Process {
     // queue is full, or `what` is negative: the system's own; nothing tells
     // whether it handled the message)
     public static extern bool Send(int pid, int what, int arg, string text);
+
+    // as Send, with `memory` (its handler takes it by Received): to read
+    // and write, unless `writable` is false (then only to read; what this
+    // process may only read it gives only to read). False also where
+    // regions don't go between processes (an app in the kernel:
+    // process.isolated off)
+    public static bool SendShared(int pid, int what, int arg, string text, SharedMemory memory, bool writable) {
+        return SendSharedOf(pid, what, arg, text, memory, writable);
+    }
+
+    // the SharedMemory the message being handled came with (null: none, or
+    // taken already)
+    public static SharedMemory Received() {
+        return SharedMemory.Received();
+    }
+
+    private static extern bool SendSharedOf(int pid, int what, int arg, string text, SharedMemory memory, bool writable);
 }

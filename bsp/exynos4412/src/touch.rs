@@ -264,6 +264,7 @@ pub fn send(what: i32, arg: i32, at: u64) -> Result<u32, &'static str> {
         text: None,
         at,
         http: None,
+        region: None,
     };
     procs::send(Some(pid), msg)
 }

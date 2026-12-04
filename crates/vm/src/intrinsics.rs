@@ -61,6 +61,19 @@ enum Op {
     Sin,
     Cos,
     ProcessId,
+    SendShared,
+    Received,
+    MemoryMake,
+    MemorySize,
+    MemoryWritable,
+    MemoryGetByte,
+    MemorySetByte,
+    MemoryGetInt,
+    MemorySetInt,
+    MemoryRead,
+    MemoryWrite,
+    MemoryReadInts,
+    MemoryWriteInts,
     Send,
     InputTime,
     SystemStart,
@@ -169,6 +182,7 @@ const FILES: &str = "Ferrite.Files";
 const SETTINGS: &str = "Ferrite.Settings";
 const PACKAGES: &str = "Ferrite.PackageManager";
 const IMAGE: &str = "Ferrite.Image";
+const MEMORY: &str = "Ferrite.SharedMemory";
 const VIEW: &str = "Ferrite.View";
 const SOUND: &str = "Ferrite.Sound";
 const VIBRATOR: &str = "Ferrite.Vibrator";
@@ -216,6 +230,19 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     ("Ferrite.Math", "Cos", Op::Cos, &[F], F),
     (PROCESS, "Id", Op::ProcessId, &[], I),
     (PROCESS, "Send", Op::Send, &[I, I, I, S], B),
+    (PROCESS, "SendSharedOf", Op::SendShared, &[I, I, I, S, R, B], B),
+    (MEMORY, "TakeReceived", Op::Received, &[R], B),
+    (MEMORY, "MakeOf", Op::MemoryMake, &[R, I], B),
+    (MEMORY, "SizeOf", Op::MemorySize, &[R], I),
+    (MEMORY, "WritableOf", Op::MemoryWritable, &[R], B),
+    (MEMORY, "GetByteOf", Op::MemoryGetByte, &[R, I], I),
+    (MEMORY, "SetByteOf", Op::MemorySetByte, &[R, I, I], V),
+    (MEMORY, "GetIntOf", Op::MemoryGetInt, &[R, I], I),
+    (MEMORY, "SetIntOf", Op::MemorySetInt, &[R, I, I], V),
+    (MEMORY, "ReadOf", Op::MemoryRead, &[R, I, BS, I, I], V),
+    (MEMORY, "WriteOf", Op::MemoryWrite, &[R, I, BS, I, I], V),
+    (MEMORY, "ReadIntsOf", Op::MemoryReadInts, &[R, I, IS, I, I], V),
+    (MEMORY, "WriteIntsOf", Op::MemoryWriteInts, &[R, I, IS, I, I], V),
     ("Ferrite.Input", "Time", Op::InputTime, &[], I),
     (SYSTEM, "Start", Op::SystemStart, &[S], I),
     (SYSTEM, "Front", Op::SystemFront, &[I], B),
@@ -1101,7 +1128,136 @@ impl Vm {
                 };
                 self.send_to(a(0), a(1) as i32, a(2) as i32, text.as_deref()) as u32
             }
+            Op::SendShared => {
+                let text = match a(3) {
+                    0 => None,
+                    h => Some(self.text(h)?),
+                };
+                let region = self.region(a(4))?.clone();
+                self.send_shared(a(0), a(1) as i32, a(2) as i32, text.as_deref(), region, a(5) != 0) as u32
+            }
+            Op::Received => {
+                if a(0) == 0 {
+                    return Err(Fault::NullReference);
+                }
+                match self.received.take() {
+                    Some(r) => {
+                        self.regions.insert(a(0), r);
+                        1
+                    }
+                    None => 0,
+                }
+            }
+            Op::MemoryMake => {
+                if a(0) == 0 {
+                    return Err(Fault::NullReference);
+                }
+                let len = a(1) as i32;
+                if len <= 0 || len as usize > crate::memory::MEMORY_MAX {
+                    return Ok(0);
+                }
+                let len = (len as usize).next_multiple_of(4096);
+                let memory = match self.shares {
+                    Some(s) => s.create(len),
+                    None => Some(alloc::sync::Arc::new(crate::memory::HeapMemory::new(len)) as _),
+                };
+                match memory {
+                    Some(memory) => {
+                        self.regions.insert(a(0), crate::memory::Region { memory, writable: true });
+                        1
+                    }
+                    None => 0,
+                }
+            }
+            Op::MemorySize => self.region(a(0))?.len() as u32,
+            Op::MemoryWritable => self.region(a(0))?.writable as u32,
+            Op::MemoryGetByte => {
+                let i = usize::try_from(a(1) as i32).map_err(|_| Fault::IndexOutOfRange)?;
+                u32::from(self.region(a(0))?.byte(i).ok_or(Fault::IndexOutOfRange)?)
+            }
+            Op::MemorySetByte => {
+                let i = usize::try_from(a(1) as i32).map_err(|_| Fault::IndexOutOfRange)?;
+                self.region_writable(a(0))?.set_byte(i, a(2) as u8).ok_or(Fault::IndexOutOfRange)?;
+                0
+            }
+            Op::MemoryGetInt | Op::MemorySetInt => {
+                let i = usize::try_from(a(1) as i32).map_err(|_| Fault::IndexOutOfRange)?;
+                let r = match op {
+                    Op::MemoryGetInt => self.region(a(0))?,
+                    _ => self.region_writable(a(0))?,
+                };
+                let w = r.word(i).ok_or(Fault::IndexOutOfRange)?;
+                match op {
+                    Op::MemoryGetInt => w.load(core::sync::atomic::Ordering::Acquire),
+                    _ => {
+                        w.store(a(2), core::sync::atomic::Ordering::Release);
+                        0
+                    }
+                }
+            }
+            Op::MemoryRead | Op::MemoryWrite | Op::MemoryReadInts | Op::MemoryWriteInts => {
+                let ints = matches!(op, Op::MemoryReadInts | Op::MemoryWriteInts);
+                let write = matches!(op, Op::MemoryWrite | Op::MemoryWriteInts);
+                let r = match write {
+                    true => self.region_writable(a(0))?.clone(),
+                    false => self.region(a(0))?.clone(),
+                };
+                let n = self.array_len(a(2))?;
+                let (at, start, count) = (a(1) as i32, a(3) as i32, a(4) as i32);
+                if at < 0 || start < 0 || count < 0 || start as usize + count as usize > n {
+                    return Err(Fault::IndexOutOfRange);
+                }
+                let (at, start, count) = (at as usize, start as usize, count as usize);
+                let size = if ints { 4 } else { 1 };
+                if at.saturating_add(count * size) > r.len() || ints && !at.is_multiple_of(4) {
+                    return Err(Fault::IndexOutOfRange);
+                }
+                let words = self.heap.words_mut(a(2)).ok_or(Fault::BadAccess)?;
+                if ints {
+                    for k in 0..count {
+                        let w = r.word(at + 4 * k).ok_or(Fault::IndexOutOfRange)?;
+                        match write {
+                            true => w.store(words[start + k], core::sync::atomic::Ordering::Relaxed),
+                            false => words[start + k] = w.load(core::sync::atomic::Ordering::Relaxed),
+                        }
+                    }
+                } else {
+                    // (a byte array: its length, then its bytes packed, little-endian)
+                    let bytes = &mut words[1..];
+                    for k in 0..count {
+                        let (word, shift) = ((start + k) / 4, 8 * ((start + k) % 4));
+                        match write {
+                            true => {
+                                let b = (bytes[word] >> shift) as u8;
+                                r.set_byte(at + k, b).ok_or(Fault::IndexOutOfRange)?;
+                            }
+                            false => {
+                                let b = u32::from(r.byte(at + k).ok_or(Fault::IndexOutOfRange)?);
+                                bytes[word] = bytes[word] & !(0xff << shift) | b << shift;
+                            }
+                        }
+                    }
+                }
+                0
+            }
         })
+    }
+
+    /// `m`'s region (a `SharedMemory` made or taken).
+    fn region(&self, m: u32) -> Result<&crate::memory::Region, Fault> {
+        if m == 0 {
+            return Err(Fault::NullReference);
+        }
+        self.regions.get(&m).ok_or(Fault::BadAccess)
+    }
+
+    /// `m`'s region, if it may write it.
+    fn region_writable(&self, m: u32) -> Result<&crate::memory::Region, Fault> {
+        let r = self.region(m)?;
+        if !r.writable {
+            return Err(Fault::PermissionDenied);
+        }
+        Ok(r)
     }
 
     /// The package id of the app (the last module loaded; None before one

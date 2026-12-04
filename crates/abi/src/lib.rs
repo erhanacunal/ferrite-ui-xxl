@@ -139,7 +139,30 @@ pub mod call {
     /// The process's first thread, if it sleeps (`SLEEP`), woken as its mail would: another
     /// of its threads has something for it.
     pub const POKE: u32 = 27;
+
+    // Shared memory (docs/plan.md, step 11; Android's ashmem): a region of pages the kernel
+    // keeps while a process has a handle to it or maps it; given to another process with a
+    // message (`msg::Call::SendShared`: a handle in its `msg::Event::Shared`). Its pages are
+    // the same in every process that maps it (never copied on a write).
+
+    /// A region of r0 bytes (whole pages, at most [`super::SHARE_MAX`]), zeroed: its handle
+    /// (to read and write). Its bytes count in [`super::MAP_LIMIT`] while it has it.
+    pub const SHARE_NEW: u32 = 28;
+    /// Region r0 mapped at r1 (whole pages, none mapped there; not the threads' slots) with
+    /// r2 ([`super::prot`]: `READ`, or `WRITE` if the handle may write). `UNMAP` takes it away.
+    pub const SHARE_MAP: u32 = 29;
+    /// Handle r0 let go (its mappings stay).
+    pub const SHARE_CLOSE: u32 = 30;
 }
+
+/// The most a shared region has ([`call::SHARE_NEW`]): 64 MiB.
+pub const SHARE_MAX: usize = 64 * 1024 * 1024;
+/// The handles to regions a process may have at once.
+pub const SHARES_MAX: usize = 64;
+/// Where the runtime maps regions ([`call::SHARE_MAP`]): between its program and its heap.
+pub const SHARES_START: usize = 0x2200_0000;
+/// Their end (the runtime's heap's start).
+pub const SHARES_END: usize = 0x2800_0000;
 
 /// A connection's call's time when it gives none ([`call::CONNECT`] ...): 20 s.
 pub const NET_TIMEOUT_MS: u32 = 20_000;

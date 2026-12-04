@@ -543,7 +543,7 @@ Steps (each measured on the phone):
 
 ## Processes isolated by the MMU (design, 2026-12-03)
 
-Being built: phase 8 (steps 1-10 done, 11 begun: threads, HTTP in the process, "Progress" at the end of this
+Being built: phase 8 (steps 1-10 done, 11 begun: threads, HTTP in the process, shared memory, "Progress" at the end of this
 section). Until it is done a process is isolated only by its bytecode
 being checked (`link.rs`); everything runs in SVC mode in one address
 space. To run native code (an app's own `.so`, Android's NDK) the
@@ -1059,6 +1059,31 @@ phone follows once the tablet runs it (step 9).
   github.com 537 KB 1.2 s, an expired certificate refused, an unknown
   host named; on the phone example.com 335 ms, github.com 1.7 s. The kernel's own client stays for the VM in the kernel
   (`process.isolated` off).
+- 2026-12-04, step 11's shared memory (Android's ashmem; Binder's
+  service handles still to come): `Ferrite.SharedMemory` and
+  `Process.SendShared` / `Received` (docs/language.md). The VM keeps an
+  object's region by its handle (`Vm::regions`: `memory::Region`, an
+  `Arc<dyn Memory>` and whether it may write it; atomic bytes and
+  words), made by the host's `memory::Shares` (none: `HeapMemory`, to
+  itself only), a message's in `Work::External`, `Vm::received` while
+  its handler runs. The kernel: `SHARE_NEW` (whole pages, 64 MiB at
+  most, counted in the process's `MAP_LIMIT` while it holds them),
+  `SHARE_MAP` (read, or write if its handle may), `SHARE_CLOSE`; a
+  `Region` is pages (`Arc<Page>`) in every process that maps it, never
+  copied on a write (`Held::region`; `PROTECT` can't make one runnable
+  or writable past its handle), 64 handles a process. `msg::Call::
+  SendShared` (the sender's handle) becomes a `procs::Msg` with the
+  region, a handle of the receiver's when its mail is taken
+  (`msg::Event::Shared`); a VM in the kernel drops it. The runtime maps
+  regions between its program and its heap (`SHARES_START..END`,
+  `user/rt/src/shares.rs`: first fit, unmapped and let go when the VM
+  drops it). The sim hands regions between its processes (`SimShares`).
+  `user/tests` `share`: one region mapped twice is one set of pages,
+  never runnable, a closed handle gone while its mappings stay, 64 at
+  most. `examples/ping` / `echo`: a 1 MiB region of ints summed by the
+  echo where it is, 20 times, then given only to read (the echo can't
+  write it): on the tablet 40.6 ms a round (the VM's sum), on the phone
+  30.2 ms; messages' round trips 67 us (265 on the phone).
 - FreeType twice (process and kernel) or measuring by a call.
 - The rules in `CLAUDE.md` once switched: "the VM must stay memory-safe
   on any module" protects a process from itself only; kept anyway.

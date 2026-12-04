@@ -101,6 +101,9 @@ pub struct Msg {
     pub at: u64,
     /// an HTTP request's outcome (`Vm::http_done`) instead: its id
     pub http: Option<(u32, ferrite_net::Outcome)>,
+    /// a shared region given with it (`userland::Region`; a process in user mode takes it,
+    /// a VM in the kernel drops it) and whether the receiver may write it
+    pub region: Option<(Arc<dyn core::any::Any + Send + Sync>, bool)>,
 }
 
 impl Msg {
@@ -113,6 +116,7 @@ impl Msg {
             text,
             at,
             http: None,
+            region: None,
         }
     }
 }

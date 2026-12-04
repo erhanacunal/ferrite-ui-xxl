@@ -141,6 +141,26 @@ impl Drop for Page {
     }
 }
 
+/// A shared region (`SHARE_NEW`): its pages, kept while a process has a handle to it or maps
+/// one of them.
+pub struct Region {
+    pages: Vec<Arc<Page>>,
+}
+
+impl Region {
+    fn new(len: usize) -> Option<Region> {
+        let mut pages = Vec::with_capacity(len / PAGE);
+        for _ in 0..len / PAGE {
+            pages.push(Arc::new(Page::new()?));
+        }
+        Some(Region { pages })
+    }
+
+    fn len(&self) -> usize {
+        self.pages.len() * PAGE
+    }
+}
+
 /// The pool's pages: in use, in all.
 pub fn pool_pages() -> (usize, usize) {
     let pool = POOL.lock();
@@ -217,20 +237,24 @@ struct Space {
 
 /// A page of a process: its own, or shared with the zygote and the zygote's other copies
 /// (step 7): mapped read-only while shared even if the process may write it, copied at its
-/// first write ([`Space::write_fault`]).
+/// first write ([`Space::write_fault`]); or a shared region's ([`Region`]), the same page
+/// in every process that maps it, never copied.
 struct Held {
     page: Arc<Page>,
     /// what the process may do with it
     access: Access,
+    /// a region's page: whether the process may write it (`PROTECT` can't make it more)
+    region: Option<bool>,
 }
 
 impl Held {
     fn new(page: Page, access: Access) -> Held {
-        Held { page: Arc::new(page), access }
+        Held { page: Arc::new(page), access, region: None }
     }
 
+    /// Copied at its first write: another process has it, not as a region.
     fn shared(&self) -> bool {
-        Arc::strong_count(&self.page) > 1
+        self.region.is_none() && Arc::strong_count(&self.page) > 1
     }
 
     /// What its table entry allows: no writing while it is shared.
@@ -377,7 +401,7 @@ impl Space {
     fn fork(z: &Zygote) -> Option<Space> {
         let mut s = Space::new()?;
         for (&va, h) in &z.pages {
-            let held = Held { page: h.page.clone(), access: h.access };
+            let held = Held { page: h.page.clone(), access: h.access, region: h.region };
             // SAFETY: the zygote's page, never written again but by a copy of it.
             unsafe { s.table.map(va, held.pa(), held.mapped()) }.ok()?;
             s.pages.insert(va, held);
@@ -689,6 +713,8 @@ struct Proc {
     running: bool,
     /// its other threads, in the order they take turns
     others: VecDeque<Thread>,
+    /// its handles to shared regions (`SHARE_NEW`, received): each with whether it may write
+    regions: Vec<Option<(Arc<Region>, bool)>>,
     /// its time in user mode and in the kernel's answers to its calls
     busy_us: u64,
     /// its calls by number: how many, the MCT's counts in their answers
@@ -739,6 +765,7 @@ impl Proc {
             poked: false,
             running: true,
             others: VecDeque::new(),
+            regions: Vec::new(),
             busy_us: 0,
             calls: [(0, 0); CALLS],
             vm: vm.map(Box::new),
@@ -1177,6 +1204,7 @@ fn answer_vm(p: &mut Proc, n: u32) -> Option<(u32, Then)> {
     let pid = p.pid;
     let name = p.name.clone();
     let space = &mut p.space;
+    let regions = &mut p.regions;
     let vm = p.vm.as_deref_mut()?;
     let err = |e: Error| e as i32 as u32;
     Some(match n {
@@ -1198,6 +1226,18 @@ fn answer_vm(p: &mut Proc, n: u32) -> Option<(u32, Then)> {
                 Some(Call::Ended(result, steps)) => {
                     vm.ended = Some((result, steps));
                     Answer::Unit
+                }
+                Some(Call::SendShared(to, what, arg, text, h, writable)) => {
+                    let sent = match regions.get(h as usize).and_then(Clone::clone) {
+                        // (a negative `what` is the system's)
+                        Some((region, may_write)) if what >= 0 && to != pid => {
+                            let mut m = procs::Msg::new(what, arg, text);
+                            m.region = Some((region as Arc<dyn core::any::Any + Send + Sync>, writable && may_write));
+                            procs::send(Some(to), m).is_ok()
+                        }
+                        _ => false,
+                    };
+                    Answer::Bool(sent)
                 }
                 Some(Call::Libraries(mut libs)) => {
                     libs.truncate(64);
@@ -1225,9 +1265,18 @@ fn answer_vm(p: &mut Proc, n: u32) -> Option<(u32, Then)> {
             vm.quiet_us = 0;
             let mail = procs::take(pid, &mut vm.seen);
             let events: Vec<Event> = (mail.state.map(|(shown, top)| Event::Window(shown, top)).into_iter())
-                .chain(mail.msgs.into_iter().map(|m| match m.http {
-                    Some((id, outcome)) => Event::Http(id, outcome),
-                    None => Event::Message(m.what, m.arg, m.text, m.at),
+                .chain(mail.msgs.into_iter().map(|m| {
+                    // a region: a handle of its own (none left: the message without it)
+                    let region = m.region.and_then(|(r, w)| Some((r.downcast::<Region>().ok()?, w)));
+                    let given = region.and_then(|(r, w)| {
+                        let len = r.len() as u32;
+                        Some((give_region(regions, r, w)?, len, w))
+                    });
+                    match (m.http, given) {
+                        (Some((id, outcome)), _) => Event::Http(id, outcome),
+                        (None, Some((h, len, w))) => Event::Shared(m.what, m.arg, m.text, m.at, h, len, w),
+                        (None, None) => Event::Message(m.what, m.arg, m.text, m.at),
+                    }
                 }))
                 .collect();
             let bytes = if events.is_empty() { Vec::new() } else { Event::encode_all(&events) };
@@ -1384,6 +1433,81 @@ fn answer_thread(p: &mut Proc, n: u32) -> Option<Then> {
     Some(Then::Go)
 }
 
+/// A handle for `region` in process `p` (its lowest free), unless it has [`abi::SHARES_MAX`].
+fn give_region(p: &mut Vec<Option<(Arc<Region>, bool)>>, region: Arc<Region>, writable: bool) -> Option<u32> {
+    let i = match p.iter().position(Option::is_none) {
+        Some(i) => i,
+        None if p.len() < abi::SHARES_MAX => {
+            p.push(None);
+            p.len() - 1
+        }
+        None => return None,
+    };
+    p[i] = Some((region, writable));
+    Some(i as u32)
+}
+
+/// Shared memory's calls (`SHARE_NEW`, `SHARE_MAP`, `SHARE_CLOSE`): r0; None: not one.
+fn answer_share(p: &mut Proc, n: u32) -> Option<u32> {
+    let r = p.context.r;
+    let (a0, a1, a2) = (r[0] as usize, r[1] as usize, r[2]);
+    let held = |p: &Proc, h: usize| p.regions.get(h).and_then(Clone::clone);
+    let result = match n {
+        call::SHARE_NEW => (|| {
+            if a0 == 0 || !a0.is_multiple_of(PAGE) || a0 > abi::SHARE_MAX {
+                return Err(Error::Invalid);
+            }
+            // (what its handles hold counts as mapped while it holds them)
+            let holds: usize = p.regions.iter().flatten().map(|(r, _)| r.len()).sum();
+            if p.space.mapped + holds + a0 > abi::MAP_LIMIT {
+                return Err(Error::NoMemory);
+            }
+            let region = Arc::new(Region::new(a0).ok_or(Error::NoMemory)?);
+            give_region(&mut p.regions, region, true).ok_or(Error::TooMany)
+        })(),
+        call::SHARE_MAP => (|| {
+            let (region, may_write) = held(p, a0).ok_or(Error::Invalid)?;
+            let range = pages(a1, region.len())?;
+            let threads = abi::THREADS_START..abi::THREADS_START + abi::THREADS_MAX * abi::THREAD_SLOT;
+            if range.start < threads.end && threads.start < range.end {
+                return Err(Error::Invalid);
+            }
+            let access = match a2 {
+                prot::READ => Access::READ,
+                prot::WRITE if may_write => Access::WRITE,
+                prot::WRITE => return Err(Error::NotPermitted),
+                _ => return Err(Error::Invalid),
+            };
+            if range.clone().step_by(PAGE).any(|va| p.space.pages.contains_key(&va)) {
+                return Err(Error::Exists);
+            }
+            if p.space.mapped + region.len() > abi::MAP_LIMIT {
+                return Err(Error::NoMemory);
+            }
+            for (va, page) in range.clone().step_by(PAGE).zip(&region.pages) {
+                // SAFETY: the region's page, kept by `pages` while mapped here (and by every
+                // other process that maps it).
+                if unsafe { p.space.table.map(va, page.0, access) }.is_err() {
+                    p.space.unmap(range.start..va);
+                    return Err(Error::Invalid);
+                }
+                p.space.pages.insert(va, Held { page: page.clone(), access, region: Some(may_write) });
+            }
+            p.space.mapped += region.len();
+            Ok(0)
+        })(),
+        call::SHARE_CLOSE => match p.regions.get_mut(a0) {
+            Some(h @ Some(_)) => {
+                *h = None;
+                Ok(0)
+            }
+            _ => Err(Error::Invalid),
+        },
+        _ => return None,
+    };
+    Some(result.unwrap_or_else(|e| e as i32 as u32))
+}
+
 /// The network's calls (`RANDOM`, `CONNECT`, `SEND`, `RECV`, `CLOSE`) and `POKE`: what
 /// next (r0 set, or the thread parked until its op is done); None: not one.
 fn answer_net(p: &mut Proc, n: u32) -> Option<Then> {
@@ -1484,6 +1608,10 @@ fn answer(p: &mut Proc) -> Then {
     if let Some(then) = answer_net(p, r[7]) {
         return then;
     }
+    if let Some(r0) = answer_share(p, r[7]) {
+        p.context.r[0] = r0;
+        return Then::Go;
+    }
     let (mut r0, mut r1, mut then) = (0, r[1], Then::Go);
     match r[7] {
         call::EXIT => then = Then::Exit(r[0] as i32),
@@ -1544,6 +1672,13 @@ fn answer(p: &mut Proc) -> Then {
                 let access = access(a2).ok_or(Error::Invalid)?;
                 if !range.clone().step_by(PAGE).all(|va| p.space.pages.contains_key(&va)) {
                     return Err(Error::Invalid);
+                }
+                let more = |va: &usize| match p.space.pages[va].region {
+                    Some(may_write) => access.exec || access.write && !may_write,
+                    None => false,
+                };
+                if range.clone().step_by(PAGE).any(|va| more(&va)) {
+                    return Err(Error::NotPermitted);
                 }
                 for va in range.step_by(PAGE) {
                     let held = p.space.pages.get_mut(&va).expect("checked above");

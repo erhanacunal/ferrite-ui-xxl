@@ -207,6 +207,8 @@ async fn process_task(mut p: Proc, mct: Mct, at: usize) {
                     Event::Message(what, arg, text, at) => {
                         p.vm.deliver_at(what, arg, text.as_deref(), at);
                     }
+                    // (never made here: a region is a process's in user mode)
+                    Event::Shared(..) => {}
                 }
             }
         }

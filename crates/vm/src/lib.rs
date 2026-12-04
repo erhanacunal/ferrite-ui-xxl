@@ -12,6 +12,7 @@ extern crate alloc;
 
 pub mod heap;
 pub mod hosted;
+pub mod memory;
 mod image;
 mod inline;
 pub mod table;
@@ -458,6 +459,8 @@ enum Work {
         arg: i32,
         text: Option<String>,
         at: u64,
+        /// a region given with it (`Process.SendShared`)
+        region: Option<memory::Region>,
     },
 }
 
@@ -489,6 +492,7 @@ enum Entry {
         arg: i32,
         text: Option<String>,
         at: u64,
+        region: Option<memory::Region>,
     },
 }
 
@@ -702,6 +706,14 @@ pub struct Vm {
     /// entry goes when the collector frees its object (a frame that draws
     /// it keeps its own reference)
     pub(crate) images: alloc::collections::BTreeMap<u32, alloc::sync::Arc<ferrite_gfx::Image>>,
+    /// `Ferrite.SharedMemory` objects' regions, by handle (dropped after the collection that
+    /// frees one: the host's let go)
+    pub(crate) regions: alloc::collections::BTreeMap<u32, memory::Region>,
+    /// the region the message being handled came with, until `Process.Received()` takes it
+    pub(crate) received: Option<memory::Region>,
+    /// who makes regions and gives them to others (None: [`memory::HeapMemory`], to itself
+    /// only)
+    pub shares: Option<&'static dyn memory::Shares>,
     /// each loaded `Ferrite.Sound` object, by its handle: its length and
     /// the system's id for its frames (`System::sound_load`; 0: none),
     /// unloaded when the collector frees the object
@@ -871,6 +883,9 @@ impl Vm {
             drawing: ferrite_gfx::List::new(),
             shown: None,
             images: alloc::collections::BTreeMap::new(),
+            regions: alloc::collections::BTreeMap::new(),
+            received: None,
+            shares: None,
             sounds: alloc::collections::BTreeMap::new(),
             nodes: alloc::collections::BTreeMap::new(),
             recording: Vec::new(),
@@ -955,6 +970,12 @@ impl Vm {
     /// `now`'s clock; a touch's time as the controller gave it): what
     /// `Input.Time()` says while it is handled.
     pub fn deliver_at(&mut self, what: i32, arg: i32, text: Option<&str>, at: u64) -> bool {
+        self.deliver_with(what, arg, text, at, None)
+    }
+
+    /// As [`deliver_at`](Self::deliver_at), with a region the handler takes by
+    /// `Process.Received()` (`Process.SendShared`'s).
+    pub fn deliver_with(&mut self, what: i32, arg: i32, text: Option<&str>, at: u64, region: Option<memory::Region>) -> bool {
         if self.quit {
             return false;
         }
@@ -968,6 +989,7 @@ impl Vm {
                 arg,
                 text: text.map(String::from),
                 at,
+                region,
             },
         });
         true
@@ -1074,6 +1096,18 @@ impl Vm {
             return self.deliver(what, arg, text);
         }
         self.system.is_some_and(|s| s.send(pid, what, arg, text))
+    }
+
+    /// `Process.SendShared`: `region` with the message, to this process itself, else through
+    /// the host's [`memory::Shares`] (none: refused).
+    pub(crate) fn send_shared(&mut self, pid: u32, what: i32, arg: i32, text: Option<&str>, region: memory::Region, writable: bool) -> bool {
+        // (what it may only read, it gives only to read)
+        let writable = writable && region.writable;
+        if pid == self.pid {
+            let r = memory::Region { memory: region.memory, writable };
+            return self.deliver_with(what, arg, text, self.now, Some(r));
+        }
+        self.shares.is_some_and(|s| s.send(pid, what, arg, text, &region.memory, writable))
     }
 
     /// `Looper.Post` / `PostDelayed`: `action` to run `delay_us` from now.
@@ -1269,7 +1303,7 @@ impl Vm {
                 // checked at `post`: an Action, so its class has the slot
                 Entry::Call(self.method_in_slot(action, self.invoke_slot), action)
             }
-            Work::External { what, arg, text, at } => Entry::External { what, arg, text, at },
+            Work::External { what, arg, text, at, region } => Entry::External { what, arg, text, at, region },
         })
     }
 
@@ -1286,13 +1320,15 @@ impl Vm {
         let (mi, args) = match entry {
             Entry::Call(mi, obj) => {
                 self.event = None;
+                self.received = None;
                 (mi, [obj, 0, 0, 0])
             }
-            Entry::External { what, arg, text, at } => {
+            Entry::External { what, arg, text, at, region } => {
                 if self.handler == 0 {
                     return Ok(false);
                 }
                 self.event = Some(at);
+                self.received = region;
                 let text = match text {
                     Some(t) => self.new_string(t.as_bytes())?,
                     None => 0,
@@ -1986,6 +2022,7 @@ impl Vm {
             handler,
             http,
             images,
+            regions,
             sounds,
             nodes,
             system,
@@ -2020,6 +2057,7 @@ impl Vm {
         );
         // freed handles are reused only by later allocations
         images.retain(|&h, _| heap.is_live(h));
+        regions.retain(|&h, _| heap.is_live(h));
         let system = *system;
         sounds.retain(|&h, s| {
             let live = heap.is_live(h);

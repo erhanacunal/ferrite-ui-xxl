@@ -5,28 +5,87 @@ using Ferrite;
 // Round trips to the echo app: send this app a message whose text is the
 // echo process's pid (`fr send 3 --pid <ping's pid>`); it sends 100 pings
 // (what 1, one after the other's answer) and prints the round-trip times.
+// Then a megabyte of ints shared with it (SharedMemory, what 3): the echo
+// sums them where they are and writes the sum in the region's word 4, 20
+// times; then the same region given only to read (what 5): the echo
+// answers whether it may write it.
 class Program {
     int to;
     int sent;
+    SharedMemory region;
+    int expected;
+    int shares;
+    int shareTotal;
     int start;
     int total;
     int worst;
 
     void On(int what, int arg, string text) {
+        if (what == 4) {
+            // the echo's sum, in the region itself
+            int us = Debug.Micros() - start;
+            shareTotal += us;
+            if (region.GetInt(4) != expected) {
+                Debug.Log("shared: the sum is " + region.GetInt(4) + ", not " + expected);
+                Looper.Quit();
+                return;
+            }
+            if (shares < 20) {
+                Share();
+                return;
+            }
+            Debug.Log("shared " + region.Size / 1024 + " KiB 20 times, summed by " + to + " where it is: " + shareTotal / 20 + " us each");
+            start = Debug.Micros();
+            Process.SendShared(to, 5, Process.Id(), null, region, false);
+            return;
+        }
+        if (what == 6) {
+            Debug.Log("given only to read: the echo " + (arg == 0 ? "may not write it" : "MAY WRITE IT"));
+            Looper.Quit();
+            return;
+        }
         if (what == 2) {
             int us = Debug.Micros() - start;
             total += us;
             if (us > worst) { worst = us; }
             if (sent == 100) {
                 Debug.Log("100 round trips to " + to + ": " + total / 100 + " us each, worst " + worst + " us");
-                Looper.Quit();
+                StartSharing();
                 return;
             }
             Ping();
             return;
         }
+        // (the system's own messages, below 0, and others without a pid: not for it)
+        if (what < 0 || text == null) { return; }
         to = int.Parse(text);
         Ping();
+    }
+
+    void StartSharing() {
+        int n = 256 * 1024;
+        region = SharedMemory.Create(n * 4 + 64);
+        int[] values = new int[n];
+        expected = 0;
+        for (int i = 0; i < n; i++) {
+            values[i] = i * 7 + 1;
+            expected += values[i];
+        }
+        int t0 = Debug.Micros();
+        region.SetInt(0, n);
+        region.WriteInts(64, values, 0, n);
+        Debug.Log("a region of " + region.Size / 1024 + " KiB filled in " + (Debug.Micros() - t0) + " us");
+        Share();
+    }
+
+    void Share() {
+        shares++;
+        region.SetInt(4, 0);
+        start = Debug.Micros();
+        if (!Process.SendShared(to, 3, Process.Id(), null, region, true)) {
+            Debug.Log("process " + to + " took no region");
+            Looper.Quit();
+        }
     }
 
     void Ping() {
