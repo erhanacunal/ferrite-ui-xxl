@@ -85,8 +85,8 @@ const COUNTS_PER_MS: u64 = soc::MCT_CLOCK_HZ as u64 / 1000;
 const RX_FRAMES: usize = 16;
 const TX_FRAMES: usize = 16;
 /// HTTP servers, DHCP, the DNS and SNTP clients' sockets and a spare;
-/// each app request's TCP and DNS sockets.
-const SOCKETS: usize = 7 + 2 * CLIENTS;
+/// each app request's TCP and DNS sockets; each process connection's.
+const SOCKETS: usize = 7 + 2 * CLIENTS + 2 * CONNS;
 const HTTP_PORT: u16 = 80;
 const SERVERS: usize = 2;
 const SERVER_RX: usize = 32 * 1024;
@@ -724,6 +724,9 @@ fn cpu3(_core: usize) -> ! {
         for _ in 0..CLIENTS {
             spawner.spawn(client_task(stack, tls).unwrap());
         }
+        for i in 0..CONNS {
+            spawner.spawn(conn_task(stack, i).unwrap());
+        }
     })
 }
 
@@ -1243,6 +1246,234 @@ impl ferrite_net::client::Io for BoardIo<'_> {
         self.socket.close();
         let _ = with_timeout(LINGER, self.socket.flush()).await;
         self.socket.abort();
+    }
+}
+
+// --- the processes' connections ------------------------------------------------------------------
+//
+// docs/plan.md, step 11: a process in user mode makes its HTTP and TLS itself, over TCP
+// connections these tasks keep for it (`ferrite_abi::call::CONNECT` ...; the calls are
+// `userland.rs`'s, any core). A connection is a task with its buffers; an operation given it
+// is done here, its result left for the process, whose task is woken (`procs::poke`).
+
+/// The processes' connections at once (all processes').
+const CONNS: usize = 6;
+const CONN_RX: usize = 32 * 1024;
+const CONN_TX: usize = 8 * 1024;
+
+/// What a process asks of its connection.
+pub enum Op {
+    /// to host (a name or an IPv4 address), port, in ms
+    Connect(String, u16, u32),
+    /// these bytes, all, in ms
+    Send(Vec<u8>, u32),
+    /// at most this many bytes, in ms
+    Recv(usize, u32),
+}
+
+/// What became of it.
+pub enum Done {
+    Connected,
+    Sent(usize),
+    /// (empty: the other side has ended it)
+    Got(Vec<u8>),
+    Failed(ferrite_abi::Error),
+}
+
+struct Conn {
+    /// whose (None: free)
+    pid: Option<u32>,
+    op: Option<Op>,
+    done: Option<Done>,
+    /// its process has let it go: the task ends it (then it is free)
+    closing: bool,
+}
+
+static CONN_TABLE: SpinLock<[Conn; CONNS]> =
+    SpinLock::new([const { Conn { pid: None, op: None, done: None, closing: false } }; CONNS]);
+/// A connection's task has something to do (an op, a close).
+static CONN_GO: [Signal<CriticalSectionRawMutex, ()>; CONNS] = [const { Signal::new() }; CONNS];
+
+/// A connection for process `pid` (any core): its number; `TooMany` when all are taken or it
+/// has [`ferrite_abi::CONNECTIONS`], `NoNetwork` without the chip.
+pub fn conn_open(pid: u32) -> Result<usize, ferrite_abi::Error> {
+    use ferrite_abi::Error as E;
+    if !CHIP.load(Ordering::Acquire) {
+        return Err(E::NoNetwork);
+    }
+    let mut t = CONN_TABLE.lock();
+    if t.iter().filter(|c| c.pid == Some(pid) && !c.closing).count() >= ferrite_abi::CONNECTIONS {
+        return Err(E::TooMany);
+    }
+    let i = t.iter().position(|c| c.pid.is_none()).ok_or(E::TooMany)?;
+    t[i] = Conn { pid: Some(pid), op: None, done: None, closing: false };
+    Ok(i)
+}
+
+/// `op` on connection `i`, `pid`'s (any core): false if it isn't its, or is busy.
+pub fn conn_start(i: usize, pid: u32, op: Op) -> bool {
+    {
+        let mut t = CONN_TABLE.lock();
+        match t.get_mut(i) {
+            Some(c) if c.pid == Some(pid) && !c.closing && c.op.is_none() && c.done.is_none() => c.op = Some(op),
+            _ => return false,
+        }
+    }
+    CONN_GO[i].signal(());
+    true
+}
+
+/// What became of the op on connection `i`, `pid`'s, if it is done (any core).
+pub fn conn_take(i: usize, pid: u32) -> Option<Done> {
+    let mut t = CONN_TABLE.lock();
+    t.get_mut(i).filter(|c| c.pid == Some(pid)).and_then(|c| c.done.take())
+}
+
+/// Connection `i`, `pid`'s, let go (any core): false if it isn't its.
+pub fn conn_close(i: usize, pid: u32) -> bool {
+    {
+        let mut t = CONN_TABLE.lock();
+        match t.get_mut(i) {
+            Some(c) if c.pid == Some(pid) && !c.closing => c.closing = true,
+            _ => return false,
+        }
+    }
+    CONN_GO[i].signal(());
+    true
+}
+
+/// Process `pid` has ended: its connections let go (any core).
+pub fn conns_ended(pid: u32) {
+    for i in 0..CONNS {
+        conn_close(i, pid);
+    }
+}
+
+/// Connection `i`'s next op, or None: its process let it go.
+async fn conn_next(i: usize) -> Option<(u32, Op)> {
+    loop {
+        {
+            let mut t = CONN_TABLE.lock();
+            let c = &mut t[i];
+            if c.closing {
+                return None;
+            }
+            if let (Some(pid), Some(op)) = (c.pid, c.op.take()) {
+                return Some((pid, op));
+            }
+        }
+        CONN_GO[i].wait().await;
+    }
+}
+
+/// Op `of` process `pid` on connection `i` done: `done` for it, its task woken.
+fn conn_done(i: usize, pid: u32, done: Done) {
+    CONN_TABLE.lock()[i].done = Some(done);
+    procs::poke(pid);
+}
+
+/// `fut` in `ms` (0: the default), or None: the time passed, or the process let the
+/// connection go.
+async fn conn_bounded<T>(i: usize, ms: u32, fut: impl core::future::Future<Output = T>) -> Option<T> {
+    use embassy_futures::select::{Either, select};
+    let ms = if ms == 0 { ferrite_abi::NET_TIMEOUT_MS } else { ms };
+    let closed = async {
+        loop {
+            if CONN_TABLE.lock()[i].closing {
+                return;
+            }
+            CONN_GO[i].wait().await;
+        }
+    };
+    match select(with_timeout(Duration::from_millis(u64::from(ms)), fut), closed).await {
+        Either::First(Ok(v)) => Some(v),
+        _ => None,
+    }
+}
+
+/// Connection `i`: a process's TCP connection at a time, its ops done as they come.
+#[embassy_executor::task(pool_size = CONNS)]
+async fn conn_task(stack: Stack<'static>, i: usize) {
+    use embassy_net::tcp::ConnectError;
+    use ferrite_abi::Error as E;
+    let mut rx = alloc::vec![0u8; CONN_RX];
+    let mut tx = alloc::vec![0u8; CONN_TX];
+    loop {
+        // (an op before a connection: only CONNECT is one)
+        if let Some((pid, op)) = conn_next(i).await {
+            let Op::Connect(host, port, ms) = op else {
+                conn_done(i, pid, Done::Failed(E::Invalid));
+                continue;
+            };
+            if !stack.is_config_up() {
+                conn_done(i, pid, Done::Failed(E::NoNetwork));
+                continue;
+            }
+            let ip = match host.parse::<embassy_net::Ipv4Address>() {
+                Ok(ip) => Some(Ok(ip)),
+                Err(_) => conn_bounded(i, ms, resolve(stack, &host)).await,
+            };
+            let ip = match ip {
+                Some(Ok(ip)) => ip,
+                Some(Err(_)) => {
+                    conn_done(i, pid, Done::Failed(E::NoHost));
+                    continue;
+                }
+                None => {
+                    conn_done(i, pid, Done::Failed(E::TimedOut));
+                    continue;
+                }
+            };
+            crate::random::stir(u64::from(pid) << 32 | u64::from(port));
+            let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
+            socket.set_timeout(Some(Duration::from_secs(60)));
+            let r = conn_bounded(i, ms, socket.connect((embassy_net::IpAddress::Ipv4(ip), port))).await;
+            let failed = match r {
+                Some(Ok(())) => None,
+                Some(Err(ConnectError::ConnectionReset)) => Some(E::Refused),
+                Some(Err(ConnectError::TimedOut)) | None => Some(E::TimedOut),
+                Some(Err(ConnectError::NoRoute)) => Some(E::Unreachable),
+                Some(Err(ConnectError::InvalidState)) => Some(E::Invalid),
+            };
+            if let Some(e) = failed {
+                socket.abort();
+                conn_done(i, pid, Done::Failed(e));
+            } else {
+                conn_done(i, pid, Done::Connected);
+                // its ops until it lets it go
+                while let Some((pid, op)) = conn_next(i).await {
+                    let done = match op {
+                        Op::Connect(..) => Done::Failed(E::Invalid),
+                        Op::Send(data, ms) => match conn_bounded(i, ms, write_all(&mut socket, &data)).await {
+                            Some(Ok(())) => Done::Sent(data.len()),
+                            Some(Err(_)) => Done::Failed(E::Closed),
+                            None => Done::Failed(E::TimedOut),
+                        },
+                        Op::Recv(max, ms) => {
+                            let mut buf = alloc::vec![0u8; max];
+                            match conn_bounded(i, ms, socket.read(&mut buf)).await {
+                                Some(Ok(n)) => {
+                                    buf.truncate(n);
+                                    Done::Got(buf)
+                                }
+                                Some(Err(_)) => Done::Failed(E::Closed),
+                                None => Done::Failed(E::TimedOut),
+                            }
+                        }
+                    };
+                    conn_done(i, pid, done);
+                }
+                socket.close();
+                let _ = with_timeout(LINGER, socket.flush()).await;
+                socket.abort();
+            }
+            drop(socket);
+        }
+        // let go: free
+        let mut t = CONN_TABLE.lock();
+        if t[i].closing {
+            t[i] = Conn { pid: None, op: None, done: None, closing: false };
+        }
     }
 }
 

@@ -6,7 +6,8 @@
 target = "armv7a-ferrite-eabihf.json"
 
 [target.armv7a-ferrite-eabihf]
-rustflags = ["-Clink-arg=-Tuser.ld", "-Ctarget-cpu=cortex-a9", "-Ctarget-feature=+neon"]
+# (getrandom's randomness the kernel's: the runtime's `call::RANDOM`, TLS)
+rustflags = ["--cfg", "getrandom_backend=\"custom\"", "-Clink-arg=-Tuser.ld", "-Ctarget-cpu=cortex-a9", "-Ctarget-feature=+neon"]
 
 [unstable]
 json-target-spec = true

@@ -178,6 +178,8 @@ struct Mailbox {
     changed: bool,
     /// it doesn't run ([`set_frozen`])
     frozen: bool,
+    /// something of its own is done (a connection's op, `net`): its task to look ([`poke`])
+    poked: bool,
 }
 
 /// A window: a process that has shown a frame, its newest one.
@@ -249,7 +251,7 @@ impl Shared {
             .iter()
             .filter(|b| b.at == at && b.waiting && !b.frozen)
             .map(|b| {
-                if b.msgs.is_empty() && !b.changed {
+                if b.msgs.is_empty() && !b.changed && !b.poked {
                     b.wake_at
                 } else {
                     0
@@ -304,6 +306,7 @@ fn start(app: &str, program: bool) -> Option<u32> {
         waiting: false,
         wake_at: u64::MAX,
         waker: None,
+        poked: false,
         frame: None,
         kind: window::APP,
         shown: true,
@@ -613,6 +616,10 @@ pub fn poll_wake(pid: u32, waker: &Waker) -> bool {
     let mut s = SHARED.lock();
     let killed = s.procs.iter().any(|p| p.pid == pid && p.kill);
     match s.mailbox(pid) {
+        Some(b) if b.poked && !b.frozen => {
+            b.poked = false;
+            true
+        }
         Some(b) if !killed && (b.frozen || b.msgs.is_empty() && !b.changed) => {
             match &mut b.waker {
                 Some(w) => w.clone_from(waker),
@@ -621,6 +628,22 @@ pub fn poll_wake(pid: u32, waker: &Waker) -> bool {
             false
         }
         _ => true,
+    }
+}
+
+/// Something process `pid` waits for is done (a connection's op, any core): its task woken
+/// to look, as by mail.
+pub fn poke(pid: u32) {
+    let waker = {
+        let mut s = SHARED.lock();
+        let Some(b) = s.mailbox(pid) else { return };
+        b.poked = true;
+        let (at, waker) = (b.at, b.waker.take());
+        s.rewake(at);
+        waker
+    };
+    if let Some(w) = waker {
+        w.wake();
     }
 }
 

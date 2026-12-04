@@ -12,6 +12,7 @@
 extern crate alloc;
 
 mod heap;
+mod http;
 mod native;
 
 use alloc::string::{String, ToString};
@@ -53,6 +54,10 @@ fn ask(n: u32, a0: u32, a1: u32) -> Vec<u8> {
 
 /// What the VM asks of the system, as `msg` bytes through [`call::CALL`].
 fn transport(bytes: &[u8]) -> Vec<u8> {
+    // (its HTTP is its own)
+    if let Some(answer) = http::intercept(bytes) {
+        return answer;
+    }
     ask(call::CALL, bytes.as_ptr() as u32, bytes.len() as u32)
 }
 
@@ -276,6 +281,7 @@ fn main() -> i32 {
                             vm.deliver(INSETS, top as i32, None);
                         }
                     }
+                    // (none come: its HTTP is its own, `http`)
                     Event::Http(id, outcome) => {
                         vm.http_done(id, outcome);
                     }
@@ -284,6 +290,9 @@ fn main() -> i32 {
                     }
                 }
             }
+        }
+        for (id, outcome) in http::take() {
+            vm.http_done(id, outcome);
         }
         let r = vm.resume(&mut rt, CHUNK);
         if let Some(frame) = vm.take_frame() {
@@ -309,4 +318,17 @@ fn main() -> i32 {
         heap::mapped() / 1024
     );
     end(result, vm.steps)
+}
+
+/// getrandom's custom backend (rustls' keys and nonces): the kernel's pool.
+///
+/// # Safety
+///
+/// `dest` is valid for `len` bytes' writes (getrandom's contract).
+#[unsafe(no_mangle)]
+unsafe extern "Rust" fn __getrandom_v03_custom(dest: *mut u8, len: usize) -> Result<(), getrandom::Error> {
+    // SAFETY: the caller's; written, never read.
+    let buf = unsafe { core::slice::from_raw_parts_mut(dest, len) };
+    buf.fill(0);
+    ferrite_sys::net::random(buf).map_err(|_| getrandom::Error::new_custom(1))
 }

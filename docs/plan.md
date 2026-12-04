@@ -543,7 +543,7 @@ Steps (each measured on the phone):
 
 ## Processes isolated by the MMU (design, 2026-12-03)
 
-Being built: phase 8 (steps 1-10 done, 11 begun: threads, "Progress" at the end of this
+Being built: phase 8 (steps 1-10 done, 11 begun: threads, HTTP in the process, "Progress" at the end of this
 section). Until it is done a process is isolated only by its bytecode
 being checked (`link.rs`); everything runs in SVC mode in one address
 space. To run native code (an app's own `.so`, Android's NDK) the
@@ -1035,6 +1035,30 @@ phone follows once the tablet runs it (step 9).
   `Mutex`, three C threads summing, a thread that faults.
   `user.ld`: `.data` on a page of its own even when empty (else
   `.bss` met the constants' page: "segment ... Exists").
+- 2026-12-04, step 11's network: a process's HTTP and TLS are its
+  own. The kernel makes TCP connections for it (`ferrite_abi::call`:
+  `CONNECT` (its DNS too; a name or an IPv4 address), `SEND`, `RECV`,
+  `CLOSE`, each bounded by its ms, the calling thread parked
+  (`State::Net`) while CPU3 does it; `RANDOM` from the kernel's pool;
+  errors `NoHost`, `Refused`, `Unreachable`, `NoNetwork`, `Closed`,
+  `TooMany`, `NotPermitted`: the app's `internet` permission; 4 a
+  process, `CONNECTIONS`). `net.rs`'s `conn_task`s (6, each with its
+  buffers) do a connection's ops as they come, a close racing any
+  (`conn_bounded`), the process's task woken by `procs::poke`; a
+  failed `CONNECT` lets its connection go; a process's end, all of
+  them. The runtime answers the VM's `HttpStart` / `HttpCancel`
+  itself (`user/rt/src/http.rs`: the `msg` call intercepted), a
+  thread a request (256 KiB stack) running `ferrite_net`'s fetch over
+  the calls (rustls with the kernel's randomness, getrandom's custom
+  backend; the wall clock from the shared page), the outcome left for
+  the looper, which `POKE` wakes (remembered when it wasn't asleep:
+  its next `SLEEP` returns at once). `user/tests` `net`: random bytes,
+  no such host (70 ms), a GET over plain TCP (190 ms), a connect timed
+  out at its 1.5 s, two at once from two threads, four at most. On
+  the tablet: https://example.com/ 347 ms, google.com 89 KB 520 ms,
+  github.com 537 KB 1.2 s, an expired certificate refused, an unknown
+  host named; on the phone example.com 335 ms, github.com 1.7 s. The kernel's own client stays for the VM in the kernel
+  (`process.isolated` off).
 - FreeType twice (process and kernel) or measuring by a call.
 - The rules in `CLAUDE.md` once switched: "the VM must stay memory-safe
   on any module" protects a process from itself only; kept anyway.

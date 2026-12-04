@@ -116,7 +116,37 @@ pub mod call {
     pub const WAKE: u32 = 20;
     /// The calling thread's id.
     pub const THREAD_ID: u32 = 21;
+
+    // The network (docs/plan.md, step 11): TCP connections the kernel makes for the process
+    // (its DNS too; the app's permission `internet`), the TLS and the HTTP over them the
+    // process's own. A call on a connection waits (the thread; the others run) until it is
+    // done, or its time (r3 ms; 0: [`super::NET_TIMEOUT_MS`]) has passed: `TimedOut`.
+
+    /// r1 random bytes (at most 256) at r0 (the kernel's pool: TLS's keys).
+    pub const RANDOM: u32 = 22;
+    /// A connection to the host named at r0 (r1 bytes: a name or an IPv4 address) at port r2:
+    /// its number. [`super::Error::NoHost`], `Refused`, `Unreachable`, `NoNetwork`,
+    /// `TooMany` ([`super::CONNECTIONS`] a process), `NotPermitted`.
+    pub const CONNECT: u32 = 23;
+    /// The r2 bytes at r1 (at most [`super::NET_IO`]) sent on connection r0: r2.
+    /// [`super::Error::Closed`]: the other side has ended it.
+    pub const SEND: u32 = 24;
+    /// Some bytes from connection r0 into r1 (at most r2, at most [`super::NET_IO`]): how
+    /// many; 0: the other side has ended it.
+    pub const RECV: u32 = 25;
+    /// Connection r0 ended (what was sent goes first; it doesn't wait).
+    pub const CLOSE: u32 = 26;
+    /// The process's first thread, if it sleeps (`SLEEP`), woken as its mail would: another
+    /// of its threads has something for it.
+    pub const POKE: u32 = 27;
 }
+
+/// A connection's call's time when it gives none ([`call::CONNECT`] ...): 20 s.
+pub const NET_TIMEOUT_MS: u32 = 20_000;
+/// The most a [`call::SEND`] or [`call::RECV`] moves.
+pub const NET_IO: usize = 16 * 1024;
+/// The connections a process may have at once.
+pub const CONNECTIONS: usize = 4;
 
 /// A page's access for [`call::MAP`] and [`call::PROTECT`]: read always; write or run, never
 /// both.
@@ -133,6 +163,10 @@ pub mod prot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
 pub enum Error {
+    /// What its app's permissions don't allow.
+    NotPermitted = -1,
+    /// [`call::CONNECT`]: no such host (the DNS's answer, or none).
+    NoHost = -2,
     /// [`call::WAIT`]: the word isn't what it was to be.
     Again = -11,
     /// Too little memory, or more than the process may have.
@@ -145,21 +179,38 @@ pub enum Error {
     Invalid = -22,
     /// No such call.
     NoCall = -38,
-    /// [`call::WAIT`]: the time passed.
+    /// [`call::CONNECT`]: more connections than it may have, or than the kernel has.
+    TooMany = -24,
+    /// No network (no WiFi chip, or not joined to one).
+    NoNetwork = -100,
+    /// The other side ended the connection.
+    Closed = -104,
+    /// [`call::WAIT`], a connection's call: the time passed.
     TimedOut = -110,
+    /// [`call::CONNECT`]: the host refused it.
+    Refused = -111,
+    /// [`call::CONNECT`]: no way to the host.
+    Unreachable = -113,
 }
 
 impl Error {
     /// The error a call's result is, if it is one.
     pub fn of(result: i32) -> Option<Error> {
         Some(match result {
+            -1 => Error::NotPermitted,
+            -2 => Error::NoHost,
             -11 => Error::Again,
             -12 => Error::NoMemory,
             -14 => Error::Fault,
             -17 => Error::Exists,
             -22 => Error::Invalid,
             -38 => Error::NoCall,
+            -24 => Error::TooMany,
+            -100 => Error::NoNetwork,
+            -104 => Error::Closed,
             -110 => Error::TimedOut,
+            -111 => Error::Refused,
+            -113 => Error::Unreachable,
             _ => return None,
         })
     }
@@ -274,7 +325,12 @@ mod tests {
 
     #[test]
     fn errors() {
-        for e in [Error::NoMemory, Error::Fault, Error::Exists, Error::Invalid, Error::NoCall] {
+        use Error::*;
+        let all = [
+            NotPermitted, NoHost, Again, NoMemory, Fault, Exists, Invalid, TooMany, NoCall, NoNetwork, Closed,
+            TimedOut, Refused, Unreachable,
+        ];
+        for e in all {
             assert_eq!(Error::of(e as i32), Some(e));
         }
         assert_eq!(Error::of(0), None);

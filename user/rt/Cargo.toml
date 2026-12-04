@@ -18,3 +18,7 @@ ferrite-text = { path = "../../crates/text" }
 ferrite-format = { path = "../../crates/format" }
 # TLSF (MIT / Apache-2.0), as the kernel's heap: over pages the process maps
 rlsf = { version = "0.2", default-features = false }
+# its HTTP and TLS its own (docs/plan.md, step 11), over the kernel's connections
+ferrite-net = { path = "../../crates/net", features = ["client"] }
+# rustls' randomness: the kernel's (`call::RANDOM`), by getrandom's custom backend
+getrandom = "0.4"

@@ -683,6 +683,8 @@ struct Proc {
     tid: u32,
     /// the running thread is detached
     detached: bool,
+    /// `POKE`d while its first thread wasn't asleep: its next `SLEEP` returns at once
+    poked: bool,
     /// whether a thread runs (`context`, `tid`): false while all wait
     running: bool,
     /// its other threads, in the order they take turns
@@ -720,6 +722,9 @@ enum State {
     Join { tid: u32, since: u64 },
     /// ended with this code, until joined
     Ended(i32),
+    /// an op on connection `conn` (`net`): its result's; a `RECV`'s bytes to `buf`; a
+    /// `CONNECT`'s (a failed one lets the connection go); since when
+    Net { conn: usize, buf: usize, connect: bool, since: u64 },
 }
 
 impl Proc {
@@ -731,6 +736,7 @@ impl Proc {
             context,
             tid: 0,
             detached: false,
+            poked: false,
             running: true,
             others: VecDeque::new(),
             busy_us: 0,
@@ -757,6 +763,23 @@ impl Proc {
                 }
                 State::Wait { until, .. } if until <= now => {
                     (t.state, t.context.r[0]) = (State::Run, Error::TimedOut as i32 as u32);
+                }
+                State::Net { conn, buf, connect, .. } => {
+                    if let Some(done) = crate::net::conn_take(conn, self.pid) {
+                        if connect && matches!(done, crate::net::Done::Failed(_)) {
+                            crate::net::conn_close(conn, self.pid);
+                        }
+                        t.state = State::Run;
+                        t.context.r[0] = match done {
+                            crate::net::Done::Connected => conn as u32,
+                            crate::net::Done::Sent(n) => n as u32,
+                            crate::net::Done::Got(bytes) => match self.space.copy_out(buf, &bytes) {
+                                Ok(()) => bytes.len() as u32,
+                                Err(e) => e as i32 as u32,
+                            },
+                            crate::net::Done::Failed(e) => e as i32 as u32,
+                        };
+                    }
                 }
                 _ => {}
             }
@@ -799,6 +822,13 @@ impl Proc {
                     }
                 }
                 State::Join { since, .. } if t.tid == 0 => until = until.min(since.saturating_add(ANR_US)),
+                // (woken by `procs::poke` when it is done)
+                State::Net { since, .. } => {
+                    mail = true;
+                    if t.tid == 0 {
+                        until = until.min(since.saturating_add(ANR_US));
+                    }
+                }
                 _ => {}
             }
         }
@@ -810,7 +840,7 @@ impl Proc {
     fn stuck(&self, now: u64) -> Option<String> {
         let t = self.others.iter().find(|t| t.tid == 0 && self.vm.as_ref().is_some_and(|v| v.zygote.is_none()))?;
         let since = match t.state {
-            State::Wait { since, .. } | State::Join { since, .. } => since,
+            State::Wait { since, .. } | State::Join { since, .. } | State::Net { since, .. } => since,
             _ => return None,
         };
         (now.saturating_sub(since) >= ANR_US).then(|| {
@@ -953,10 +983,11 @@ async fn task(start: Start, at: usize) {
                 }
                 let (until, mail) = p.wait_until();
                 if mail {
+                    // (its mail, the first thread woken above, or a connection's op done:
+                    // `ripen`)
                     procs::wait(p.pid, Some(until));
                     wake(p.pid, until).await;
                     procs::wait(p.pid, None);
-                    p.mail_came();
                 } else {
                     // (a kill seen within 100 ms: `progress` above)
                     let t = until.min(now + 100_000);
@@ -1029,6 +1060,10 @@ async fn task(start: Start, at: usize) {
             Then::Zygote => break String::from("zygote"),
             // (another of its threads runs, if one may, else it waits above)
             Then::Block => continue,
+            Then::Sleep(_) if p.tid == 0 && p.poked => {
+                p.poked = false;
+                continue;
+            }
             Then::Sleep(t) => {
                 p.park(State::Sleep(t));
                 continue;
@@ -1106,6 +1141,7 @@ async fn task(start: Start, at: usize) {
         crate::process::RUNNING.fetch_sub(1, Ordering::Relaxed);
     }
     drop(p);
+    crate::net::conns_ended(pid);
     let (used, all) = pool_pages();
     say!("[{pid}] {name} ended: {result} [{busy} us in user mode, {pages} pages ({own} its own); pool {used} of {all} in use]");
     procs::ended(pid, steps, result);
@@ -1348,6 +1384,88 @@ fn answer_thread(p: &mut Proc, n: u32) -> Option<Then> {
     Some(Then::Go)
 }
 
+/// The network's calls (`RANDOM`, `CONNECT`, `SEND`, `RECV`, `CLOSE`) and `POKE`: what
+/// next (r0 set, or the thread parked until its op is done); None: not one.
+fn answer_net(p: &mut Proc, n: u32) -> Option<Then> {
+    use crate::net::{self, Op};
+    let r = p.context.r;
+    let (a0, a1, a2, a3) = (r[0] as usize, r[1] as usize, r[2] as usize, r[3]);
+    let err = |e: Error| e as i32 as u32;
+    let pid = p.pid;
+    // (an app's permission; the system's programs may)
+    let may = p.vm.as_ref().is_none_or(|v| v.permissions & ferrite_format::permissions::INTERNET != 0);
+    let now = Instant::now().as_micros();
+    let op = match n {
+        call::POKE => {
+            let asleep = p.others.iter().any(|t| t.tid == 0 && matches!(t.state, State::Sleep(_)));
+            if asleep {
+                p.mail_came();
+            } else if p.tid != 0 {
+                p.poked = true;
+            }
+            p.context.r[0] = 0;
+            return Some(Then::Go);
+        }
+        call::RANDOM => {
+            let mut b = [0u8; 256];
+            p.context.r[0] = match a1 <= b.len() && crate::random::fill(&mut b[..a1]) {
+                false => err(Error::Invalid),
+                true => p.space.copy_out(a0, &b[..a1]).map_or_else(err, |()| 0),
+            };
+            return Some(Then::Go);
+        }
+        call::CLOSE => {
+            p.context.r[0] = if net::conn_close(a0, pid) { 0 } else { err(Error::Invalid) };
+            return Some(Then::Go);
+        }
+        call::CONNECT | call::SEND | call::RECV if !may => {
+            p.context.r[0] = err(Error::NotPermitted);
+            return Some(Then::Go);
+        }
+        call::CONNECT => {
+            let host = match (a1 > 0 && a1 <= 253).then(|| p.space.copy_in(a0, a1)) {
+                None => Err(Error::Invalid),
+                Some(Err(e)) => Err(e),
+                Some(Ok(b)) => String::from_utf8(b).map_err(|_| Error::Invalid),
+            };
+            let conn = host.and_then(|h| Ok((h, net::conn_open(pid)?)));
+            match conn {
+                Err(e) => {
+                    p.context.r[0] = err(e);
+                    return Some(Then::Go);
+                }
+                Ok((host, conn)) => {
+                    net::conn_start(conn, pid, Op::Connect(host, a2 as u16, a3));
+                    p.park(State::Net { conn, buf: 0, connect: true, since: now });
+                    return Some(Then::Block);
+                }
+            }
+        }
+        call::SEND => match (a2 <= abi::NET_IO).then(|| p.space.copy_in(a1, a2)) {
+            None => Err(Error::Invalid),
+            Some(Err(e)) => Err(e),
+            Some(Ok(b)) => Ok((Op::Send(b, a3), 0)),
+        },
+        call::RECV if a2 == 0 || a2 > abi::NET_IO => Err(Error::Invalid),
+        call::RECV => Ok((Op::Recv(a2, a3), a1)),
+        _ => return None,
+    };
+    match op {
+        Ok((op, buf)) => {
+            if !net::conn_start(a0, pid, op) {
+                p.context.r[0] = err(Error::Invalid);
+                return Some(Then::Go);
+            }
+            p.park(State::Net { conn: a0, buf, connect: false, since: now });
+            Some(Then::Block)
+        }
+        Err(e) => {
+            p.context.r[0] = err(e);
+            Some(Then::Go)
+        }
+    }
+}
+
 /// The call in `p`'s registers answered (r0, r1): what next.
 fn answer(p: &mut Proc) -> Then {
     let r = p.context.r;
@@ -1361,6 +1479,9 @@ fn answer(p: &mut Proc) -> Then {
         return then;
     }
     if let Some(then) = answer_thread(p, r[7]) {
+        return then;
+    }
+    if let Some(then) = answer_net(p, r[7]) {
         return then;
     }
     let (mut r0, mut r1, mut then) = (0, r[1], Then::Go);

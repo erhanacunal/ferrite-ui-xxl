@@ -9,6 +9,7 @@
 #[path = "../../../bsp/exynos4412/src/divide.rs"]
 mod divide;
 
+pub mod net;
 pub mod thread;
 
 pub use ferrite_abi as abi;
