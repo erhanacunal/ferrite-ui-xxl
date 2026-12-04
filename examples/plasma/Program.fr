@@ -227,15 +227,17 @@ class Program {
         image = Image.FromPixels(pixels, W, H);
         picture = new Picture();
         picture.Image = image;
-        info = new TextView(Native.Greet("Plasma"), size: 20, color: 0xffb0bec5);
+        // (a line of its own: beside the buttons a phone's width leaves it a
+        // word's room, and its words, a line each, would push the rest away)
+        info = new TextView(Native.Greet("Plasma"), size: 20, color: 0xffb0bec5, maxLines: 2);
         which = new Switch("Native", true, on => { native = on; });
         View bar = new Row(
-            spacing: 12,
+            spacing: 8,
             children: new View[] {
                 which,
-                new Expanded(info),
-                new Button("Crash", v => { Act(0); }, padding: 12),
-                new Button("Hang", v => { Act(1); }, padding: 12)
+                new Spacer(),
+                new Button("Crash", v => { Act(0); }, padding: 8),
+                new Button("Hang", v => { Act(1); }, padding: 8)
             });
         window = new Window(new Container(
             color: 0xff11171a,
@@ -243,7 +245,7 @@ class Program {
             child: new Column(
                 crossAxis: CrossAxis.Stretch,
                 spacing: 12,
-                children: new View[] { bar, new Expanded(picture) })));
+                children: new View[] { bar, info, new Expanded(picture) })));
         window.Handler = On;
         started = Looper.Millis();
         Looper.PostFrame(Step);
