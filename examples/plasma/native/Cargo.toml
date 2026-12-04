@@ -10,7 +10,7 @@ license = "MIT"
 crate-type = ["cdylib"]
 
 [dependencies]
-ferrite-ndk = { path = "../../../user/ndk" }
+ferrite-ndk = { path = "../../../user/ndk", features = ["alloc"] }
 
 [profile.release]
 panic = "abort"

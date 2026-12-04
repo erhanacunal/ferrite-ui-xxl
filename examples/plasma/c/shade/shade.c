@@ -64,3 +64,42 @@ int32_t fr_PlasmaDemo_Native_Count(FrEnv *env, FrRef program, FrRef field) {
     }
     return (int32_t)v;
 }
+
+/* Threads from C: three sum their thirds of 1..n into one total under a lock. */
+static uint32_t total_lock;
+static int64_t total;
+
+struct part {
+    int32_t from, to;
+};
+
+static int32_t sum_part(void *arg) {
+    struct part *p = arg;
+    for (int32_t i = p->from; i <= p->to; i++) {
+        ferrite_mutex_lock(&total_lock);
+        total += i;
+        ferrite_mutex_unlock(&total_lock);
+    }
+    return (int32_t)ferrite_thread_id();
+}
+
+/* static extern int SumInThreads(int n): 1 + ... + n by three threads (mod 2^31) */
+int32_t fr_PlasmaDemo_Native_SumInThreads(FrEnv *env, int32_t n) {
+    struct part parts[3];
+    int32_t tids[3];
+    total = 0;
+    for (int k = 0; k < 3; k++) {
+        parts[k].from = n * k / 3 + 1;
+        parts[k].to = n * (k + 1) / 3;
+        tids[k] = ferrite_thread_create(sum_part, &parts[k], 0);
+        if (tids[k] < 0) {
+            env->throw_(env, "SumInThreads: no thread", 23);
+            return 0;
+        }
+    }
+    for (int k = 0; k < 3; k++) {
+        int32_t code = 0;
+        ferrite_thread_join((uint32_t)tids[k], &code);
+    }
+    return (int32_t)(total & 0x7fffffff);
+}

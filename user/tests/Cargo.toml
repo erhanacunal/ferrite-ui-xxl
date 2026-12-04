@@ -1,6 +1,6 @@
 [package]
 name = "ferrite-user-tests"
-description = "Programs that try user mode: hello (the calls), spin (preempted), crash (killed)"
+description = "Programs that try user mode: hello (the calls), spin (preempted), crash (killed), threads"
 edition.workspace = true
 version.workspace = true
 license.workspace = true

@@ -24,6 +24,11 @@
 
 #![no_std]
 
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
+pub mod thread;
+
 pub use ferrite_abi::native::Ref;
 use ferrite_abi::native::{self as abi, NONE, THREW, VERSION};
 
@@ -99,14 +104,16 @@ impl Word for () {
     fn from_word(_: u32) {}
 }
 
-/// What a native gets first: the VM, for the call (see [`ferrite_abi::native::Env`]).
+/// What a native gets first: the VM, for the call (see [`ferrite_abi::native::Env`]). On the
+/// thread the native was called on only (not `Send`): another of the process's threads that
+/// uses one ends the process.
 ///
 /// The slices it gives borrow it; making an object or calling a method takes it whole (`&mut`),
 /// so no slice can outlive the place it was given at (the heap may move). An array is given
 /// at most once between those (the second time: None), so two slices never alias. Every
 /// handle it has stays valid until the native returns.
 #[repr(transparent)]
-pub struct Env(core::cell::UnsafeCell<abi::Env>);
+pub struct Env(core::cell::UnsafeCell<abi::Env>, core::marker::PhantomData<*mut ()>);
 
 impl Env {
     /// (the functions take the pointer they were given: the runtime's state behind it changes
@@ -392,6 +399,25 @@ pub mod sys {
                 inlateout("r0") a[0] => r0,
                 inlateout("r1") a[1] => r1,
                 in("r2") a[2],
+                in("r7") n,
+                options(nostack),
+            );
+        }
+        (r0, r1)
+    }
+
+    /// A call with four arguments (r0-r3).
+    #[inline(always)]
+    pub fn syscall4(n: u32, a: [u32; 4]) -> (u32, u32) {
+        let (r0, r1);
+        // SAFETY: as `syscall`'s.
+        unsafe {
+            asm!(
+                "svc #0",
+                inlateout("r0") a[0] => r0,
+                inlateout("r1") a[1] => r1,
+                in("r2") a[2],
+                in("r3") a[3],
                 in("r7") n,
                 options(nostack),
             );

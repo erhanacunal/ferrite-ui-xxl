@@ -543,7 +543,7 @@ Steps (each measured on the phone):
 
 ## Processes isolated by the MMU (design, 2026-12-03)
 
-Being built: phase 8 (steps 1-9 done, "Progress" at the end of this
+Being built: phase 8 (steps 1-10 done, 11 begun: threads, "Progress" at the end of this
 section). Until it is done a process is isolated only by its bytecode
 being checked (`link.rs`); everything runs in SVC mode in one address
 space. To run native code (an app's own `.so`, Android's NDK) the
@@ -709,7 +709,9 @@ phone follows once the tablet runs it (step 9).
     runtime, the fault's report naming the library, C built by `fr
     build`.
 11. **Later:** threads in a process (several contexts on one address
-    space: natives will want them), TLS and HTTP in the process over
+    space: natives will want them; done first, taking turns on the
+    process's core: concurrency, not parallelism, so no TLB shot down
+    across cores; on several cores later), TLS and HTTP in the process over
     the kernel's sockets, IPC between processes with shared pages
     (Binder's), the instruction budget gone from the board's VM.
 
@@ -999,6 +1001,40 @@ phone follows once the tablet runs it (step 9).
   reads a field by name from the VM 3.0 us a call (2.3 on the phone);
   the plasma as before (2.1 ms, 0.97 on the phone); Crash "data abort
   (write) at 0x38008b68 (libplasma.so + 0x3b68)" on both.
+- 2026-12-04, step 11's threads: a process's threads take turns on
+  its core (its task runs one at a time: `Proc`'s running context and
+  the others parked, `Thread` / `State`: run, sleep, a futex's wait,
+  a join, ended). Calls (`ferrite_abi::call`): `THREAD` (entry, two
+  arguments, a stack in the thread's 1 MiB slot from `THREADS_START`,
+  32 at most, its pages counted in the process's limit), `THREAD_EXIT`
+  (the first thread's: the process), `JOIN` (its code), `DETACH`,
+  `WAIT` / `WAKE` (a futex: the word compared, `Again`; a timeout,
+  `TimedOut`), `THREAD_ID`. A slice over, a yield, a sleep or a wait
+  gives the core to the process's next thread; none can run: the task
+  waits for the earliest time, or its mail when the first thread
+  (the looper's) sleeps for it, which then runs first. The ANR is
+  the first thread's: its looper quiet 5 s, or waiting 5 s for
+  another thread. A thread's fault ends the process ("data abort
+  (write) in thread 2 at ... (libplasma.so + 0x2f10)"). `MAP` refuses
+  the threads' slots; a process with threads can't be the zygote.
+  User side: `ferrite_sys::thread` (`spawn_raw`, `join`, `Lock`:
+  Drepper's futex mutex), the runtime's heap under a `Lock`, its
+  exports for C (`ferrite_thread_create` / `_join` / `_detach` /
+  `_id`, `ferrite_wait` / `_wake`, `ferrite_mutex_lock` / `_unlock`,
+  `ferrite_sleep_us`, `ferrite_yield`, `ferrite_time_us`), an `Env`
+  used off the thread it was given on ends the process (the VM is the
+  first thread's); the NDK's `thread` (`Mutex`, `sleep_us`; feature
+  `alloc`: `spawn`, `JoinHandle`, detached when dropped; `Env` not
+  `Send`). `user/tests` `threads` (`/api/exec?name=threads`): counting
+  under a lock held across yields, joins' codes, a sleeper, waits
+  timed out / refused / woken, detached, 100 in a row, 31 at once, a
+  turn there and back 14.7 us on the tablet (65 on the phone, whose
+  every call costs ~5 us). `examples/plasma`: a Rust thread counts
+  the primes under 3 million (216816, 45.6 s on the tablet, 25.9 on the phone) while the
+  plasma plays at its 58-59 frames a second, four counting under a
+  `Mutex`, three C threads summing, a thread that faults.
+  `user.ld`: `.data` on a page of its own even when empty (else
+  `.bss` met the constants' page: "segment ... Exists").
 - FreeType twice (process and kernel) or measuring by a call.
 - The rules in `CLAUDE.md` once switched: "the VM must stay memory-safe
   on any module" protects a process from itself only; kept anyway.

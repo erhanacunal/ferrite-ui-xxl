@@ -28,6 +28,16 @@ class Native {
     public static extern int Guard(Program program, bool letThrough);
     // `n` arrays made by the native while the VM collects: all kept
     public static extern int Churn(Program program, int n);
+    // a thread of the native's counting primes under `limit` beside the app
+    public static extern int StartPrimes(int limit);
+    // the primes it has found; negated once done
+    public static extern int Primes();
+    // `threads` threads counting `each` under a lock: the count
+    public static extern int Counted(int threads, int each);
+    // a thread of the native's that faults: the process ends
+    public static extern void ThreadCrash();
+    // 1 + ... + n by three threads of the C library's
+    public static extern int SumInThreads(int n);
 }
 
 // A virtual method a native calls (the receiver's class's runs).
@@ -62,7 +72,8 @@ class Picture : View {
 // library or, to compare, by the same code in the VM (the switch). The
 // buttons make the native fault or hang: the system ends the app (a
 // fault at once; a hang once it hasn't looked at its mail for 5 s).
-// Message 1 does what button `arg` does (0 crash, 1 hang, 2 the switch);
+// Message 1 does what button `arg` does (0 crash, 1 hang, 2 the switch,
+// 3 a native's thread that faults);
 // key q (or message 0) quits.
 class Program {
     int W = 256;
@@ -136,7 +147,9 @@ class Program {
         int now = Looper.Millis();
         if (now - started >= 1000) {
             string who = native ? "native" : "VM";
-            info.Text = $"{who}: {spent / frames} us a frame ({W} x {H}), {frames} frames a second";
+            int primes = Native.Primes();
+            string found = primes < 0 ? $"{-primes} primes, done" : $"{primes} primes so far";
+            info.Text = $"{who}: {spent / frames} us a frame, {frames} a second; thread: {found}";
             Debug.Log($"plasma: {who} {spent / frames} us a frame, {frames} frames in {now - started} ms");
             frames = 0;
             spent = 0;
@@ -153,6 +166,8 @@ class Program {
         } else if (what == 2) {
             // (its handler sets `native`)
             which.Checked = !which.Checked;
+        } else if (what == 3) {
+            Native.ThreadCrash();
         }
     }
 
@@ -192,6 +207,10 @@ class Program {
             Native.Count(this, "visits");
         }
         Debug.Log($"a native from the VM and a field back: {Debug.Micros() - t0} ns each");
+        t0 = Debug.Micros();
+        Debug.Log($"counted by 4 threads under a lock: {Native.Counted(4, 1000)} in {Debug.Micros() - t0} us");
+        Debug.Log($"summed by three C threads: {Native.SumInThreads(30000)}");
+        Debug.Log($"primes thread: {Native.StartPrimes(3000000)}");
     }
 
     void Main() {

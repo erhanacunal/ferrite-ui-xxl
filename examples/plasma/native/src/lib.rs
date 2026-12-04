@@ -11,8 +11,9 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
-use ferrite_ndk::{CallError, Env, Ref, Word};
+use ferrite_ndk::{CallError, Env, Ref, Word, thread};
 
 #[global_allocator]
 static HEAP: ferrite_ndk::Allocator = ferrite_ndk::Allocator;
@@ -207,4 +208,80 @@ pub extern "C" fn fr_PlasmaDemo_Native_Churn(env: &mut Env, program: Ref, n: i32
         return -1;
     }
     n
+}
+
+// Threads (docs/plan.md, step 11): a native's own, beside the app's looper; they take turns
+// on the process's core.
+
+/// Primes found so far by the background thread, and whether it is done.
+static PRIMES: AtomicI32 = AtomicI32::new(0);
+static PRIMES_DONE: AtomicBool = AtomicBool::new(false);
+
+/// `static extern int StartPrimes(int limit)`: a thread that counts the primes under `limit`
+/// (by trial division: seconds of work) while the app goes on; its id, or -1.
+#[unsafe(no_mangle)]
+pub extern "C" fn fr_PlasmaDemo_Native_StartPrimes(_env: &mut Env, limit: i32) -> i32 {
+    PRIMES.store(0, Ordering::Relaxed);
+    PRIMES_DONE.store(false, Ordering::Relaxed);
+    let worker = thread::spawn(move || {
+        let t0 = ferrite_ndk::sys::time_us();
+        let mut found = 0;
+        for n in 2..limit.max(2) {
+            if (2..).take_while(|d| d * d <= n).all(|d| n % d != 0) {
+                found += 1;
+                PRIMES.store(found, Ordering::Relaxed);
+            }
+        }
+        PRIMES_DONE.store(true, Ordering::Release);
+        ferrite_ndk::println!("primes: {found} under {limit} in {} ms (thread {})", (ferrite_ndk::sys::time_us() - t0) / 1000, thread::id());
+    });
+    // (nobody joins it: detached when the handle goes)
+    worker.map_or(-1, |w| w.id() as i32)
+}
+
+/// `static extern int Primes()`: the primes found so far; negated once the thread is done.
+#[unsafe(no_mangle)]
+pub extern "C" fn fr_PlasmaDemo_Native_Primes(_env: &mut Env) -> i32 {
+    let n = PRIMES.load(Ordering::Relaxed);
+    if PRIMES_DONE.load(Ordering::Acquire) { -n } else { n }
+}
+
+/// `static extern int Counted(int threads, int each)`: `threads` threads each adding 1 `each`
+/// times to a count under a lock (yielding now and then while they hold it), joined: the
+/// count, or -1.
+#[unsafe(no_mangle)]
+pub extern "C" fn fr_PlasmaDemo_Native_Counted(_env: &mut Env, threads: i32, each: i32) -> i32 {
+    static COUNT: thread::Mutex<i32> = thread::Mutex::new(0);
+    *COUNT.lock() = 0;
+    let handles: Vec<_> = (0..threads)
+        .map(|_| {
+            thread::spawn(move || {
+                for i in 0..each {
+                    let mut c = COUNT.lock();
+                    let v = *c;
+                    if i % 50 == 0 {
+                        thread::yield_now();
+                    }
+                    *c = v + 1;
+                }
+                thread::id()
+            })
+        })
+        .collect();
+    let mut ok = true;
+    for h in handles {
+        ok &= h.is_ok_and(|h| h.join().is_ok());
+    }
+    if ok { *COUNT.lock() } else { -1 }
+}
+
+/// `static extern void ThreadCrash()`: a thread of the native's writes where nothing is: the
+/// process ends, as when its first thread does.
+#[unsafe(no_mangle)]
+pub extern "C" fn fr_PlasmaDemo_Native_ThreadCrash(env: &mut Env) {
+    env.log("ThreadCrash: a thread writing to address 0");
+    let _ = thread::spawn(|| {
+        // SAFETY: none: the point is that the kernel stops this.
+        unsafe { core::ptr::write_volatile(core::ptr::null_mut::<u32>(), 2) };
+    });
 }

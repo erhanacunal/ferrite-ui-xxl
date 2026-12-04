@@ -135,4 +135,29 @@ void *memset(void *d, int c, size_t n);
 int memcmp(const void *a, const void *b, size_t n);
 size_t strlen(const char *s);
 
+/*
+ * Threads (docs/plan.md, step 11): the process's take turns on its core (one runs at a time).
+ * None may use an FrEnv: the VM is the thread's the native was called on (another that uses
+ * one ends the process). Errors are below 0: -11 the word wasn't expected, -110 timed out,
+ * -22 refused, -12 no room.
+ */
+/* a thread running f(arg) on a stack of `stack` bytes (0: 64 KiB): its id, or an error */
+int32_t ferrite_thread_create(int32_t (*f)(void *arg), void *arg, size_t stack);
+/* waits for its end: what f returned at *code (unless NULL); 0, or an error */
+int32_t ferrite_thread_join(uint32_t tid, int32_t *code);
+/* forgotten when it ends (never joined) */
+int32_t ferrite_thread_detach(uint32_t tid);
+/* the calling thread's (the process's first: 0) */
+uint32_t ferrite_thread_id(void);
+/* waits while *word is expected, until ferrite_wake or us µs (0xffffffff: no time) */
+int32_t ferrite_wait(const uint32_t *word, uint32_t expected, uint32_t us);
+/* wakes at most n threads waiting at word: how many */
+int32_t ferrite_wake(const uint32_t *word, uint32_t n);
+/* a lock in a word (0: free) */
+void ferrite_mutex_lock(uint32_t *m);
+void ferrite_mutex_unlock(uint32_t *m);
+void ferrite_sleep_us(uint32_t us);
+void ferrite_yield(void);
+uint64_t ferrite_time_us(void);
+
 #endif

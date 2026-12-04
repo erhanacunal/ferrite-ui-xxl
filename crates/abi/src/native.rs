@@ -64,6 +64,21 @@ pub const EXPORTS: &[&str] = &[
     "memset",
     "memcmp",
     "strlen",
+    // threads (step 11; none may use an `Env`): `ferrite_thread_create(f, arg, stack)`,
+    // `_join(tid, *code)`, `_detach(tid)`, `_id()`, `ferrite_wait(word, expected, us)`,
+    // `ferrite_wake(word, n)`, `ferrite_mutex_lock(word)` / `_unlock`, `ferrite_sleep_us`,
+    // `ferrite_yield`, `ferrite_time_us`
+    "ferrite_thread_create",
+    "ferrite_thread_join",
+    "ferrite_thread_detach",
+    "ferrite_thread_id",
+    "ferrite_wait",
+    "ferrite_wake",
+    "ferrite_mutex_lock",
+    "ferrite_mutex_unlock",
+    "ferrite_sleep_us",
+    "ferrite_yield",
+    "ferrite_time_us",
 ];
 
 /// What a native may ask of the VM during its call: each function takes the `Env` it was

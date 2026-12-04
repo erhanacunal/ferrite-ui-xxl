@@ -12,3 +12,6 @@ ferrite-abi = { path = "../../crates/abi" }
 default = ["panic-handler"]
 # a panic logged, then the process ended (exit code 101); off for a library with its own
 panic-handler = []
+# thread::spawn and JoinHandle (Box, Arc: build-std's alloc and a #[global_allocator], e.g.
+# ferrite_ndk::Allocator)
+alloc = []

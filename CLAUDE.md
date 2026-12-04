@@ -108,7 +108,7 @@ Working branch: `main`.
   target spec without frame pointers, build-std, `opt-level` 3: as fast
   as the kernel's code): `sys` (`ferrite-sys`: `_start`, the calls,
   `println!`, panics, the firmware's `divide.rs`; `user.ld`), `tests`
-  (`hello`, `spin`, `crash`), `rt` (`ferrite-rt`, Android's
+  (`hello`, `spin`, `crash`, `threads`), `rt` (`ferrite-rt`, Android's
   `app_process`: a VM's process; `BOOT` its modules and the framework's
   base image, the looper on `MAIL` / `SHOW` / `SLEEP` / `CALL` (`msg`
   bytes), a TLSF heap over pages it maps; `native.rs`: a module's
@@ -119,9 +119,12 @@ Working branch: `main`.
   by them), its `extern` methods bound and called by an AAPCS
   trampoline with the VM at hand (`Host::call_vm`: the `Env`'s calls
   run `Vm::invoke` with this runtime, 16 deep at most; handles kept,
-  `Vm::keep`)), `ndk` (`ferrite-ndk`, Android's NDK:
+  `Vm::keep`)), the runtime's heap under a futex lock, threads for C
+  (`ferrite_thread_create`, ...; an `Env` only on the thread it was
+  given on), `ndk` (`ferrite-ndk`, Android's NDK:
   `armv7a-ferrite-ndk.json`, the target a library is built for; `Env`'s
-  safe wrappers, `Allocator` for `alloc`; `include/ferrite.h` for C),
+  safe wrappers, `Allocator` for `alloc`, `thread` (`Mutex`; feature
+  `alloc`: `spawn`); `include/ferrite.h` for C),
   built by the firmware's
   `build.rs` (each package on its own: features) into `PROGRAMS` and
   `RUNTIME` (feature `user`).
@@ -198,6 +201,9 @@ Working branch: `main`.
   empty), `Space`, the ELF loader, the calls, the clocks' shared page,
   CPU1-2's tick while user code runs (the BSP's `hal::tick_irq` /
   `tick_enable`); `POST /api/exec?name=`;
+  a process's threads (`THREAD` ... `THREAD_ID`: taking turns on its
+  core, a futex's `WAIT` / `WAKE`; the first thread's the looper, the
+  ANR's, the mail's),
   `spawn_vm`: an app run by `RUNTIME` when `process.isolated` is on, a
   copy of the zygote (pid 0: the runtime with the framework linked,
   frozen at its `ZYGOTE` call; `Space::fork`, pages shared until

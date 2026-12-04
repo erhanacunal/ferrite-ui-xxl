@@ -39,8 +39,16 @@ pub const STACK_SIZE: usize = 256 * 1024;
 pub const LIBRARIES_START: usize = 0x3800_0000;
 /// Their end.
 pub const LIBRARIES_END: usize = 0x3C00_0000;
-/// What a process may map with [`call::MAP`] at most, in all.
+/// What a process may map with [`call::MAP`] at most, in all (its threads' stacks count).
 pub const MAP_LIMIT: usize = 256 * 1024 * 1024;
+/// Where the threads' stacks are ([`call::THREAD`]): thread `t`'s (1 to [`THREADS_MAX`] - 1)
+/// in the [`THREAD_SLOT`] bytes from `THREADS_START + t * THREAD_SLOT`, its top the slot's
+/// end, the slot's first page never mapped (a guard).
+pub const THREADS_START: usize = 0x3C00_0000;
+/// A thread's slot: its stack at most this less a page.
+pub const THREAD_SLOT: usize = 1 << 20;
+/// Threads a process may have at once, its first (0) too.
+pub const THREADS_MAX: usize = 32;
 
 /// The calls: their numbers (r7).
 pub mod call {
@@ -84,6 +92,30 @@ pub mod call {
     /// app's yet) is ready to be copied: it never returns in it; each copy, an app's process
     /// (docs/plan.md, step 7), returns from it with 0 and asks its own `BOOT`.
     pub const ZYGOTE: u32 = 14;
+
+    // Threads (docs/plan.md, step 11): a process's threads take turns on its core (one runs
+    // at a time; a call that waits lets the next run). Its first thread is 0; it ends the
+    // process when it ends, as `EXIT` from any thread does. A fault in any ends the process.
+
+    /// A new thread: r0 where it starts, r3 its stack's size (whole pages, at most
+    /// [`super::THREAD_SLOT`] less a page; mapped by the kernel at its slot, counted in
+    /// [`super::MAP_LIMIT`]), r1 and r2 its r0 and r1 (its `lr` 0: it ends by
+    /// [`THREAD_EXIT`]). Its id (1 to [`super::THREADS_MAX`] - 1).
+    pub const THREAD: u32 = 15;
+    /// Ends the calling thread: r0 its exit code (for [`JOIN`]). Doesn't return. Its stack
+    /// unmapped. The first thread's ends the process.
+    pub const THREAD_EXIT: u32 = 16;
+    /// Waits for thread r0 to end: its exit code. One joiner a thread; not a detached one.
+    pub const JOIN: u32 = 17;
+    /// Thread r0 forgotten when it ends (never joined).
+    pub const DETACH: u32 = 18;
+    /// Waits while the word at r0 (aligned) is r1, until [`WAKE`] for it or r2 µs pass
+    /// (`u32::MAX`: no time): 0 woken, [`super::Error::Again`] not r1, `TimedOut`.
+    pub const WAIT: u32 = 19;
+    /// Wakes at most r1 threads waiting at the word at r0: how many.
+    pub const WAKE: u32 = 20;
+    /// The calling thread's id.
+    pub const THREAD_ID: u32 = 21;
 }
 
 /// A page's access for [`call::MAP`] and [`call::PROTECT`]: read always; write or run, never
@@ -101,6 +133,8 @@ pub mod prot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
 pub enum Error {
+    /// [`call::WAIT`]: the word isn't what it was to be.
+    Again = -11,
     /// Too little memory, or more than the process may have.
     NoMemory = -12,
     /// An address the process can't read (or write, where the call writes).
@@ -111,17 +145,21 @@ pub enum Error {
     Invalid = -22,
     /// No such call.
     NoCall = -38,
+    /// [`call::WAIT`]: the time passed.
+    TimedOut = -110,
 }
 
 impl Error {
     /// The error a call's result is, if it is one.
     pub fn of(result: i32) -> Option<Error> {
         Some(match result {
+            -11 => Error::Again,
             -12 => Error::NoMemory,
             -14 => Error::Fault,
             -17 => Error::Exists,
             -22 => Error::Invalid,
             -38 => Error::NoCall,
+            -110 => Error::TimedOut,
             _ => return None,
         })
     }
@@ -214,7 +252,8 @@ impl Shared {
 }
 
 const _: () = assert!(size_of::<Shared>() <= PAGE_SIZE);
-const _: () = assert!(LIBRARIES_END <= STACK_TOP - STACK_SIZE - PAGE_SIZE);
+const _: () = assert!(LIBRARIES_END <= THREADS_START);
+const _: () = assert!(THREADS_START + THREADS_MAX * THREAD_SLOT <= STACK_TOP - STACK_SIZE - PAGE_SIZE);
 const _: () = assert!(STACK_TOP + PAGE_SIZE <= SHARED_VA && STACK_TOP - STACK_SIZE > USER_START);
 const _: () = assert!(STACK_TOP.is_multiple_of(PAGE_SIZE) && STACK_SIZE.is_multiple_of(PAGE_SIZE));
 

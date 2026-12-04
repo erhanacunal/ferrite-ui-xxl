@@ -29,7 +29,9 @@ SECTIONS
     /* (panic = "abort": unwinding tables only for what the prebuilt core carries) */
     .ARM.exidx : { *(.ARM.exidx .ARM.exidx.* .gnu.linkonce.armexidx.*) } :rodata
 
-    .data : ALIGN(4096)
+    /* (on a page of its own even when .data is empty: .bss starts there then) */
+    . = ALIGN(4096);
+    .data :
     {
         *(.data .data.*);
     } :data

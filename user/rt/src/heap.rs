@@ -1,12 +1,14 @@
 //! The runtime's allocator: TLSF (`rlsf`, as the kernel's) over pages the process maps
-//! ([`ferrite_sys::map`]) from [`START`] up, a piece at a time as it needs them. One thread:
-//! nothing to lock.
+//! ([`ferrite_sys::map`]) from [`START`] up, a piece at a time as it needs them. Its natives'
+//! threads allocate too (they take turns, but one may be stopped in the middle): a lock
+//! ([`Lock`]: a futex's, no call while nobody waits).
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ptr::{self, NonNull};
 
 use ferrite_sys::abi::{MAP_LIMIT, PAGE_SIZE, prot};
+use ferrite_sys::thread::Lock;
 
 type Pool = rlsf::Tlsf<'static, u32, u32, 26, 32>;
 
@@ -21,13 +23,13 @@ struct Heap {
     next: usize,
 }
 
-pub struct Allocator(UnsafeCell<Heap>);
+pub struct Allocator(UnsafeCell<Heap>, Lock);
 
-// SAFETY: a process of one thread, no interrupts in user mode: never two at once.
+// SAFETY: the heap is touched under the lock only.
 unsafe impl Sync for Allocator {}
 
 #[global_allocator]
-static HEAP: Allocator = Allocator(UnsafeCell::new(Heap { pool: Pool::new(), next: START }));
+static HEAP: Allocator = Allocator(UnsafeCell::new(Heap { pool: Pool::new(), next: START }), Lock::new());
 
 impl Heap {
     /// A piece mapped and given to the pool, big enough for `layout`.
@@ -50,26 +52,32 @@ impl Heap {
 // SAFETY: TLSF's blocks, of the layouts asked; `Sync` above.
 unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: one at a time (`Sync`'s reason).
+        self.1.lock();
+        // SAFETY: under the lock.
         let h = unsafe { &mut *self.0.get() };
         // (one piece at most a request: it is large enough)
-        if let Some(p) = h.pool.allocate(layout) {
-            return p.as_ptr();
-        }
-        if !h.grow(layout) {
-            return ptr::null_mut();
-        }
-        h.pool.allocate(layout).map_or(ptr::null_mut(), |p| p.as_ptr())
+        let p = match h.pool.allocate(layout) {
+            Some(p) => p.as_ptr(),
+            None if !h.grow(layout) => ptr::null_mut(),
+            None => h.pool.allocate(layout).map_or(ptr::null_mut(), |p| p.as_ptr()),
+        };
+        self.1.unlock();
+        p
     }
 
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
-        // SAFETY: as `alloc`'s; `block` one of its blocks with this alignment.
+        self.1.lock();
+        // SAFETY: under the lock; `block` one of its blocks with this alignment.
         unsafe { (*self.0.get()).pool.deallocate(NonNull::new_unchecked(block), layout.align()) };
+        self.1.unlock();
     }
 }
 
 /// Bytes of pages the heap has mapped.
 pub fn mapped() -> usize {
-    // SAFETY: as `alloc`'s.
-    unsafe { (*HEAP.0.get()).next - START }
+    HEAP.1.lock();
+    // SAFETY: under the lock.
+    let n = unsafe { (*HEAP.0.get()).next - START };
+    HEAP.1.unlock();
+    n
 }

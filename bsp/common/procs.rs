@@ -599,6 +599,14 @@ pub fn wait(pid: u32, t: Option<u64>) {
     }
 }
 
+/// Whether process `pid` has mail it hasn't taken (a message, its window's state changed), or
+/// is killed: its first thread, sleeping while another runs, is to run.
+pub fn pending(pid: u32) -> bool {
+    let mut s = SHARED.lock();
+    let killed = s.procs.iter().any(|p| p.pid == pid && p.kill);
+    killed || s.mailbox(pid).is_some_and(|b| !b.frozen && (!b.msgs.is_empty() || b.changed))
+}
+
 /// Whether waiting process `pid` is to run: a message or a kill came, or
 /// its window's state changed (otherwise `waker` is woken when one does).
 pub fn poll_wake(pid: u32, waker: &Waker) -> bool {

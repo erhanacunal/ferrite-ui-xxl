@@ -17,7 +17,7 @@
 //!   VM's after its instructions.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -678,18 +678,158 @@ struct Proc {
     pid: u32,
     name: String,
     space: Space,
+    /// the thread that runs (`tid`)'s registers; none while `running` is false
     context: Context,
+    tid: u32,
+    /// the running thread is detached
+    detached: bool,
+    /// whether a thread runs (`context`, `tid`): false while all wait
+    running: bool,
+    /// its other threads, in the order they take turns
+    others: VecDeque<Thread>,
     /// its time in user mode and in the kernel's answers to its calls
     busy_us: u64,
     /// its calls by number: how many, the MCT's counts in their answers
-    calls: [(u32, u64); 16],
+    calls: [(u32, u64); CALLS],
     /// a VM's process (the runtime): what the kernel keeps of it
     vm: Option<Box<VmProc>>,
 }
 
+/// Calls counted by number.
+const CALLS: usize = 32;
+
+/// A thread of a process that isn't running (docs/plan.md, step 11).
+struct Thread {
+    tid: u32,
+    context: Context,
+    state: State,
+    /// nobody joins it: forgotten when it ends
+    detached: bool,
+}
+
+/// What a thread that doesn't run waits for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// its turn
+    Run,
+    /// `SLEEP` until then (the first thread: or its mail)
+    Sleep(u64),
+    /// `WAIT` at a word until woken or then; since when (the first thread's: not responding)
+    Wait { addr: usize, until: u64, since: u64 },
+    /// `JOIN`: that thread's end; since when
+    Join { tid: u32, since: u64 },
+    /// ended with this code, until joined
+    Ended(i32),
+}
+
 impl Proc {
     fn new(pid: u32, name: String, space: Space, context: Context, vm: Option<VmProc>) -> Proc {
-        Proc { pid, name, space, context, busy_us: 0, calls: [(0, 0); 16], vm: vm.map(Box::new) }
+        Proc {
+            pid,
+            name,
+            space,
+            context,
+            tid: 0,
+            detached: false,
+            running: true,
+            others: VecDeque::new(),
+            busy_us: 0,
+            calls: [(0, 0); CALLS],
+            vm: vm.map(Box::new),
+        }
+    }
+
+    /// The running thread stops running (to wait for `state`, or its turn over): to the
+    /// back of the line.
+    fn park(&mut self, state: State) {
+        debug_assert!(self.running);
+        let context = core::mem::replace(&mut self.context, Context::new(0, 0));
+        self.others.push_back(Thread { tid: self.tid, context, state, detached: self.detached });
+        self.running = false;
+    }
+
+    /// What waited until `now` runs again (r0: a `WAIT`'s timeout, a `SLEEP`'s 0).
+    fn ripen(&mut self, now: u64) {
+        for t in &mut self.others {
+            match t.state {
+                State::Sleep(at) if at <= now => {
+                    (t.state, t.context.r[0]) = (State::Run, 0);
+                }
+                State::Wait { until, .. } if until <= now => {
+                    (t.state, t.context.r[0]) = (State::Run, Error::TimedOut as i32 as u32);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The first thread that may run, running; whether there was one.
+    fn pick(&mut self) -> bool {
+        debug_assert!(!self.running);
+        let Some(i) = self.others.iter().position(|t| t.state == State::Run) else {
+            return false;
+        };
+        let t = self.others.remove(i).expect("found");
+        (self.context, self.tid, self.detached, self.running) = (t.context, t.tid, t.detached, true);
+        true
+    }
+
+    /// Its turn over: the next that may run runs, if another may.
+    fn rotate(&mut self) {
+        if self.others.iter().any(|t| t.state == State::Run) {
+            self.park(State::Run);
+            self.pick();
+        }
+    }
+
+    /// While none runs: until when it waits (MAX: no time), and whether its mail wakes it (its
+    /// first thread sleeps); the first thread waiting for another past [`ANR_US`] counts.
+    fn wait_until(&self) -> (u64, bool) {
+        let (mut until, mut mail) = (u64::MAX, false);
+        for t in &self.others {
+            match t.state {
+                State::Sleep(at) => {
+                    until = until.min(at);
+                    mail |= t.tid == 0;
+                }
+                State::Wait { until: u, since, .. } => {
+                    until = until.min(u);
+                    if t.tid == 0 {
+                        until = until.min(since.saturating_add(ANR_US));
+                    }
+                }
+                State::Join { since, .. } if t.tid == 0 => until = until.min(since.saturating_add(ANR_US)),
+                _ => {}
+            }
+        }
+        (until, mail)
+    }
+
+    /// Its first thread waiting for another (a word, a join) past [`ANR_US`] at `now`: why
+    /// it isn't responding.
+    fn stuck(&self, now: u64) -> Option<String> {
+        let t = self.others.iter().find(|t| t.tid == 0 && self.vm.as_ref().is_some_and(|v| v.zygote.is_none()))?;
+        let since = match t.state {
+            State::Wait { since, .. } | State::Join { since, .. } => since,
+            _ => return None,
+        };
+        (now.saturating_sub(since) >= ANR_US).then(|| {
+            format!(
+                "not responding: {} s waiting for another thread (at {:#010x}{})",
+                ANR_US / 1_000_000,
+                t.context.pc,
+                in_library(self, t.context.pc)
+            )
+        })
+    }
+
+    /// Woken by its mail: its first thread, if it sleeps, runs.
+    fn mail_came(&mut self) {
+        for t in &mut self.others {
+            if t.tid == 0 && matches!(t.state, State::Sleep(_)) {
+                (t.state, t.context.r[0]) = (State::Run, 0);
+            }
+        }
     }
 }
 
@@ -755,6 +895,8 @@ enum Then {
     Fail(String),
     /// the zygote ready to be copied
     Zygote,
+    /// the thread that called waits (parked): another runs, or the process waits
+    Block,
 }
 
 #[embassy_executor::task(pool_size = 17)]
@@ -790,17 +932,52 @@ async fn task(start: Start, at: usize) {
             turn = mct.count();
             continue;
         }
+        // its threads all wait: until one may run (its time, its mail, another's call can't:
+        // none runs)
+        if !p.running {
+            let now = Instant::now().as_micros();
+            p.ripen(now);
+            if procs::pending(p.pid) {
+                p.mail_came();
+            }
+            if !p.pick() {
+                if let Some(why) = p.stuck(now) {
+                    break why;
+                }
+                if p.others.iter().all(|t| matches!(t.state, State::Ended(_))) {
+                    break String::from("its threads all ended");
+                }
+                tick_off();
+                if zygote.is_none() && procs::progress(p.pid, p.vm.as_ref().map_or(0, |v| v.steps), p.busy_us) {
+                    break String::from("killed");
+                }
+                let (until, mail) = p.wait_until();
+                if mail {
+                    procs::wait(p.pid, Some(until));
+                    wake(p.pid, until).await;
+                    procs::wait(p.pid, None);
+                    p.mail_came();
+                } else {
+                    // (a kill seen within 100 ms: `progress` above)
+                    let t = until.min(now + 100_000);
+                    Timer::at(Instant::from_micros(t)).await;
+                }
+                turn = mct.count();
+                continue;
+            }
+        }
         tick_on();
         p.space.table.activate();
         let t0 = mct.count();
         let exit = user::enter(&mut p.context);
         let now = mct.count();
         p.busy_us += us(now - t0);
-        if let Some(vm) = p.vm.as_deref_mut() {
+        // (the first thread's: the one that looks at the mail)
+        if let Some(vm) = p.vm.as_deref_mut().filter(|_| p.tid == 0) {
             vm.quiet_us += us(now - t0);
         }
         let then = match exit {
-            Exit::Interrupt if p.vm.as_ref().is_some_and(|v| v.zygote.is_none() && v.quiet_us > ANR_US) => {
+            Exit::Interrupt if p.tid == 0 && p.vm.as_ref().is_some_and(|v| v.zygote.is_none() && v.quiet_us > ANR_US) => {
                 Then::Fail(format!(
                     "not responding: {} s without looking at its mail (at {:#010x}{})",
                     ANR_US / 1_000_000,
@@ -816,7 +993,7 @@ async fn task(start: Start, at: usize) {
                 }
             }
             Exit::Call => {
-                let n = (p.context.r[7] as usize).min(15);
+                let n = (p.context.r[7] as usize).min(CALLS - 1);
                 let then = answer(&mut p);
                 let t = mct.count() - now;
                 p.busy_us += us(t);
@@ -835,8 +1012,9 @@ async fn task(start: Start, at: usize) {
                     FaultKind::Data if f.write() => "data abort (write)",
                     FaultKind::Data => "data abort (read)",
                 };
+                let thread = if p.tid == 0 { String::new() } else { format!(" in thread {}", p.tid) };
                 break format!(
-                    "{kind} at {:#010x}{}, address {:#010x}, status {:#x}",
+                    "{kind}{thread} at {:#010x}{}, address {:#010x}, status {:#x}",
                     f.pc,
                     in_library(&p, f.pc),
                     f.address,
@@ -849,20 +1027,28 @@ async fn task(start: Start, at: usize) {
             Then::Exit(code) => break format!("exit {code}"),
             Then::Fail(why) => break why,
             Then::Zygote => break String::from("zygote"),
-            Then::Yield | Then::Sleep(_) => {}
+            // (another of its threads runs, if one may, else it waits above)
+            Then::Block => continue,
+            Then::Sleep(t) => {
+                p.park(State::Sleep(t));
+                continue;
+            }
+            Then::Yield => {}
         }
         tick_off();
         if zygote.is_none() && procs::progress(p.pid, p.vm.as_ref().map_or(0, |v| v.steps), p.busy_us) {
             break String::from("killed");
         }
-        match then {
-            Then::Sleep(t) => {
-                procs::wait(p.pid, Some(t));
-                wake(p.pid, t).await;
-                procs::wait(p.pid, None);
+        // its turn over: the next of its threads (its first if its mail came), after the
+        // core's other tasks
+        if !p.others.is_empty() {
+            p.ripen(Instant::now().as_micros());
+            if procs::pending(p.pid) {
+                p.mail_came();
             }
-            _ => yield_now().await,
+            p.rotate();
         }
+        yield_now().await;
         turn = mct.count();
     };
     tick_off();
@@ -879,6 +1065,14 @@ async fn task(start: Start, at: usize) {
             return;
         }
         p.context.r[0] = 0;
+        if !p.others.is_empty() {
+            drop(z);
+            say!("zygote: it has threads; the apps start without it");
+            if ours {
+                *ZYGOTE.lock() = ZygoteState::Failed(key);
+            }
+            return;
+        }
         let pages = p.space.pages.len();
         let zy = Zygote { key, pages: core::mem::take(&mut p.space.pages), context: p.context.clone(), mapped: p.space.mapped };
         if ours {
@@ -1026,6 +1220,134 @@ fn answer_vm(p: &mut Proc, n: u32) -> Option<(u32, Then)> {
     })
 }
 
+/// A thread's call (`THREAD`, `THREAD_EXIT`, `JOIN`, `DETACH`, `WAIT`, `WAKE`,
+/// `THREAD_ID`): what next (its r0 set, or the thread parked: `Then::Block`); None: not one.
+fn answer_thread(p: &mut Proc, n: u32) -> Option<Then> {
+    let r = p.context.r;
+    let err = |e: Error| e as i32 as u32;
+    let now = Instant::now().as_micros();
+    let r0 = match n {
+        call::THREAD => {
+            let (entry, size) = (r[0], r[3] as usize);
+            let tid = (1..abi::THREADS_MAX as u32).find(|&t| !p.others.iter().any(|o| o.tid == t) && p.tid != t);
+            let ok = size > 0 && size.is_multiple_of(PAGE) && size < abi::THREAD_SLOT;
+            match (tid, ok) {
+                (_, false) => err(Error::Invalid),
+                (None, _) => err(Error::NoMemory),
+                (Some(_), _) if p.space.mapped + size > abi::MAP_LIMIT => err(Error::NoMemory),
+                (Some(tid), true) => {
+                    let top = abi::THREADS_START + (tid as usize + 1) * abi::THREAD_SLOT;
+                    match p.space.map_new(top - size..top, Access::WRITE) {
+                        Err(e) => err(e),
+                        Ok(()) => {
+                            p.space.mapped += size;
+                            let mut context = Context::new(entry, top as u32);
+                            (context.r[0], context.r[1]) = (r[1], r[2]);
+                            p.others.push_back(Thread { tid, context, state: State::Run, detached: false });
+                            tid
+                        }
+                    }
+                }
+            }
+        }
+        call::THREAD_EXIT if p.tid == 0 => return Some(Then::Exit(r[0] as i32)),
+        call::THREAD_EXIT => {
+            let (tid, code) = (p.tid, r[0] as i32);
+            // its stack gone (what it mapped stays the process's)
+            let top = abi::THREADS_START + (tid as usize + 1) * abi::THREAD_SLOT;
+            let stack = top - abi::THREAD_SLOT + PAGE..top;
+            let had = stack.clone().step_by(PAGE).filter(|va| p.space.pages.contains_key(va)).count() * PAGE;
+            p.space.unmap(stack);
+            p.space.mapped = p.space.mapped.saturating_sub(had);
+            let detached = p.detached;
+            p.park(State::Ended(code));
+            let mut joined = false;
+            for t in &mut p.others {
+                if matches!(t.state, State::Join { tid: j, .. } if j == tid) {
+                    (t.state, t.context.r[0]) = (State::Run, code as u32);
+                    joined = true;
+                }
+            }
+            if joined || detached {
+                p.others.retain(|t| t.tid != tid);
+            }
+            return Some(Then::Block);
+        }
+        call::JOIN => {
+            let tid = r[0];
+            let joined = p.others.iter().any(|t| matches!(t.state, State::Join { tid: j, .. } if j == tid));
+            match p.others.iter().find(|t| t.tid == tid) {
+                Some(t) if t.detached || joined => err(Error::Invalid),
+                Some(t) => match t.state {
+                    State::Ended(code) => {
+                        p.others.retain(|t| t.tid != tid);
+                        code as u32
+                    }
+                    _ => {
+                        p.park(State::Join { tid, since: now });
+                        return Some(Then::Block);
+                    }
+                },
+                None => err(Error::Invalid),
+            }
+        }
+        call::DETACH => {
+            let tid = r[0];
+            if tid == p.tid {
+                p.detached = true;
+                0
+            } else {
+                match p.others.iter_mut().find(|t| t.tid == tid) {
+                    None => err(Error::Invalid),
+                    Some(t) if matches!(t.state, State::Ended(_)) => {
+                        p.others.retain(|t| t.tid != tid);
+                        0
+                    }
+                    Some(t) => {
+                        t.detached = true;
+                        0
+                    }
+                }
+            }
+        }
+        call::WAIT => {
+            let (addr, expected, us) = (r[0] as usize, r[1], r[2]);
+            if !addr.is_multiple_of(4) {
+                err(Error::Invalid)
+            } else {
+                match p.space.copy_in(addr, 4) {
+                    Err(e) => err(e),
+                    Ok(w) if u32::from_le_bytes([w[0], w[1], w[2], w[3]]) != expected => err(Error::Again),
+                    Ok(_) => {
+                        let until = if us == u32::MAX { u64::MAX } else { now + u64::from(us) };
+                        p.park(State::Wait { addr, until, since: now });
+                        return Some(Then::Block);
+                    }
+                }
+            }
+        }
+        call::WAKE => {
+            let (addr, mut n) = (r[0] as usize, r[1]);
+            let mut woken = 0;
+            for t in &mut p.others {
+                if n == 0 {
+                    break;
+                }
+                if matches!(t.state, State::Wait { addr: a, .. } if a == addr) {
+                    (t.state, t.context.r[0]) = (State::Run, 0);
+                    n -= 1;
+                    woken += 1;
+                }
+            }
+            woken
+        }
+        call::THREAD_ID => p.tid,
+        _ => return None,
+    };
+    p.context.r[0] = r0;
+    Some(Then::Go)
+}
+
 /// The call in `p`'s registers answered (r0, r1): what next.
 fn answer(p: &mut Proc) -> Then {
     let r = p.context.r;
@@ -1036,6 +1358,9 @@ fn answer(p: &mut Proc) -> Then {
     };
     if let Some((r0, then)) = answer_vm(p, r[7]) {
         p.context.r[0] = r0;
+        return then;
+    }
+    if let Some(then) = answer_thread(p, r[7]) {
         return then;
     }
     let (mut r0, mut r1, mut then) = (0, r[1], Then::Go);
@@ -1069,6 +1394,10 @@ fn answer(p: &mut Proc) -> Then {
             r0 = ok((|| {
                 let range = pages(a0, a1)?;
                 let access = access(a2).ok_or(Error::Invalid)?;
+                let threads = abi::THREADS_START..abi::THREADS_START + abi::THREADS_MAX * abi::THREAD_SLOT;
+                if range.start < threads.end && threads.start < range.end {
+                    return Err(Error::Invalid);
+                }
                 if p.space.mapped + a1 > abi::MAP_LIMIT {
                     return Err(Error::NoMemory);
                 }

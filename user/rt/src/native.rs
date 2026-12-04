@@ -485,8 +485,21 @@ const ENV: abi::Env = abi::Env {
 ///
 /// `env` is the one [`call`] gave (the first field of its `Ctx`), during the call.
 unsafe fn ctx<'a>(env: *mut abi::Env) -> &'a mut Ctx<'a> {
+    // (a native's own thread, with an `Env` it kept: the VM is the first thread's alone)
+    if !on_first_thread() {
+        crate::end("a native used its Env on another thread than the one it was called on".into(), 0);
+    }
     // SAFETY: the caller's; `Ctx` is `repr(C)` with the `Env` first.
     unsafe { &mut *env.cast::<Ctx>() }
+}
+
+/// Whether the process's first thread runs this (its stack is the program's: a thread's is in
+/// its slot, `ferrite_abi::THREADS_START`).
+fn on_first_thread() -> bool {
+    let sp: usize;
+    // SAFETY: reads the stack pointer.
+    unsafe { core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags)) };
+    (ferrite_abi::STACK_TOP - ferrite_abi::STACK_SIZE..ferrite_abi::STACK_TOP).contains(&sp)
 }
 
 /// `len` bytes at `p` (a native's), if any.
@@ -650,9 +663,9 @@ unsafe extern "C" fn env_throw(env: *mut abi::Env, utf8: *const u8, len: i32) {
     c.pending = give(c, e);
 }
 
-unsafe extern "C" fn env_log(_env: *mut abi::Env, utf8: *const u8, len: i32) {
-    // SAFETY: called by a native with its bytes.
-    let b = unsafe { bytes_at(utf8, len) };
+unsafe extern "C" fn env_log(env: *mut abi::Env, utf8: *const u8, len: i32) {
+    // SAFETY: called by a native with its Env and its bytes (`ctx`: on its thread).
+    let (_, b) = unsafe { (ctx(env), bytes_at(utf8, len)) };
     crate::CLIENT.log(0, &String::from_utf8_lossy(b));
 }
 
@@ -841,6 +854,17 @@ pub fn exported(name: &str) -> Option<u32> {
         "memset" => memset as *const () as usize,
         "memcmp" => memcmp as *const () as usize,
         "strlen" => strlen as *const () as usize,
+        "ferrite_thread_create" => thread_create as *const () as usize,
+        "ferrite_thread_join" => thread_join as *const () as usize,
+        "ferrite_thread_detach" => thread_detach as *const () as usize,
+        "ferrite_thread_id" => thread_id as *const () as usize,
+        "ferrite_wait" => futex_wait as *const () as usize,
+        "ferrite_wake" => futex_wake as *const () as usize,
+        "ferrite_mutex_lock" => mutex_lock as *const () as usize,
+        "ferrite_mutex_unlock" => mutex_unlock as *const () as usize,
+        "ferrite_sleep_us" => sleep_us as *const () as usize,
+        "ferrite_yield" => yield_now as *const () as usize,
+        "ferrite_time_us" => time_us as *const () as usize,
         _ => return None,
     };
     Some(f as u32)
@@ -969,4 +993,105 @@ extern "C" fn c_aligned_alloc(align: usize, size: usize) -> *mut u8 {
         return core::ptr::null_mut();
     }
     c_alloc(size, align)
+}
+
+// Threads for natives (docs/plan.md, step 11): the kernel's calls (`ferrite_sys::thread`) for
+// C. A thread starts at `thread_start`, which runs the native's function and ends with its
+// result. None of them may use an `Env` (the VM is the first thread's).
+
+/// A thread's first function: `f(arg)`, then its end with what it returned.
+extern "C" fn thread_start(f: u32, arg: u32) -> ! {
+    // SAFETY: the function `thread_create` was given, as its declaration says.
+    let f: extern "C" fn(*mut u8) -> i32 = unsafe { core::mem::transmute(f as usize) };
+    ferrite_sys::thread::exit(f(arg as *mut u8))
+}
+
+/// A new thread running `f(arg)` on a stack of `stack` bytes (0: 64 KiB; whole pages): its
+/// id, or an error (below 0).
+extern "C" fn thread_create(f: extern "C" fn(*mut u8) -> i32, arg: *mut u8, stack: usize) -> i32 {
+    let stack = if stack == 0 { ferrite_sys::thread::STACK } else { stack.next_multiple_of(PAGE_SIZE) };
+    match ferrite_sys::thread::spawn_raw(thread_start, f as usize as u32, arg as u32, stack) {
+        Ok(t) => t as i32,
+        Err(e) => e as i32,
+    }
+}
+
+/// Waits for thread `tid` to end: its result at `code` (unless null); 0, or an error.
+///
+/// # Safety
+///
+/// `code` null or the native's place for it.
+unsafe extern "C" fn thread_join(tid: u32, code: *mut i32) -> i32 {
+    match ferrite_sys::thread::join(tid) {
+        Ok(c) => {
+            if !code.is_null() {
+                // SAFETY: the caller's.
+                unsafe { *code = c };
+            }
+            0
+        }
+        Err(e) => e as i32,
+    }
+}
+
+extern "C" fn thread_detach(tid: u32) -> i32 {
+    ferrite_sys::thread::detach(tid).map_or_else(|e| e as i32, |()| 0)
+}
+
+extern "C" fn thread_id() -> u32 {
+    ferrite_sys::thread::id()
+}
+
+/// Waits while the word at `addr` is `expected`, until woken or `us` µs (`u32::MAX`: no
+/// time): 0, or an error (`Again`, `TimedOut`).
+///
+/// # Safety
+///
+/// `addr` a word of the native's, aligned.
+unsafe extern "C" fn futex_wait(addr: *const u32, expected: u32, us: u32) -> i32 {
+    // SAFETY: the caller's; a word read by the kernel, changed by threads as atomics.
+    let word = unsafe { core::sync::atomic::AtomicU32::from_ptr(addr.cast_mut()) };
+    let us = (us != u32::MAX).then_some(us);
+    ferrite_sys::thread::wait(word, expected, us).map_or_else(|e| e as i32, |()| 0)
+}
+
+/// Wakes at most `n` threads waiting at `addr`: how many.
+///
+/// # Safety
+///
+/// As [`futex_wait`]'s.
+unsafe extern "C" fn futex_wake(addr: *const u32, n: u32) -> i32 {
+    // SAFETY: as `futex_wait`'s.
+    let word = unsafe { core::sync::atomic::AtomicU32::from_ptr(addr.cast_mut()) };
+    ferrite_sys::thread::wake(word, n) as i32
+}
+
+/// A lock at the word `m` (0 when free): taken.
+///
+/// # Safety
+///
+/// As [`futex_wait`]'s; the word only ever a lock's.
+unsafe extern "C" fn mutex_lock(m: *mut u32) {
+    // SAFETY: the caller's: `Lock` is its word.
+    unsafe { (*m.cast::<ferrite_sys::thread::Lock>()).lock() }
+}
+
+/// # Safety
+///
+/// As [`mutex_lock`]'s, held by the caller.
+unsafe extern "C" fn mutex_unlock(m: *mut u32) {
+    // SAFETY: as `mutex_lock`'s.
+    unsafe { (*m.cast::<ferrite_sys::thread::Lock>()).unlock() }
+}
+
+extern "C" fn sleep_us(us: u32) {
+    ferrite_sys::sleep_us(u64::from(us));
+}
+
+extern "C" fn yield_now() {
+    ferrite_sys::yield_now();
+}
+
+extern "C" fn time_us() -> u64 {
+    ferrite_sys::time_us()
 }

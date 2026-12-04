@@ -9,6 +9,8 @@
 #[path = "../../../bsp/exynos4412/src/divide.rs"]
 mod divide;
 
+pub mod thread;
+
 pub use ferrite_abi as abi;
 
 use abi::{Clocks, Error, Shared, call};
