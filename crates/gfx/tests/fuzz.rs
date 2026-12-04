@@ -30,7 +30,19 @@ impl Rng {
     /// A coordinate: mostly on a small screen, sometimes anything at all.
     fn f(&mut self) -> f32 {
         match self.below(12) {
-            0 => [f32::MAX, -f32::MAX, 1e30, -1e30, 1e9, -1e9, 1e-30, 0.0, f32::NAN, f32::INFINITY, 65536.0][self.below(11) as usize],
+            0 => [
+                f32::MAX,
+                -f32::MAX,
+                1e30,
+                -1e30,
+                1e9,
+                -1e9,
+                1e-30,
+                0.0,
+                f32::NAN,
+                f32::INFINITY,
+                65536.0,
+            ][self.below(11) as usize],
             1 => f32::from_bits(self.next() as u32),
             _ => self.below(200) as f32 - 50.0 + self.below(100) as f32 / 100.0,
         }
@@ -89,10 +101,22 @@ fn words(r: &mut Rng, images: usize, nodes: u32) -> Vec<u32> {
         out.push(o);
         match o {
             op::CLEAR => out.push(r.color()),
-            op::FILL_RECT => out.extend([r.i() as u32, r.i() as u32, r.i() as u32, r.i() as u32, r.color()]),
+            op::FILL_RECT => out.extend([
+                r.i() as u32,
+                r.i() as u32,
+                r.i() as u32,
+                r.i() as u32,
+                r.color(),
+            ]),
             op::TEXT => {
-                let px = if r.chance(4) { r.i() } else { 4 + r.below(60) as i32 };
-                let text: String = (0..r.below(20)).map(|_| char::from_u32(0x20 + r.below(0x3000) as u32).unwrap_or('x')).collect();
+                let px = if r.chance(4) {
+                    r.i()
+                } else {
+                    4 + r.below(60) as i32
+                };
+                let text: String = (0..r.below(20))
+                    .map(|_| char::from_u32(0x20 + r.below(0x3000) as u32).unwrap_or('x'))
+                    .collect();
                 let b = text.as_bytes();
                 out.extend([r.i() as u32, r.i() as u32, px as u32, r.color()]);
                 out.push(if r.chance(20) { r.n() } else { b.len() as u32 });
@@ -102,18 +126,43 @@ fn words(r: &mut Rng, images: usize, nodes: u32) -> Vec<u32> {
                     out.push(u32::from_le_bytes(x));
                 }
             }
-            op::IMAGE => out.extend([r.below(images as u64 + 2) as u32, r.i() as u32, r.i() as u32, r.i() as u32, r.i() as u32]),
+            op::IMAGE => out.extend([
+                r.below(images as u64 + 2) as u32,
+                r.i() as u32,
+                r.i() as u32,
+                r.i() as u32,
+                r.i() as u32,
+            ]),
             op::SAVE | op::RESTORE => {}
-            op::CLIP_RECT | op::RECT | op::OVAL | op::LINE => out.extend([fw(r.f()), fw(r.f()), fw(r.f()), fw(r.f())]),
+            op::CLIP_RECT | op::RECT | op::OVAL | op::LINE => {
+                out.extend([fw(r.f()), fw(r.f()), fw(r.f()), fw(r.f())])
+            }
             op::CONCAT => {
                 for _ in 0..6 {
-                    let v = if r.chance(3) { r.f() } else { [1.0, 0.0, 0.0, 1.0, 0.0, 0.0][r.below(6) as usize] + r.below(3) as f32 * 0.5 };
+                    let v = if r.chance(3) {
+                        r.f()
+                    } else {
+                        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0][r.below(6) as usize]
+                            + r.below(3) as f32 * 0.5
+                    };
                     out.push(fw(v));
                 }
             }
-            op::PAINT => out.extend([r.color(), r.below(64) as u32, fw(if r.chance(3) { r.f() } else { r.below(8) as f32 })]),
+            op::PAINT => out.extend([
+                r.color(),
+                r.below(64) as u32,
+                fw(if r.chance(3) {
+                    r.f()
+                } else {
+                    r.below(8) as f32
+                }),
+            ]),
             op::SHADER => {
-                let n = if r.chance(10) { r.n() } else { r.below(6) as u32 };
+                let n = if r.chance(10) {
+                    r.n()
+                } else {
+                    r.below(6) as u32
+                };
                 out.push(n);
                 if n > 0 {
                     out.extend([fw(r.f()), fw(r.f()), fw(r.f()), fw(r.f())]);
@@ -122,10 +171,29 @@ fn words(r: &mut Rng, images: usize, nodes: u32) -> Vec<u32> {
                     }
                 }
             }
-            op::ROUND_RECT => out.extend([fw(r.f()), fw(r.f()), fw(r.f()), fw(r.f()), fw(r.f()), fw(r.f())]),
-            op::ARC => out.extend([fw(r.f()), fw(r.f()), fw(r.f()), fw(r.f()), fw(r.f()), fw(r.f()), r.below(2) as u32]),
+            op::ROUND_RECT => out.extend([
+                fw(r.f()),
+                fw(r.f()),
+                fw(r.f()),
+                fw(r.f()),
+                fw(r.f()),
+                fw(r.f()),
+            ]),
+            op::ARC => out.extend([
+                fw(r.f()),
+                fw(r.f()),
+                fw(r.f()),
+                fw(r.f()),
+                fw(r.f()),
+                fw(r.f()),
+                r.below(2) as u32,
+            ]),
             op::PATH | op::CLIP_PATH => path(r, &mut out),
-            op::CONCAT..=op::NODE if o == op::NODE => out.push(if r.chance(10) { r.n() } else { 1 + r.below(u64::from(nodes) + 1) as u32 }),
+            op::CONCAT..=op::NODE if o == op::NODE => out.push(if r.chance(10) {
+                r.n()
+            } else {
+                1 + r.below(u64::from(nodes) + 1) as u32
+            }),
             _ => {}
         }
     }
@@ -144,7 +212,13 @@ fn frame(r: &mut Rng) -> List {
     for id in 1..=n {
         // (a node's list may name any node: itself, its parent)
         let list = Arc::new(List::of(words(r, images.len(), n), images.clone()));
-        let side = |r: &mut Rng| if r.chance(6) { r.i() } else { r.below(120) as i32 };
+        let side = |r: &mut Rng| {
+            if r.chance(6) {
+                r.i()
+            } else {
+                r.below(120) as i32
+            }
+        };
         let mut node = Node::new(list, r.i(), r.i(), side(r), side(r), r.chance(2));
         node.alpha = r.below(256) as u8;
         node.layer = r.chance(2);
@@ -177,24 +251,53 @@ fn play_all(f: &List) {
     let mut gpu = Scratch::default();
     let mut draws = 0usize;
     let mut count = |_: Draw<'_>| draws += 1;
-    for l in f.layers_to_play(Of::Frame { width: w, height: h }, &mut gpu) {
+    for l in f.layers_to_play(
+        Of::Frame {
+            width: w,
+            height: h,
+        },
+        &mut gpu,
+    ) {
         let mut own = Scratch::default();
         for c in f.clips_to_play(Of::Layer(&l), &mut own) {
             f.render_clip(&c, &mut Scratch::default(), &mut count);
         }
         f.render_layer(&l, &mut own, &mut count);
-        f.set_layer(&l, &mut gpu, Arc::new(Image::elsewhere(l.width.max(1) as u32, l.height.max(1) as u32)));
+        f.set_layer(
+            &l,
+            &mut gpu,
+            Arc::new(Image::elsewhere(
+                l.width.max(1) as u32,
+                l.height.max(1) as u32,
+            )),
+        );
     }
-    for c in f.clips_to_play(Of::Frame { width: w, height: h }, &mut gpu) {
+    for c in f.clips_to_play(
+        Of::Frame {
+            width: w,
+            height: h,
+        },
+        &mut gpu,
+    ) {
         f.render_clip(&c, &mut Scratch::default(), &mut count);
-        f.set_clip(&c, &mut gpu, Arc::new(Image::elsewhere((c.rect.x1 - c.rect.x0).max(1) as u32, (c.rect.y1 - c.rect.y0).max(1) as u32)));
+        f.set_clip(
+            &c,
+            &mut gpu,
+            Arc::new(Image::elsewhere(
+                (c.rect.x1 - c.rect.x0).max(1) as u32,
+                (c.rect.y1 - c.rect.y0).max(1) as u32,
+            )),
+        );
     }
     f.render(w, h, &mut gpu, &mut count);
 }
 
 #[test]
 fn random_lists_play_safely() {
-    let rounds: u64 = std::env::var("FUZZ_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(400);
+    let rounds: u64 = std::env::var("FUZZ_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(400);
     // (the font loaded first: not a frame's time)
     let mut warm = List::new();
     warm.text(0, 20, 20, 0xff00_0000, "warm");
@@ -216,7 +319,10 @@ fn random_lists_play_safely() {
             if only.is_some() {
                 eprintln!("frame {:?}", f.ops().collect::<Vec<_>>());
                 for (id, n) in f.nodes() {
-                    eprintln!("node {id}: {},{} {}x{} clip {} layer {} alpha {} {:?}", n.x, n.y, n.width, n.height, n.clip, n.layer, n.alpha, n.matrix);
+                    eprintln!(
+                        "node {id}: {},{} {}x{} clip {} layer {} alpha {} {:?}",
+                        n.x, n.y, n.width, n.height, n.clip, n.layer, n.alpha, n.matrix
+                    );
                     eprintln!("  {:?}", n.list.ops().collect::<Vec<_>>());
                 }
             }
@@ -231,12 +337,20 @@ fn random_lists_play_safely() {
     }
     println!("slowest: seed {} in {:?}", slowest.1, slowest.0);
     // (debug build: a frame of this size plays in well under that)
-    assert!(slowest.0 < Duration::from_secs(5), "seed {} took {:?}", slowest.1, slowest.0);
+    assert!(
+        slowest.0 < Duration::from_secs(5),
+        "seed {} took {:?}",
+        slowest.1,
+        slowest.0
+    );
 }
 
 #[test]
 fn broken_frames_are_refused_or_play_safely() {
-    let rounds: u64 = std::env::var("FUZZ_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(400);
+    let rounds: u64 = std::env::var("FUZZ_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(400);
     for seed in 1..=rounds {
         let mut r = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
         let mut words = Encoder::default().encode(&frame(&mut r));
@@ -248,7 +362,11 @@ fn broken_frames_are_refused_or_play_safely() {
                 _ => r.next() as u32,
             };
         }
-        let cut = if r.chance(4) { r.below(words.len() as u64) as usize } else { words.len() };
+        let cut = if r.chance(4) {
+            r.below(words.len() as u64) as usize
+        } else {
+            words.len()
+        };
         let ok = std::panic::catch_unwind(|| {
             if let Ok(f) = Decoder::default().decode(&words[..cut]) {
                 play_all(&f);
@@ -263,7 +381,9 @@ fn broken_frames_are_refused_or_play_safely() {
 fn bisect_seed() {
     let seed: u64 = std::env::var("FUZZ_SEED").unwrap().parse().unwrap();
     let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    let f = Decoder::default().decode(&Encoder::default().encode(&frame(&mut r))).unwrap();
+    let f = Decoder::default()
+        .decode(&Encoder::default().encode(&frame(&mut r)))
+        .unwrap();
     let mut warm = List::new();
     warm.text(0, 20, 20, 0xff00_0000, "warm");
     play_all(&warm);
@@ -291,7 +411,8 @@ fn bisect_seed() {
             }
             Some(id) => {
                 let mut nodes = f.nodes().clone();
-                nodes.get_mut(&id).unwrap().list = Arc::new(List::of(words[..n].to_vec(), of.images().to_vec()));
+                nodes.get_mut(&id).unwrap().list =
+                    Arc::new(List::of(words[..n].to_vec(), of.images().to_vec()));
                 let mut one = f.clone();
                 one.set_nodes(nodes);
                 one
@@ -300,7 +421,12 @@ fn bisect_seed() {
         let t = Instant::now();
         let (mut px, mut sc) = (vec![0u32; 96 * 64], Scratch::default());
         one.play_with(&mut Surface::new(&mut px, 96, 64, 96).unwrap(), &mut sc);
-        eprintln!("{:?} work {} {:?}", t.elapsed(), sc.work(), format!("{o:?}").chars().take(120).collect::<String>());
+        eprintln!(
+            "{:?} work {} {:?}",
+            t.elapsed(),
+            sc.work(),
+            format!("{o:?}").chars().take(120).collect::<String>()
+        );
         at = n;
     }
 }

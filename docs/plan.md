@@ -2696,6 +2696,24 @@ phone follows once the tablet runs it (step 9).
   sim's `settle` waits only for the window manager, so the app's
   animations are run for. Tablet and phone: the same through `fr send`
   (`examples/list`: `what` 5 smooth, 6 spans).
+- 2026-12-04: small shapes as coverage, not triangles (`crates/gfx`,
+  `bsp/common/gpu.rs`). A fill or a stroke whose box on the screen is at
+  most `SMALL` (64 px) a side and has no shader is worked out as exact
+  coverage (`mask.rs`), kept in the `Scratch`'s cache as a glyph's would
+  be, and drawn as one `Draw::Mask` (a small convex fill too, no longer
+  tessellated; a small stroke: its mesh with no fringe, covered,
+  `cover_mesh`). The GPU puts a plain colour's mask of that size in the
+  glyph atlas (`Atlas::shape`, by its content: the same suit on many
+  cards one place) and draws it as one textured quad, kept from frame to
+  frame by the op's id (`again` / `keep`). A coverage the clip cut to
+  nothing (a view still sliding in from off the screen) isn't kept as
+  the op's: else it stayed drawn as nothing once in sight
+  (`cache::cut_away`; `small_shapes_are_coverage`). Goldens: only the
+  edges' anti-aliasing (55 a channel at most, a few dozen pixels). A
+  FreeCell drag, every tile rendered (`damage=0`), a frame: tablet strips
+  20.3 -> 17.4 ms, 80k -> 57k vertices, GP 1.92 -> 1.55 ms, PP 3.81 ->
+  3.29 ms; phone strips 25 -> ~21 ms, meshes 16.7 -> 12.4 ms, 40k -> 31k
+  (and ~20k now) vertices.
 
 ## Next steps
 
@@ -2707,8 +2725,8 @@ phone follows once the tablet runs it (step 9).
    turned or not; `nodes_outside_the_clip_are_not_played` keeps it);
    (done: sound, the volume keys; the selection's handles; an
    IME's composing text). The display side:
-   the triangle count (~1.3 us each, CPU + GP + PP: small round shapes
-   as cached coverage, like glyphs); (done: layers and `ClipPath`s on the GPU,
+   (done: the triangle count: small shapes as cached coverage, like
+   glyphs, in the GPU's atlas); (done: layers and `ClipPath`s on the GPU,
    inside one another too). Later
    for speed: (done: small methods inlined at load, calls that reach one
    method made direct, an inline cache for the rest (small gain);

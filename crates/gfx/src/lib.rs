@@ -289,8 +289,15 @@ impl Node {
     /// The same: its list the same `Arc`, every field equal.
     fn same(&self, o: &Node) -> bool {
         Arc::ptr_eq(&self.list, &o.list)
-            && (self.x, self.y, self.width, self.height, self.clip, self.alpha, self.layer)
-                == (o.x, o.y, o.width, o.height, o.clip, o.alpha, o.layer)
+            && (
+                self.x,
+                self.y,
+                self.width,
+                self.height,
+                self.clip,
+                self.alpha,
+                self.layer,
+            ) == (o.x, o.y, o.width, o.height, o.clip, o.alpha, o.layer)
             && self.matrix == o.matrix
     }
 }
@@ -836,7 +843,12 @@ impl List {
     #[allow(clippy::type_complexity)]
     fn start<'c>(&'c self, of: Of<'c>) -> Option<(&'c List, State<'c>, usize, i32, i32)> {
         let whole = |x1: i32, y1: i32| State {
-            clip: IRect { x0: 0, y0: 0, x1, y1 },
+            clip: IRect {
+                x0: 0,
+                y0: 0,
+                x1,
+                y1,
+            },
             turned: Turned::default(),
             paint: Paint::default(),
             shader: None,
@@ -1018,7 +1030,12 @@ impl List {
             if sc.work > WORK_MAX
                 && !matches!(
                     op,
-                    Op::Save | Op::Restore | Op::ClipRect(_) | Op::Concat(_) | Op::Paint(_) | Op::Shader(_)
+                    Op::Save
+                        | Op::Restore
+                        | Op::ClipRect(_)
+                        | Op::Concat(_)
+                        | Op::Paint(_)
+                        | Op::Shader(_)
                 )
             {
                 continue;
@@ -1391,7 +1408,11 @@ impl List {
             match shape {
                 None => stroke_shape(sc, &rs, false, &mut g),
                 Some((closed, thick)) => match paint.style {
-                    Style::Fill => fill_shape(sc, &rs.m, false),
+                    Style::Fill => {
+                        if !fill_small(sc, &rs, false, &mut g) {
+                            fill_shape(sc, &rs.m, false);
+                        }
+                    }
                     // a stroke that leaves no hole, a fill with its
                     // stroke: the outline moved out, filled (each pixel
                     // once)
@@ -1401,7 +1422,9 @@ impl List {
                         sc.mesh.tol = tol;
                         sc.mesh.grow(&sc.contour, hw, paint.join, &mut sc.grown);
                         sc.mesh.tol = tess::TOLERANCE;
-                        fill_shape(sc, &rs.m, true);
+                        if !fill_small(sc, &rs, true, &mut g) {
+                            fill_shape(sc, &rs.m, true);
+                        }
                     }
                     Style::Stroke => stroke_shape(sc, &rs, closed, &mut g),
                     Style::FillAndStroke => {
@@ -1615,7 +1638,13 @@ fn layer(root: &List, id: u32, n: &Node, depth: usize, sc: &mut Scratch) -> Opti
         let saved = sc.stack.len();
         let baked = sc.baked.take();
         sc.pictures += 1;
-        n.list.run(root, st, depth + 1, sc, &mut both as &mut dyn FnMut(Draw<'_>));
+        n.list.run(
+            root,
+            st,
+            depth + 1,
+            sc,
+            &mut both as &mut dyn FnMut(Draw<'_>),
+        );
         sc.pictures -= 1;
         sc.cache.store();
         sc.stack.truncate(saved);
@@ -1696,7 +1725,12 @@ fn clip_layer<'a>(
     hash.word(even_odd as u32);
     hash.words(words);
     hash.floats(&st.m.0);
-    hash.words(&[st.clip.x0 as u32, st.clip.y0 as u32, st.clip.x1 as u32, st.clip.y1 as u32]);
+    hash.words(&[
+        st.clip.x0 as u32,
+        st.clip.y0 as u32,
+        st.clip.x1 as u32,
+        st.clip.y1 as u32,
+    ]);
     hash.word(st.alpha as u32);
     hash.words(&[st.paint.color, st.paint.flags()]);
     hash.floats(&[st.paint.width]);
@@ -1746,7 +1780,14 @@ fn clip_layer<'a>(
         .map(|&(a, b, _)| &sc.dev[a..b])
         .filter(|c| c.len() >= 3)
         .collect();
-    let rect = cover(&fills, st.clip, even_odd, &mut sc.acc, &mut sc.mask, &mut sc.work)?;
+    let rect = cover(
+        &fills,
+        st.clip,
+        even_odd,
+        &mut sc.acc,
+        &mut sc.mask,
+        &mut sc.work,
+    )?;
     if !sc.picture((rect.x1 - rect.x0) as usize * (rect.y1 - rect.y0) as usize) {
         return None;
     }
@@ -1763,7 +1804,10 @@ fn clip_layer<'a>(
             ops,
             m: st.m,
             paint: st.paint,
-            shader: st.shader.as_ref().map(|g| ([g.x0, g.y0, g.x1, g.y1], g.stops.to_vec())),
+            shader: st
+                .shader
+                .as_ref()
+                .map(|g| ([g.x0, g.y0, g.x1, g.y1], g.stops.to_vec())),
             alpha: st.alpha,
             depth,
             of,
@@ -1806,7 +1850,11 @@ fn clip_layer<'a>(
         sc.stack.truncate(saved);
         sc.baked = baked;
     }
-    let image = Arc::new(Image::new(w as u32, h as u32, unblend(&black, &white, Some(&cov))));
+    let image = Arc::new(Image::new(
+        w as u32,
+        h as u32,
+        unblend(&black, &white, Some(&cov)),
+    ));
     sc.mask = cov;
     sc.clips.insert(
         key,
@@ -1874,10 +1922,27 @@ fn emit_mesh(sc: &mut Scratch, st: &State, f: &mut impl FnMut(Draw<'_>)) {
     }
     sc.work += sc.mesh.tris.len() as u64 / 3;
     let b = bounds(sc.mesh.tris.iter().map(|v| (v.x, v.y)));
-    let inside = sc.mesh.inside.map_or(IRect::default(), |[x0, y0, x1, y1]| IRect { x0, y0, x1, y1 });
+    let inside = sc
+        .mesh
+        .inside
+        .map_or(IRect::default(), |[x0, y0, x1, y1]| IRect {
+            x0,
+            y0,
+            x1,
+            y1,
+        });
     let id = sc.cache.tris(&sc.mesh.tris, b, inside);
     if let Some(fill) = fill_of(st, &mut sc.baked) {
-        emit_tris(&sc.mesh.tris, b, id, inside, st.clip, &mut sc.clipped, fill, f);
+        emit_tris(
+            &sc.mesh.tris,
+            b,
+            id,
+            inside,
+            st.clip,
+            &mut sc.clipped,
+            fill,
+            f,
+        );
     }
 }
 
@@ -1932,6 +1997,55 @@ fn fill_shape(sc: &mut Scratch, m: &Matrix, grown: bool) {
     sc.mesh.fill_convex(&sc.dev);
 }
 
+/// The most pixels a side of a shape filled as coverage may have
+/// ([`fill_small`]).
+pub const SMALL: f32 = 64.0;
+
+/// A small shape (`sc.contour`, or `sc.grown`, moved to pixels: no more
+/// than [`SMALL`] pixels a side) in a plain colour, filled as its exact
+/// coverage, a [`Draw::Mask`], instead of triangles: a player draws it
+/// as one rectangle of texels (a glyph's way), where its triangles would
+/// be dozens (a round shape's fringe). Whether it was.
+fn fill_small(sc: &mut Scratch, st: &State, grown: bool, f: &mut impl FnMut(Draw<'_>)) -> bool {
+    if st.shader.is_some() {
+        return false;
+    }
+    let src = if grown { &sc.grown } else { &sc.contour };
+    if src.len() < 3 {
+        return false;
+    }
+    sc.dev.clear();
+    sc.dev.extend(src.iter().map(|p| st.m.apply(*p)));
+    let [l, t, r, b] = bounds(sc.dev.iter().copied());
+    if !(r - l <= SMALL && b - t <= SMALL) {
+        return false;
+    }
+    let contour: [&[tess::P]; 1] = [&sc.dev];
+    if let Some(rect) = cover(
+        &contour,
+        st.clip,
+        false,
+        &mut sc.acc,
+        &mut sc.mask,
+        &mut sc.work,
+    ) {
+        let id = sc.cache.mask(rect, &sc.mask);
+        if let Some(fill) = fill_of(st, &mut sc.baked) {
+            f(Draw::Mask {
+                rect,
+                cov: &sc.mask,
+                fill,
+                id,
+                dx: 0,
+                dy: 0,
+            });
+        }
+    } else {
+        sc.cache.cut_away();
+    }
+    true
+}
+
 /// The width in pixels of the paint's stroke when it can be worked out
 /// on the pixels: a hairline (a pixel whatever the matrix), or under a
 /// matrix that keeps shapes. None: one that bends them (the stroke is
@@ -1972,11 +2086,17 @@ fn stroke_bent(sc: &mut Scratch, st: &State, f: &mut impl FnMut(Draw<'_>)) {
             .stroke(&sc.contour[a..b], p.width, closed, p.cap, p.join);
     }
     (sc.mesh.fringe, sc.mesh.tol) = (tess::FRINGE, tess::TOLERANCE);
+    cover_mesh(sc, st, &st.m, f);
+}
+
+/// `sc.mesh`'s triangles (no fringe) moved to pixels by `m`, filled as
+/// coverage: a [`Draw::Mask`].
+fn cover_mesh(sc: &mut Scratch, st: &State, m: &Matrix, f: &mut impl FnMut(Draw<'_>)) {
     // each triangle the same way round: where they overlap, the non-zero
     // rule still gives one layer
     sc.dev.clear();
     for t in sc.mesh.tris.chunks_exact(3) {
-        let [a, b, c] = [t[0], t[1], t[2]].map(|v| st.m.apply((v.x, v.y)));
+        let [a, b, c] = [t[0], t[1], t[2]].map(|v| m.apply((v.x, v.y)));
         let area = (b.0 - a.0) * (c.1 - a.1) - (c.0 - a.0) * (b.1 - a.1);
         if area > 0.0 {
             sc.dev.extend_from_slice(&[a, b, c]);
@@ -1986,7 +2106,14 @@ fn stroke_bent(sc: &mut Scratch, st: &State, f: &mut impl FnMut(Draw<'_>)) {
     }
     sc.mesh.clear();
     let tris: Vec<&[tess::P]> = sc.dev.chunks_exact(3).collect();
-    if let Some(rect) = cover(&tris, st.clip, false, &mut sc.acc, &mut sc.mask, &mut sc.work) {
+    if let Some(rect) = cover(
+        &tris,
+        st.clip,
+        false,
+        &mut sc.acc,
+        &mut sc.mask,
+        &mut sc.work,
+    ) {
         let id = sc.cache.mask(rect, &sc.mask);
         if let Some(fill) = fill_of(st, &mut sc.baked) {
             f(Draw::Mask {
@@ -1998,6 +2125,8 @@ fn stroke_bent(sc: &mut Scratch, st: &State, f: &mut impl FnMut(Draw<'_>)) {
                 dy: 0,
             });
         }
+    } else {
+        sc.cache.cut_away();
     }
 }
 
@@ -2009,6 +2138,18 @@ fn stroke_shape(sc: &mut Scratch, st: &State, closed: bool, f: &mut impl FnMut(D
         Some(width) => {
             sc.dev.clear();
             sc.dev.extend(sc.contour.iter().map(|p| st.m.apply(*p)));
+            let [l, t, r, b] = bounds(sc.dev.iter().copied());
+            if st.shader.is_none() && r - l + width <= SMALL && b - t + width <= SMALL {
+                // small (a box's outline, a ring): its coverage, as
+                // `fill_small`'s (what there is so far, a fill, first)
+                emit_mesh(sc, st, f);
+                sc.mesh.clear();
+                sc.mesh.fringe = 0.0;
+                stroke_device(sc, st, width);
+                sc.mesh.fringe = tess::FRINGE;
+                cover_mesh(sc, st, &Matrix::IDENTITY, f);
+                return;
+            }
             stroke_device(sc, st, width);
         }
         None => {
@@ -2411,11 +2552,20 @@ fn draw_path(
             .map(|&(a, b, _)| &sc.dev[a..b])
             .filter(|c| c.len() >= 3)
             .collect();
-        if fills.len() == 1 && convex(fills[0]) {
+        let [l, t, r, b] = bounds(fills.iter().flat_map(|c| c.iter().copied()));
+        let small = st.shader.is_none() && r - l <= SMALL && b - t <= SMALL;
+        if fills.len() == 1 && convex(fills[0]) && !small {
             sc.mesh.clear();
             sc.mesh.fill_convex(fills[0]);
             emit_mesh(sc, st, f);
-        } else if let Some(rect) = cover(&fills, st.clip, even_odd, &mut sc.acc, &mut sc.mask, &mut sc.work) {
+        } else if let Some(rect) = cover(
+            &fills,
+            st.clip,
+            even_odd,
+            &mut sc.acc,
+            &mut sc.mask,
+            &mut sc.work,
+        ) {
             let id = sc.cache.mask(rect, &sc.mask);
             if let Some(fill) = fill_of(st, &mut sc.baked) {
                 f(Draw::Mask {
@@ -2427,6 +2577,8 @@ fn draw_path(
                     dy: 0,
                 });
             }
+        } else {
+            sc.cache.cut_away();
         }
     }
     if matches!(paint.style, Style::Stroke | Style::FillAndStroke) {
@@ -3145,7 +3297,14 @@ fn draw_soft<'p>(s: &mut impl Target, d: Draw<'_>, pictures: &dyn Fn(u32) -> Opt
                     .concat(&Matrix::translate(-x as f32, -y as f32));
                 let (x0, y0, x1, y1) = (r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32);
                 let v = |x, y| Vtx { x, y, c: 1.0 };
-                let tris = [v(x0, y0), v(x1, y0), v(x1, y1), v(x0, y0), v(x1, y1), v(x0, y1)];
+                let tris = [
+                    v(x0, y0),
+                    v(x1, y0),
+                    v(x1, y1),
+                    v(x0, y0),
+                    v(x1, y1),
+                    v(x0, y1),
+                ];
                 raster::tris(s, &tris, &Fill::Image(img, to, alpha), 0, 0);
             }
         }
@@ -3551,7 +3710,9 @@ mod tests {
         // mostly red; 1 is 1.25, mostly the blue; 2 is past the last
         // pixel's centre: blue at alpha 128 over white
         // (0.75 red + 0.25 half blue over white; 0.25 + 0.75: within 1)
-        let near = |p: u32, q: u32| (0..3).all(|k| ((p >> (8 * k) & 255) as i32 - (q >> (8 * k) & 255) as i32).abs() <= 1);
+        let near = |p: u32, q: u32| {
+            (0..3).all(|k| ((p >> (8 * k) & 255) as i32 - (q >> (8 * k) & 255) as i32).abs() <= 1)
+        };
         assert!(near(s.get(0, 1), 0xdf2040), "{:06x}", s.get(0, 1));
         assert!(near(s.get(1, 1), 0x9f60bf), "{:06x}", s.get(1, 1));
         assert_eq!(s.get(1, 1), s.get(1, 2));
@@ -3699,10 +3860,19 @@ mod tests {
         let mut sc = Scratch::default();
         let mut own = Scratch::default();
         for k in 0..2 {
-            let to_play = l.clips_to_play(Of::Frame { width: w, height: h }, &mut sc);
+            let to_play = l.clips_to_play(
+                Of::Frame {
+                    width: w,
+                    height: h,
+                },
+                &mut sc,
+            );
             assert_eq!(to_play.len(), 1 - k, "frame {k}");
             for c in &to_play {
-                assert_eq!((c.rect.x0, c.rect.x1, c.rect.y0, c.rect.y1), (30, 90, 20, 80));
+                assert_eq!(
+                    (c.rect.x0, c.rect.x1, c.rect.y0, c.rect.y1),
+                    (30, 90, 20, 80)
+                );
                 assert_eq!(c.cov.len(), 60 * 60);
                 assert_eq!(c.cov[30 * 60 + 30], 255);
                 assert_eq!(c.cov[0], 0);
@@ -3714,7 +3884,10 @@ mod tests {
                 });
                 // its own box from (0, 0)
                 assert_eq!(rects.len(), 1);
-                assert_eq!((rects[0].x0, rects[0].y0, rects[0].x1, rects[0].y1), (0, 0, 60, 60));
+                assert_eq!(
+                    (rects[0].x0, rects[0].y0, rects[0].x1, rects[0].y1),
+                    (0, 0, 60, 60)
+                );
                 l.set_clip(c, &mut sc, Arc::new(Image::elsewhere(60, 60)));
             }
             let mut drawn = Vec::new();
@@ -3730,7 +3903,17 @@ mod tests {
         l.play_with(&mut Surface::new(&mut px, w, h, w).unwrap(), &mut sc);
         assert!(px == play_list(&l, w, h));
         // (its picture, pixels here, does for a player too)
-        assert_eq!(l.clips_to_play(Of::Frame { width: w, height: h }, &mut sc).len(), 0);
+        assert_eq!(
+            l.clips_to_play(
+                Of::Frame {
+                    width: w,
+                    height: h
+                },
+                &mut sc
+            )
+            .len(),
+            0
+        );
     }
 
     /// A picture played in software the way a player of its own would:
@@ -3758,7 +3941,13 @@ mod tests {
     /// A player that plays the layers and CLIP_PATHs of `of` itself, those
     /// in each first (its own `Scratch`), as the GPU's does; what it was
     /// asked for into `log` (depth, what, id or box).
-    fn stand_in(f: &List, of: Of<'_>, sc: &mut Scratch, log: &mut Vec<(usize, &'static str, i32)>, d: usize) {
+    fn stand_in(
+        f: &List,
+        of: Of<'_>,
+        sc: &mut Scratch,
+        log: &mut Vec<(usize, &'static str, i32)>,
+        d: usize,
+    ) {
         for l in f.layers_to_play(of, sc) {
             log.push((d, "layer", l.id as i32));
             let mut own = Scratch::default();
@@ -3771,7 +3960,10 @@ mod tests {
             log.push((d, "clip", c.rect.x0));
             let mut own = Scratch::default();
             stand_in(f, Of::Clip(&c), &mut own, log, d + 1);
-            let (w, h) = ((c.rect.x1 - c.rect.x0) as usize, (c.rect.y1 - c.rect.y0) as usize);
+            let (w, h) = (
+                (c.rect.x1 - c.rect.x0) as usize,
+                (c.rect.y1 - c.rect.y0) as usize,
+            );
             let image = soft_picture(w, h, |g| f.render_clip(&c, &mut own, g), Some(&c.cov));
             f.set_clip(&c, sc, Arc::new(image));
         }
@@ -3819,7 +4011,16 @@ mod tests {
         ]));
         let mut sc = Scratch::default();
         let mut log = Vec::new();
-        stand_in(&f, Of::Frame { width: w, height: h }, &mut sc, &mut log, 0);
+        stand_in(
+            &f,
+            Of::Frame {
+                width: w,
+                height: h,
+            },
+            &mut sc,
+            &mut log,
+            0,
+        );
         // each part where it is: the frame's (not those in a picture), and
         // in each picture its own
         assert_eq!(
@@ -3846,7 +4047,9 @@ mod tests {
         // what each draws (in red) in a box that turns
         type Content = (&'static str, fn(&mut List));
         let contents: [Content; 5] = [
-            ("fill rect", |l| l.fill_rect(-50, -50, 200, 200, 0xffff_0000)),
+            ("fill rect", |l| {
+                l.fill_rect(-50, -50, 200, 200, 0xffff_0000)
+            }),
             ("shape", |l| {
                 l.set_paint(&Paint {
                     color: 0xffff_0000,
@@ -3914,25 +4117,46 @@ mod tests {
     #[test]
     fn fills_say_what_they_cover_whole() {
         type Shape = (&'static str, fn(&mut List), f32);
-        // each shape, and the least of its box its `inside` is
+        // each shape (twice its size: past `SMALL`, triangles), and the
+        // least of its box its `inside` is
         let shapes: [Shape; 6] = [
             ("rect", |l| l.rect(10.25, 12.5, 70.0, 50.75), 0.9),
-            ("round rect", |l| l.round_rect(10.5, 12.25, 90.0, 50.0, 12.0, 12.0), 0.65),
+            (
+                "round rect",
+                |l| l.round_rect(10.5, 12.25, 90.0, 50.0, 12.0, 12.0),
+                0.65,
+            ),
             ("circle", |l| l.oval(20.0, 20.0, 80.0, 80.0), 0.4),
-            ("turned", |l| {
-                l.concat(&Matrix::translate(50.0, 50.0).concat(&Matrix::rotate(45.0)).concat(&Matrix::translate(-50.0, -50.0)));
-                l.rect(20.0, 20.0, 80.0, 80.0)
-            }, 0.2),
-            ("clipped", |l| {
-                l.clip_rect(0.0, 0.0, 60.0, 100.0);
-                l.round_rect(10.0, 10.0, 90.0, 70.0, 8.0, 8.0)
-            }, 0.5),
-            ("moved", |l| {
-                l.concat(&Matrix::translate(33.0, 7.0));
-                l.round_rect(10.0, 10.0, 50.0, 60.0, 8.0, 8.0)
-            }, 0.6),
+            (
+                "turned",
+                |l| {
+                    l.concat(
+                        &Matrix::translate(50.0, 50.0)
+                            .concat(&Matrix::rotate(45.0))
+                            .concat(&Matrix::translate(-50.0, -50.0)),
+                    );
+                    l.rect(20.0, 20.0, 80.0, 80.0)
+                },
+                0.2,
+            ),
+            (
+                "clipped",
+                |l| {
+                    l.clip_rect(0.0, 0.0, 60.0, 100.0);
+                    l.round_rect(10.0, 10.0, 90.0, 70.0, 8.0, 8.0)
+                },
+                0.5,
+            ),
+            (
+                "moved",
+                |l| {
+                    l.concat(&Matrix::translate(33.0, 7.0));
+                    l.round_rect(10.0, 10.0, 50.0, 60.0, 8.0, 8.0)
+                },
+                0.6,
+            ),
         ];
-        let (w, h) = (110, 110);
+        let (w, h) = (220, 220);
         for (name, draw, least) in shapes {
             let mut l = List::new();
             l.clear(0xffff_0000);
@@ -3940,6 +4164,7 @@ mod tests {
                 color: 0xff00_8040,
                 ..Paint::default()
             });
+            l.scale(2.0, 2.0);
             draw(&mut l);
             let mut found = Vec::new();
             l.render(w, h, &mut Scratch::default(), |d| {
@@ -3966,12 +4191,18 @@ mod tests {
             let px = play_list(&l, w, h);
             for y in inside.y0..inside.y1 {
                 for x in inside.x0..inside.x1 {
-                    assert_eq!(px[y as usize * w + x as usize], 0x008040, "{name} ({x}, {y})");
+                    assert_eq!(
+                        px[y as usize * w + x as usize],
+                        0x008040,
+                        "{name} ({x}, {y})"
+                    );
                     let (cx, cy) = ((x - dx) as f32 + 0.5, (y - dy) as f32 + 0.5);
                     for t in tris.chunks_exact(3) {
-                        let s = |a: &Vtx, b: &Vtx| (b.x - a.x) * (cy - a.y) - (b.y - a.y) * (cx - a.x);
+                        let s =
+                            |a: &Vtx, b: &Vtx| (b.x - a.x) * (cy - a.y) - (b.y - a.y) * (cx - a.x);
                         let (u, v, q) = (s(&t[0], &t[1]), s(&t[1], &t[2]), s(&t[2], &t[0]));
-                        let over = (u >= 0.0 && v >= 0.0 && q >= 0.0) || (u <= 0.0 && v <= 0.0 && q <= 0.0);
+                        let over = (u >= 0.0 && v >= 0.0 && q >= 0.0)
+                            || (u <= 0.0 && v <= 0.0 && q <= 0.0);
                         if over && (u, v, q) != (0.0, 0.0, 0.0) {
                             assert!(t.iter().all(|v| v.c == 1.0), "{name} ({x}, {y}): {t:?}");
                         }
@@ -4421,6 +4652,80 @@ mod tests {
     }
 
     #[test]
+    fn small_shapes_are_coverage() {
+        // (what each op renders to: masks, triangles)
+        let kinds = |l: &List| {
+            let (mut masks, mut tris) = (0, 0);
+            l.render(200, 200, &mut Scratch::default(), |d| match d {
+                Draw::Mask { .. } => masks += 1,
+                Draw::Tris { .. } => tris += 1,
+                _ => {}
+            });
+            (masks, tris)
+        };
+        let paint = |style| Paint {
+            color: 0xff00_8040,
+            style,
+            width: 2.0,
+            ..Paint::default()
+        };
+        // a dot, a ring, a small round box filled and outlined, a small
+        // convex path: one coverage each
+        let mut l = List::new();
+        l.set_paint(&paint(Style::Fill));
+        l.oval(10.0, 10.0, 30.0, 30.0);
+        l.round_rect(40.0, 10.0, 90.0, 40.0, 6.0, 6.0);
+        l.set_paint(&paint(Style::Stroke));
+        l.oval(10.0, 50.0, 30.0, 70.0);
+        l.round_rect(40.0, 50.0, 90.0, 80.0, 6.0, 6.0);
+        l.set_paint(&paint(Style::Fill));
+        let (verbs, pts) = circle_path(150.0, 30.0, 12.0);
+        l.path(false, &verbs, &pts);
+        assert_eq!(kinds(&l), (5, 0));
+        // larger: triangles; a gradient's: triangles
+        let mut l = List::new();
+        l.set_paint(&paint(Style::Fill));
+        l.oval(10.0, 10.0, 110.0, 110.0);
+        l.set_gradient(Some((
+            0.0,
+            0.0,
+            20.0,
+            0.0,
+            &[(0xff00_0000, 0.0), (0xffff_ffff, 1.0)],
+        )));
+        l.oval(120.0, 10.0, 140.0, 30.0);
+        assert_eq!(kinds(&l), (0, 2));
+        // a dot kept while out of sight (a view sliding in from off the
+        // screen) is drawn once it comes in
+        let mut sc = Scratch::default();
+        let frame = |dy: f32| {
+            let mut l = List::new();
+            l.translate(0.0, dy);
+            l.set_paint(&paint(Style::Fill));
+            l.oval(10.0, 10.0, 30.0, 30.0);
+            l
+        };
+        for _ in 0..3 {
+            let mut px = vec![0u32; 40 * 40];
+            frame(300.0).play_with(&mut Surface::new(&mut px, 40, 40, 40).unwrap(), &mut sc);
+            assert!(px.iter().all(|&p| p == 0));
+        }
+        let mut px = vec![0u32; 40 * 40];
+        frame(0.0).play_with(&mut Surface::new(&mut px, 40, 40, 40).unwrap(), &mut sc);
+        assert_eq!(px[20 * 40 + 20] & 0xff_ffff, 0x008040);
+        // the dot's coverage is the circle's area, to a hundredth
+        let mut l = List::new();
+        l.set_paint(&Paint {
+            color: 0xffff_0000,
+            ..Paint::default()
+        });
+        l.oval(10.0, 10.0, 30.0, 30.0);
+        let area = red(&play_list(&l, 40, 40));
+        let want = core::f32::consts::PI * 100.0;
+        assert!((area - want).abs() < want / 100.0, "{area} of {want}");
+    }
+
+    #[test]
     fn nodes_outside_the_clip_are_not_played() {
         // a column of 1000 nodes (a view's box clips what is in it), 8
         // pixels apart: only the two in a 16-pixel-high target are played,
@@ -4843,7 +5148,11 @@ mod tests {
         assert_eq!(at(3, 2), 0x7f7fff, "blue, half");
         f.set_nodes(tree(false, 128, &child));
         let px = play_list(&f, 12, 10);
-        assert_ne!(px[2 * 12 + 7], 0xff7f7f, "without a layer, the blue shows under");
+        assert_ne!(
+            px[2 * 12 + 7],
+            0xff7f7f,
+            "without a layer, the blue shows under"
+        );
         // kept from frame to frame; made again for a new list under it
         let mut sc = Scratch::default();
         let mut images = Vec::new();
@@ -4868,10 +5177,19 @@ mod tests {
         let mut sc = Scratch::default();
         let mut own = Scratch::default();
         let mut lists = Vec::new();
-        for (k, c) in [child.clone(), child.clone(), Arc::new(List::new())].into_iter().enumerate() {
+        for (k, c) in [child.clone(), child.clone(), Arc::new(List::new())]
+            .into_iter()
+            .enumerate()
+        {
             let mut f = frame.clone();
             f.set_nodes(tree(true, 255, &c));
-            let to_play = f.layers_to_play(Of::Frame { width: 12, height: 10 }, &mut sc);
+            let to_play = f.layers_to_play(
+                Of::Frame {
+                    width: 12,
+                    height: 10,
+                },
+                &mut sc,
+            );
             assert_eq!(to_play.len(), if k == 1 { 0 } else { 1 }, "frame {k}");
             for l in &to_play {
                 assert_eq!((l.id, l.width, l.height), (1, 8, 8));
@@ -4907,7 +5225,17 @@ mod tests {
         // the software play's picture isn't the player's: played again
         let mut f = frame.clone();
         f.set_nodes(tree(true, 255, &child));
-        assert_eq!(f.layers_to_play(Of::Frame { width: 12, height: 10 }, &mut sc).len(), 1);
+        assert_eq!(
+            f.layers_to_play(
+                Of::Frame {
+                    width: 12,
+                    height: 10
+                },
+                &mut sc
+            )
+            .len(),
+            1
+        );
     }
 
     #[test]

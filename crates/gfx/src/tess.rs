@@ -82,7 +82,10 @@ pub fn inscribed(poly: &[P]) -> Option<[i32; 4]> {
     let mut best: Option<[i32; 4]> = None;
     let mut most = 0i64;
     for k in 0..5 {
-        let (ya, yb) = (ceilf(top + h * k as f32 / 16.0), floorf(bottom - h * k as f32 / 16.0));
+        let (ya, yb) = (
+            ceilf(top + h * k as f32 / 16.0),
+            floorf(bottom - h * k as f32 / 16.0),
+        );
         if yb - ya < 16.0 {
             break;
         }

@@ -30,7 +30,10 @@ Working branch: `main`.
   coverage, kept in the `Scratch` like a layer's, `clip_layer`; the GPU
   plays it itself: `clips_to_play` / `render_clip` / `set_clip`) and
   turns shapes into anti-aliased triangles (`tess.rs`: a 1 px coverage
-  fringe, area-true curves) for both players: the software one fills them
+  fringe, area-true curves; a shape at most `SMALL` px a side with no
+  shader is exact coverage instead, a `Draw::Mask`, kept as a glyph's,
+  `fill_small` / `cover_mesh`; the GPU puts a plain one in its glyph
+  atlas, `Atlas::shape`) for both players: the software one fills them
   (`raster.rs`), the GPU draws them, so the two agree to rounding. A
   path's fill (unless one convex contour) is exact coverage (`mask.rs`,
   font-rs's accumulation, non-zero / even-odd): blended in software, a

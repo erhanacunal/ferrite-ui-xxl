@@ -87,7 +87,11 @@ impl Turned {
             }
             inside &= ds.iter().all(|&d| d >= 0.5);
         }
-        if inside { Against::Inside } else { Against::Across }
+        if inside {
+            Against::Inside
+        } else {
+            Against::Across
+        }
     }
 
     /// `d` cut to the sides, to `f`.
@@ -116,10 +120,17 @@ impl Turned {
             }
             | Draw::Surface {
                 x, y, w, h, clip, ..
-            } => rect(IRect::of(x as i64, y as i64, x as i64 + w as i64, y as i64 + h as i64).meet(clip)),
+            } => rect(
+                IRect::of(x as i64, y as i64, x as i64 + w as i64, y as i64 + h as i64).meet(clip),
+            ),
             Draw::Tris { tris, dx, dy, .. } => {
                 let b = crate::bounds(tris.iter().map(|v| (v.x, v.y)));
-                [b[0] + dx as f32, b[1] + dy as f32, b[2] + dx as f32, b[3] + dy as f32]
+                [
+                    b[0] + dx as f32,
+                    b[1] + dy as f32,
+                    b[2] + dx as f32,
+                    b[3] + dy as f32,
+                ]
             }
             Draw::Mask { rect: r, .. } => rect(r),
         };
@@ -130,7 +141,10 @@ impl Turned {
         // side (its own edge along it, as it is)
         if let Draw::Tris { tris, dx, dy, .. } = d {
             let (dx, dy) = (dx as f32, dy as f32);
-            let ds = |s: [f32; 3]| tris.iter().map(move |v| s[0] * (v.x + dx) + s[1] * (v.y + dy) + s[2]);
+            let ds = |s: [f32; 3]| {
+                tris.iter()
+                    .map(move |v| s[0] * (v.x + dx) + s[1] * (v.y + dy) + s[2])
+            };
             if self.sides().iter().any(|&s| ds(s).all(|d| d <= -0.5)) {
                 return;
             }
@@ -150,7 +164,8 @@ impl Turned {
         {
             // its coverage: as it is if the sides leave all of it
             let mut cov = Vec::new();
-            let Some(r) = crate::glyph_coverage(&m, size, text, clip.moved(-dx, -dy), &mut cov) else {
+            let Some(r) = crate::glyph_coverage(&m, size, text, clip.moved(-dx, -dy), &mut cov)
+            else {
                 return;
             };
             let r = r.moved(dx, dy);
@@ -269,7 +284,11 @@ impl Turned {
         for (j, line) in cov.chunks_exact(w.max(1)).enumerate() {
             let y = (r.y0 + j as i32) as f32 + 0.5;
             for (i, &c) in line.iter().enumerate() {
-                let k = if c == 0 { 0.0 } else { self.cover((r.x0 + i as i32) as f32 + 0.5, y) };
+                let k = if c == 0 {
+                    0.0
+                } else {
+                    self.cover((r.x0 + i as i32) as f32 + 0.5, y)
+                };
                 out.push((c as f32 * k + 0.5) as u8);
             }
         }
@@ -361,7 +380,14 @@ fn half(p: &[Vtx], d: impl Fn(&Vtx) -> f32) -> Vec<Vtx> {
 fn square(r: IRect) -> [Vtx; 6] {
     let (x0, y0, x1, y1) = (r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32);
     let v = |x, y| Vtx { x, y, c: 1.0 };
-    [v(x0, y0), v(x1, y0), v(x1, y1), v(x0, y0), v(x1, y1), v(x0, y1)]
+    [
+        v(x0, y0),
+        v(x1, y0),
+        v(x1, y1),
+        v(x0, y0),
+        v(x1, y1),
+        v(x0, y1),
+    ]
 }
 
 /// From pixels to a `w` x `h` box at (x, y) as `sw` x `sh`.
@@ -388,7 +414,10 @@ fn text_box(x: i32, y: i32, px: i32, text: &str) -> Option<IRect> {
     ferrite_text::with(|e| {
         e.layout(text, px, |_, g, pen| {
             if g.width > 0 && g.rows > 0 {
-                let (gx, gy) = (x as i64 + pen as i64 + g.left as i64, y as i64 - g.top as i64);
+                let (gx, gy) = (
+                    x as i64 + pen as i64 + g.left as i64,
+                    y as i64 - g.top as i64,
+                );
                 let r = IRect::of(gx, gy, gx + g.width as i64, gy + g.rows as i64);
                 all = Some(all.map_or(r, |a| a.join(r)));
             }
@@ -408,7 +437,10 @@ fn text_coverage(x: i32, y: i32, px: i32, text: &str, clip: IRect) -> Option<(IR
     let mut cov = alloc::vec![0u8; w as usize * (r.y1 - r.y0) as usize];
     ferrite_text::with(|e| {
         e.layout(text, px, |_, g, pen| {
-            let (gx, gy) = (x as i64 + pen as i64 + g.left as i64, y as i64 - g.top as i64);
+            let (gx, gy) = (
+                x as i64 + pen as i64 + g.left as i64,
+                y as i64 - g.top as i64,
+            );
             let gw = g.width as i64;
             for row in 0..g.rows as i64 {
                 let py = gy + row;

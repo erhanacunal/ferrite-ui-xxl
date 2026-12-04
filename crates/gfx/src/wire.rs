@@ -101,7 +101,11 @@ impl Encoder {
             ]);
             body.extend(m.iter().map(|v| v.to_bits()));
             body.push(u32::from(n.alpha));
-            if self.nodes.get(&id).is_some_and(|w| w.as_ptr() == Arc::as_ptr(&n.list)) {
+            if self
+                .nodes
+                .get(&id)
+                .is_some_and(|w| w.as_ptr() == Arc::as_ptr(&n.list))
+            {
                 body.push(0);
             } else {
                 body.push(1);
@@ -188,7 +192,9 @@ impl Decoder {
         }
         for _ in 0..w.count()? {
             let (id, width, height) = (w.next()?, w.next()?, w.next()?);
-            let n = (width as usize).checked_mul(height as usize).ok_or(Error::Malformed)?;
+            let n = (width as usize)
+                .checked_mul(height as usize)
+                .ok_or(Error::Malformed)?;
             if n > w.0.len() {
                 return Err(Error::Malformed);
             }
@@ -200,7 +206,8 @@ impl Decoder {
             }
             let px = w.take(n)?.to_vec();
             self.pixels += n;
-            self.images.insert(id, Arc::new(Image::new(width, height, px)));
+            self.images
+                .insert(id, Arc::new(Image::new(width, height, px)));
         }
         let mut frame = self.list(&mut w)?;
         let mut nodes = BTreeMap::new();
@@ -212,7 +219,8 @@ impl Decoder {
         }
         for _ in 0..n {
             let id = w.next()?;
-            let [x, y, width, height, flags] = [w.next()?, w.next()?, w.next()?, w.next()?, w.next()?];
+            let [x, y, width, height, flags] =
+                [w.next()?, w.next()?, w.next()?, w.next()?, w.next()?];
             let mut m = [0f32; 6];
             for v in &mut m {
                 *v = f32::from_bits(w.next()?);
@@ -231,7 +239,11 @@ impl Decoder {
                 height: height as i32,
                 clip: flags & 1 != 0,
                 // (a matrix that isn't finite: none, as a CONCAT that isn't is dropped)
-                matrix: if m.iter().all(|v| v.is_finite()) { Matrix(m) } else { Matrix::IDENTITY },
+                matrix: if m.iter().all(|v| v.is_finite()) {
+                    Matrix(m)
+                } else {
+                    Matrix::IDENTITY
+                },
                 alpha,
                 layer: flags & 2 != 0,
             };
@@ -281,7 +293,12 @@ impl Decoder {
 /// How many times the nodes `list` draws are played (at `depth`, as the player goes: none past
 /// [`crate::NODE_DEPTH`]), more than [`NODE_PLAYS`] as soon as it is that; `memo` by (node,
 /// depth).
-fn plays(list: &List, nodes: &BTreeMap<u32, Node>, depth: usize, memo: &mut BTreeMap<(u32, usize), usize>) -> usize {
+fn plays(
+    list: &List,
+    nodes: &BTreeMap<u32, Node>,
+    depth: usize,
+    memo: &mut BTreeMap<(u32, usize), usize>,
+) -> usize {
     if depth >= crate::NODE_DEPTH {
         return 0;
     }
@@ -401,12 +418,24 @@ mod tests {
         // drops an image it hasn't
         assert_eq!(dec.decode(&[MAGIC, 1, 9]).err(), Some(Error::Image));
         // an image larger than its words
-        assert_eq!(dec.decode(&[MAGIC, 0, 1, 1, 0xFFFF, 0xFFFF, 7]).err(), Some(Error::Malformed));
+        assert_eq!(
+            dec.decode(&[MAGIC, 0, 1, 1, 0xFFFF, 0xFFFF, 7]).err(),
+            Some(Error::Malformed)
+        );
         // counts larger than the words
-        assert_eq!(dec.decode(&[MAGIC, 0, 0, u32::MAX]).err(), Some(Error::Malformed));
-        assert_eq!(dec.decode(&[MAGIC, 0, 0, 0, 0, u32::MAX]).err(), Some(Error::Malformed));
+        assert_eq!(
+            dec.decode(&[MAGIC, 0, 0, u32::MAX]).err(),
+            Some(Error::Malformed)
+        );
+        assert_eq!(
+            dec.decode(&[MAGIC, 0, 0, 0, 0, u32::MAX]).err(),
+            Some(Error::Malformed)
+        );
         // an image id it hasn't, in a list
-        assert_eq!(dec.decode(&[MAGIC, 0, 0, 0, 1, 5, 0]).err(), Some(Error::Image));
+        assert_eq!(
+            dec.decode(&[MAGIC, 0, 0, 0, 1, 5, 0]).err(),
+            Some(Error::Image)
+        );
         // KEEP for a node it never had
         let mut node = alloc::vec![MAGIC, 0, 0, 0, 0, 1, 3, 0, 0, 1, 1, 0];
         node.extend([1f32, 0.0, 0.0, 1.0, 0.0, 0.0].map(f32::to_bits));
@@ -443,7 +472,9 @@ mod tests {
             nodes.insert(id, n);
         }
         f.set_nodes(nodes);
-        let d = Decoder::default().decode(&Encoder::default().encode(&f)).unwrap();
+        let d = Decoder::default()
+            .decode(&Encoder::default().encode(&f))
+            .unwrap();
         let layers: Vec<bool> = d.nodes().values().map(|n| n.layer).collect();
         assert_eq!(layers, [true, true, true, true]);
         let mut nodes = f.nodes().clone();
@@ -451,7 +482,9 @@ mod tests {
         n.layer = true;
         nodes.insert(5, n);
         f.set_nodes(nodes);
-        let d = Decoder::default().decode(&Encoder::default().encode(&f)).unwrap();
+        let d = Decoder::default()
+            .decode(&Encoder::default().encode(&f))
+            .unwrap();
         assert!(!d.nodes()[&5].layer);
         // a word too many
         let mut w = Encoder::default().encode(&List::new());

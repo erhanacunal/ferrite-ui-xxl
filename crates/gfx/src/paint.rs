@@ -251,7 +251,9 @@ impl Fill<'_> {
                     return 0;
                 }
                 let px = img.pixels();
-                bilinear(u, v, w, h, |i, j| premultiplied(crate::fade(px[j * w + i], *a)))
+                bilinear(u, v, w, h, |i, j| {
+                    premultiplied(crate::fade(px[j * w + i], *a))
+                })
             }
             Fill::Surface(..) => 0,
             Fill::Picture(pic, m, a) => {

@@ -152,6 +152,9 @@ struct Atlas {
     texels: Buffer,
     /// (char, px) → the glyph's top left
     slots: BTreeMap<(u32, i32), (u16, u16)>,
+    /// small shapes' coverages (gfx's `SMALL`) by a number of them → the
+    /// top left
+    shapes: BTreeMap<u64, (u16, u16)>,
     /// how many times it was emptied (a place holds another glyph after)
     emptied: u64,
     /// the current row's top, next free column, height
@@ -171,6 +174,7 @@ impl Atlas {
         let mut a = Atlas {
             texels,
             slots: BTreeMap::new(),
+            shapes: BTreeMap::new(),
             emptied: 0,
             x: 0,
             y: 0,
@@ -182,6 +186,7 @@ impl Atlas {
 
     fn empty(&mut self) {
         self.slots.clear();
+        self.shapes.clear();
         self.emptied += 1;
         // the white block stays; a texel's gap after it, and above the
         // first row (every glyph has empty texels all round)
@@ -194,9 +199,32 @@ impl Atlas {
         if let Some(&at) = self.slots.get(&key) {
             return Some(at);
         }
+        let at = self.place(g.width as usize, g.rows as usize, &g.coverage)?;
+        self.slots.insert(key, at);
+        Some(at)
+    }
+
+    /// A small shape's coverage (`w` x `h`, a row after another), drawn as
+    /// a glyph is: its top left. The same coverage is one place, however
+    /// many shapes have it. None if full.
+    fn shape(&mut self, w: usize, h: usize, cov: &[u8]) -> Option<(u16, u16)> {
+        let mut hash = Hash::new(0x7368_6170);
+        hash.words(&[w as u32, h as u32]);
+        hash.bytes(cov);
+        let key = hash.get();
+        if let Some(&at) = self.shapes.get(&key) {
+            return Some(at);
+        }
+        let at = self.place(w, h, cov)?;
+        self.shapes.insert(key, at);
+        Some(at)
+    }
+
+    /// `cov` (`gw` x `rows`) written into a free place: its top left.
+    fn place(&mut self, gw: usize, rows: usize, cov: &[u8]) -> Option<(u16, u16)> {
         // a texel apart (exact coordinates sample none across; it costs
         // nothing)
-        let (w, h) = (g.width as usize + 1, g.rows as usize + 1);
+        let (w, h) = (gw + 1, rows + 1);
         if self.x + w > ATLAS {
             // (a texel's gap on the left too: turned text samples half a
             // texel around a glyph, bilinear)
@@ -208,22 +236,19 @@ impl Atlas {
         let at = (self.x, self.y);
         self.x += w;
         self.row_h = self.row_h.max(h);
-        let gw = g.width as usize;
         let base = self.texels.addr();
         let words = self.texels.words();
-        for row in 0..g.rows as usize {
+        for row in 0..rows {
             let line = (at.1 + row) * ATLAS + at.0;
             for (t, &c) in words[line..line + gw]
                 .iter_mut()
-                .zip(&g.coverage[row * gw..(row + 1) * gw])
+                .zip(&cov[row * gw..(row + 1) * gw])
             {
                 *t = c as u32 * 0x0101_0101;
             }
             mmu::clean_dcache_range(base + line * 4, gw * 4);
         }
-        let at = (at.0 as u16, at.1 as u16);
-        self.slots.insert(key, at);
-        Some(at)
+        Some((at.0 as u16, at.1 as u16))
     }
 }
 
@@ -1637,6 +1662,45 @@ impl Player {
                 dx,
                 dy,
             } => {
+                let (w, h) = ((rect.x1 - rect.x0) as usize, (rect.y1 - rect.y0) as usize);
+                if let Fill::Solid(c) = fill
+                    && w as f32 <= ferrite_gfx::SMALL
+                    && h as f32 <= ferrite_gfx::SMALL
+                {
+                    // a small shape: from the atlas, as a glyph (in the
+                    // text's draw); one gfx keeps (`id`), its quad kept
+                    // too, as a text's, wherever it is
+                    let off = [rect.x0 as f32, rect.y0 as f32];
+                    let name = (id != 0).then(|| {
+                        let mut hash = Hash::new(11 + (self.atlas.emptied << 8));
+                        hash.words(&[id as u32, (id >> 32) as u32, c]);
+                        hash.get()
+                    });
+                    if let Some(name) = name
+                        && self.again(name, Tex::Atlas, off, Some(screen))
+                    {
+                        return Ok(());
+                    }
+                    let keep = name.is_some_and(|n| self.last.binary_search(&n).is_ok());
+                    if let Some(name) = name
+                        && !keep
+                    {
+                        self.seen.push(name);
+                    }
+                    let (ax, ay) = self.atlas.shape(w, h, cov).ok_or(Fail::AtlasFull)?;
+                    let t = |v: u16, n: usize| (v as usize + n) as f32 / ATLAS as f32;
+                    let uv = [t(ax, 0), t(ay, 0), t(ax, w), t(ay, h)];
+                    self.off = off;
+                    let r = [0.0, 0.0, w as f32, h as f32];
+                    self.quad(r, uv, premultiplied(c), Tex::Atlas, screen.moved(-rect.x0, -rect.y0));
+                    if keep
+                        && !self.cut
+                        && let Some(name) = name
+                    {
+                        self.keep(name);
+                    }
+                    return Ok(());
+                }
                 let tex = match fill {
                     // kept by gfx: its texture kept too
                     Fill::Solid(_) if id != 0 => {

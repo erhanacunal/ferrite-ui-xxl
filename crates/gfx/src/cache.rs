@@ -397,6 +397,15 @@ impl Cache {
         }
     }
 
+    /// The op being rendered made a coverage the clip left nothing of
+    /// (it is out of sight): what is kept serves that clip only, not one
+    /// it would show in.
+    pub(crate) fn cut_away(&mut self) {
+        if let Some((.., cut)) = &mut self.capture {
+            *cut = true;
+        }
+    }
+
     /// The op being rendered made something that isn't kept.
     pub(crate) fn spoil(&mut self) {
         self.capture = None;
