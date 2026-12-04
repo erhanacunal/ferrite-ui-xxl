@@ -517,6 +517,17 @@ pub struct FaultAt {
 pub trait Host: Natives {
     /// Run native `id` (from `Natives::resolve`) with `args`.
     fn call(&mut self, id: u32, args: &[u32], heap: &mut Heap) -> Result<u32, Fault>;
+
+    /// Run native `id` with the whole VM at hand, as the interpreter does: a host whose
+    /// natives call back into it (`Vm::invoke` with this host: JNI's `Call*Method`; the
+    /// runtime's native libraries) overrides it. Handles the native holds while the VM runs
+    /// must be kept (`Vm::keep`): a call may collect.
+    fn call_vm(&mut self, id: u32, args: &[u32], vm: &mut Vm) -> Result<u32, Fault>
+    where
+        Self: Sized,
+    {
+        self.call(id, args, &mut vm.heap)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -584,6 +595,8 @@ pub struct Vm {
     frames: Vec<Frame>,
     /// handles kept alive outside any frame (the Program instance)
     pinned: Vec<u32>,
+    /// handles a host's native holds during its call (JNI's local references: `keep`)
+    locals: Vec<u32>,
     /// per literal: its string, allocated on first use (0 = not yet)
     literals: Vec<u32>,
     ret: u32,
@@ -772,6 +785,24 @@ impl Vm {
         &self.prog
     }
 
+    /// Keeps `h` alive (a root) until `release` goes below it: a handle a host's native holds
+    /// while the VM runs for it (JNI's local references). Not a live handle: not kept.
+    pub fn keep(&mut self, h: u32) {
+        if self.heap.is_live(h) {
+            self.locals.push(h);
+        }
+    }
+
+    /// How many handles are kept (`keep`): where to `release` to.
+    pub fn kept(&self) -> usize {
+        self.locals.len()
+    }
+
+    /// Lets go of the handles kept since `kept` said `mark`.
+    pub fn release(&mut self, mark: usize) {
+        self.locals.truncate(mark);
+    }
+
     pub fn new(mut prog: Program, limits: Limits) -> Vm {
         // whole now: calls that reach one method become direct
         prog.finish();
@@ -797,6 +828,7 @@ impl Vm {
             at: 0,
             thrown_at: (NONE, 0),
             pinned: Vec::new(),
+            locals: Vec::new(),
             literals: Vec::new(),
             ret: 0,
             limits,
@@ -1396,7 +1428,7 @@ impl Vm {
             } else if n.id & intrinsics::BIT != 0 {
                 self.intrinsic(n.id & !intrinsics::BIT, args)
             } else {
-                host.call(n.id, args, &mut self.heap)
+                self.call_host(host, n.id, args)
             }
         } else {
             self.reserve(base, mi)
@@ -1415,6 +1447,17 @@ impl Vm {
             self.frames.truncate(depth);
             FaultAt { fault, method, pc }
         })
+    }
+
+    /// The host's native `id`: it may run the VM again (`Host::call_vm`, `invoke`), so the
+    /// instruction that called it is where it was, and what it kept is let go, when it
+    /// returns.
+    fn call_host<H: Host>(&mut self, host: &mut H, id: u32, args: &[u32]) -> Result<u32, Fault> {
+        let (at, mark) = (self.at, self.locals.len());
+        let r = host.call_vm(id, args, self);
+        self.at = at;
+        self.locals.truncate(mark);
+        r
     }
 
     /// Where `fault` happened: an exception where it was thrown, else the
@@ -1937,6 +1980,7 @@ impl Vm {
             regs,
             frames,
             pinned,
+            locals,
             literals,
             messages,
             handler,
@@ -1966,6 +2010,7 @@ impl Vm {
             pinned
                 .iter()
                 .copied()
+                .chain(locals.iter().copied())
                 .chain(core::iter::once(*handler))
                 .chain(literals)
                 .chain(posted)
@@ -2349,7 +2394,7 @@ impl Vm {
                     self.ret = if n.id & intrinsics::BIT != 0 {
                         self.intrinsic(n.id & !intrinsics::BIT, args)?
                     } else {
-                        host.call(n.id, args, &mut self.heap)?
+                        self.call_host(host, n.id, args)?
                     };
                     if dst != op::NO_REG {
                         self.regs[base + dst as usize] = self.ret;

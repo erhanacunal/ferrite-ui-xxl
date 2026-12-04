@@ -48,7 +48,7 @@ pub fn permit(call: Call, app: &str, permissions: u32) -> Result<Call, Answer> {
         Call::FileRead(_, n) => Call::FileRead(own(), n),
         Call::FileWrite(_, n, d) => Call::FileWrite(own(), n, d),
         // (the system's own, not a process's)
-        Call::Ended(..) => return Err(Answer::Unit),
+        Call::Ended(..) | Call::Libraries(_) => return Err(Answer::Unit),
         c => c,
     })
 }
@@ -271,7 +271,7 @@ pub fn serve_call(system: &dyn System, files: Option<&dyn Files>, pid: u32, call
         Call::FileSize(app, name) => Answer::OptU64(files.and_then(|f| f.size(&app, &name))),
         Call::Log(t) => (system.log(pid, &t), Answer::Unit).1,
         // (the kernel's own, about the process: not the system's)
-        Call::Ended(..) => Answer::Unit,
+        Call::Ended(..) | Call::Libraries(_) => Answer::Unit,
     }
 }
 
@@ -314,6 +314,7 @@ mod tests {
         assert!(all(Call::StopPackage(s("com.a"))).is_err());
         // the system's alone
         assert!(all(Call::Ended(s("ok"), 0)).is_err());
+        assert!(all(Call::Libraries(Vec::new())).is_err());
     }
 
     #[test]

@@ -86,9 +86,6 @@ impl Natives for Runtime {
 
 impl Host for Runtime {
     fn call(&mut self, id: u32, args: &[u32], heap: &mut Heap) -> Result<u32, Fault> {
-        if id & native::BOUND != 0 {
-            return self.natives.call(id & !native::BOUND, args, heap);
-        }
         match id {
             PRINT => CLIENT.log(0, &(args[0] as i32).to_string()),
             LOG if args[0] == 0 => CLIENT.log(0, ""),
@@ -97,6 +94,15 @@ impl Host for Runtime {
             _ => return Err(Fault::Native(id)),
         }
         Ok(0)
+    }
+
+    fn call_vm(&mut self, id: u32, args: &[u32], vm: &mut Vm) -> Result<u32, Fault> {
+        if id & native::BOUND != 0 {
+            // (the native may call the VM's methods, and they this runtime's natives: through
+            // this pointer, while this call is suspended)
+            return native::call(self, id & !native::BOUND, args, vm);
+        }
+        self.call(id, args, &mut vm.heap)
     }
 }
 
@@ -234,6 +240,8 @@ fn main() -> i32 {
     rt.natives.set_program(&prog);
     if let Some(s) = rt.natives.summary() {
         println!("{}: natives {s}", boot.app);
+        // (the kernel names a fault's place in them)
+        let _ = transport(&Call::Libraries(rt.natives.places()).encode());
     }
     let mut vm = Vm::new(prog, Limits::default());
     vm.pid = boot.pid;

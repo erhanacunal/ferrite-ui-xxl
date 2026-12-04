@@ -7,10 +7,12 @@
 //! run) and calls its initializers ([`Loaded::inits`]). Its functions are found by name
 //! ([`Loaded::symbols`]).
 //!
-//! Self-contained only: no other library it needs (`DT_NEEDED`), no symbol it doesn't define
-//! but a weak one (then 0), no thread-local storage, no relocations of the code (`TEXTREL`),
-//! the relocations `R_ARM_RELATIVE`, `ABS32`, `REL32`, `GLOB_DAT`, `JUMP_SLOT` (`REL`, not
-//! `RELA`, as ARM's are).
+//! A symbol it uses and doesn't define is the loader's to find ([`Library::load`]'s `resolve`:
+//! the libraries loaded before it, the runtime's); a weak one not found is 0. The libraries it
+//! names as needed (`DT_NEEDED`, [`Loaded::needed`]) are the loader's to have loaded first. No
+//! thread-local storage, no relocations of the code (`TEXTREL`), the relocations
+//! `R_ARM_RELATIVE`, `ABS32`, `REL32`, `GLOB_DAT`, `JUMP_SLOT` (`REL`, not `RELA`, as ARM's
+//! are).
 
 use crate::PAGE_SIZE;
 use crate::elf::{self, PT_LOAD, Segment, u32_at};
@@ -88,6 +90,7 @@ const R_ARM_GLOB_DAT: u32 = 21;
 const R_ARM_JUMP_SLOT: u32 = 22;
 const R_ARM_RELATIVE: u32 = 23;
 
+const STT_OBJECT: u8 = 1;
 const STT_FUNC: u8 = 2;
 const STB_GLOBAL: u8 = 1;
 const STB_WEAK: u8 = 2;
@@ -246,8 +249,9 @@ impl<'a> Library<'a> {
     }
 
     /// Loads it into `image` ([`Library::span`] bytes, where it runs at `base`): its segments
-    /// copied (the rest zero), its relocations applied.
-    pub fn load(&self, image: &mut [u8], base: u32) -> Result<Loaded, Error> {
+    /// copied (the rest zero), its relocations applied; a symbol it uses and doesn't define
+    /// is `resolve`'s (its address; None: not there).
+    pub fn load(&self, image: &mut [u8], base: u32, resolve: &dyn Fn(&str) -> Option<u32>) -> Result<Loaded, Error> {
         let m = Error::Malformed;
         if image.len() != self.span || (base as usize).checked_add(self.span).is_none() {
             return Err(m);
@@ -261,11 +265,11 @@ impl<'a> Library<'a> {
         let (mut rel, mut jmprel, mut hash, mut gnu_hash) = ((0, 0), (0, 0), None, None);
         let (dyn_at, dyn_len) = self.dynamic.ok_or(Error::Unsupported("no dynamic section"))?;
         let dynamic = range(image, dyn_at, dyn_len).ok_or(m)?;
+        l.dynamic = (dyn_at, dyn_len);
         for e in dynamic.chunks_exact(8) {
             let (tag, val) = (u32_at(e, 0).ok_or(m)?, u32_at(e, 4).ok_or(m)?);
             match tag {
                 DT_NULL => break,
-                DT_NEEDED => return Err(Error::Unsupported("another library")),
                 DT_RELA => return Err(Error::Unsupported("RELA relocations")),
                 DT_RELR => return Err(Error::Unsupported("packed relocations")),
                 DT_TEXTREL => return Err(Error::Unsupported("relocations of its code")),
@@ -309,7 +313,7 @@ impl<'a> Library<'a> {
             for i in 0..len as usize / 8 {
                 let e = at as usize + 8 * i;
                 let (offset, info) = (u32_at(image, e).ok_or(m)?, u32_at(image, e + 4).ok_or(m)?);
-                l.relocate(image, offset, info)?;
+                l.relocate(image, offset, info, resolve)?;
             }
         }
         Ok(l)
@@ -343,6 +347,8 @@ fn gnu_count(image: &[u8], at: u32) -> Option<u32> {
 pub struct Loaded {
     /// where it runs
     pub base: u32,
+    /// its dynamic section: where, how long
+    dynamic: (u32, u32),
     symtab: u32,
     nsyms: u32,
     strtab: u32,
@@ -380,7 +386,13 @@ impl Loaded {
     }
 
     /// The relocation at `offset` (`info`: type and symbol) applied.
-    fn relocate(&self, image: &mut [u8], offset: u32, info: u32) -> Result<(), Error> {
+    fn relocate(
+        &self,
+        image: &mut [u8],
+        offset: u32,
+        info: u32,
+        resolve: &dyn Fn(&str) -> Option<u32>,
+    ) -> Result<(), Error> {
         let (kind, sym) = (info & 0xff, info >> 8);
         if kind == R_ARM_NONE {
             return Ok(());
@@ -389,12 +401,15 @@ impl Loaded {
         let at = offset as usize;
         let word = image.get(at..at.checked_add(4).ok_or(m)?).ok_or(m)?;
         let a = u32::from_le_bytes(word.try_into().expect("four bytes"));
-        // the symbol's address: its own, or a weak one's it doesn't define, 0
+        // the symbol's address: its own, else the loader's, else (a weak one) 0
         let s = || -> Result<u32, Error> {
             let s = self.sym(image, sym).ok_or(m)?;
             match s.shndx {
-                SHN_UNDEF if s.info >> 4 == STB_WEAK => Ok(0),
-                SHN_UNDEF => Err(Error::Undefined(self.strtab.wrapping_add(s.name))),
+                SHN_UNDEF => match self.name(image, &s).and_then(resolve) {
+                    Some(a) => Ok(a),
+                    None if s.info >> 4 == STB_WEAK => Ok(0),
+                    None => Err(Error::Undefined(self.strtab.wrapping_add(s.name))),
+                },
                 SHN_ABS => Ok(s.value),
                 _ => Ok(self.base.wrapping_add(s.value)),
             }
@@ -424,6 +439,34 @@ impl Loaded {
             }
             Some((l.name(image, &s)?, l.base.wrapping_add(s.value)))
         })
+    }
+
+    /// What it defines and exports, functions and data, for the libraries loaded after it:
+    /// name, address.
+    pub fn exports<'i>(&self, image: &'i [u8]) -> impl Iterator<Item = (&'i str, u32)> + 'i {
+        let l = *self;
+        (1..self.nsyms).filter_map(move |i| {
+            let s = l.sym(image, i)?;
+            let defined = !matches!(s.shndx, SHN_UNDEF);
+            let kind = matches!(s.info & 0xf, STT_FUNC | STT_OBJECT);
+            if !kind || !matches!(s.info >> 4, STB_GLOBAL | STB_WEAK) || !defined {
+                return None;
+            }
+            let at = if s.shndx == SHN_ABS { s.value } else { l.base.wrapping_add(s.value) };
+            Some((l.name(image, &s)?, at))
+        })
+    }
+
+    /// The libraries it says it needs (`DT_NEEDED`): their file names.
+    pub fn needed<'i>(&self, image: &'i [u8]) -> impl Iterator<Item = &'i str> + 'i {
+        let l = *self;
+        let dynamic = range(image, l.dynamic.0, l.dynamic.1).unwrap_or(&[]);
+        dynamic
+            .chunks_exact(8)
+            .map(|e| (u32_at(e, 0).unwrap_or(DT_NULL), u32_at(e, 4).unwrap_or(0)))
+            .take_while(|&(t, _)| t != DT_NULL)
+            .filter(|&(t, _)| t == DT_NEEDED)
+            .filter_map(move |(_, v)| name_at(range(image, l.strtab, l.strsz)?, v))
     }
 
     /// Its initializers, to call in order once its pages have their access (`DT_INIT`, then
@@ -536,7 +579,7 @@ mod tests {
     fn load(f: &[u8]) -> Result<(Vec<u8>, Loaded), Error> {
         let lib = parse(f)?;
         let mut image = std::vec![0xAAu8; lib.span()];
-        let l = lib.load(&mut image, BASE)?;
+        let l = lib.load(&mut image, BASE, &|n| (n == "outside").then_some(0x1234))?;
         Ok((image, l))
     }
 
@@ -565,6 +608,26 @@ mod tests {
         let syms: Vec<_> = l.symbols(&image).collect();
         assert_eq!(syms, [("fr_Demo_Plasma_Fill", BASE + 0x1000)], "functions only, defined ones");
         assert_eq!(l.inits(&image).collect::<Vec<_>>(), [BASE + 0x1004]);
+    }
+
+    #[test]
+    fn resolved_needed_exported() {
+        // "missing" found by the loader; "weak" too when it has it; the library it needs
+        let f = library(&[(DT_NEEDED, 26)], Some(&[(0x2080, R_ARM_ABS32 | 3 << 8), (0x2084, R_ARM_GLOB_DAT | 2 << 8)]));
+        let lib = parse(&f).unwrap();
+        let mut image = std::vec![0; lib.span()];
+        let l = lib
+            .load(&mut image, BASE, &|n| match n {
+                "missing" => Some(0x5000_0000),
+                "weak" => Some(0x6000_0000),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(word(&image, 0x2080), 0x5000_1000, "ABS32 of the loader's symbol (+ its addend)");
+        assert_eq!(word(&image, 0x2084), 0x6000_0000, "a weak one the loader has");
+        assert_eq!(l.needed(&image).collect::<Vec<_>>(), ["missing"]);
+        let exports: Vec<_> = l.exports(&image).collect();
+        assert_eq!(exports, [("fr_Demo_Plasma_Fill", BASE + 0x1000), ("table", BASE + 0x2090)], "functions and data");
     }
 
     #[test]
@@ -604,8 +667,6 @@ mod tests {
 
     #[test]
     fn refused() {
-        let f = library(&[(DT_NEEDED, 1)], None);
-        assert_eq!(load(&f).unwrap_err(), Error::Unsupported("another library"));
         let f = library(&[(DT_TEXTREL, 0)], None);
         assert_eq!(load(&f).unwrap_err(), Error::Unsupported("relocations of its code"));
         let f = library(&[(DT_FLAGS, DF_TEXTREL)], None);
@@ -616,7 +677,7 @@ mod tests {
         let f = library(&[], Some(&[(0x2080, R_ARM_ABS32 | 3 << 8)]));
         let lib = parse(&f).unwrap();
         let mut image = std::vec![0; lib.span()];
-        match lib.load(&mut image, BASE) {
+        match lib.load(&mut image, BASE, &|_| None) {
             Err(Error::Undefined(at)) => assert_eq!(name_at(&image, at), Some("missing")),
             r => panic!("{r:?}"),
         }
@@ -652,8 +713,11 @@ mod tests {
         let Ok(f) = std::fs::read(path) else {
             return;
         };
-        let (image, l) = load(&f).unwrap();
         let lib = parse(&f).unwrap();
+        let mut image = std::vec![0; lib.span()];
+        // (what it uses: the runtime's, and the C library's mix)
+        let outside = |n: &str| (crate::native::EXPORTS.contains(&n) || n == "shade_mix").then_some(0x1000);
+        let l = lib.load(&mut image, BASE, &outside).unwrap();
         let names: Vec<_> = l.symbols(&image).map(|(n, _)| n).filter(|n| n.starts_with("fr_")).collect();
         assert!(names.contains(&"fr_PlasmaDemo_Native_Fill"), "{names:?}");
         // code runs, nothing both written and run, the relocated data read only after

@@ -1,10 +1,26 @@
 //! The plasma's natives (`PlasmaDemo.Native`'s `extern` methods): the picture filled, and a
-//! few that try what a native may do (strings, floats, an exception), and what it mustn't
-//! (fault, never return: the kernel ends the process).
+//! few that try what a native may do (strings, floats, an exception; the program's methods
+//! and fields, an exception caught or let through, objects kept while the VM collects; the
+//! C library's function, the process's heap), and what it mustn't (fault, never return: the
+//! kernel ends the process).
 
 #![no_std]
 
-use ferrite_ndk::{Env, Ref};
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt::Write as _;
+
+use ferrite_ndk::{CallError, Env, Ref, Word};
+
+#[global_allocator]
+static HEAP: ferrite_ndk::Allocator = ferrite_ndk::Allocator;
+
+unsafe extern "C" {
+    /// The C library's (`c/shade`, libshade.so): `a` and `b` mixed, `t` of 255 of `b`.
+    fn shade_mix(a: u32, b: u32, t: i32) -> u32;
+}
 
 /// `static extern void Fill(int[] pixels, int width, int height, int t, int[] palette,
 /// int[] sine, float scale)`: the plasma at time `t` into `pixels` (`width` x `height`),
@@ -96,4 +112,99 @@ pub extern "C" fn fr_PlasmaDemo_Native_Hang(env: &mut Env) {
     loop {
         core::hint::spin_loop();
     }
+}
+
+/// `static extern string Visit(Program program)`: the program's methods and fields from here:
+/// `Twice` (an int), `Name` (a string made here), `visits` read and written, `shape.Sides()`
+/// (a virtual method: the receiver's class's), the C library's mix, a `Vec` on the heap.
+#[unsafe(no_mangle)]
+pub extern "C" fn fr_PlasmaDemo_Native_Visit(env: &mut Env, program: Ref) -> Ref {
+    let mut out = String::new();
+    let Some(cls) = env.class("PlasmaDemo.Program") else {
+        env.throw("Visit: no class PlasmaDemo.Program");
+        return 0;
+    };
+    let (twice, name) = (env.method(cls, "Twice"), env.method(cls, "Name"));
+    if let Some(m) = twice {
+        let r: Result<i32, _> = env.call(m, &[program, 21.word()]);
+        let _ = write!(out, "Twice(21) {r:?}");
+    }
+    if let (Some(m), Some(s)) = (name, env.new_string("a native's")) {
+        let r: Result<Ref, _> = env.call(m, &[program, s]);
+        let _ = write!(out, ", Name {:?}", r.ok().and_then(|r| env.text(r)));
+    }
+    if let Some(f) = env.field(cls, "visits") {
+        let v: i32 = env.get(program, f).unwrap_or(-1);
+        env.set(program, f, v + 1);
+        let _ = write!(out, ", visits {v} -> {}", env.get::<i32>(program, f).unwrap_or(-1));
+    }
+    let shape = env.field(cls, "shape").and_then(|f| env.get::<Ref>(program, f));
+    let sides = env.class("PlasmaDemo.Shape").and_then(|c| env.method(c, "Sides"));
+    if let (Some(shape), Some(m)) = (shape, sides) {
+        let r: Result<i32, _> = env.call(m, &[shape]);
+        let _ = write!(out, ", shape.Sides() {r:?}");
+    }
+    // SAFETY: the C library's function, as its source declares it.
+    let mixed = unsafe { shade_mix(0xff00_0000, 0xffff_ffff, 128) };
+    let squares: Vec<i32> = (1..=10).map(|i| i * i).collect();
+    let _ = write!(out, ", mix {mixed:#010x}, squares {}", squares.iter().sum::<i32>());
+    env.new_string(&out).unwrap_or(0)
+}
+
+/// `static extern int Guard(Program program, bool letThrough)`: calls `Fail`, which throws:
+/// caught here (its message read, then cleared: 1), or let through (thrown on where this was
+/// called).
+#[unsafe(no_mangle)]
+pub extern "C" fn fr_PlasmaDemo_Native_Guard(env: &mut Env, program: Ref, let_through: bool) -> i32 {
+    let cls = env.class("PlasmaDemo.Program");
+    let Some(fail) = cls.and_then(|c| env.method(c, "Fail")) else {
+        return -1;
+    };
+    let Some(why) = env.new_string("thrown by the program, for a native") else {
+        return -1;
+    };
+    match env.call::<()>(fail, &[program, why]) {
+        Ok(()) => 0,
+        Err(CallError::Threw(e)) if !let_through => {
+            let message = env
+                .class("Ferrite.Exception")
+                .and_then(|c| env.field(c, "message"))
+                .and_then(|f| env.get::<Ref>(e, f))
+                .and_then(|m| env.text(m).map(String::from));
+            env.log(&alloc::format!("Guard: caught \"{}\"", message.as_deref().unwrap_or("?")));
+            env.clear();
+            1
+        }
+        Err(_) => 2,
+    }
+}
+
+/// `static extern int Churn(Program program, int n)`: `n` times an array made here and the
+/// program's `Garbage` (which makes the VM collect): the string made first and every array
+/// still there after (the VM keeps a native's handles). `n`, or -1 if one was lost.
+#[unsafe(no_mangle)]
+pub extern "C" fn fr_PlasmaDemo_Native_Churn(env: &mut Env, program: Ref, n: i32) -> i32 {
+    let garbage = env.class("PlasmaDemo.Program").and_then(|c| env.method(c, "Garbage"));
+    let (Some(garbage), Some(first)) = (garbage, env.new_string("made first")) else {
+        return -1;
+    };
+    let mut arrays = Vec::new();
+    for i in 0..n {
+        let Some(a) = env.new_ints(1000) else { return -1 };
+        if let Some(w) = env.ints(a) {
+            w[0] = i;
+        }
+        arrays.push(a);
+        if env.call::<()>(garbage, &[program, 4000.word()]).is_err() {
+            return -1;
+        }
+    }
+    // (each of its length; the last 16 by what they hold: an array is given in place once
+    // between calls, 16 at most)
+    let kept = arrays.iter().all(|&a| env.length(a) == Some(1000))
+        && arrays.iter().enumerate().rev().take(16).all(|(i, &a)| env.ints(a).is_some_and(|w| w[0] == i as i32));
+    if env.text(first) != Some("made first") || !kept {
+        return -1;
+    }
+    n
 }

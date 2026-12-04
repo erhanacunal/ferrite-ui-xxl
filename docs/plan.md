@@ -703,7 +703,12 @@ phone follows once the tablet runs it (step 9).
 9. **The phone:** the same in `vendor/exynos_5410_rs` (the A15 keeps
    the short descriptors; its PXN used besides the domains), then its
    firmware.
-10. **Later:** threads in a process (several contexts on one address
+10. **Natives and the VM:** a native calls the app's methods and
+    reads and writes its fields (JNI's `Call*Method`, `Get*Field`),
+    libraries that use each other, an allocator and C's few from the
+    runtime, the fault's report naming the library, C built by `fr
+    build`.
+11. **Later:** threads in a process (several contexts on one address
     space: natives will want them), TLS and HTTP in the process over
     the kernel's sockets, IPC between processes with shared pages
     (Binder's), the instruction budget gone from the board's VM.
@@ -962,11 +967,38 @@ phone follows once the tablet runs it (step 9).
   system on; with `process.isolated` off a VM in the kernel and plasma
   still in user mode. The old path (a VM in the kernel) stays while
   user mode is the slower on the phone.
-- Left for later (step 10): a native calling the VM's methods (JNI's
-  `Call*Method`) and the VM's fields, an allocator for natives (the
-  runtime's TLSF through `Env`), libraries that need each other, the
-  fault's report naming the library (the kernel doesn't know where the
-  runtime put them), C built in `fr build` (the header is there).
+- 2026-12-04, step 10 done: natives and the VM. `Env` version 2
+  (`ferrite_abi::native`, the NDK's wrappers, `ferrite.h`): classes,
+  methods and fields by name (ids), `call` (the VM runs the method
+  there and then: `Host::call_vm`, the interpreter hands a host's
+  native the whole VM, `Vm::invoke` from inside it; a virtual or
+  interface method on its receiver's class, `Program::implementation`;
+  natives called from natives 16 deep at most), `get_field` /
+  `set_field`, `new_object`, arrays of references, an exception a
+  method threw pending (caught and `clear`ed, or thrown on where the
+  native was called). Every handle a native is given stays valid
+  until it returns: the VM keeps them (`Vm::keep` / `release`, roots
+  of a collection: a call may collect), and the instruction that
+  called the native is where it was when it returns (a fault's place,
+  a `catch`). A library's undefined symbols are the loader's
+  (`dylib::Library::load`'s `resolve`): the libraries loaded before
+  it, then the runtime's (`ferrite_alloc` / `free` / `realloc` for the
+  NDK's `Allocator`, C's `malloc` and its kind on the process's TLSF,
+  `memcpy` and its kind); `DT_NEEDED` allowed; the libraries loaded in
+  the order their needs ask (tried again until none can). The runtime
+  tells the kernel where they are (`Call::Libraries`): a fault's or a
+  hang's pc named "libplasma.so + 0x3b68". `fr build` builds a
+  package's `c/<name>/` into `lib<name>.so` (`arm-none-eabi-gcc`,
+  rust-lld, its libgcc). The lang test `natives_call_the_vm` (a host's
+  natives calling back, both interpreters). `examples/plasma`: its
+  palette by a C library (`c/shade`, malloc / memcpy / free, division
+  from libgcc), whose mix the Rust library uses; the program's methods,
+  a virtual one, its fields, an exception caught or let through, 40
+  arrays kept while the VM collected. On the tablet: libshade.so
+  loaded in 93 us, libplasma.so (after it) in 301 us; a native that
+  reads a field by name from the VM 3.0 us a call (2.3 on the phone);
+  the plasma as before (2.1 ms, 0.97 on the phone); Crash "data abort
+  (write) at 0x38008b68 (libplasma.so + 0x3b68)" on both.
 - FreeType twice (process and kernel) or measuring by a call.
 - The rules in `CLAUDE.md` once switched: "the VM must stay memory-safe
   on any module" protects a process from itself only; kept anyway.
@@ -2506,6 +2538,9 @@ phone follows once the tablet runs it (step 9).
   taken, and answers cached for their TTL (30 s to an hour, 32 names):
   https://example.com 0.36 s, http 0.19 s, https://www.google.com (88
   KB) 0.5 s; an expired certificate refused.
+- 2026-12-03 / 04: processes isolated by the MMU, steps 1-10 (each app
+  in user mode, a copy of the zygote; native libraries in Rust and C
+  calling back into the VM): "Processes isolated by the MMU" above.
 
 ## Next steps
 

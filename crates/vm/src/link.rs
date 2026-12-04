@@ -474,6 +474,22 @@ impl Program {
         }
     }
 
+    /// The method a call of `method` on an object of class `class` runs (as `call.virt` /
+    /// `call.iface` find it): its override, an interface method's implementation, else
+    /// `method` itself. None: no such method, or a class without one.
+    pub fn implementation(&self, class: u32, method: u32) -> Option<u32> {
+        let m = self.methods.get(method as usize)?;
+        let c = self.classes.get(class as usize)?;
+        if self.classes.get(m.class as usize)?.is(class_flags::INTERFACE) {
+            let i = c.itable.binary_search_by_key(&method, |&(m, _)| m).ok()?;
+            return Some(c.itable[i].1);
+        }
+        if m.vslot == NONE {
+            return Some(method);
+        }
+        c.vtable.get(m.vslot as usize).copied()
+    }
+
     /// Is an object of class `class` an instance of `target` (the class
     /// itself, a superclass, or an interface it implements)?
     pub fn is_instance(&self, mut class: u32, target: u32) -> bool {

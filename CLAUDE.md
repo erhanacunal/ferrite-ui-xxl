@@ -94,9 +94,13 @@ Working branch: `main`.
   (`svc #0`, r7 the number), their errors, the user window's layout, the
   shared page (`Shared`: the clocks), `elf` (a checked `ET_EXEC` reader),
   `dylib` (a native library: a checked `ET_DYN` loaded into an image at
-  any base, relocated, its pages' access, its symbols), `native` (what a
-  native and the runtime agree on: `Env`, `symbol`: an `extern` method's
-  `fr_Namespace_Class_Method`),
+  any base, relocated, what it doesn't define the loader's `resolve`,
+  its `DT_NEEDED`, its pages' access, its symbols and exports), `native`
+  (what a native and the runtime agree on: `Env` version 2: arrays,
+  strings, the app's classes / methods / fields by name, `call` into the
+  VM, a pending exception; `symbol`: an `extern` method's
+  `fr_Namespace_Class_Method`; `EXPORTS`: the runtime's symbols for
+  libraries),
   `msg` (feature `msg`: a VM process's `System` / `Files` calls and their
   answers as bytes, `Call` / `Answer`, decoding checked; `PackageInfo`;
   `Event`, its mail: messages, HTTP outcomes, its window's state).
@@ -108,11 +112,17 @@ Working branch: `main`.
   `app_process`: a VM's process; `BOOT` its modules and the framework's
   base image, the looper on `MAIL` / `SHOW` / `SLEEP` / `CALL` (`msg`
   bytes), a TLSF heap over pages it maps; `native.rs`: a module's
-  native libraries loaded from `LIBRARIES_START`, its `extern` methods
-  bound and called by an AAPCS trampoline, the `Env`), `ndk`
-  (`ferrite-ndk`, Android's NDK: `armv7a-ferrite-ndk.json`, the target
-  a library is built for; `Env`'s safe wrappers; `include/ferrite.h`
-  for C), built by the firmware's
+  native libraries loaded from `LIBRARIES_START` in the order their
+  needs ask (each one's undefined symbols from those before it, then
+  the runtime's: `ferrite_alloc`, `malloc`, `memcpy`, ...; where they
+  are told the kernel, `Call::Libraries`, which names a fault's place
+  by them), its `extern` methods bound and called by an AAPCS
+  trampoline with the VM at hand (`Host::call_vm`: the `Env`'s calls
+  run `Vm::invoke` with this runtime, 16 deep at most; handles kept,
+  `Vm::keep`)), `ndk` (`ferrite-ndk`, Android's NDK:
+  `armv7a-ferrite-ndk.json`, the target a library is built for; `Env`'s
+  safe wrappers, `Allocator` for `alloc`; `include/ferrite.h` for C),
+  built by the firmware's
   `build.rs` (each package on its own: features) into `PROGRAMS` and
   `RUNTIME` (feature `user`).
 - `crates/vm` — loader / checks (`link.rs`), small methods inlined at
@@ -146,7 +156,9 @@ Working branch: `main`.
   process; `permit` first, every host: a call against its app's
   permissions, its files its own app's, `what` < 0 the system's; sounds loaded by id, `Process.Send` a `System::send`),
   `hosted.rs`: what a host's native does with the heap during its call
-  (arrays and strings in place, new ones; never a collection),
+  (arrays and strings in place, new ones; never a collection, unless
+  it runs the VM again: `Host::call_vm`, `Vm::invoke`, what it holds
+  kept by `Vm::keep`),
   heap + GC (`heap.rs`; a collection also when the looper is idle 51 ms
   with the heap over half full, `Vm::idle`, Flutter's `NotifyIdle`),
   interpreter: threaded handlers (`tc.rs`, `become`; `Dispatch`: an
@@ -164,8 +176,10 @@ Working branch: `main`.
   player the same), touches by window in its coordinates. The board's
   `display::WM`.
 - `crates/cc` — compiler (lexer, parser, `codegen.rs`, disassembler,
-  `manifest.rs`, `package.rs`: a package's `res/`, its `lib/*.so` and
-  its `native/` crate built by cargo into the module's `libraries`) and the `fr` command (`lib`, `build`, `run`,
+  `manifest.rs`, `package.rs`: a package's `res/`, its `lib/*.so`, its
+  `native/` crate built by cargo and its `c/<name>/` C by
+  `arm-none-eabi-gcc` and rust-lld (`lib<name>.so`, in its
+  `target/c/`) into the module's `libraries`) and the `fr` command (`lib`, `build`, `run`,
   `dis`, `sim`). Host only. `sim.rs`: the board on the host (the apps as
   processes, `ferrite_wm`, windows played and the screen composed by the
   software player, `Ferrite.System`) by a clock of its own: the same
@@ -423,9 +437,10 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   size) a RecyclerView of `PageRows`: the page's views and recycled
   rows; golden tests `settings`, `apps`). `examples/plasma`: a native
   library (`native/`, Rust on `user/ndk`) filling a picture each frame
-  (`Image.FromPixels` / `SetPixels`), the VM's same code beside it,
-  natives that fault and hang (board only: the sim and `fr run` refuse
-  native libraries).
+  (`Image.FromPixels` / `SetPixels`), the VM's same code beside it, a C
+  one (`c/shade`: the palette, a mix the Rust one uses), natives calling
+  the program's methods and fields, natives that fault and hang (board
+  only: the sim and `fr run` refuse native libraries).
 
 ## Commands
 

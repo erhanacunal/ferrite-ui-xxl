@@ -2,10 +2,11 @@
 //! the runtime's native libraries, docs/plan.md "Native libraries", JNI's `Get*ArrayElements`,
 //! `NewStringUTF`): read and write arrays and strings in place, and make new ones.
 //!
-//! No collection runs during a host's call (it has the heap, not the VM), so a handle it is
-//! given or makes stays valid until it returns, and an object stays where it is until the call
-//! allocates: an allocation may grow the arena, and then every object moves. A host that hands
-//! out an object's place keeps that in mind.
+//! Nothing here collects, so a handle a host's call is given or makes stays valid until it
+//! returns, unless the call runs the VM again (`Host::call_vm`, `Vm::invoke`: it may collect;
+//! what the call holds then must be kept, `Vm::keep`). An object stays where it is until the
+//! call allocates or runs the VM: the arena may grow, a collection slides objects down, and
+//! then every object moves. A host that hands out an object's place keeps that in mind.
 
 use crate::builtin;
 use crate::heap::Heap;
@@ -91,6 +92,27 @@ pub fn new_bytes(heap: &mut Heap, n: usize) -> Option<u32> {
     Some(h)
 }
 
+/// A new array of `n` null references (an `object[]`, `string[]`, ...).
+pub fn new_refs(heap: &mut Heap, n: usize) -> Option<u32> {
+    alloc(heap, builtin::ARRAY_REF, n)
+}
+
+/// Element `i` of an array of references.
+pub fn element(heap: &Heap, h: u32, i: usize) -> Option<u32> {
+    if heap.class_of(h)? != builtin::ARRAY_REF {
+        return None;
+    }
+    heap.get(h, i)
+}
+
+/// Element `i` of an array of references set to `v` (null or a live handle): false if not.
+pub fn set_element(heap: &mut Heap, h: u32, i: usize, v: u32) -> bool {
+    if heap.class_of(h) != Some(builtin::ARRAY_REF) || (v != 0 && !heap.is_live(v)) {
+        return false;
+    }
+    heap.set(h, i, v)
+}
+
 /// A new object of class `class` (`slots` words, as the program says it has), its fields
 /// zeroed (no constructor run).
 pub fn new_object(heap: &mut Heap, class: u32, slots: usize) -> Option<u32> {
@@ -119,6 +141,10 @@ mod tests {
         // not what each asks for
         assert!(words(&mut heap, b).is_none() && bytes(&mut heap, w).is_none() && text(&heap, w).is_none());
         assert!(words(&mut heap, 0).is_none() && length(&heap, 999).is_none());
+        let r = new_refs(&mut heap, 2).unwrap();
+        assert!(set_element(&mut heap, r, 1, s) && element(&heap, r, 1) == Some(s));
+        assert!(!set_element(&mut heap, r, 2, s) && !set_element(&mut heap, r, 0, 999) && !set_element(&mut heap, w, 0, s));
+        assert_eq!(length(&heap, r), Some(2));
         // the limit
         assert!(new_words(&mut heap, 1 << 20).is_none());
     }

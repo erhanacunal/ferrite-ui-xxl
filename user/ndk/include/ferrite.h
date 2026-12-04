@@ -3,16 +3,14 @@
  * Android's jni.h). The definition is crates/abi/src/native.rs; this is its C form.
  *
  * A library: an ARM ELF shared object, built for the Cortex-A9 with hard float, position
- * independent, self-contained (no other library, no C library: what it needs, it has), e.g.
+ * independent. fr build builds the .c files of a package's c/<name>/ into lib<name>.so (gcc's
+ * arm-none-eabi-gcc on PATH, linked by rust-lld with its libgcc); a library built elsewhere
+ * goes in the package's lib/. What it uses and doesn't define is found when it loads: in the
+ * app's libraries loaded before it, else the runtime's (below: malloc, memcpy, ...).
  *
- *     arm-none-eabi-gcc -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -fPIC -shared \
- *         -nostdlib -ffreestanding -Wl,-z,max-page-size=4096 -Wl,--hash-style=both \
- *         -o lib/libdemo.so demo.c -lgcc
- *
- * put in the package's lib/ (fr build packs it). An `extern` method of class
- * `Namespace.Class` named `Method` is bound to the function `fr_Namespace_Class_Method` (a `_`
- * in a name is `_1`; any other character but an ASCII letter or digit `_0` and six hex digits
- * of its code point), called with the FrEnv first, then the receiver of an instance method,
+ * An `extern` method of class `Namespace.Class` named `Method` is bound to the function
+ * `fr_Namespace_Class_Method` (a `_` in a name is `_1`; any other character but an ASCII
+ * letter or digit `_0` and six hex digits of its code point), called with the FrEnv first, then the receiver of an instance method,
  * then its parameters: int, char, byte, bool as int32_t; float as float; an object, string or
  * array as an FrRef (a handle, never an address). At most 16 float parameters.
  *
@@ -34,18 +32,37 @@
 
 #include <stdint.h>
 
-#define FR_VERSION 1
+#include <stddef.h>
+
+#define FR_VERSION 2
 
 /* An object, string or array: the VM's handle (0: null). */
 typedef uint32_t FrRef;
+
+/* class_(), method(), field(): none of that name */
+#define FR_NONE 0xffffffffu
+/* call(): the method threw (the exception pending: exception()) */
+#define FR_THREW (-1)
+/* call(), get_field(), set_field(), element(), set_element(): refused */
+#define FR_REFUSED (-2)
+/* natives called from natives (through the VM's methods), one inside the other, at most */
+#define FR_DEPTH_MAX 16
+/* class_of() a string, an int[] / float[] / bool[] / char[], an array of references, a byte[] */
+#define FR_CLASS_STRING 0xffffff02u
+#define FR_CLASS_WORDS 0xffffff00u
+#define FR_CLASS_REFS 0xffffff01u
+#define FR_CLASS_BYTES 0xffffff03u
 
 typedef struct FrEnv FrEnv;
 
 /*
  * What a native may ask of the VM during its call. The place an array's elements or a
- * string's text are given at stays theirs until the native returns or makes an object (new_*:
- * the heap may grow, and everything in it moves); no collection runs during the call, so every
- * handle stays valid.
+ * string's text are given at stays theirs until the native returns, makes an object (new_*:
+ * the heap may grow, and everything in it moves) or calls a method (call: it may collect);
+ * after one of those an array may be asked for again. Every handle it has (its arguments,
+ * what it makes, results, fields' values) stays valid until it returns. An exception a method
+ * it calls doesn't catch is pending: thrown where the native was called when it returns,
+ * unless cleared.
  */
 struct FrEnv {
     /* FR_VERSION */
@@ -66,11 +83,56 @@ struct FrEnv {
     FrRef (*new_words)(FrEnv *env, int32_t n);
     /* a new byte[] of n zeros; 0: no room */
     FrRef (*new_bytes)(FrEnv *env, int32_t n);
-    /* when the native returns, a Ferrite.Exception with this message is thrown where it was
-       called (its result ignored) */
+    /* a Ferrite.Exception with this message pending: thrown where the native was called when
+       it returns (its result ignored) */
     void (*throw_)(FrEnv *env, const char *utf8, int32_t len);
     /* a line for the log */
     void (*log)(FrEnv *env, const char *utf8, int32_t len);
+
+    /* version 2 */
+    /* a class by its full name (Namespace.Class); FR_NONE: none */
+    uint32_t (*class_)(FrEnv *env, const char *name, int32_t len);
+    /* an object's class (FR_CLASS_*: the VM's own); FR_NONE: null or not one */
+    uint32_t (*class_of)(FrEnv *env, FrRef r);
+    /* 1: r is an instance of the class (a subclass, an implementation), else 0 */
+    int32_t (*instance_of)(FrEnv *env, FrRef r, uint32_t cls);
+    /* method name of the class or its superclasses (no overloads; get_X / set_X, .ctor) */
+    uint32_t (*method)(FrEnv *env, uint32_t cls, const char *name, int32_t len);
+    /* calls it with n words (an instance method's receiver first; a float its bits): a virtual
+       or interface method its receiver's class's; its result at *result unless NULL;
+       0, FR_THREW, FR_REFUSED */
+    int32_t (*call)(FrEnv *env, uint32_t method, const uint32_t *args, int32_t n, uint32_t *result);
+    /* field name of the class or its superclasses */
+    uint32_t (*field)(FrEnv *env, uint32_t cls, const char *name, int32_t len);
+    /* a field of obj (an instance of its class) at *value: 0, FR_REFUSED */
+    int32_t (*get_field)(FrEnv *env, FrRef obj, uint32_t field, uint32_t *value);
+    /* a field of obj set (a reference field's: 0 or a handle): 0, FR_REFUSED */
+    int32_t (*set_field)(FrEnv *env, FrRef obj, uint32_t field, uint32_t value);
+    /* the exception pending, 0: none */
+    FrRef (*exception)(FrEnv *env);
+    /* none pending any more */
+    void (*clear)(FrEnv *env);
+    /* a new object of the class, its fields zeroed, no constructor run (call .ctor); 0: an
+       interface, abstract, or no room */
+    FrRef (*new_object)(FrEnv *env, uint32_t cls);
+    /* a new array of n null references; 0: no room */
+    FrRef (*new_refs)(FrEnv *env, int32_t n);
+    /* element i of an array of references at *value: 0, FR_REFUSED */
+    int32_t (*element)(FrEnv *env, FrRef array, int32_t i, FrRef *value);
+    /* element i set (0 or a handle): 0, FR_REFUSED */
+    int32_t (*set_element)(FrEnv *env, FrRef array, int32_t i, FrRef value);
 };
+
+/* The runtime's, for every library: the process's heap, and C's few. */
+void *malloc(size_t n);
+void *calloc(size_t n, size_t size);
+void *realloc(void *p, size_t n);
+void free(void *p);
+void *aligned_alloc(size_t align, size_t n);
+void *memcpy(void *d, const void *s, size_t n);
+void *memmove(void *d, const void *s, size_t n);
+void *memset(void *d, int c, size_t n);
+int memcmp(const void *a, const void *b, size_t n);
+size_t strlen(const char *s);
 
 #endif

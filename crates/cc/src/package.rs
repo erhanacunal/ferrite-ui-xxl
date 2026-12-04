@@ -2,8 +2,8 @@
 //! compiled against the libraries it requires (`fr`, the firmware's
 //! build script), its files under `res/` (images and the like: the
 //! module's resources, by their path there), and its native libraries
-//! (`lib/*.so`, and its `native/` Rust crate built: the module's
-//! libraries, docs/plan.md "Native libraries").
+//! (`lib/*.so`, its `native/` Rust crate and its `c/<name>/` C built: the
+//! module's libraries, docs/plan.md "Native libraries").
 
 use std::path::{Path, PathBuf};
 
@@ -147,12 +147,16 @@ pub fn no_natives(mods: &[Module]) -> Result<(), String> {
 pub const NDK_TARGET: &str = "armv7a-ferrite-ndk";
 
 /// The package's native libraries: what its `native/` crate builds (a Rust `cdylib`, its
-/// `.cargo/config.toml` naming the NDK's target), then its `lib/*.so`, by file name.
+/// `.cargo/config.toml` naming the NDK's target), its `c/<name>/` C (`lib<name>.so`), then its
+/// `lib/*.so`, by file name.
 fn native_libraries(dir: &Path) -> Result<Vec<ferrite_format::module::Resource>, String> {
     let mut files = vec![];
     let native = dir.join("native");
     if native.join("Cargo.toml").is_file() {
         files.extend(build_native(&native)?);
+    }
+    if dir.join("c").is_dir() {
+        files.extend(build_c(dir)?);
     }
     let lib = dir.join("lib");
     if lib.is_dir() {
@@ -218,6 +222,124 @@ fn build_native(native: &Path) -> Result<Vec<PathBuf>, String> {
             "{}: built no shared object (a `cdylib` for {NDK_TARGET}?)",
             native.display()
         ));
+    }
+    Ok(found)
+}
+
+/// How C is compiled for a native library: the NDK's target (the Cortex-A9, hard float, ARM
+/// code, position independent), without a C library (`user/ndk/include/ferrite.h` declares
+/// the runtime's few).
+const C_FLAGS: &[&str] = &[
+    "-mcpu=cortex-a9",
+    "-mfpu=neon",
+    "-mfloat-abi=hard",
+    "-marm",
+    "-fPIC",
+    "-O2",
+    "-ffreestanding",
+    "-fno-common",
+    "-std=c11",
+    "-Wall",
+];
+
+/// The C compiler: `FERRITE_CC`, else `arm-none-eabi-gcc` on PATH.
+fn c_compiler() -> std::ffi::OsString {
+    std::env::var_os("FERRITE_CC").unwrap_or_else(|| "arm-none-eabi-gcc".into())
+}
+
+/// Runs `cmd`: Err with what it said if it fails.
+fn run(mut cmd: std::process::Command, what: &str) -> Result<Vec<u8>, String> {
+    let out = cmd.output().map_err(|e| format!("{what}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{what} ({}):
+{}{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(out.stdout)
+}
+
+/// rust-lld of the Rust toolchain (`rustc --print sysroot`, its host's `bin/`).
+fn rust_lld() -> Result<PathBuf, String> {
+    let mut rustc = std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+    rustc.args(["--print", "sysroot"]);
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&run(rustc, "rustc --print sysroot")?).trim());
+    let lib = sysroot.join("lib").join("rustlib");
+    let entries = std::fs::read_dir(&lib).map_err(|e| format!("{}: {e}", lib.display()))?;
+    for e in entries.flatten() {
+        for name in ["rust-lld", "rust-lld.exe"] {
+            let p = e.path().join("bin").join(name);
+            if p.is_file() {
+                return Ok(p);
+            }
+        }
+    }
+    Err(format!("no rust-lld under {}", lib.display()))
+}
+
+/// A package's `c/<name>/` directories, each one's `.c` files compiled (`C_FLAGS`, the NDK's
+/// header and the directory included) and linked into `lib<name>.so` with the compiler's
+/// libgcc (division and the like), in the package's `target/c/`. What a library uses and
+/// doesn't define is found when it loads (the app's libraries before it, the runtime's).
+fn build_c(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let c = dir.join("c");
+    let out = dir.join("target").join("c");
+    let include = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../user/ndk/include");
+    let mut libs: Vec<PathBuf> = std::fs::read_dir(&c)
+        .map_err(|e| format!("{}: {e}", c.display()))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    libs.sort();
+    if libs.is_empty() {
+        return Ok(vec![]);
+    }
+    let gcc = c_compiler();
+    let mut libgcc = std::process::Command::new(&gcc);
+    libgcc.args(&C_FLAGS[..4]).arg("-print-libgcc-file-name");
+    let libgcc = String::from_utf8_lossy(&run(libgcc, "the C compiler (arm-none-eabi-gcc on PATH, or FERRITE_CC)")?)
+        .trim()
+        .to_string();
+    let lld = rust_lld()?;
+    let mut found = vec![];
+    for lib in libs {
+        let name = lib.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let mut sources: Vec<PathBuf> = std::fs::read_dir(&lib)
+            .map_err(|e| format!("{}: {e}", lib.display()))?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "c"))
+            .collect();
+        sources.sort();
+        if sources.is_empty() {
+            return Err(format!("{}: no `.c` files", lib.display()));
+        }
+        let objs_dir = out.join(&name);
+        std::fs::create_dir_all(&objs_dir).map_err(|e| format!("{}: {e}", objs_dir.display()))?;
+        let mut objs = vec![];
+        for src in &sources {
+            let obj = objs_dir.join(src.file_stem().unwrap_or_default()).with_extension("o");
+            let mut cc = std::process::Command::new(&gcc);
+            cc.args(C_FLAGS).arg("-I").arg(&include).arg("-I").arg(&lib).arg("-c").arg(src).arg("-o").arg(&obj);
+            let said = run(cc, &format!("{}", src.display()))?;
+            std::io::Write::write_all(&mut std::io::stderr(), &said).ok();
+            objs.push(obj);
+        }
+        let so = out.join(format!("lib{name}.so"));
+        let mut ld = std::process::Command::new(&lld);
+        ld.args(["-flavor", "gnu", "-shared", "-z", "max-page-size=4096", "-z", "noexecstack", "--hash-style=both"])
+            .arg("-soname")
+            .arg(format!("lib{name}.so"))
+            .arg("-o")
+            .arg(&so)
+            .args(&objs)
+            .arg(&libgcc);
+        run(ld, &format!("{}: linking lib{name}.so", lib.display()))?;
+        found.push(so);
     }
     Ok(found)
 }

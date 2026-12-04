@@ -2,7 +2,8 @@ namespace PlasmaDemo;
 
 using Ferrite;
 
-// The package's native library (native/, Rust: `fr_PlasmaDemo_Native_*`;
+// The package's native libraries (native/, Rust: libplasma.so; c/shade,
+// C: libshade.so, whose function libplasma uses; `fr_PlasmaDemo_Native_*`;
 // docs/plan.md "Native libraries"): bound when the app loads, in user
 // mode on the board.
 class Native {
@@ -17,6 +18,29 @@ class Native {
     public static extern void Crash();
     // never returns: the kernel stops the process
     public static extern void Hang();
+    // the C library's palette (a wheel of colours)
+    public static extern void Palette(int[] palette);
+    // the program's int field `field`, read by the C library
+    public static extern int Count(Program program, string field);
+    // the program's methods and fields, called and read by a native
+    public static extern string Visit(Program program);
+    // Fail's exception caught by the native (1), or let through
+    public static extern int Guard(Program program, bool letThrough);
+    // `n` arrays made by the native while the VM collects: all kept
+    public static extern int Churn(Program program, int n);
+}
+
+// A virtual method a native calls (the receiver's class's runs).
+class Shape {
+    public virtual int Sides() {
+        return 0;
+    }
+}
+
+class Square : Shape {
+    public override int Sides() {
+        return 4;
+    }
 }
 
 // The picture, drawn scaled to the view.
@@ -57,6 +81,29 @@ class Program {
     int frames;
     int spent;
     int started;
+    // what the natives read, call and change
+    int visits;
+    Shape shape = new Square();
+
+    public int Twice(int v) {
+        return v * 2;
+    }
+
+    public string Name(string who) {
+        return $"{who} plasma";
+    }
+
+    public void Fail(string why) {
+        throw new Exception(why);
+    }
+
+    // arrays to collect: the VM collects while a native waits
+    public void Garbage(int n) {
+        for (int i = 0; i < 8; i++) {
+            int[] a = new int[n];
+            a[0] = i;
+        }
+    }
 
     // the same as the native's Fill
     void FillHere(int[] px, int width, int height, int t, int[] pal, int[] sin, float scale) {
@@ -129,6 +176,22 @@ class Program {
         } catch (Exception e) {
             Debug.Log($"checked -1: {e.Message}");
         }
+        Debug.Log($"visit: {Native.Visit(this)}");
+        Debug.Log($"visits {visits}, read by C: {Native.Count(this, "visits")}");
+        Debug.Log($"guard: {Native.Guard(this, false)}");
+        try {
+            Native.Guard(this, true);
+            Debug.Log("guard let through: no exception");
+        } catch (Exception e) {
+            Debug.Log($"guard let through: {e.Message}");
+        }
+        int t0 = Debug.Micros();
+        Debug.Log($"churn: {Native.Churn(this, 40)} in {Debug.Micros() - t0} us");
+        t0 = Debug.Micros();
+        for (int i = 0; i < 1000; i++) {
+            Native.Count(this, "visits");
+        }
+        Debug.Log($"a native from the VM and a field back: {Debug.Micros() - t0} ns each");
     }
 
     void Main() {
@@ -141,6 +204,7 @@ class Program {
             palette[i] = (0xff << 24) | (r << 16) | (g << 8) | b;
         }
         Try();
+        Native.Palette(palette);
         image = Image.FromPixels(pixels, W, H);
         picture = new Picture();
         picture.Image = image;

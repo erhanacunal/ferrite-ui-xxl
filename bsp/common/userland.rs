@@ -714,6 +714,9 @@ struct VmProc {
     /// its time in user mode since it last asked for its mail or waited: past [`ANR_US`], it
     /// isn't responding (a native that never returns)
     quiet_us: u64,
+    /// where its native libraries are, as it says (`msg::Call::Libraries`): a fault's place
+    /// named by them
+    libraries: Vec<(String, u32, u32)>,
 }
 
 impl VmProc {
@@ -728,7 +731,17 @@ impl VmProc {
             ended: None,
             zygote,
             quiet_us: 0,
+            libraries: Vec::new(),
         }
+    }
+}
+
+/// Where `pc` is, if in one of the process's native libraries: " (libx.so + 0x...)".
+fn in_library(p: &Proc, pc: u32) -> String {
+    let libs = p.vm.as_ref().map_or(&[][..], |v| &v.libraries[..]);
+    match libs.iter().find(|(_, start, end)| (*start..*end).contains(&pc)) {
+        Some((name, start, _)) => format!(" ({name} + {:#x})", pc - start),
+        None => String::new(),
     }
 }
 
@@ -789,9 +802,10 @@ async fn task(start: Start, at: usize) {
         let then = match exit {
             Exit::Interrupt if p.vm.as_ref().is_some_and(|v| v.zygote.is_none() && v.quiet_us > ANR_US) => {
                 Then::Fail(format!(
-                    "not responding: {} s without looking at its mail (at {:#010x})",
+                    "not responding: {} s without looking at its mail (at {:#010x}{})",
                     ANR_US / 1_000_000,
-                    p.context.pc
+                    p.context.pc,
+                    in_library(&p, p.context.pc)
                 ))
             }
             Exit::Interrupt => {
@@ -822,8 +836,9 @@ async fn task(start: Start, at: usize) {
                     FaultKind::Data => "data abort (read)",
                 };
                 break format!(
-                    "{kind} at {:#010x}, address {:#010x}, status {:#x}",
+                    "{kind} at {:#010x}{}, address {:#010x}, status {:#x}",
                     f.pc,
+                    in_library(&p, f.pc),
                     f.address,
                     f.fault_status()
                 );
@@ -952,6 +967,11 @@ fn answer_vm(p: &mut Proc, n: u32) -> Option<(u32, Then)> {
             let answer = match Call::decode(&bytes) {
                 Some(Call::Ended(result, steps)) => {
                     vm.ended = Some((result, steps));
+                    Answer::Unit
+                }
+                Some(Call::Libraries(mut libs)) => {
+                    libs.truncate(64);
+                    vm.libraries = libs;
                     Answer::Unit
                 }
                 Some(c) => match ferrite_vm::sys::permit(c, &name, vm.permissions) {

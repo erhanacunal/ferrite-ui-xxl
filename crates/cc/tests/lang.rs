@@ -44,6 +44,11 @@ impl Natives for Rec {
             ("Ferrite.Debug", "Print") => Some(Native::open(1)),
             ("Ferrite.Debug", "Log") => Some(Native::open(2)),
             ("Ferrite.Debug", "Micros") => Some(Native::open(4)),
+            // a host's natives that run the VM again (`natives_call_the_vm`)
+            ("Calls", "Apply") => Some(Native::open(10)),
+            ("Calls", "Hold") => Some(Native::open(11)),
+            ("Calls", "Inner") => Some(Native::open(12)),
+            ("Calls", "Rethrow") => Some(Native::open(13)),
             ("Ferrite.Net", "Ping") => Some(Native {
                 id: 3,
                 permission: permissions::INTERNET,
@@ -72,6 +77,37 @@ impl Host for Rec {
             self.out.push(args[0] as i32);
         }
         Ok(0)
+    }
+
+    fn call_vm(&mut self, id: u32, args: &[u32], vm: &mut Vm) -> Result<u32, Fault> {
+        let method = |vm: &Vm, class: &str, name: &str| {
+            let p = vm.prog();
+            p.class(class).and_then(|c| p.find_method(c, name)).unwrap()
+        };
+        match id {
+            // Apply(Shape s, int v): s.Scale(v), its receiver's class's
+            10 => {
+                let m = method(vm, "Shape", "Scale");
+                let k = vm.heap.class_of(args[0]).ok_or(Fault::NullReference)?;
+                let t = vm.prog().implementation(k, m).ok_or(Fault::BadAccess)?;
+                vm.invoke(self, t, &[args[0], args[1]]).map_err(|f| f.fault)
+            }
+            // Hold(Program p, int n): a string made and kept while p.Churn(n) collects
+            11 => {
+                let s = ferrite_vm::hosted::new_string(&mut vm.heap, "held").ok_or(Fault::OutOfMemory)?;
+                vm.keep(s);
+                let m = method(vm, "Program", "Churn");
+                vm.invoke(self, m, &[args[0], args[1]]).map_err(|f| f.fault)?;
+                Ok(u32::from(ferrite_vm::hosted::text(&vm.heap, s) == Some("held")))
+            }
+            12 => Ok(5),
+            // Rethrow(Program p): p.Fail()'s exception goes on
+            13 => {
+                let m = method(vm, "Program", "Fail");
+                vm.invoke(self, m, &[args[0]]).map_err(|f| f.fault)
+            }
+            _ => self.call(id, args, &mut vm.heap),
+        }
     }
 }
 
@@ -2136,6 +2172,52 @@ fn natives_check_permissions() {
         vm.run_main(&mut Rec::default()).map_err(|f| f.fault),
         Err(Fault::PermissionDenied)
     );
+}
+
+#[test]
+fn natives_call_the_vm() {
+    // a host's native runs the program's methods (`Host::call_vm`, `Vm::invoke`): a virtual
+    // one on its receiver's class, one that calls a native in turn, one that collects while
+    // the native holds a string (`Vm::keep`), one that throws through the native
+    let src = r#"
+        class Calls {
+            public static extern int Apply(Shape s, int v);
+            public static extern int Hold(Program p, int n);
+            public static extern int Inner();
+            public static extern int Rethrow(Program p);
+        }
+        class Shape { public virtual int Scale(int v) { return v; } }
+        class Big : Shape { public override int Scale(int v) { return v * 10 + Calls.Inner(); } }
+        class Program {
+            public void Churn(int n) {
+                for (int i = 0; i < n; i++) {
+                    int[] a = new int[100];
+                    a[0] = i;
+                }
+            }
+            public void Fail() { throw new Exception("from Fail"); }
+            void Main() {
+                Debug.Print(Calls.Apply(new Shape(), 3));
+                Debug.Print(Calls.Apply(new Big(), 3));
+                Debug.Print(Calls.Hold(this, 2000));
+                try {
+                    Calls.Rethrow(this);
+                    Debug.Print(0);
+                } catch (Exception e) {
+                    Debug.Log(e.Message);
+                    Debug.Print(-1);
+                }
+                Debug.Print(7);
+            }
+        }"#;
+    let limits = Limits { heap_initial_words: 4096, heap_limit_words: 64 * 1024, ..Limits::default() };
+    let fw = framework();
+    let app = build_app(src, std::slice::from_ref(&fw)).unwrap_or_else(|e| panic!("compile error: {e}"));
+    let (host, r, vm) = run_both(vec![fw, app], limits);
+    r.unwrap();
+    assert_eq!(host.out, [3, 35, 1, -1, 7]);
+    assert_eq!(host.log, ["from Fail"]);
+    assert!(vm.heap.stats().collections > 0, "Churn collected while Hold held its string");
 }
 
 /// What `system_services` sees: (home, recents) calls.

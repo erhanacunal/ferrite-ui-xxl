@@ -12,17 +12,65 @@
 //! parameters: an `int`, `char`, `byte` or `bool` as an `int32_t`, a `float` as a `float`, an
 //! object, string or array as a [`Ref`] (a handle, never an address: the collector moves
 //! objects). It returns the same way (`void`: nothing). At most 16 `float` parameters.
+//!
+//! # The VM from a native (version 2)
+//!
+//! A native may find the app's classes, methods and fields by name ([`Env::class`],
+//! [`Env::method`], [`Env::field`]: ids, valid for the process's life), call a method (the
+//! VM runs it there and then, [`Env::call`], natives it calls in turn too, [`DEPTH_MAX`] deep
+//! at most) and read and write an object's fields. Every handle it is given (its arguments,
+//! what it makes, a call's result, a field's value) stays valid until it returns: the VM
+//! keeps them (a call may collect). An exception a method it calls doesn't catch is pending
+//! ([`Env::exception`]): it goes on being thrown where the native was called when it returns,
+//! unless the native clears it ([`Env::clear`]).
+//!
+//! # What the runtime gives a library
+//!
+//! A library may use symbols it doesn't define: another library's of the app (loaded first,
+//! `DT_NEEDED` or not) or the runtime's ([`EXPORTS`]: an allocator, C's `malloc` / `free`
+//! (the process's heap), `memcpy` and its kind).
 
 /// The version of [`Env`] (its `version` field): a field added is a new one.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// An object, string or array: the VM's handle (0: null).
 pub type Ref = u32;
 
+/// No class, method or field of that name.
+pub const NONE: u32 = u32::MAX;
+/// [`Env::call`]: the method threw (the exception pending, [`Env::exception`]).
+pub const THREW: i32 = -1;
+/// [`Env::call`], [`Env::get_field`], [`Env::set_field`]: refused (not a method or field, a
+/// count or an argument not of its kind, a receiver null or of another class, too deep).
+pub const REFUSED: i32 = -2;
+/// Natives called from natives (through the VM's methods) at most, one inside the other.
+pub const DEPTH_MAX: u32 = 16;
+
+/// The symbols the runtime defines for libraries (what a library uses and doesn't define is
+/// looked for among the app's libraries, then here). `ferrite_alloc(size, align)`,
+/// `ferrite_free(p, size, align)`, `ferrite_realloc(p, size, align, new_size)`: a Rust
+/// allocator's (the layout given back as it was asked for); `malloc` and its kind: C's.
+pub const EXPORTS: &[&str] = &[
+    "ferrite_alloc",
+    "ferrite_free",
+    "ferrite_realloc",
+    "malloc",
+    "calloc",
+    "realloc",
+    "free",
+    "aligned_alloc",
+    "memcpy",
+    "memmove",
+    "memset",
+    "memcmp",
+    "strlen",
+];
+
 /// What a native may ask of the VM during its call: each function takes the `Env` it was
 /// given. The place an array's elements or a string's text are given at stays theirs until
-/// the native returns or makes an object (`new_*`: the heap may grow, and everything in it
-/// moves); no collection runs during the call, so every handle it has stays valid.
+/// the native returns, makes an object (`new_*`: the heap may grow, and everything in it
+/// moves) or calls a method (it may collect); after one of those, an array may be asked for
+/// again. Every handle it has stays valid until it returns.
 #[repr(C)]
 pub struct Env {
     /// [`VERSION`].
@@ -44,12 +92,64 @@ pub struct Env {
     pub new_words: unsafe extern "C" fn(env: *mut Env, n: i32) -> Ref,
     /// A new `byte[]` of `n` zeros; 0: no room.
     pub new_bytes: unsafe extern "C" fn(env: *mut Env, n: i32) -> Ref,
-    /// When the native returns, a `Ferrite.Exception` with this message (`len` bytes of UTF-8)
-    /// is thrown where it was called (its result ignored). The last one asked for counts.
+    /// A `Ferrite.Exception` with this message (`len` bytes of UTF-8) pending: when the native
+    /// returns, it is thrown where it was called (its result ignored). The last one counts.
     pub throw: unsafe extern "C" fn(env: *mut Env, utf8: *const u8, len: i32),
     /// A line for the log (`len` bytes of UTF-8), as `Debug.Log`'s.
     pub log: unsafe extern "C" fn(env: *mut Env, utf8: *const u8, len: i32),
+
+    // version 2
+    /// A class by its full name (`Namespace.Class`, `len` bytes): its id; [`NONE`]: none.
+    pub class: unsafe extern "C" fn(env: *mut Env, name: *const u8, len: i32) -> u32,
+    /// An object's class (a string's, an array's: the VM's own); [`NONE`]: null, or not one.
+    pub class_of: unsafe extern "C" fn(env: *mut Env, r: Ref) -> u32,
+    /// Whether `r` is an instance of class `class` (the class, a subclass, an implementation
+    /// of the interface): 1, else 0 (null: 0).
+    pub instance_of: unsafe extern "C" fn(env: *mut Env, r: Ref, class: u32) -> i32,
+    /// Method `name` of class `class` or its superclasses (a name is a method's along the
+    /// chain: no overloads): its id; [`NONE`]: none. A property's accessors are `get_X` /
+    /// `set_X`, a constructor `.ctor`.
+    pub method: unsafe extern "C" fn(env: *mut Env, class: u32, name: *const u8, len: i32) -> u32,
+    /// Calls method `method` with the `n` words at `args`: an instance method's receiver
+    /// first, then its parameters, as a native is given them (a `float` its bits, an object a
+    /// handle). A virtual or interface method runs its receiver's class's (as the language
+    /// calls it). Its result (a word: a `float`'s bits, a handle; `void` 0) at `result`
+    /// unless null. 0: done; [`THREW`]; [`REFUSED`].
+    pub call: unsafe extern "C" fn(env: *mut Env, method: u32, args: *const u32, n: i32, result: *mut u32) -> i32,
+    /// Field `name` of class `class` or its superclasses: its id; [`NONE`]: none.
+    pub field: unsafe extern "C" fn(env: *mut Env, class: u32, name: *const u8, len: i32) -> u32,
+    /// Field `field` of object `obj` (an instance of the field's class) at `value`: 0, or
+    /// [`REFUSED`].
+    pub get_field: unsafe extern "C" fn(env: *mut Env, obj: Ref, field: u32, value: *mut u32) -> i32,
+    /// Field `field` of object `obj` set to `value` (a reference field's: null or a handle):
+    /// 0, or [`REFUSED`].
+    pub set_field: unsafe extern "C" fn(env: *mut Env, obj: Ref, field: u32, value: u32) -> i32,
+    /// The exception pending (a method it called threw it, or `throw`), 0: none.
+    pub exception: unsafe extern "C" fn(env: *mut Env) -> Ref,
+    /// No exception pending any more.
+    pub clear: unsafe extern "C" fn(env: *mut Env),
+    /// A new object of class `class`, its fields zeroed, no constructor run (call its `.ctor`
+    /// with it then); 0: not a class to make (an interface, abstract, a delegate's), or no
+    /// room.
+    pub new_object: unsafe extern "C" fn(env: *mut Env, class: u32) -> Ref,
+    /// A new array of `n` references (an `object[]`, a `string[]`, ...), all null; 0: no room.
+    pub new_refs: unsafe extern "C" fn(env: *mut Env, n: i32) -> Ref,
+    /// Element `i` of an array of references at `value`: 0, or [`REFUSED`] (not one, or `i`
+    /// outside it).
+    pub element: unsafe extern "C" fn(env: *mut Env, array: Ref, i: i32, value: *mut Ref) -> i32,
+    /// Element `i` of an array of references set to `value` (null or a handle): 0, or
+    /// [`REFUSED`].
+    pub set_element: unsafe extern "C" fn(env: *mut Env, array: Ref, i: i32, value: Ref) -> i32,
 }
+
+/// [`Env::class_of`] a string.
+pub const CLASS_STRING: u32 = 0xFFFF_FF02;
+/// [`Env::class_of`] an `int[]`, `float[]`, `bool[]` or `char[]` ([`Env::words`]).
+pub const CLASS_WORDS: u32 = 0xFFFF_FF00;
+/// [`Env::class_of`] an array of references ([`Env::element`]).
+pub const CLASS_REFS: u32 = 0xFFFF_FF01;
+/// [`Env::class_of`] a `byte[]` ([`Env::bytes`]).
+pub const CLASS_BYTES: u32 = 0xFFFF_FF03;
 
 /// The symbol `class`'s method `method` is bound to, a byte at a time.
 pub fn symbol<'a>(class: &'a str, method: &'a str) -> impl Iterator<Item = u8> + 'a {

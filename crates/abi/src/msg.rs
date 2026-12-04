@@ -135,6 +135,9 @@ pub enum Call {
     /// text, ...), the instructions it ran: [`Answer::Unit`]. (What the user is told is the
     /// kernel's to say.)
     Ended(String, u64),
+    /// Where the process's native libraries are (name, start, past the end), for the kernel
+    /// to name a fault's place: [`Answer::Unit`].
+    Libraries(Vec<(String, u32, u32)>),
 }
 
 /// What a VM's process is to run ([`crate::call::BOOT`]): who it is, its window, its modules.
@@ -415,6 +418,14 @@ impl Call {
                 w.str(result);
                 w.u64(*steps);
             }
+            Call::Libraries(libs) => {
+                w.u8(42);
+                w.seq(libs, |w, (name, start, end)| {
+                    w.str(name);
+                    w.u32(*start);
+                    w.u32(*end);
+                });
+            }
         }
         w.0
     }
@@ -455,6 +466,7 @@ impl Call {
             34 => Call::FileSize(r.str()?, r.str()?),
             40 => Call::Log(r.str()?),
             41 => Call::Ended(r.str()?, r.u64()?),
+            42 => Call::Libraries(r.seq(12, |r| Some((r.str()?, r.u32()?, r.u32()?)))?),
             _ => return None,
         };
         r.done().then_some(c)
@@ -638,6 +650,7 @@ mod tests {
             Call::FileSize(s("com.a"), s("f.txt")),
             Call::Log(s("a line")),
             Call::Ended(s("uncaught X"), 12345),
+            Call::Libraries(vec![(s("libplasma.so"), 0x3800_0000, 0x3801_0000), (s("libc.so"), 1, 2)]),
         ]
     }
 
