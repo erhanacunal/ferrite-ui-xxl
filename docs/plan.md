@@ -543,7 +543,7 @@ Steps (each measured on the phone):
 
 ## Processes isolated by the MMU (design, 2026-12-03)
 
-Being built: phase 8 (steps 1-10 done, 11 begun: threads, HTTP in the process, shared memory, no instruction budget, "Progress" at the end of this
+Being built: phase 8 (steps 1-11 done: threads, HTTP in the process, shared memory, Binder, no instruction budget, "Progress" at the end of this
 section). Until it is done a process is isolated only by its bytecode
 being checked (`link.rs`); everything runs in SVC mode in one address
 space. To run native code (an app's own `.so`, Android's NDK) the
@@ -713,7 +713,8 @@ phone follows once the tablet runs it (step 9).
     process's core: concurrency, not parallelism, so no TLB shot down
     across cores; on several cores later), TLS and HTTP in the process over
     the kernel's sockets, IPC between processes with shared pages
-    (Binder's), the instruction budget gone from the board's VM (done).
+    (Binder's), the instruction budget gone from the board's VM (all
+    done).
 
 ### Open
 
@@ -1104,6 +1105,31 @@ phone follows once the tablet runs it (step 9).
   arith 48.4 -> 38.8, branch 36.5 -> 28.5, frame 213 -> 100, in all
   1347 -> 1143 ms, but string+ 529 -> 578 and string[] 101 -> 136
   (the slow path's work unchanged: the A15's code placement, open).
+- 2026-12-04, step 11's Binder: `Ferrite.Binder` / `BinderProxy` /
+  `IBinder` / `Parcel` / `ServiceManager` (docs/language.md).
+  `ferrite_abi::binder`: the calls and events (`msg::Call::Binder`,
+  `msg::Event::Binder`) and the `Registry` the kernel (`procs::BINDER`,
+  delivered to the mailboxes, never dropped for a full one) and the sim
+  each keep: nodes (a process's binders, by a local id its VM gives),
+  every process's handles (capabilities: a ref it wasn't given is
+  refused), services by name (the package's: `sys::permit`), two-way
+  transactions on their way; refs translated between processes (a
+  node back home is `local`), counted (`Release` as many times as a
+  handle came: a node no one holds is `Free`), a process's end answering
+  its callers `Dead` and telling its nodes' holders (`Died`). The VM
+  (`crates/vm/src/binder.rs`): a two-way `Transact` sends and faults
+  `Fault::Blocked`, the call instruction left where it is, `resume`
+  `Wait` till the reply comes (the host doesn't block: the sim stays
+  deterministic), then the call runs again and takes it; transactions
+  that come meanwhile are entered on top (`serving`: their floor, the
+  reply sent when `Binder.Serve` returns or throws), so two processes
+  calling each other don't deadlock. Proxies are the VM's (one a
+  handle, weak: the collector lets the handle go), nodes roots while
+  held. Parcels in the language, bytes copied by `Parcel.CopyBytes`.
+  `examples/service` / `client` (golden `binder_between_processes`):
+  on the tablet a transaction 81 us (a message's round trip 67), 64 KiB
+  there and back 10.7 ms; on the phone 266 us (its message 265), 13.6
+  ms; the callback while waiting, the exception, the death on both.
 - FreeType twice (process and kernel) or measuring by a call.
 - The rules in `CLAUDE.md` once switched: "the VM must stay memory-safe
   on any module" protects a process from itself only; kept anyway.

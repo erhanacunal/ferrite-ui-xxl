@@ -141,6 +141,8 @@ pub enum Call {
     /// `Process.SendShared`: as [`Call::Send`], with region handle `.4` (`call::SHARE_NEW`'s,
     /// or one received) to read and write (`.5`) or only to read: [`Answer::Bool`].
     SendShared(u32, i32, i32, Option<String>, u32, bool),
+    /// Binder's (`crate::binder`)
+    Binder(crate::binder::Call),
 }
 
 /// What a VM's process is to run ([`crate::call::BOOT`]): who it is, its window, its modules.
@@ -204,6 +206,8 @@ pub enum Event {
     /// a message with a region (`Process.SendShared`): what, arg, text, when it came, the
     /// region's handle in this process, its bytes, whether it may write it
     Shared(i32, i32, Option<String>, u64, u32, u32, bool),
+    /// Binder's (`crate::binder`): a transaction, a reply, a death, a node let go
+    Binder(crate::binder::Event),
 }
 
 /// What a [`Call`] gets back (its variant says which).
@@ -441,6 +445,7 @@ impl Call {
                 w.u32(*handle);
                 w.bool(*writable);
             }
+            Call::Binder(c) => (w.u8(44), c.write(&mut w)).1,
         }
         w.0
     }
@@ -483,6 +488,7 @@ impl Call {
             41 => Call::Ended(r.str()?, r.u64()?),
             42 => Call::Libraries(r.seq(12, |r| Some((r.str()?, r.u32()?, r.u32()?)))?),
             43 => Call::SendShared(r.u32()?, r.u32()? as i32, r.u32()? as i32, r.opt(Reader::str)?, r.u32()?, r.bool()?),
+            44 => Call::Binder(crate::binder::Call::read(&mut r)?),
             _ => return None,
         };
         r.done().then_some(c)
@@ -584,6 +590,7 @@ impl Event {
                 w.u32(*len);
                 w.bool(*writable);
             }
+            Event::Binder(e) => (w.u8(4), e.write(w)).1,
         }
     }
 
@@ -611,6 +618,7 @@ impl Event {
                 r.u32()?,
                 r.bool()?,
             ),
+            4 => Event::Binder(crate::binder::Event::read(r)?),
             _ => return None,
         })
     }

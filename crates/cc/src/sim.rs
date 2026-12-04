@@ -164,6 +164,8 @@ struct Proc {
     mail: VecDeque<(i32, i32, Option<String>)>,
     /// messages with a region (`Process.SendShared`): handed over as they are, not as bytes
     shared: VecDeque<(i32, i32, Option<String>, ferrite_vm::memory::Region)>,
+    /// Binder's for it (transactions, replies, deaths)
+    binder: VecDeque<ferrite_abi::binder::Event>,
     /// its HTTP requests' outcomes come (`crate::net`): mail too
     net: Vec<(u32, ferrite_net::Outcome)>,
     /// when it is to run again (MAX: when mail comes)
@@ -308,6 +310,7 @@ impl Sim {
             vm,
             mail: VecDeque::new(),
             shared: VecDeque::new(),
+            binder: VecDeque::new(),
             net: Vec::new(),
             wake: self.now,
             frame: None,
@@ -449,7 +452,7 @@ impl Sim {
             let due: Vec<usize> = (0..self.procs.len())
                 .filter(|&i| {
                     let p = &self.procs[i];
-                    !p.frozen && (p.wake <= self.now || !p.mail.is_empty() || !p.net.is_empty() || !p.shared.is_empty())
+                    !p.frozen && (p.wake <= self.now || !p.mail.is_empty() || !p.net.is_empty() || !p.shared.is_empty() || !p.binder.is_empty())
                 })
                 .collect();
             if due.is_empty() {
@@ -487,6 +490,7 @@ impl Sim {
         let events: Vec<Event> = (p.mail.drain(..))
             .map(|(what, arg, text)| Event::Message(what, arg, text, now))
             .chain(p.net.drain(..).map(|(id, outcome)| Event::Http(id, outcome)))
+            .chain(p.binder.drain(..).map(Event::Binder))
             .collect();
         for (what, arg, text, region) in p.shared.drain(..) {
             p.vm.deliver_with(what, arg, text.as_deref(), now, Some(region));
@@ -500,6 +504,7 @@ impl Sim {
                     Event::Http(id, outcome) => {
                         p.vm.http_done(id, outcome);
                     }
+                    Event::Binder(e) => p.vm.binder_event(e),
                     Event::Window(..) | Event::Shared(..) => {}
                 }
             }
@@ -542,6 +547,9 @@ impl Sim {
         system_view(|s| {
             s.mixer.stop_owner(p.pid);
             s.sounds.retain(|_, v| v.0 != p.pid);
+            s.running.retain(|r| r.0 != p.pid);
+            let out = s.binder.ended(p.pid);
+            binder_deliver(s, out);
         });
         self.say(format!("[{}] {} ended: {result}", p.pid, p.app));
         // stopped by a fault or an exception: the app in front is told
@@ -592,6 +600,15 @@ impl Sim {
                         p.shared.push_back((what, arg, text, region));
                     }
                 }
+                Ask::Binder(pid, e) => match self.procs.iter_mut().find(|p| p.pid == pid) {
+                    Some(p) => p.binder.push_back(e),
+                    None => system_view(|s| {
+                        if let ferrite_abi::binder::Event::Transaction { txn, oneway: false, .. } = e {
+                            let out = s.binder.undeliverable(txn);
+                            binder_deliver(s, out);
+                        }
+                    }),
+                },
                 Ask::Stop(id) => self.stop_package(&id),
                 Ask::Uninstall(id) => {
                     self.stop_package(&id);
@@ -702,6 +719,8 @@ enum Ask {
     Recents,
     Send(u32, i32, i32, Option<String>),
     SendShared(u32, i32, i32, Option<String>, ferrite_vm::memory::Region),
+    /// Binder's for process `pid`
+    Binder(u32, ferrite_abi::binder::Event),
     /// a package's processes ended
     Stop(String),
     /// those, and the package removed (its own files too)
@@ -775,6 +794,22 @@ struct SystemView {
     running: Vec<(u32, String)>,
     next_pid: u32,
     asks: Vec<Ask>,
+    /// Binder's services, handles and transactions (the board's kernel's the same)
+    binder: ferrite_abi::binder::Registry,
+}
+
+/// What Binder's registry says to deliver: to the processes that run (a transaction to one
+/// that doesn't: its caller answered `Dead`).
+fn binder_deliver(s: &mut SystemView, out: ferrite_abi::binder::Out) {
+    use ferrite_abi::binder::Event;
+    for (to, e) in out {
+        if s.running.iter().any(|r| r.0 == to) {
+            s.asks.push(Ask::Binder(to, e));
+        } else if let Event::Transaction { txn, oneway: false, .. } = e {
+            let out = s.binder.undeliverable(txn);
+            binder_deliver(s, out);
+        }
+    }
 }
 
 thread_local! {
@@ -830,6 +865,34 @@ fn sim_call(call: &[u8]) -> Vec<u8> {
 }
 
 impl ferrite_vm::System for SimSystem {
+    fn binder(&self, pid: u32, call: ferrite_abi::binder::Call) -> ferrite_abi::msg::Answer {
+        use ferrite_abi::binder::Call;
+        use ferrite_abi::msg::Answer;
+        system_view(|s| match call {
+            Call::AddService(name, id) => Answer::Bool(s.binder.add_service(pid, &name, id)),
+            Call::GetService(name) => Answer::OptU32(s.binder.get_service(pid, &name)),
+            Call::Transact { target, code, data, refs, oneway } => {
+                match s.binder.transact(pid, target, code, data, &refs, oneway) {
+                    Ok((txn, out)) => {
+                        binder_deliver(s, out);
+                        Answer::I64(i64::from(txn))
+                    }
+                    Err(e) => Answer::I64(i64::from(e)),
+                }
+            }
+            Call::Reply(txn, outcome) => {
+                let out = s.binder.reply(pid, txn, outcome);
+                binder_deliver(s, out);
+                Answer::Unit
+            }
+            Call::Release(h, n) => {
+                let out = s.binder.release(pid, h, n);
+                binder_deliver(s, out);
+                Answer::Unit
+            }
+        })
+    }
+
     fn packages(&self) -> Vec<String> {
         system_view(|s| s.packages.iter().map(|p| p.id.clone()).collect())
     }

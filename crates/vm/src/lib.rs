@@ -12,6 +12,7 @@ extern crate alloc;
 
 pub mod heap;
 pub mod hosted;
+mod binder;
 pub mod memory;
 mod image;
 mod inline;
@@ -241,6 +242,9 @@ pub enum Fault {
     Stopped,
     /// an exception no handler took (its handle; `Vm::exception_text`)
     Thrown(u32),
+    /// a two-way Binder transaction waits for its reply: the call runs again when it comes
+    /// (`binder.rs`; never past `resume`)
+    Blocked,
 }
 
 /// The framework's delegate posted to the looper.
@@ -399,6 +403,24 @@ pub trait System {
     fn log(&self, pid: u32, text: &str) {
         let _ = (pid, text);
     }
+    /// Binder's (`ferrite_abi::binder::Call`) for process `pid`: a host with a registry
+    /// answers; without one there are no services and nothing to call.
+    fn binder(&self, pid: u32, call: ferrite_abi::binder::Call) -> ferrite_abi::msg::Answer {
+        let _ = pid;
+        binder_refused(&call)
+    }
+}
+
+/// What a Binder call gets where there is no Binder.
+pub fn binder_refused(call: &ferrite_abi::binder::Call) -> ferrite_abi::msg::Answer {
+    use ferrite_abi::binder::Call;
+    use ferrite_abi::msg::Answer;
+    match call {
+        Call::AddService(..) => Answer::Bool(false),
+        Call::GetService(_) => Answer::OptU32(None),
+        Call::Transact { .. } => Answer::I64(i64::from(ferrite_abi::binder::INVALID)),
+        Call::Reply(..) | Call::Release(..) => Answer::Unit,
+    }
 }
 
 /// The most a clipboard holds (bytes of UTF-8).
@@ -462,6 +484,8 @@ enum Work {
         /// a region given with it (`Process.SendShared`)
         region: Option<memory::Region>,
     },
+    /// a Binder transaction come in (`binder.rs`)
+    Transaction(alloc::boxed::Box<binder::Incoming>),
 }
 
 /// A loaded `Ferrite.Sound` (`Vm::sounds`).
@@ -494,6 +518,7 @@ enum Entry {
         at: u64,
         region: Option<memory::Region>,
     },
+    Transaction(alloc::boxed::Box<binder::Incoming>),
 }
 
 /// How `Vm::resume` came back.
@@ -714,6 +739,10 @@ pub struct Vm {
     /// who makes regions and gives them to others (None: [`memory::HeapMemory`], to itself
     /// only)
     pub shares: Option<&'static dyn memory::Shares>,
+    /// Binder's nodes, proxies and transactions (`binder.rs`)
+    binder: binder::State,
+    /// running for `resume`: it may yield, and wait in a transaction
+    can_block: bool,
     /// each loaded `Ferrite.Sound` object, by its handle: its length and
     /// the system's id for its frames (`System::sound_load`; 0: none),
     /// unloaded when the collector frees the object
@@ -886,6 +915,8 @@ impl Vm {
             regions: alloc::collections::BTreeMap::new(),
             received: None,
             shares: None,
+            binder: binder::State::default(),
+            can_block: false,
             sounds: alloc::collections::BTreeMap::new(),
             nodes: alloc::collections::BTreeMap::new(),
             recording: Vec::new(),
@@ -1289,7 +1320,8 @@ impl Vm {
             return Err(Slice::Done);
         }
         let Some((i, due)) = next else {
-            return Err(if self.handler != 0 || self.http_waiting() {
+            // (Binder: nodes other processes hold, a death to be told of)
+            return Err(if self.handler != 0 || self.http_waiting() || self.binder.keeps_alive() {
                 Slice::Wait(u64::MAX)
             } else {
                 Slice::Done
@@ -1304,6 +1336,7 @@ impl Vm {
                 Entry::Call(self.method_in_slot(action, self.invoke_slot), action)
             }
             Work::External { what, arg, text, at, region } => Entry::External { what, arg, text, at, region },
+            Work::Transaction(t) => Entry::Transaction(t),
         })
     }
 
@@ -1318,6 +1351,11 @@ impl Vm {
     /// message without a handler, dropped.
     fn enter_entry(&mut self, entry: Entry) -> Result<bool, Fault> {
         let (mi, args) = match entry {
+            Entry::Transaction(t) => {
+                self.event = None;
+                self.received = None;
+                return self.enter_transaction(*t);
+            }
             Entry::Call(mi, obj) => {
                 self.event = None;
                 self.received = None;
@@ -1388,12 +1426,44 @@ impl Vm {
                     }
                 }
             }
-            match self.run(host, 0) {
+            // waiting in a Binder transaction: one that comes in meanwhile is served on top of
+            // it, else nothing runs till its reply comes
+            if self.binder_waiting() {
+                let Some(t) = self.take_incoming() else {
+                    return Ok(Slice::Wait(u64::MAX));
+                };
+                if let Err(fault) = self.enter_transaction(*t) {
+                    self.end();
+                    return Err(FaultAt { fault, method: NONE, pc: 0 });
+                }
+                continue;
+            }
+            let floor = self.serving_floor();
+            self.can_block = true;
+            let r = self.run(host, floor);
+            self.can_block = false;
+            match r {
+                Ok(true) if self.serves_at(floor) && self.frames.len() == floor => {
+                    self.served(None);
+                    if floor > 0 {
+                        continue;
+                    }
+                    if cfg!(feature = "preempted") {
+                        return Ok(Slice::Yield);
+                    }
+                }
                 // (preempted: no budget, back after each entry as a looper's message, so the
                 // host sends its frame and looks at its mail)
                 Ok(true) if cfg!(feature = "preempted") => return Ok(Slice::Yield),
                 Ok(true) => continue,
+                Ok(false) if self.binder_waiting() => continue,
                 Ok(false) => return Ok(Slice::Yield),
+                // a transaction served threw: its caller gets the exception, the looper goes on
+                Err(Fault::Thrown(h)) if self.serves_at(floor) => {
+                    let text = self.exception_text(h);
+                    self.frames.truncate(floor);
+                    self.served(Some(text));
+                }
                 Err(fault) => {
                     let (method, pc) = self.fault_place(fault);
                     self.end();
@@ -1455,6 +1525,13 @@ impl Vm {
     /// Call method `mi` with `args` (its parameter count) and run it to
     /// completion.
     pub fn invoke<H: Host>(&mut self, host: &mut H, mi: u32, args: &[u32]) -> Result<u32, FaultAt> {
+        let can_block = core::mem::replace(&mut self.can_block, false);
+        let r = self.invoke_now(host, mi, args);
+        self.can_block = can_block;
+        r
+    }
+
+    fn invoke_now<H: Host>(&mut self, host: &mut H, mi: u32, args: &[u32]) -> Result<u32, FaultAt> {
         let depth = self.frames.len();
         let base = self.frames.last().map_or(0, |f| f.end as usize);
         let m = &self.prog.methods[mi as usize];
@@ -1493,7 +1570,10 @@ impl Vm {
     /// returns.
     fn call_host<H: Host>(&mut self, host: &mut H, id: u32, args: &[u32]) -> Result<u32, Fault> {
         let (at, mark) = (self.at, self.locals.len());
+        // (the VM it runs again can't wait: the native's frames are the host's)
+        let can_block = core::mem::replace(&mut self.can_block, false);
         let r = host.call_vm(id, args, self);
+        self.can_block = can_block;
         self.at = at;
         self.locals.truncate(mark);
         r
@@ -1935,6 +2015,17 @@ impl Vm {
         Ok(n)
     }
 
+    /// The length of byte array `h` (null, another class: a fault).
+    pub(crate) fn byte_len_checked(&self, h: u32) -> Result<usize, Fault> {
+        if h == 0 {
+            return Err(Fault::NullReference);
+        }
+        if self.heap.class_of(h) != Some(builtin::ARRAY_BYTE) {
+            return Err(Fault::BadAccess);
+        }
+        self.byte_len(h)
+    }
+
     /// Byte `i` of byte array `h`: its word's slot and the bit shift.
     fn byte_at(&self, h: u32, i: u32) -> Result<(usize, u32), Fault> {
         if h == 0 {
@@ -2030,6 +2121,7 @@ impl Vm {
             nodes,
             system,
             pid,
+            binder,
             ..
         } = self;
         let methods = &prog.methods;
@@ -2044,7 +2136,7 @@ impl Vm {
         let literals = literals.iter().copied();
         let posted = messages.iter().filter_map(|m| match m.work {
             Work::Action(a) => Some(a),
-            Work::External { .. } => None,
+            Work::External { .. } | Work::Transaction(_) => None,
         });
         heap.collect(
             pinned
@@ -2055,6 +2147,7 @@ impl Vm {
                 .chain(literals)
                 .chain(posted)
                 .chain(http.iter().map(|c| c.action))
+                .chain(binder.roots())
                 .chain(frame_refs),
             &*prog,
         );
@@ -2062,6 +2155,14 @@ impl Vm {
         images.retain(|&h, _| heap.is_live(h));
         regions.retain(|&h, _| heap.is_live(h));
         let system = *system;
+        binder.swept(
+            |h| heap.is_live(h),
+            |h, n| {
+                system.inspect(|s| {
+                    s.binder(*pid, ferrite_abi::binder::Call::Release(h, n));
+                });
+            },
+        );
         sounds.retain(|&h, s| {
             let live = heap.is_live(h);
             if !live && s.id != 0 {
@@ -2085,7 +2186,8 @@ impl Vm {
     }
 
     fn run_to<H: Host>(&mut self, host: &mut H, depth: usize) -> Result<bool, Fault> {
-        let yields = depth == 0;
+        // (`resume`'s: a slice's end, a Binder transaction's wait)
+        let yields = self.can_block;
         loop {
             if yields && self.steps >= self.slice_end {
                 return Ok(false);
@@ -2108,6 +2210,7 @@ impl Vm {
             match self.step(host, depth) {
                 Ok(true) => return Ok(true),
                 Ok(false) => {}
+                Err(Fault::Blocked) => return Ok(false),
                 Err(fault) => self.catch(fault, depth)?,
             }
             if self.steps & STOP_CHECK == 0 && self.stop.is_some_and(|f| f()) {
@@ -2432,10 +2535,18 @@ impl Vm {
                     if n.permission & !self.prog.permissions != 0 {
                         return Err(Fault::PermissionDenied);
                     }
-                    self.ret = if n.id & intrinsics::BIT != 0 {
-                        self.intrinsic(n.id & !intrinsics::BIT, args)?
+                    let r = if n.id & intrinsics::BIT != 0 {
+                        self.intrinsic(n.id & !intrinsics::BIT, args)
                     } else {
-                        self.call_host(host, n.id, args)?
+                        self.call_host(host, n.id, args)
+                    };
+                    self.ret = match r {
+                        // (the call again when its reply comes)
+                        Err(Fault::Blocked) => {
+                            self.frames.last_mut().unwrap().pc = pc as u32;
+                            return Err(Fault::Blocked);
+                        }
+                        r => r?,
                     };
                     if dst != op::NO_REG {
                         self.regs[base + dst as usize] = self.ret;

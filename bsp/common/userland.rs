@@ -1278,6 +1278,7 @@ fn answer_vm(p: &mut Proc, n: u32) -> Option<(u32, Then)> {
                         Some((give_region(regions, r, w)?, len, w))
                     });
                     match (m.http, given) {
+                        _ if let Some(e) = m.binder => Event::Binder(e),
                         (Some((id, outcome)), _) => Event::Http(id, outcome),
                         (None, Some((h, len, w))) => Event::Shared(m.what, m.arg, m.text, m.at, h, len, w),
                         (None, None) => Event::Message(m.what, m.arg, m.text, m.at),

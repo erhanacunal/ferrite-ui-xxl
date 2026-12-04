@@ -1,0 +1,68 @@
+namespace Service;
+
+using Ferrite;
+
+// A Binder service (Android's bound service): a counter published as
+// "com.example.service" for `examples/client`. Its codes:
+//   1 add the int given: the new value, and who asked (CallingPid)
+//   2 the value
+//   3 a listener (a Binder of the caller's) to tell of changes
+//   4 add, then tell the listener before answering: the caller, waiting
+//     for this reply, serves the listener's transaction meanwhile
+//   5 throw: the caller gets a RemoteException with its message
+//   6 the bytes given, back
+//   7 quit (one-way): the caller's death link runs
+//   8 the binder given, back
+class Counter : Binder {
+    int value;
+    IBinder listener;
+    Program program;
+
+    public Counter(Program program) {
+        this.program = program;
+    }
+
+    public override Parcel OnTransact(int code, Parcel data) {
+        Parcel reply = new Parcel();
+        if (code == 1) {
+            value += data.ReadInt();
+            reply.WriteInt(value);
+            reply.WriteInt(Binder.CallingPid());
+        } else if (code == 2) {
+            reply.WriteInt(value);
+        } else if (code == 3) {
+            listener = data.ReadBinder();
+        } else if (code == 4) {
+            value += data.ReadInt();
+            Parcel told = new Parcel();
+            told.WriteInt(value);
+            // (a transaction to the process that waits for this one)
+            Parcel back = listener.Transact(1, told);
+            reply.WriteInt(back.ReadInt());
+        } else if (code == 5) {
+            throw new Exception("the counter refuses " + data.ReadInt());
+        } else if (code == 6) {
+            reply.WriteBytes(data.ReadBytes());
+        } else if (code == 8) {
+            reply.WriteBinder(data.ReadBinder());
+        } else if (code == 7) {
+            Debug.Log("service: asked to quit");
+            Looper.Quit();
+        }
+        return reply;
+    }
+}
+
+class Program {
+    void On(int what, int arg, string text) {
+        if (what == 0 && text == "quit") { Looper.Quit(); }
+    }
+
+    void Main() {
+        bool added = ServiceManager.Add("com.example.service", new Counter(this));
+        // (a name not its package's: refused)
+        bool other = ServiceManager.Add("com.example.client", new Counter(this));
+        Debug.Log("service: published " + added + ", another's name " + other + "; process " + Process.Id());
+        Looper.SetHandler(On);
+    }
+}

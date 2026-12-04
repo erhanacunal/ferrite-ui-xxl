@@ -296,6 +296,7 @@ fn main() -> i32 {
                         let region = shares::received(handle, len, writable);
                         vm.deliver_with(what, arg, text.as_deref(), at, region);
                     }
+                    Event::Binder(e) => vm.binder_event(e),
                 }
             }
         }

@@ -17,6 +17,8 @@ pub mod dylib;
 pub mod elf;
 pub mod native;
 #[cfg(feature = "msg")]
+pub mod binder;
+#[cfg(feature = "msg")]
 pub mod msg;
 
 /// A page of a process's memory.

@@ -900,3 +900,33 @@ fn shared_memory_between_processes() {
     assert!(log.contains("shared 1028 KiB 20 times"), "{log}");
     assert!(log.contains("given only to read: the echo may not write it"), "{log}");
 }
+
+/// Binder between two of the sim's processes (`examples/service`, `client`): a service by
+/// name, calls and replies, a callback served while the caller waits, an exception across,
+/// a large parcel, a binder back as itself, and the service's death.
+#[test]
+fn binder_between_processes() {
+    let packages = Dirs::examples(&["statusbar", "launcher", "service", "client"]).unwrap();
+    let mut s = Sim::new(Box::new(packages));
+    s.boot(&["com.example.service"]).unwrap();
+    s.settle(SECOND);
+    s.start("com.example.client").unwrap();
+    s.run_for(10 * SECOND);
+    let log = s.log.join("\n");
+    for line in [
+        "service: published true, another's name false",
+        "client: found it, a proxy true, alive true",
+        "client: added 5: 5, asked by this process",
+        "client: added -2: 3",
+        "client: added 10, told 13 while waiting, its answer back 130",
+        "client: the listener back from the service is itself: true",
+        "client: Ferrite.Exception: the counter refuses 42",
+        "client: 64 KiB there and back the same",
+        "client: 1000 transactions",
+        "service: asked to quit",
+        "client: the service died, alive false",
+        "client: then The object's process has ended.",
+    ] {
+        assert!(log.contains(line), "{line:?} not in:\n{log}");
+    }
+}

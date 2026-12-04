@@ -61,6 +61,18 @@ enum Op {
     Sin,
     Cos,
     ProcessId,
+    CopyBytes,
+    ServiceAdd,
+    ServiceGet,
+    Transact,
+    ReplyBytes,
+    ReplyRefs,
+    ReplyError,
+    ReplyWith,
+    CallingPid,
+    ProxyAlive,
+    ProxyLink,
+    ProxyUnlink,
     SendShared,
     Received,
     MemoryMake,
@@ -171,6 +183,8 @@ const IS: T = (Kind::Int, 1);
 const FS: T = (Kind::Float, 1);
 /// an object (an `Action`: checked when called)
 const R: T = (Kind::Ref, 0);
+/// an array of objects
+const RS: T = (Kind::Ref, 1);
 
 const STR: &str = "Ferrite.String";
 const CHR: &str = "Ferrite.Char";
@@ -231,6 +245,18 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (PROCESS, "Id", Op::ProcessId, &[], I),
     (PROCESS, "Send", Op::Send, &[I, I, I, S], B),
     (PROCESS, "SendSharedOf", Op::SendShared, &[I, I, I, S, R, B], B),
+    ("Ferrite.Parcel", "CopyBytes", Op::CopyBytes, &[BS, I, BS, I, I], V),
+    ("Ferrite.ServiceManager", "AddOf", Op::ServiceAdd, &[S, R], B),
+    ("Ferrite.ServiceManager", "GetOf", Op::ServiceGet, &[S], R),
+    ("Ferrite.BinderProxy", "TransactOf", Op::Transact, &[R, I, BS, I, RS, I, B], I),
+    ("Ferrite.BinderProxy", "TakeReplyBytes", Op::ReplyBytes, &[], BS),
+    ("Ferrite.BinderProxy", "TakeReplyRefs", Op::ReplyRefs, &[], RS),
+    ("Ferrite.BinderProxy", "TakeReplyError", Op::ReplyError, &[], S),
+    ("Ferrite.BinderProxy", "AliveOf", Op::ProxyAlive, &[R], B),
+    ("Ferrite.BinderProxy", "LinkOf", Op::ProxyLink, &[R, R], B),
+    ("Ferrite.BinderProxy", "UnlinkOf", Op::ProxyUnlink, &[R, R], B),
+    ("Ferrite.Binder", "ReplyOf", Op::ReplyWith, &[BS, I, RS, I], V),
+    ("Ferrite.Binder", "CallingPid", Op::CallingPid, &[], I),
     (MEMORY, "TakeReceived", Op::Received, &[R], B),
     (MEMORY, "MakeOf", Op::MemoryMake, &[R, I], B),
     (MEMORY, "SizeOf", Op::MemorySize, &[R], I),
@@ -574,6 +600,46 @@ impl Vm {
             Op::Sin => libm::sinf(f32::from_bits(a(0))).to_bits(),
             Op::Cos => libm::cosf(f32::from_bits(a(0))).to_bits(),
             Op::ProcessId => self.pid,
+            Op::ServiceAdd => {
+                let name = self.text(a(0))?;
+                self.service_add(&name, a(1))?
+            }
+            Op::ServiceGet => {
+                let name = self.text(a(0))?;
+                self.service_get(&name)?
+            }
+            Op::Transact => self.transact(args)?,
+            Op::CopyBytes => {
+                let (from, to) = (a(0), a(2));
+                let span = |h: u32, at: u32, n: u32| -> Result<usize, Fault> {
+                    let len = self.byte_len_checked(h)?;
+                    let (at, n) = (at as i32, n as i32);
+                    if at < 0 || n < 0 || at as usize + n as usize > len {
+                        return Err(Fault::IndexOutOfRange);
+                    }
+                    Ok(4 + at as usize)
+                };
+                let (fa, ta, n) = (span(from, a(1), a(4))?, span(to, a(3), a(4))?, a(4) as usize);
+                if from == to {
+                    let tmp = self.heap.slot_bytes(from).ok_or(Fault::BadAccess)?[fa..fa + n].to_vec();
+                    let w = self.heap.words_mut(to).ok_or(Fault::BadAccess)?;
+                    for (k, b) in tmp.into_iter().enumerate() {
+                        let (i, sh) = ((ta + k) / 4, (ta + k) % 4 * 8);
+                        w[i] = w[i] & !(0xff << sh) | u32::from(b) << sh;
+                    }
+                } else if !self.heap.copy_bytes(from, fa, to, ta, n) {
+                    return Err(Fault::BadAccess);
+                }
+                0
+            }
+            Op::ReplyBytes => self.reply_bytes()?,
+            Op::ReplyRefs => self.reply_refs()?,
+            Op::ReplyError => self.reply_error()?,
+            Op::ReplyWith => self.reply_with(args)?,
+            Op::CallingPid => self.calling_pid(),
+            Op::ProxyAlive => self.proxy_alive(a(0))?,
+            Op::ProxyLink => self.proxy_link(a(0), a(1))?,
+            Op::ProxyUnlink => self.proxy_unlink(a(0), a(1))?,
             Op::ScreenWidth => self.screen.0,
             Op::ScreenHeight => self.screen.1,
             Op::ScreenInset => self.insets[(a(0) & 3) as usize],

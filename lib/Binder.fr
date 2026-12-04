@@ -1,0 +1,253 @@
+namespace Ferrite;
+
+// Binder (Android's): objects one process serves and others call. A
+// service is a Binder whose OnTransact answers a code and a Parcel with a
+// Parcel; it is published by name (ServiceManager.Add, the name its
+// package's id or the id and more after a dot) and reached from another
+// process as an IBinder (ServiceManager.Get): a BinderProxy whose
+// Transact waits for the reply, as Android's does, while transactions
+// that come to this process meanwhile (a callback, even from the process
+// it waits for) are served. A Binder written into a Parcel reaches the
+// other side as its proxy (a callback); coming back it is the object
+// itself. A service that throws: the caller gets a RemoteException with
+// its message; one whose process ends: a DeadObjectException, and its
+// proxies' death links run.
+public interface IBinder {
+    // `code` with `data` (null: an empty parcel) to the object: its reply
+    Parcel Transact(int code, Parcel data);
+    // the same without waiting for a reply (Android's FLAG_ONEWAY)
+    void TransactOneway(int code, Parcel data);
+    // false once its process has ended
+    bool IsAlive { get; }
+}
+
+// A transaction that failed: the service threw (its message), or it
+// can't be made.
+public class RemoteException : Exception {
+    public RemoteException(string message = null) : base(message) { }
+    protected override string DefaultMessage() {
+        return "The remote call failed.";
+    }
+}
+
+// The service's process has ended.
+public class DeadObjectException : RemoteException {
+    public DeadObjectException(string message = null) : base(message) { }
+    protected override string DefaultMessage() {
+        return "The object's process has ended.";
+    }
+}
+
+// What a transaction carries: values written one after the other and read
+// back in the same order (ints, bools, strings, bytes, binders).
+public class Parcel {
+    private byte[] data = new byte[64];
+    private int size;
+    private int pos;
+    private IBinder[] binders = new IBinder[4];
+    private int count;
+    private int taken;
+
+    public Parcel() { }
+
+    // its bytes so far
+    public int Size => size;
+    // the bytes and the binders written, for a transaction
+    public byte[] Buffer => data;
+    public IBinder[] Binders => binders;
+    public int BinderCount => count;
+
+    // read again from the start
+    public void Rewind() {
+        pos = 0;
+        taken = 0;
+    }
+
+    public void WriteInt(int v) {
+        Room(4);
+        data[size] = (byte)(v & 255);
+        data[size + 1] = (byte)((v >> 8) & 255);
+        data[size + 2] = (byte)((v >> 16) & 255);
+        data[size + 3] = (byte)((v >> 24) & 255);
+        size += 4;
+    }
+
+    public int ReadInt() {
+        if (pos + 4 > size) { throw new RemoteException("read past the parcel's end"); }
+        int v = data[pos] | (data[pos + 1] << 8) | (data[pos + 2] << 16) | (data[pos + 3] << 24);
+        pos += 4;
+        return v;
+    }
+
+    public void WriteBool(bool v) { WriteInt(v ? 1 : 0); }
+    public bool ReadBool() { return ReadInt() != 0; }
+
+    // (null comes back null)
+    public void WriteBytes(byte[] v) {
+        if (v == null) {
+            WriteInt(-1);
+            return;
+        }
+        WriteInt(v.Length);
+        Room(v.Length);
+        CopyBytes(v, 0, data, size, v.Length);
+        size += v.Length;
+    }
+
+    public byte[] ReadBytes() {
+        int n = ReadInt();
+        if (n < 0) { return null; }
+        if (pos + n > size) { throw new RemoteException("read past the parcel's end"); }
+        byte[] v = new byte[n];
+        CopyBytes(data, pos, v, 0, n);
+        pos += n;
+        return v;
+    }
+
+    public void WriteString(string v) { WriteBytes(v == null ? null : v.ToUtf8()); }
+
+    public string ReadString() {
+        byte[] b = ReadBytes();
+        return b == null ? null : string.FromUtf8(b);
+    }
+
+    // a Binder of this process or a proxy (null comes back null)
+    public void WriteBinder(IBinder b) {
+        WriteBool(b != null);
+        if (b == null) { return; }
+        if (count == binders.Length) {
+            IBinder[] more = new IBinder[count * 2 + 4];
+            for (int i = 0; i < count; i++) { more[i] = binders[i]; }
+            binders = more;
+        }
+        binders[count] = b;
+        count++;
+    }
+
+    public IBinder ReadBinder() {
+        if (!ReadBool()) { return null; }
+        if (taken >= count) { throw new RemoteException("no binder left in the parcel"); }
+        IBinder b = binders[taken];
+        taken++;
+        return b;
+    }
+
+    // (the VM's: a parcel come with a transaction or a reply)
+    public static Parcel Of(byte[] data, IBinder[] binders) {
+        Parcel p = new Parcel();
+        p.data = data;
+        p.size = data.Length;
+        p.binders = binders;
+        p.count = binders.Length;
+        return p;
+    }
+
+    private void Room(int n) {
+        if (size + n <= data.Length) { return; }
+        int len = data.Length * 2 + 64;
+        while (len < size + n) { len *= 2; }
+        byte[] more = new byte[len];
+        CopyBytes(data, 0, more, 0, size);
+        data = more;
+    }
+
+    // `count` bytes of `from` from `fromAt` into `to` at `toAt`
+    private static extern void CopyBytes(byte[] from, int fromAt, byte[] to, int toAt, int count);
+}
+
+// An object this process serves: a subclass answers OnTransact.
+public class Binder : IBinder {
+    // the VM's: its local id + 1 once given to another process
+    private int node;
+
+    // `code` with `data`: the reply (null: an empty one). What it throws
+    // reaches a caller in another process as a RemoteException.
+    public virtual Parcel OnTransact(int code, Parcel data) {
+        return null;
+    }
+
+    // (in this process: OnTransact itself)
+    public Parcel Transact(int code, Parcel data) {
+        if (data == null) { data = new Parcel(); }
+        data.Rewind();
+        Parcel reply = OnTransact(code, data);
+        if (reply == null) { reply = new Parcel(); }
+        reply.Rewind();
+        return reply;
+    }
+
+    public void TransactOneway(int code, Parcel data) {
+        Transact(code, data);
+    }
+
+    public bool IsAlive => true;
+
+    // the process whose transaction is being served (outside one: this
+    // process's own)
+    public static extern int CallingPid();
+
+    // (the VM enters a transaction from another process here)
+    private void Serve(int code, byte[] data, IBinder[] binders) {
+        Parcel reply = OnTransact(code, Parcel.Of(data, binders));
+        if (reply != null) {
+            ReplyOf(reply.Buffer, reply.Size, reply.Binders, reply.BinderCount);
+        }
+    }
+
+    private static extern void ReplyOf(byte[] data, int size, IBinder[] binders, int count);
+}
+
+// Another process's Binder, as this one reaches it (made by the VM).
+public class BinderProxy : IBinder {
+    private int handle;
+
+    private BinderProxy() { }
+
+    public Parcel Transact(int code, Parcel data) {
+        if (data == null) { data = new Parcel(); }
+        Check(TransactOf(this, code, data.Buffer, data.Size, data.Binders, data.BinderCount, false));
+        return Parcel.Of(TakeReplyBytes(), TakeReplyRefs());
+    }
+
+    public void TransactOneway(int code, Parcel data) {
+        if (data == null) { data = new Parcel(); }
+        Check(TransactOf(this, code, data.Buffer, data.Size, data.Binders, data.BinderCount, true));
+    }
+
+    public bool IsAlive => AliveOf(this);
+
+    // `then` posted to the looper when its process ends (Android's
+    // linkToDeath): false if it already has
+    public bool LinkToDeath(Action then) { return LinkOf(this, then); }
+    public bool UnlinkToDeath(Action then) { return UnlinkOf(this, then); }
+
+    private void Check(int outcome) {
+        if (outcome == 1) { throw new RemoteException(TakeReplyError()); }
+        if (outcome == 2) { throw new DeadObjectException(); }
+        if (outcome == 3) { throw new RemoteException("a native's call into the VM can't wait for a transaction"); }
+        if (outcome == 4) { throw new RemoteException("the transaction was refused"); }
+    }
+
+    private static extern int TransactOf(BinderProxy p, int code, byte[] data, int size, IBinder[] binders, int count, bool oneway);
+    private static extern byte[] TakeReplyBytes();
+    private static extern IBinder[] TakeReplyRefs();
+    private static extern string TakeReplyError();
+    private static extern bool AliveOf(BinderProxy p);
+    private static extern bool LinkOf(BinderProxy p, Action then);
+    private static extern bool UnlinkOf(BinderProxy p, Action then);
+}
+
+// The services by name (Android's ServiceManager).
+public class ServiceManager {
+    // `service` published as `name`: its package's id, or the id and more
+    // after a dot (com.example.notes.sync); false if another process has
+    // the name or it isn't the package's
+    public static bool Add(string name, Binder service) { return AddOf(name, service); }
+
+    // the service published as `name` (its proxy; this process's own: the
+    // Binder itself), null: none
+    public static IBinder Get(string name) { return GetOf(name); }
+
+    private static extern bool AddOf(string name, Binder service);
+    private static extern IBinder GetOf(string name);
+}

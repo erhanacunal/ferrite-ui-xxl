@@ -195,7 +195,7 @@ Working branch: `main`.
   apps, switching, the recent apps, a close) against hashes of the screen
   and the windows in `tests/golden/<test>.txt` (`switching`, `scroll`,
   `recycler`, `errors`, `dialogs`, `freecell`, `settings`, `apps`,
-  `shared_memory_between_processes`); a
+  `shared_memory_between_processes`, `binder_between_processes`); a
   difference writes the pictures into `target/golden/<test>/`,
   `FERRITE_BLESS=1` takes new ones (look first).
   `fr sim` shows it in a window (`minifb`; mouse = finger, keys to the
@@ -386,7 +386,12 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   `System::info`, the WiFi's from `net::info`, the storage's from
   `storage::usage` / `tree_size`), `SharedMemory.fr` (Android's SharedMemory: bytes two processes see,
   `Process.SendShared` / `Received`; `crates/vm/src/memory.rs`: the
-  host's `Shares`, `Vm::regions`), `Wifi.fr` (Android's
+  host's `Shares`, `Vm::regions`), `Binder.fr` (Android's Binder:
+  `Binder`, `BinderProxy`, `Parcel`, `ServiceManager`; a two-way
+  transaction waits as `Fault::Blocked`, what comes in meanwhile served
+  on top: `crates/vm/src/binder.rs`; the registry
+  `ferrite_abi::binder`, the kernel's `procs::BINDER`, the sim's own;
+  `examples/service` / `client`), `Wifi.fr` (Android's
   WifiManager on those keys: scan, networks, connect, forget),
   `PackageManager.fr` (Android's: `System::packages` / `package` /
   `uninstall` / `stop`, the board's `apps.rs`; `System.Apps` is built on

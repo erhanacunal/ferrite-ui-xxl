@@ -104,6 +104,8 @@ pub struct Msg {
     /// a shared region given with it (`userland::Region`; a process in user mode takes it,
     /// a VM in the kernel drops it) and whether the receiver may write it
     pub region: Option<(Arc<dyn core::any::Any + Send + Sync>, bool)>,
+    /// Binder's instead (`binder`): never dropped for a full mailbox
+    pub binder: Option<ferrite_abi::binder::Event>,
 }
 
 impl Msg {
@@ -117,6 +119,7 @@ impl Msg {
             at,
             http: None,
             region: None,
+            binder: None,
         }
     }
 }
@@ -500,7 +503,7 @@ pub fn send(pid: Option<u32>, msg: Msg) -> Result<u32, &'static str> {
             None => s.newest_app().ok_or("no process runs")?,
         };
         let b = s.mailbox(pid).ok_or("no such process")?;
-        if b.msgs.len() >= INBOX {
+        if b.msgs.len() >= INBOX && msg.binder.is_none() {
             // full (the app is busy): a finger's move gives way, and makes
             // way for anything else (a down or an up is never lost to them)
             let moved = b.msgs.iter().position(|m| m.what == TOUCH_MOVE);
@@ -685,6 +688,53 @@ pub fn progress(pid: u32, steps: u64, busy_us: u64) -> bool {
     }
 }
 
+/// Binder's registry (`ferrite_abi::binder`): every process's services, handles and
+/// transactions; what it says is delivered to their mailboxes.
+static BINDER: SpinLock<ferrite_abi::binder::Registry> = SpinLock::new(ferrite_abi::binder::Registry::new());
+
+/// Process `pid`'s Binder call (`System::binder`, in user mode or in the kernel).
+pub fn binder(pid: u32, call: ferrite_abi::binder::Call) -> ferrite_abi::msg::Answer {
+    use ferrite_abi::binder::Call;
+    use ferrite_abi::msg::Answer;
+    let (answer, out) = {
+        let mut r = BINDER.lock();
+        match call {
+            Call::AddService(name, id) => (Answer::Bool(r.add_service(pid, &name, id)), Vec::new()),
+            Call::GetService(name) => (Answer::OptU32(r.get_service(pid, &name)), Vec::new()),
+            Call::Transact { target, code, data, refs, oneway } => match r.transact(pid, target, code, data, &refs, oneway) {
+                Ok((txn, out)) => (Answer::I64(i64::from(txn)), out),
+                Err(e) => (Answer::I64(i64::from(e)), Vec::new()),
+            },
+            Call::Reply(txn, outcome) => (Answer::Unit, r.reply(pid, txn, outcome)),
+            Call::Release(h, n) => (Answer::Unit, r.release(pid, h, n)),
+        }
+    };
+    binder_deliver(out);
+    answer
+}
+
+/// What the registry says, to the mailboxes (a transaction to a process gone: its caller
+/// answered `Dead`).
+fn binder_deliver(mut out: ferrite_abi::binder::Out) {
+    while !out.is_empty() {
+        let mut more = Vec::new();
+        for (to, e) in out {
+            let txn = match e {
+                ferrite_abi::binder::Event::Transaction { txn, oneway: false, .. } => Some(txn),
+                _ => None,
+            };
+            let mut m = Msg::new(0, 0, None);
+            m.binder = Some(e);
+            if send(Some(to), m).is_err()
+                && let Some(t) = txn
+            {
+                more.extend(BINDER.lock().undeliverable(t));
+            }
+        }
+        out = more;
+    }
+}
+
 /// CPU0: process `pid` has ended with `result`.
 ///
 /// Killed by the system ([`kill_for`]): its reason is the result, and the
@@ -715,6 +765,9 @@ pub fn ended(pid: u32, steps: u64, result: String) {
         s.procs.remove(i);
     }
     drop(s);
+    // (those waiting for it answered, its handles let go, its nodes' holders told)
+    let out = BINDER.lock().ended(pid);
+    binder_deliver(out);
     if let Some((app, why)) = told {
         notice(stopped_notice(&app, &why));
     }

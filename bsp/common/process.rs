@@ -185,9 +185,10 @@ async fn process_task(mut p: Proc, mct: Mct, at: usize) {
         // its mail as bytes (what the process will take by a call): its window's state first
         let mail = procs::take(p.pid, &mut seen);
         let events: Vec<Event> = (mail.state.map(|(shown, top)| Event::Window(shown, top)).into_iter())
-            .chain(mail.msgs.into_iter().map(|m| match m.http {
-                Some((id, outcome)) => Event::Http(id, outcome),
-                None => Event::Message(m.what, m.arg, m.text, m.at),
+            .chain(mail.msgs.into_iter().map(|m| match (m.http, m.binder) {
+                (_, Some(e)) => Event::Binder(e),
+                (Some((id, outcome)), None) => Event::Http(id, outcome),
+                (None, None) => Event::Message(m.what, m.arg, m.text, m.at),
             }))
             .collect();
         if !events.is_empty() {
@@ -209,6 +210,7 @@ async fn process_task(mut p: Proc, mct: Mct, at: usize) {
                     }
                     // (never made here: a region is a process's in user mode)
                     Event::Shared(..) => {}
+                    Event::Binder(e) => p.vm.binder_event(e),
                 }
             }
         }

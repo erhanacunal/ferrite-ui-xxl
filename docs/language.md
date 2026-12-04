@@ -247,6 +247,29 @@ carry no state).
   that frees one). `examples/ping` / `echo` (a megabyte of ints summed
   by the echo where it is); the lang test `shared_memory`, the golden
   `shared_memory_between_processes`.
+- **Binder** (`Binder.fr`, Android's): a service is a `Binder` subclass
+  whose `OnTransact(int code, Parcel data)` returns the reply (null: an
+  empty one), published by `ServiceManager.Add(name, binder)` (the name
+  its package's id, or the id, a dot and more; false if taken) and
+  reached by `ServiceManager.Get(name)` as an `IBinder` (another
+  process's: a `BinderProxy`; its own: the `Binder` itself; null: none).
+  `Transact(code, data)` waits for the reply as Android's does: nothing
+  else of the looper's runs meanwhile, but transactions that come to the
+  process do (on top of the waiting call: a callback from the service,
+  even while it serves this call); `TransactOneway` doesn't wait.
+  `Parcel`: `WriteInt` / `Bool` / `String` / `Bytes` / `Binder` and the
+  `Read*` in the same order (`Rewind`; past its end a
+  `RemoteException`); a `Binder` written reaches the other side as its
+  proxy, coming back as itself. `Binder.CallingPid()` the process whose
+  transaction is served. What `OnTransact` throws reaches the caller as a
+  `RemoteException` (the exception's class and message); a service whose
+  process has ended: `DeadObjectException`, `IsAlive` false, and
+  `BinderProxy.LinkToDeath(action)` posts `action` (Android's
+  DeathRecipient). A process waits while other processes hold its
+  binders or it has a death link. A native's call into the VM can't wait
+  for a transaction (a `RemoteException`). `examples/service` /
+  `client`; the lang test `binder_local`, the golden
+  `binder_between_processes`.
 - **The system's services** (`System`, the permission `apps`; a launcher
   and the status bar's buttons): `System.Apps()` the package ids of the
   apps there are to start, `System.Label(id)` one's label,

@@ -1,0 +1,107 @@
+namespace Client;
+
+using Ferrite;
+
+// The client of `examples/service` (a Binder service): calls it, gives it
+// a listener it calls back while this process waits for its reply, gets
+// its exception, sends it a large parcel, times its round trips, and is
+// told when its process ends.
+class Listener : Binder {
+    public int Told;
+
+    public override Parcel OnTransact(int code, Parcel data) {
+        Told = data.ReadInt();
+        Parcel reply = new Parcel();
+        reply.WriteInt(Told * 10);
+        return reply;
+    }
+}
+
+class Program {
+    IBinder service;
+    int tries;
+
+    Parcel Int(int v) {
+        Parcel p = new Parcel();
+        p.WriteInt(v);
+        return p;
+    }
+
+    void Find() {
+        service = ServiceManager.Get("com.example.service");
+        if (service == null) {
+            tries++;
+            if (tries == 50) {
+                Debug.Log("client: no service");
+                Looper.Quit();
+                return;
+            }
+            Looper.PostDelayed(100, Find);
+            return;
+        }
+        Debug.Log("client: found it, a proxy " + (service is BinderProxy) + ", alive " + service.IsAlive);
+        Run();
+    }
+
+    void Run() {
+        Parcel r = service.Transact(1, Int(5));
+        int value = r.ReadInt();
+        int asker = r.ReadInt();
+        Debug.Log("client: added 5: " + value + ", asked by " + (asker == Process.Id() ? "this process" : "" + asker));
+        r = service.Transact(1, Int(-2));
+        Debug.Log("client: added -2: " + r.ReadInt());
+
+        Listener listener = new Listener();
+        Parcel p = new Parcel();
+        p.WriteBinder(listener);
+        service.Transact(3, p);
+        r = service.Transact(4, Int(10));
+        Debug.Log("client: added 10, told " + listener.Told + " while waiting, its answer back " + r.ReadInt());
+
+        // the listener comes back to this process as itself
+        p = new Parcel();
+        p.WriteBinder(listener);
+        IBinder again = service.Transact(8, p).ReadBinder();
+        Debug.Log("client: the listener back from the service is itself: " + (again == listener));
+        try {
+            service.Transact(5, Int(42));
+            Debug.Log("client: no exception");
+        } catch (RemoteException e) {
+            Debug.Log("client: " + e.Message);
+        }
+
+        byte[] big = new byte[65536];
+        for (int i = 0; i < big.Length; i++) { big[i] = (byte)(i * 7); }
+        p = new Parcel();
+        p.WriteBytes(big);
+        int t0 = Debug.Micros();
+        byte[] back = service.Transact(6, p).ReadBytes();
+        int us = Debug.Micros() - t0;
+        bool same = back.Length == big.Length;
+        for (int i = 0; same && i < big.Length; i++) { same = back[i] == big[i]; }
+        Debug.Log("client: 64 KiB there and back " + (same ? "the same" : "DIFFERENT") + " in " + us + " us");
+
+        int n = 1000;
+        t0 = Debug.Micros();
+        for (int i = 0; i < n; i++) { service.Transact(2, null); }
+        Debug.Log("client: " + n + " transactions, " + (Debug.Micros() - t0) / n + " us each");
+
+        BinderProxy proxy = service as BinderProxy;
+        proxy.LinkToDeath(Died);
+        service.TransactOneway(7, null);
+    }
+
+    void Died() {
+        Debug.Log("client: the service died, alive " + service.IsAlive);
+        try {
+            service.Transact(2, null);
+        } catch (DeadObjectException e) {
+            Debug.Log("client: then " + e.Message);
+        }
+        Looper.Quit();
+    }
+
+    void Main() {
+        Find();
+    }
+}

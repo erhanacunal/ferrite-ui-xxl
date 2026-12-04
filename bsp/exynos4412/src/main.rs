@@ -306,6 +306,10 @@ impl ferrite_vm::System for BoardSystem {
         process::log(pid, text);
     }
 
+    fn binder(&self, pid: u32, call: ferrite_abi::binder::Call) -> ferrite_abi::msg::Answer {
+        procs::binder(pid, call)
+    }
+
     fn sound_stop(&self, pid: u32, id: u32) {
         audio::stop(pid, id);
     }

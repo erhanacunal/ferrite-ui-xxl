@@ -12,6 +12,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use ferrite_abi::binder::Call as BinderCall;
 use ferrite_abi::msg::{Answer, Call};
 
 use crate::{Files, PackageInfo, System};
@@ -51,6 +52,12 @@ pub fn permit(call: Call, app: &str, permissions: u32) -> Result<Call, Answer> {
         Call::Ended(..) | Call::Libraries(_) => return Err(Answer::Unit),
         // (a region is the board's kernel's: its userland answers it before this)
         Call::SendShared(..) => return Err(Answer::Bool(false)),
+        // a service is named for its package: `id` or `id.<more>` (no app takes another's)
+        Call::Binder(BinderCall::AddService(name, _))
+            if !(name == app || name.strip_prefix(app).is_some_and(|r| r.starts_with('.') && r.len() > 1)) =>
+        {
+            return Err(Answer::Bool(false));
+        }
         c => c,
     })
 }
@@ -202,6 +209,10 @@ impl System for Client {
     fn log(&self, _pid: u32, text: &str) {
         self.unit(Call::Log(text.into()))
     }
+    fn binder(&self, _pid: u32, call: BinderCall) -> Answer {
+        let refused = crate::binder_refused(&call);
+        self.ask(Call::Binder(call)).unwrap_or(refused)
+    }
 }
 
 impl Files for Client {
@@ -275,6 +286,7 @@ pub fn serve_call(system: &dyn System, files: Option<&dyn Files>, pid: u32, call
         // (the kernel's own, about the process: not the system's)
         Call::Ended(..) | Call::Libraries(_) => Answer::Unit,
         Call::SendShared(..) => Answer::Bool(false),
+        Call::Binder(c) => system.binder(pid, c),
     }
 }
 

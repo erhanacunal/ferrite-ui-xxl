@@ -5999,3 +5999,63 @@ fn shared_memory() {
         ]
     );
 }
+
+/// Binder in one process (`lib/Binder.fr`): a parcel's values back in order, a local
+/// binder's transaction (OnTransact itself), an exception through it, and no services
+/// without a system (`fr run`: `binder_refused`).
+#[test]
+fn binder_local() {
+    let (h, r, _) = run_src(
+        r#"
+        class Twice : Binder {
+            public override Parcel OnTransact(int code, Parcel data) {
+                if (code == 9) { throw new Exception("nine"); }
+                Parcel reply = new Parcel();
+                reply.WriteInt(data.ReadInt() * 2);
+                reply.WriteString(data.ReadString() + "!");
+                reply.WriteBinder(data.ReadBinder());
+                reply.WriteInt(Binder.CallingPid());
+                return reply;
+            }
+        }
+        class Program {
+            void Main() {
+                Parcel p = new Parcel();
+                p.WriteInt(-123456789);
+                p.WriteBool(true);
+                p.WriteString("héllo");
+                p.WriteString(null);
+                byte[] b = new byte[200];
+                b[199] = 7;
+                p.WriteBytes(b);
+                p.WriteBinder(null);
+                Debug.Log(p.ReadInt() + " " + p.ReadBool() + " " + p.ReadString() + " " + (p.ReadString() == null)
+                    + " " + p.ReadBytes()[199] + " " + (p.ReadBinder() == null) + " " + p.Size);
+                try { p.ReadInt(); } catch (RemoteException e) { Debug.Log(e.Message); }
+
+                Twice t = new Twice();
+                IBinder b2 = t;
+                Parcel q = new Parcel();
+                q.WriteInt(21);
+                q.WriteString("hi");
+                q.WriteBinder(t);
+                Parcel r = b2.Transact(1, q);
+                Debug.Log(r.ReadInt() + " " + r.ReadString() + " " + (r.ReadBinder() == t) + " " + (r.ReadInt() == Process.Id()) + " " + t.IsAlive);
+                try { b2.Transact(9, null); } catch (Exception e) { Debug.Log("thrown " + e.Message); }
+                Debug.Log("services " + ServiceManager.Add("x", t) + " " + (ServiceManager.Get("x") == null));
+            }
+        }
+        "#,
+    );
+    r.unwrap();
+    assert_eq!(
+        h.log,
+        [
+            "-123456789 true héllo true 7 true 230",
+            "read past the parcel's end",
+            "42 hi! true true true",
+            "thrown nine",
+            "services false true",
+        ]
+    );
+}
