@@ -413,11 +413,14 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   `Scroll.fr`: `Scroller` (the touch, fling, Android 12's stretch past an
   end, a fading thumb; a subclass moves its content: `MoveBy`,
   `Position`) and `ScrollView` on it, `Recycler.fr`: `RecyclerView`
-  (Android's, with a LinearLayoutManager: views only for the items in
+  (Android's, with a LinearLayoutManager, or `spans` across: a
+  GridLayoutManager's lines: views only for the items in
   sight, an `Adapter`'s `Create` / `Bind`, recycled by `ViewType`, moved
   without a layout asked for: `ViewGroup.AttachChild` / `DetachChild`;
   where it is an item and its edge; `Notify*` keep the first item where
-  it is; `ItemAdapter` of lambdas; `examples/list`, golden `recycler`),
+  it is, item by item animated (`ItemAnimations`: slide, fade in, fade
+  out); `SmoothScrollToPosition`; `ItemAdapter` of lambdas;
+  `examples/list`, golden `recycler`),
   `Animation.fr`: `Animator`, Flutter's curves, `Spring`
   (Android's SpringAnimation; a `Button`'s ripple and
   `ViewGroup.AnimateChanges` are in `Widgets.fr` / `ViewGroup.fr`)

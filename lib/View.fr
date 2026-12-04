@@ -279,6 +279,16 @@ public class View {
         return m.Turn;
     }
 
+    // The animations of those properties stop where they are.
+    public void StopAnimations() {
+        Motion m = motion;
+        if (m == null) { return; }
+        if (m.Fade != null) { m.Fade.Cancel(); }
+        if (m.Slide != null) { m.Slide.Cancel(); }
+        if (m.Scale != null) { m.Scale.Cancel(); }
+        if (m.Turn != null) { m.Turn.Cancel(); }
+    }
+
     private static Animator Animate(Animator old, float from, float to, int duration, Curve curve,
         ValueHandler step, Action onEnd) {
         if (old != null) { old.Cancel(); }

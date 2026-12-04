@@ -8,7 +8,10 @@ using Ferrite;
 // it, fling it, tap a row's button. Key q (or a message) quits; a message
 // `what` 1 flings the list at `arg` pixels a second (`fr send --what 1
 // --arg 3000`), `what` 2 shows row `arg` (from 0), `what` 3 removes it,
-// `what` 4 puts a new row there.
+// `what` 4 puts a new row there, `what` 5 scrolls smoothly to row `arg`,
+// `what` 6 shows the rows `arg` across (a grid; 1: a list). A change of
+// the rows is animated: those that stay slide, a new one fades in, one
+// removed fades out.
 class Row : Container {
     public int Item;
     public TextView Title;
@@ -106,6 +109,10 @@ class Program {
             Remove(arg);
         } else if (what == 4) {
             Insert(arg);
+        } else if (what == 5) {
+            list.SmoothScrollToPosition(arg);
+        } else if (what == 6) {
+            list.Spans = arg;
         } else if (what == 0 || (Input.IsKey(what) && arg == 'q')) {
             Looper.Quit();
         }

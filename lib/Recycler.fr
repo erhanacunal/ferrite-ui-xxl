@@ -89,29 +89,39 @@ public class ItemAdapter : Adapter {
 }
 
 // A list of any length (Android's RecyclerView with a
-// LinearLayoutManager): views only for the items in sight, one after the
-// other along the axis (`spacing` between them), as wide as the list
-// (`horizontal`: as tall). Scrolling moves them (their boxes: nothing is
-// drawn again); one that leaves the room is put aside by its ViewType and
-// bound to an item that comes in, so a scroll makes no views and records
-// only what Bind changed. The touch, the fling, the stretch past an end
-// and the thumb are the Scroller's.
+// LinearLayoutManager, or with `spans` > 1 a GridLayoutManager): views only
+// for the items in sight, one line after the other along the axis
+// (`spacing` between them), a line `spans` items across the list (each as
+// wide as its share, `horizontal`: as tall; one span: as wide as the
+// list). Scrolling moves them (their boxes: nothing is drawn again); a
+// line that leaves the room is put aside, its views by their ViewType,
+// and bound to the items that come in, so a scroll makes no views and
+// records only what Bind changed. The touch, the fling, the stretch past
+// an end and the thumb are the Scroller's.
 //
-// Where it is is an item and its edge (the first view's start), not an
+// Where it is is an item and its edge (the first line's start), not an
 // offset: items needn't be one size and aren't measured until they show.
-// The thumb is from the size of those shown, times Count. It takes the
-// room it is given along the axis (in a Column: Expanded); with no limit
-// there, the screen's at most.
+// The thumb is from the size of the lines shown, times the lines there
+// are. It takes the room it is given along the axis (in a Column:
+// Expanded); with no limit there, the screen's at most.
+//
+// A change told by NotifyItemChanged / NotifyInserted / NotifyRemoved is
+// animated (ItemAnimations, Android's DefaultItemAnimator): the items that
+// stay slide from where they were to their new places, those that came
+// fade in, those that went fade out where they were. NotifyChanged
+// isn't: anything may have changed.
 public class RecyclerView : Scroller {
     private ViewGroup items;
     private Adapter adapter;
     private int spacing;
-    // the views shown, in order: item `first` on; their types
+    private int spans = 1;
+    // the views shown, in order: item `first` on (a line's first); their
+    // types
     private View[] shown = new View[16];
     private int[] types = new int[16];
     private int showing;
     private int first;
-    // where the first view goes when none shows
+    // where the first line goes when none shows
     private int anchor;
     // how far it has scrolled, all told (a fling counts from it)
     private int travelled;
@@ -127,14 +137,41 @@ public class RecyclerView : Scroller {
     // ScrollToPosition's item (-1: none) and where it goes
     private int jump = -1;
     private int jumpAt;
+    // SmoothScrollToPosition's item (-1: none); its frame asked for, when
+    // it last moved
+    private int target = -1;
+    private bool smoothPosted;
+    private int smoothStamp;
+    // before an animated change: the views shown, the items they show
+    // now (-1: gone), where they were drawn; the items that came, as
+    // runs
+    private bool snapped;
+    private View[] snapViews = new View[16];
+    private int[] snapItems = new int[16];
+    private int[] snapTypes = new int[16];
+    private float[] snapX = new float[16];
+    private float[] snapY = new float[16];
+    private int snaps;
+    private int[] cameAt = new int[8];
+    private int[] cameCount = new int[8];
+    private int cames;
+    // views of items that went, fading out; their types
+    private View[] leaving = new View[4];
+    private int[] leavingTypes = new int[4];
+    private int leavings;
 
     // called after it scrolled: the first item in sight
     public event ScrollHandler OnScroll;
 
-    public RecyclerView(Adapter adapter = null, bool horizontal = false, int spacing = 0)
+    // the changes told item by item are animated (on at first)
+    public bool ItemAnimations { get; set; }
+
+    public RecyclerView(Adapter adapter = null, bool horizontal = false, int spacing = 0, int spans = 1)
         : base(new ViewGroup(), horizontal) {
         items = (ViewGroup)Content;
         this.spacing = spacing;
+        this.spans = int.Max(1, spans);
+        ItemAnimations = true;
         Adapter = adapter;
     }
 
@@ -145,6 +182,9 @@ public class RecyclerView : Scroller {
             adapter = value;
             if (adapter != null) { adapter.Owner = this; }
             // (another adapter's views aren't this one's)
+            DropLeaving();
+            snapped = false;
+            target = -1;
             RecycleAll();
             kinds = 0;
             first = 0;
@@ -154,22 +194,40 @@ public class RecyclerView : Scroller {
         }
     }
 
+    // items across a line (Android's GridLayoutManager's span count; 1: a
+    // list)
+    public int Spans {
+        get { return spans; }
+        set {
+            int s = int.Max(1, value);
+            if (s == spans) { return; }
+            spans = s;
+            changed = true;
+            snapped = false;
+            RequestLayout();
+        }
+    }
+
     private int ItemCount => adapter == null ? 0 : adapter.Count;
 
     public override int Position => travelled;
 
+    // the lines shown
+    private int Lines => (showing + spans - 1) / spans;
+
     public override bool Scrollable {
         get {
             if (showing == 0) { return false; }
-            return first > 0 || first + showing < ItemCount || Start(shown[0]) < 0 || End(shown[showing - 1]) > Room;
+            return first > 0 || first + showing < ItemCount || LineStart(0) < 0 || LineEnd(Lines - 1) > Room;
         }
     }
 
     // the first item in sight (-1: none)
     public int FirstVisible {
         get {
-            for (int i = 0; i < showing; i++) {
-                if (End(shown[i]) > 0) { return first + i; }
+            int lines = Lines;
+            for (int j = 0; j < lines; j++) {
+                if (LineEnd(j) > 0) { return first + j * spans; }
             }
             return -1;
         }
@@ -188,14 +246,116 @@ public class RecyclerView : Scroller {
     // near as the ends allow; Android's scrollToPositionWithOffset).
     public void ScrollToPosition(int position, int offset = 0) {
         StopFling();
+        target = -1;
         jump = position;
         jumpAt = offset;
         RequestLayout();
     }
 
+    // Scrolls to item `position` (Android's smoothScrollToPosition, its
+    // LinearSmoothScroller): as little as shows it whole, at 6.4 pixels a
+    // millisecond until it is in sight, slowing down to it from there. One
+    // far away is jumped near first (four rooms' worth of lines, about); a
+    // touch stops it.
+    public void SmoothScrollToPosition(int position) {
+        int n = ItemCount;
+        if (n == 0) { return; }
+        StopFling();
+        target = View.Clamp(position, 0, n - 1);
+        if (showing > 0) {
+            int far = 4 * Lines * spans;
+            if (target < first - far) {
+                jump = int.Min(n - 1, target + far / 2);
+                jumpAt = 0;
+                RequestLayout();
+            } else if (target >= first + showing + far) {
+                jump = int.Max(0, target - far / 2);
+                jumpAt = 0;
+                RequestLayout();
+            }
+        }
+        smoothStamp = Looper.Millis();
+        if (!smoothPosted) {
+            smoothPosted = true;
+            Looper.PostFrame(SmoothStep);
+        }
+    }
+
+    // SmoothScrollToPosition is on its way
+    public bool SmoothScrolling => target >= 0;
+
+    private void SmoothStep() {
+        smoothPosted = false;
+        if (target < 0) { return; }
+        int now = Looper.Millis();
+        float dt = int.Min(now - smoothStamp, 100);
+        smoothStamp = now;
+        if (showing == 0 || target >= ItemCount) {
+            target = -1;
+            return;
+        }
+        View v = ViewOf(target);
+        float step;
+        float d = 0;
+        if (v != null) {
+            // in sight: as little as shows it whole
+            int s = Start(v);
+            int e = End(v);
+            if (s < 0) {
+                d = s;
+            } else if (e > Room) {
+                d = int.Min(e - Room, s);
+            }
+            if (Math.Abs(d) < 1) {
+                target = -1;
+                return;
+            }
+            step = d * (1 - Math.Exp(-dt / 70.0));
+            float fastest = 6.4 * dt;
+            if (step > fastest) { step = fastest; }
+            if (step < -fastest) { step = -fastest; }
+        } else {
+            // not in sight: on at the speed, half the room at a time
+            // until it comes in (a late frame's step mustn't pass it)
+            float rest = 6.4 * dt;
+            int half = int.Max(1, Room / 2);
+            while (rest >= 1 && ViewOf(target) == null) {
+                int chunk = rest < half ? (int)rest : half;
+                rest -= chunk;
+                if (MoveBy(target < first ? -chunk : chunk) != 0) {
+                    target = -1;
+                    return;
+                }
+            }
+            smoothPosted = true;
+            Looper.PostFrame(SmoothStep);
+            return;
+        }
+        int move = (int)(step + (step < 0 ? -0.5 : 0.5));
+        if (move == 0) { move = step < 0 ? -1 : 1; }
+        if (MoveBy(move) != 0 || (v != null && Math.Abs(d - move) < 1)) {
+            // an end, or there
+            target = -1;
+            return;
+        }
+        smoothPosted = true;
+        Looper.PostFrame(SmoothStep);
+    }
+
+    public override bool DispatchTouch(int action, int x, int y) {
+        if (Input.IsDown(action)) { target = -1; }
+        return base.DispatchTouch(action, x, y);
+    }
+
     // Adapter.Notify*: `what` 0 changed, 1 inserted, 2 removed (`position`
     // -1: anything); the item that shows first stays where it is.
     public void DataChanged(int position, int n, int what) {
+        if (position < 0 || !ItemAnimations || Window == null) {
+            snapped = false;
+        } else {
+            Snap();
+            Remap(position, n, what);
+        }
         if (what == 1 && position >= 0 && (position < first || (position == first && first > 0))) {
             first += n;
         } else if (what == 2 && position >= 0 && position < first) {
@@ -203,6 +363,79 @@ public class RecyclerView : Scroller {
         }
         changed = true;
         RequestLayout();
+    }
+
+    // where the views shown are drawn, before the first change since the
+    // last layout
+    private void Snap() {
+        if (snapped) { return; }
+        snapped = true;
+        cames = 0;
+        if (snapViews.Length < showing) {
+            int len = showing * 2;
+            snapViews = new View[len];
+            snapItems = new int[len];
+            snapTypes = new int[len];
+            snapX = new float[len];
+            snapY = new float[len];
+        }
+        snaps = showing;
+        for (int i = 0; i < showing; i++) {
+            View v = shown[i];
+            snapViews[i] = v;
+            snapItems[i] = first + i;
+            snapTypes[i] = types[i];
+            snapX[i] = v.Left + v.TranslationX;
+            snapY[i] = v.Top + v.TranslationY;
+        }
+    }
+
+    // the items snapped and the runs that came, after `n` items changed,
+    // came or went at `position`
+    private void Remap(int position, int n, int what) {
+        if (what == 0) { return; }
+        for (int k = 0; k < snaps; k++) {
+            int q = snapItems[k];
+            if (q < position) { continue; }
+            if (what == 1) {
+                snapItems[k] = q + n;
+            } else {
+                snapItems[k] = q < position + n ? -1 : q - n;
+            }
+        }
+        int kept = 0;
+        for (int r = 0; r < cames; r++) {
+            int at = cameAt[r];
+            int count = cameCount[r];
+            if (what == 1) {
+                if (at >= position) { at += n; }
+            } else if (at >= position + n) {
+                at -= n;
+            } else if (at + count > position) {
+                // (some of it went: what is left, from where it went)
+                int left = int.Max(0, position - at) + int.Max(0, at + count - position - n);
+                at = int.Min(at, position);
+                count = left;
+            }
+            if (count > 0) {
+                cameAt[kept] = at;
+                cameCount[kept] = count;
+                kept++;
+            }
+        }
+        cames = kept;
+        if (what == 1 && cames < cameAt.Length) {
+            cameAt[cames] = position;
+            cameCount[cames] = n;
+            cames++;
+        }
+    }
+
+    private bool Came(int item) {
+        for (int r = 0; r < cames; r++) {
+            if (item >= cameAt[r] && item < cameAt[r] + cameCount[r]) { return true; }
+        }
+        return false;
     }
 
     private int Start(View v) {
@@ -217,23 +450,47 @@ public class RecyclerView : Scroller {
         return Start(v) + Size(v);
     }
 
-    private void Put(View v, int at) {
+    // line `j` shown: where it starts, where its longest view ends
+    private int LineStart(int j) {
+        return Start(shown[j * spans]);
+    }
+
+    private int LineEnd(int j) {
+        int to = int.Min(showing, (j + 1) * spans);
+        int end = End(shown[j * spans]);
+        for (int i = j * spans + 1; i < to; i++) { end = int.Max(end, End(shown[i])); }
+        return end;
+    }
+
+    // across the list: where span `c` starts, how wide it is
+    private int Cross => Horizontal ? Height : Width;
+
+    private int CellStart(int c) {
+        return c * (Cross + spacing) / spans;
+    }
+
+    private int CellSize(int c) {
+        return (c + 1) * (Cross + spacing) / spans - spacing - CellStart(c);
+    }
+
+    private void Put(View v, int at, int c) {
         if (Horizontal) {
-            v.MoveTo(at, 0);
+            v.MoveTo(at, CellStart(c));
         } else {
-            v.MoveTo(0, at);
+            v.MoveTo(CellStart(c), at);
         }
     }
 
-    // as wide as the list (horizontal: as tall), as long as it likes; a
+    // as wide as its span (horizontal: as tall), as long as it likes; a
     // view not Visible takes no room (as in a Column)
-    private void Measure(View v) {
+    private void Measure(View v, int c) {
+        int cell = int.Max(0, CellSize(c));
         if (!v.Visible) {
             v.Layout(0, 0, 0, 0);
         } else if (Horizontal) {
-            v.Layout(0, View.Unbounded, Height, Height);
+            v.Layout(0, View.Unbounded, cell, cell);
         } else {
-            v.Layout(Width, Width, 0, View.Unbounded);
+            v.Layout(cell, cell, 0, View.Unbounded);
         }
     }
 
@@ -250,48 +507,56 @@ public class RecyclerView : Scroller {
         Arrange();
         if (open && showing > 0 && first == 0 && first + showing == ItemCount) {
             // all of it shows: as long as it is
-            int all = End(shown[showing - 1]) - Start(shown[0]);
+            int all = LineEnd(Lines - 1) - LineStart(0);
             if (Horizontal) { SetSize(all, h); } else { SetSize(w, all); }
             items.Layout(Width, Width, Height, Height);
         }
         Thumb();
     }
 
-    // The views for the room from where the first one is: bound again if
-    // the data changed, laid out again, one after the other, the room
-    // filled, the ends kept.
+    // The views for the room from where the first line is: bound again if
+    // the data changed, laid out again, one line after the other, the room
+    // filled, the ends kept; a change animated.
     private void Arrange() {
-        int at = showing > 0 ? Start(shown[0]) : anchor;
+        int at = showing > 0 ? LineStart(0) : anchor;
+        bool animate = snapped;
+        snapped = false;
         if (jump >= 0) {
             first = jump;
             at = jumpAt;
             jump = -1;
             changed = true;
+            animate = false;
         }
+        if (animate) { Leave(); }
         if (changed) {
             changed = false;
             RecycleAll();
         } else {
-            for (int i = 0; i < showing; i++) { Measure(shown[i]); }
+            for (int i = 0; i < showing; i++) { Measure(shown[i], i % spans); }
         }
         int n = ItemCount;
         first = View.Clamp(first, 0, int.Max(0, n - 1));
+        first -= first % spans;
         anchor = at;
-        for (int i = 0; i < showing; i++) {
-            Put(shown[i], at);
-            at = End(shown[i]) + spacing;
+        int lines = Lines;
+        for (int j = 0; j < lines; j++) {
+            int to = int.Min(showing, (j + 1) * spans);
+            for (int i = j * spans; i < to; i++) { Put(shown[i], at, i - j * spans); }
+            at = LineEnd(j) + spacing;
         }
         // the room filled both ways, the end in, the start in
         FillEnd(Room);
         FillStart(0);
-        if (showing > 0 && first + showing == n && End(shown[showing - 1]) < Room) {
-            Shift(End(shown[showing - 1]) - Room);
+        if (showing > 0 && first + showing == n && LineEnd(Lines - 1) < Room) {
+            Shift(LineEnd(Lines - 1) - Room);
         }
-        if (showing > 0 && first == 0 && Start(shown[0]) > 0) {
-            MoveAll(-Start(shown[0]));
+        if (showing > 0 && first == 0 && LineStart(0) > 0) {
+            MoveAll(-LineStart(0));
             FillEnd(Room);
         }
         RecycleOut();
+        if (animate) { AnimateItems(); }
     }
 
     public override int MoveBy(int delta) {
@@ -321,14 +586,14 @@ public class RecyclerView : Scroller {
         if (d > 0) {
             FillEnd(Room + d);
             can = d;
-            if (first + showing == ItemCount) { can = View.Clamp(End(shown[showing - 1]) - Room, 0, d); }
+            if (first + showing == ItemCount) { can = View.Clamp(LineEnd(Lines - 1) - Room, 0, d); }
             MoveAll(-can);
             RecycleOut();
             return can;
         }
         FillStart(d);
         can = -d;
-        if (first == 0) { can = View.Clamp(-Start(shown[0]), 0, -d); }
+        if (first == 0) { can = View.Clamp(-LineStart(0), 0, -d); }
         MoveAll(can);
         RecycleOut();
         return -can;
@@ -336,53 +601,73 @@ public class RecyclerView : Scroller {
 
     private void MoveAll(int by) {
         if (by == 0) { return; }
-        for (int i = 0; i < showing; i++) { Put(shown[i], Start(shown[i]) + by); }
+        for (int i = 0; i < showing; i++) {
+            View v = shown[i];
+            if (Horizontal) {
+                v.MoveTo(v.Left + by, v.Top);
+            } else {
+                v.MoveTo(v.Left, v.Top + by);
+            }
+        }
     }
 
-    // views after the last till `to` is reached (or the items end)
+    // lines after the last till `to` is reached (or the items end)
     private void FillEnd(int to) {
         int n = ItemCount;
-        while (first + showing < n && (showing == 0 || End(shown[showing - 1]) < to)) {
-            int at = showing == 0 ? anchor : End(shown[showing - 1]) + spacing;
-            int position = first + showing;
-            int type = adapter.ViewType(position);
-            View v = Obtain(position, type);
-            Put(v, at);
-            Keep(showing, v, type);
-            items.AttachChild(items.ChildCount, v);
-        }
-    }
-
-    // views before the first till `to` is reached (or the items start)
-    private void FillStart(int to) {
-        while (showing > 0 && first > 0 && Start(shown[0]) > to) {
-            int position = first - 1;
-            int type = adapter.ViewType(position);
-            View v = Obtain(position, type);
-            Put(v, Start(shown[0]) - spacing - Size(v));
-            Keep(0, v, type);
-            first--;
-            items.AttachChild(0, v);
-        }
-    }
-
-    // the views wholly out of the room put aside (one stays)
-    private void RecycleOut() {
-        while (showing > 1 && End(shown[0]) <= 0) {
-            Recycle(shown[0], types[0]);
-            for (int i = 1; i < showing; i++) {
-                shown[i - 1] = shown[i];
-                types[i - 1] = types[i];
+        while (first + showing < n && (showing == 0 || LineEnd(Lines - 1) < to)) {
+            int at = showing == 0 ? anchor : LineEnd(Lines - 1) + spacing;
+            for (int c = 0; c < spans && first + showing < n; c++) {
+                int position = first + showing;
+                int type = adapter.ViewType(position);
+                View v = Obtain(position, type, c);
+                Put(v, at, c);
+                Keep(showing, v, type);
+                items.AttachChild(items.ChildCount, v);
             }
-            showing--;
-            shown[showing] = null;
-            first++;
+        }
+    }
+
+    // lines before the first till `to` is reached (or the items start)
+    private void FillStart(int to) {
+        while (showing > 0 && first > 0 && LineStart(0) > to) {
+            // (first is a line's first: a whole line before it)
+            int from = first - spans;
+            int size = 0;
+            for (int c = 0; c < spans; c++) {
+                int position = from + c;
+                int type = adapter.ViewType(position);
+                View v = Obtain(position, type, c);
+                size = int.Max(size, Size(v));
+                Keep(c, v, type);
+                items.AttachChild(c, v);
+            }
+            // (the line that was first is now the second)
+            int at = Start(shown[spans]) - spacing - size;
+            for (int c = 0; c < spans; c++) { Put(shown[c], at, c); }
+            first = from;
+        }
+    }
+
+    // the lines wholly out of the room put aside (one stays)
+    private void RecycleOut() {
+        while (Lines > 1 && LineEnd(0) <= 0) {
+            for (int c = 0; c < spans; c++) { Recycle(shown[c], types[c]); }
+            for (int i = spans; i < showing; i++) {
+                shown[i - spans] = shown[i];
+                types[i - spans] = types[i];
+            }
+            for (int i = showing - spans; i < showing; i++) { shown[i] = null; }
+            showing -= spans;
+            first += spans;
         }
         int room = Room;
-        while (showing > 1 && Start(shown[showing - 1]) >= room) {
-            showing--;
-            Recycle(shown[showing], types[showing]);
-            shown[showing] = null;
+        while (Lines > 1 && LineStart(Lines - 1) >= room) {
+            int from = (Lines - 1) * spans;
+            for (int i = from; i < showing; i++) {
+                Recycle(shown[i], types[i]);
+                shown[i] = null;
+            }
+            showing = from;
         }
     }
 
@@ -416,10 +701,10 @@ public class RecyclerView : Scroller {
         if (showing > most) { most = showing; }
     }
 
-    // A view for item `position` of `type`: one put aside, else a new
-    // one; bound and laid out (before it is attached: its changes ask
-    // nothing of the views above).
-    private View Obtain(int position, int type) {
+    // A view for item `position` of `type` in span `c`: one put aside,
+    // else a new one; bound and laid out (before it is attached: its
+    // changes ask nothing of the views above), no animation left on it.
+    private View Obtain(int position, int type, int c) {
         View v = null;
         int k = Kind(type);
         if (k >= 0 && pooled[k] > 0) {
@@ -427,9 +712,16 @@ public class RecyclerView : Scroller {
             v = pool[k][pooled[k]];
             pool[k][pooled[k]] = null;
         }
-        if (v == null) { v = adapter.Create(type); }
+        if (v == null) {
+            v = adapter.Create(type);
+        } else {
+            v.StopAnimations();
+            v.TranslationX = 0;
+            v.TranslationY = 0;
+            v.Alpha = 1;
+        }
         adapter.Bind(v, position);
-        Measure(v);
+        Measure(v, c);
         return v;
     }
 
@@ -441,15 +733,15 @@ public class RecyclerView : Scroller {
             if (kinds == poolTypes.Length) {
                 int[] t = new int[kinds * 2];
                 View[][] p = new View[kinds * 2][];
-                int[] c = new int[kinds * 2];
+                int[] cs = new int[kinds * 2];
                 for (int i = 0; i < kinds; i++) {
                     t[i] = poolTypes[i];
                     p[i] = pool[i];
-                    c[i] = pooled[i];
+                    cs[i] = pooled[i];
                 }
                 poolTypes = t;
                 pool = p;
-                pooled = c;
+                pooled = cs;
             }
             k = kinds;
             kinds++;
@@ -475,18 +767,131 @@ public class RecyclerView : Scroller {
         return -1;
     }
 
-    // the thumb: the items shown's size on average for each item
+    // The views of items that went, taken from those shown: they stay
+    // where they were, fading out, then are put aside.
+    private void Leave() {
+        for (int k = 0; k < snaps; k++) {
+            if (snapItems[k] >= 0) { continue; }
+            View v = snapViews[k];
+            int i = 0;
+            while (i < showing && shown[i] != v) { i++; }
+            if (i == showing) { continue; }
+            for (int m = i + 1; m < showing; m++) {
+                shown[m - 1] = shown[m];
+                types[m - 1] = types[m];
+            }
+            showing--;
+            shown[showing] = null;
+            if (v.Focused) { v.ClearFocus(); }
+            if (leavings == leaving.Length) {
+                View[] more = new View[leavings * 2];
+                int[] moreTypes = new int[leavings * 2];
+                for (int m = 0; m < leavings; m++) {
+                    more[m] = leaving[m];
+                    moreTypes[m] = leavingTypes[m];
+                }
+                leaving = more;
+                leavingTypes = moreTypes;
+            }
+            leaving[leavings] = v;
+            leavingTypes[leavings] = snapTypes[k];
+            leavings++;
+            FadeOut(v);
+        }
+    }
+
+    private void FadeOut(View v) {
+        v.FadeTo(0, 150, onEnd: () => Gone(v));
+    }
+
+    // a view that went has faded out: put aside
+    private void Gone(View v) {
+        for (int i = 0; i < leavings; i++) {
+            if (leaving[i] == v) {
+                int type = leavingTypes[i];
+                for (int m = i + 1; m < leavings; m++) {
+                    leaving[m - 1] = leaving[m];
+                    leavingTypes[m - 1] = leavingTypes[m];
+                }
+                leavings--;
+                leaving[leavings] = null;
+                Recycle(v, type);
+                return;
+            }
+        }
+    }
+
+    private void DropLeaving() {
+        for (int i = 0; i < leavings; i++) {
+            leaving[i].StopAnimations();
+            items.DetachChild(leaving[i]);
+            leaving[i] = null;
+        }
+        leavings = 0;
+    }
+
+    // The views shown now from where their items were drawn: those that
+    // were shown slide from there, those that came fade in; one that comes
+    // into sight moved by the change (from beyond an end) slides as the
+    // item next to it does (a list; in a grid it fades in).
+    private void AnimateItems() {
+        for (int i = 0; i < showing; i++) {
+            View v = shown[i];
+            int item = first + i;
+            int k = Snapped(item);
+            if (k >= 0) {
+                Slide(v, snapX[k] - v.Left, snapY[k] - v.Top);
+            } else if (Came(item) || spans > 1) {
+                v.Alpha = 0;
+                v.FadeTo(1, 250, Curves.Linear);
+            } else {
+                // the nearest item that was shown
+                int near = -1;
+                for (int d = 1; d < showing && near < 0; d++) {
+                    if (i - d >= 0 && Snapped(item - d) >= 0) {
+                        near = Snapped(item - d);
+                    } else if (i + d < showing && Snapped(item + d) >= 0) {
+                        near = Snapped(item + d);
+                    }
+                }
+                if (near < 0) { continue; }
+                View o = shown[snapItems[near] - first];
+                Slide(v, snapX[near] - o.Left, snapY[near] - o.Top);
+            }
+        }
+        for (int k = 0; k < snaps; k++) { snapViews[k] = null; }
+        snaps = 0;
+        cames = 0;
+    }
+
+    private int Snapped(int item) {
+        for (int k = 0; k < snaps; k++) {
+            if (snapItems[k] == item) { return k; }
+        }
+        return -1;
+    }
+
+    private void Slide(View v, float dx, float dy) {
+        if (dx == 0 && dy == 0) { return; }
+        v.TranslationX = dx;
+        v.TranslationY = dy;
+        v.SlideTo(0, 0, 250);
+    }
+
+    // the thumb: the lines shown's size on average for each line
     private void Thumb() {
         int n = ItemCount;
         if (showing == 0 || n == 0) {
             PlaceThumb(0, 0);
             return;
         }
-        int from = Start(shown[0]);
-        int to = End(shown[showing - 1]);
-        float each = (float)(to - from + spacing) / showing;
-        int limit = (int)(each * n) - spacing - Room;
-        int offset = (int)(each * first) - from;
+        int lines = Lines;
+        int all = (n + spans - 1) / spans;
+        int from = LineStart(0);
+        int to = LineEnd(lines - 1);
+        float each = (float)(to - from + spacing) / lines;
+        int limit = (int)(each * all) - spacing - Room;
+        int offset = (int)(each * (first / spans)) - from;
         if (first + showing == n) {
             // at the end: as it is
             offset = limit - (to - Room);
@@ -504,6 +909,7 @@ public class RecyclerView : Scroller {
             if (at - d < 0) { d = at; }
             if (d != 0) {
                 StopFling();
+                target = -1;
                 MoveBy(d);
             }
         }

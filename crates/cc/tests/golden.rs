@@ -304,12 +304,13 @@ fn a_recycler_view_of_ten_thousand_rows() {
     // up into its place
     let pid = s.pid(LIST).expect("it runs");
     s.send(Some(pid), 3, 80, None);
-    s.settle(SECOND);
+    // (the app's animations aren't the window manager's: run for them)
+    s.run_for(SECOND);
     g.step(&s, "5-removed", &[]);
     // a row put at the start, out of sight: what shows stays where it is
     let removed = sim::hash(s.screen());
     s.send(Some(pid), 4, 0, None);
-    s.settle(SECOND);
+    s.run_for(SECOND);
     assert_eq!(sim::hash(s.screen()), removed);
     // the last row, and pulled on past it: it stretches
     s.send(Some(pid), 2, 9999, None);
@@ -337,6 +338,35 @@ fn a_recycler_view_of_ten_thousand_rows() {
     s.send(Some(pid), 2, 81, None);
     s.settle(SECOND);
     g.step(&s, "9-tapped-again", &[]);
+    // removed again, caught halfway: the one that went fading out where
+    // it was, those below sliding up into its place
+    s.send(Some(pid), 3, 82, None);
+    s.run_for(120_000);
+    g.step(&s, "10-removing", &[]);
+    s.run_for(SECOND);
+    // smoothly to row 90: it scrolls till the row shows whole, at the end
+    s.send(Some(pid), 5, 90, None);
+    s.run_for(80_000);
+    g.step(&s, "11-smooth-going", &[]);
+    s.run_for(SECOND);
+    g.step(&s, "12-smooth-there", &[]);
+    // far away (row 5000): jumped near it first, then the rest smoothly
+    s.send(Some(pid), 5, 5000, None);
+    s.run_for(2 * SECOND);
+    g.step(&s, "13-smooth-far", &[]);
+    // three across: a grid, the same row first
+    s.send(Some(pid), 6, 3, None);
+    s.run_for(SECOND);
+    g.step(&s, "14-grid", &[]);
+    // flung in the grid, then a row put in: those after it move on one
+    s.send(Some(pid), 1, 4000, None);
+    s.run_for(3 * SECOND);
+    g.step(&s, "15-grid-flung", &[]);
+    s.send(Some(pid), 4, 5040, None);
+    s.run_for(120_000);
+    g.step(&s, "16-grid-inserting", &[]);
+    s.run_for(SECOND);
+    g.step(&s, "17-grid-inserted", &[]);
     g.finish();
 }
 

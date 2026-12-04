@@ -2672,11 +2672,35 @@ phone follows once the tablet runs it (step 9).
 - 2026-12-03 / 04: processes isolated by the MMU, steps 1-10 (each app
   in user mode, a copy of the zygote; native libraries in Rust and C
   calling back into the VM): "Processes isolated by the MMU" above.
+- 2026-12-04: RecyclerView's grid, smooth scrolling, items' animations
+  (`lib/Recycler.fr`). `spans` (`Spans`, Android's GridLayoutManager):
+  the items in lines of that many across, each its share of the width
+  less `spacing`, a line as long as its longest; `first` a line's first,
+  lines filled, recycled and measured whole (the thumb by lines). One
+  span is the list as before (golden `recycler`'s first steps the same
+  pixels). `SmoothScrollToPosition` (LinearSmoothScroller's): 6.4 px a
+  ms until the item is in sight (half the room a step at most, so a late
+  frame can't pass it), slowing down to as little as shows it whole; one
+  more than four rooms' lines away jumped near first; a touch stops it.
+  `ItemAnimations` (on; DefaultItemAnimator's): at the first
+  `NotifyItemChanged` / `NotifyInserted` / `NotifyRemoved` since the
+  last layout the views shown are snapped (item, where drawn), the
+  items remapped by each change, the runs that came kept; at the layout
+  the views of items that went stay where they were, fading out (150
+  ms), then are put aside; those still shown slide from where they were
+  (250 ms), those that came fade in, one moved into sight from beyond an
+  end slides as its neighbour does (in a grid: fades in). `NotifyChanged`
+  isn't animated. A view taken from the pool has its animations stopped
+  (`View.StopAnimations`). Golden `recycler`: steps 10-17 (a removal
+  caught halfway, smooth near and far, the grid, an insert in it); the
+  sim's `settle` waits only for the window manager, so the app's
+  animations are run for. Tablet and phone: the same through `fr send`
+  (`examples/list`: `what` 5 smooth, 6 spans).
 
 ## Next steps
 
-1. Views next: RecyclerView's grid, smooth scrolling to an item,
-   items' animations (done: `Scroller`, RecyclerView, measured on the
+1. Views next: (done: RecyclerView's grid, smooth scrolling to an
+   item, items' animations; `Scroller`, RecyclerView, measured on the
    board, Settings' lists on it); a node whose box is outside the
    clip skipped in gfx's walk; (done: sound, the volume keys; the selection's handles; an
    IME's composing text). The display side:

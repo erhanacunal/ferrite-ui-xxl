@@ -1,4 +1,12 @@
 1-top.screen 23593593fa5c33fb
+10-removing.screen ce0087cbb8c8e35f
+11-smooth-going.screen 23f874a81aaefdb5
+12-smooth-there.screen ab897fc4819352d2
+13-smooth-far.screen d2c2118546323ccb
+14-grid.screen 4308eb60f7218460
+15-grid-flung.screen 35982430aea1fa27
+16-grid-inserting.screen bb3d1018911897e8
+17-grid-inserted.screen 2a10c2a807ed369d
 2-dragged.screen adef21198ee5a6e9
 3-flung.screen 828c24e1d04ea3b2
 4-tapped.screen b582a6fa70e7945c
@@ -6,5 +14,5 @@
 6-end.screen b1d2fd54727474d8
 7-stretched.screen b2e67656b3341c5b
 7a-flung-from-stretch.screen f9a7e1216447d605
-8-start.screen c6187243aeca6cce
-9-tapped-again.screen 8bde639ac9fc39a5
+8-start.screen 6dd08102c8df6fce
+9-tapped-again.screen 377f8f8b5faa0265
