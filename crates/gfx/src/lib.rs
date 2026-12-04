@@ -4421,6 +4421,40 @@ mod tests {
     }
 
     #[test]
+    fn nodes_outside_the_clip_are_not_played() {
+        // a column of 1000 nodes (a view's box clips what is in it), 8
+        // pixels apart: only the two in a 16-pixel-high target are played,
+        // the rest not walked into (no draws, their lists' ops not read)
+        let mut row = List::new();
+        row.fill_rect(0, 0, 4, 8, 0xffff_0000);
+        row.round_rect(0.0, 0.0, 4.0, 8.0, 2.0, 2.0);
+        let row = Arc::new(row);
+        let mut column = List::new();
+        let mut nodes = BTreeMap::new();
+        for i in 0..1000 {
+            column.node(i);
+            nodes.insert(i, Node::new(row.clone(), 0, i as i32 * 8, 4, 8, true));
+        }
+        let mut frame = column.clone();
+        frame.set_nodes(nodes.clone());
+        let mut draws = 0;
+        frame.render(4, 16, &mut Scratch::default(), |_| draws += 1);
+        // (each row: its rectangle and its round one)
+        assert_eq!(draws, 4);
+        // the column turned a quarter back, a row of them: the same (the
+        // box around a turned box cut)
+        let mut turned = List::new();
+        turned.rotate(-90.0);
+        turned.translate(-4.0, 0.0);
+        turned.node(5000);
+        nodes.insert(5000, Node::new(Arc::new(column), 0, 0, 4, 8000, true));
+        turned.set_nodes(nodes);
+        let mut draws = 0;
+        turned.render(16, 4, &mut Scratch::default(), |_| draws += 1);
+        assert_eq!(draws, 4);
+    }
+
+    #[test]
     fn surfaces_draw_the_players_pictures() {
         const WHITE: u32 = 0xffff_ffff;
         // 1: 2 x 2, opaque (its alpha bytes aren't read), a row of 3 words;

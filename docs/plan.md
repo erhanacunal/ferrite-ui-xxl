@@ -2701,8 +2701,11 @@ phone follows once the tablet runs it (step 9).
 
 1. Views next: (done: RecyclerView's grid, smooth scrolling to an
    item, items' animations; `Scroller`, RecyclerView, measured on the
-   board, Settings' lists on it); a node whose box is outside the
-   clip skipped in gfx's walk; (done: sound, the volume keys; the selection's handles; an
+   board, Settings' lists on it; a node whose box is outside the clip
+   skipped in gfx's walk: it was, every view's node clips (`View.Place`)
+   and `List::run` plays nothing of a node whose clip meets to nothing,
+   turned or not; `nodes_outside_the_clip_are_not_played` keeps it);
+   (done: sound, the volume keys; the selection's handles; an
    IME's composing text). The display side:
    the triangle count (~1.3 us each, CPU + GP + PP: small round shapes
    as cached coverage, like glyphs); (done: layers and `ClipPath`s on the GPU,
