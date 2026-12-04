@@ -543,7 +543,7 @@ Steps (each measured on the phone):
 
 ## Processes isolated by the MMU (design, 2026-12-03)
 
-Being built: phase 8 (steps 1-10 done, 11 begun: threads, HTTP in the process, shared memory, "Progress" at the end of this
+Being built: phase 8 (steps 1-10 done, 11 begun: threads, HTTP in the process, shared memory, no instruction budget, "Progress" at the end of this
 section). Until it is done a process is isolated only by its bytecode
 being checked (`link.rs`); everything runs in SVC mode in one address
 space. To run native code (an app's own `.so`, Android's NDK) the
@@ -713,7 +713,7 @@ phone follows once the tablet runs it (step 9).
     process's core: concurrency, not parallelism, so no TLB shot down
     across cores; on several cores later), TLS and HTTP in the process over
     the kernel's sockets, IPC between processes with shared pages
-    (Binder's), the instruction budget gone from the board's VM.
+    (Binder's), the instruction budget gone from the board's VM (done).
 
 ### Open
 
@@ -1084,6 +1084,26 @@ phone follows once the tablet runs it (step 9).
   echo where it is, 20 times, then given only to read (the echo can't
   write it): on the tablet 40.6 ms a round (the VM's sum), on the phone
   30.2 ms; messages' round trips 67 us (265 on the phone).
+- 2026-12-04, step 11: the instruction budget gone from the board's VM.
+  ferrite-vm's feature `preempted` (`user/rt`'s): the threaded handlers
+  neither count nor check a budget (`tc::PREEMPTED`), `resume` comes
+  back after each of the looper's entries (the frame sent, the mail
+  looked at between them, as Android's looper) or when it would wait;
+  the kernel's tick preempts it as any process. `steps` counts only
+  what `step` runs (the runtime's end line no longer shows it). The sim,
+  `fr run`, the lang tests and a VM in the kernel keep the budget
+  (the same inputs, the same pixels; slices of 37 compared). Not
+  responding (`ANR_US`) is now Android's: 5 s of user time with mail
+  waiting it doesn't take (`procs::pending`), so a long computation
+  with none is left alone (8 s, done) and a VM looping forever is
+  ended once a message waits (before: never, it looked at its mail
+  every 20 000 instructions); a native's hang likewise once a touch
+  waits. `examples/bench` on the tablet (1000 MHz): arith 66.0 -> 62.4
+  ns, branch 50.3 -> 48.2, virtual 175 -> 169, array 117 -> 110, in
+  all 1876 -> 1857 ms; on the phone (1100 MHz) loop 30.7 -> 25.7,
+  arith 48.4 -> 38.8, branch 36.5 -> 28.5, frame 213 -> 100, in all
+  1347 -> 1143 ms, but string+ 529 -> 578 and string[] 101 -> 136
+  (the slow path's work unchanged: the A15's code placement, open).
 - FreeType twice (process and kernel) or measuring by a call.
 - The rules in `CLAUDE.md` once switched: "the VM must stay memory-safe
   on any module" protects a process from itself only; kept anyway.

@@ -12,7 +12,7 @@ path = "src/main.rs"
 [dependencies]
 ferrite-sys = { path = "../sys" }
 ferrite-abi = { path = "../../crates/abi", features = ["msg"] }
-ferrite-vm = { path = "../../crates/vm" }
+ferrite-vm = { path = "../../crates/vm", features = ["preempted"] }
 ferrite-gfx = { path = "../../crates/gfx" }
 ferrite-text = { path = "../../crates/text" }
 ferrite-format = { path = "../../crates/format" }

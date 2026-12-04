@@ -29,9 +29,10 @@ use ferrite_vm::{Bases, Fault, Heap, Host, Images, Limits, Native, Natives, Prog
 
 ferrite_sys::entry!(main);
 
-/// Instructions a slice, between looks at the mail (the kernel's tick takes the core from it
-/// after its turn, as from any process).
-const CHUNK: u64 = 20_000;
+/// No instruction budget (the VM's feature `preempted`): the kernel's tick takes the core from
+/// it after its turn, as from any process; `resume` comes back after each of the looper's
+/// entries (its frame sent, its mail looked at) or when it would wait.
+const CHUNK: u64 = u64::MAX;
 /// `Ferrite.Input.Insets`: a window's insets changed.
 const INSETS: i32 = -6;
 
@@ -317,9 +318,9 @@ fn main() -> i32 {
     };
     let st = vm.heap.stats();
     println!(
-        "{} ended: {result} [{} steps; {} objects live, {} collections; heap {} KiB]",
+        // (no steps: without a budget only what `step` runs is counted)
+        "{} ended: {result} [{} objects live, {} collections; heap {} KiB]",
         boot.app,
-        vm.steps,
         st.live_objects,
         st.collections,
         heap::mapped() / 1024

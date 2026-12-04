@@ -43,9 +43,11 @@ const PAGE: usize = abi::PAGE_SIZE;
 const _: () = assert!(PAGE == user::PAGE_SIZE);
 const _: () = assert!(abi::USER_START == mmu::USER_START && abi::USER_END == mmu::USER_END);
 
-/// A VM's process that runs this long (its own time in user mode) without asking for its mail
-/// or waiting isn't responding (Android's ANR, its input's 5 s): its looper is stuck (a native
-/// that never returns), and the kernel ends it.
+/// A VM's process that runs this long (its own time in user mode) with mail waiting for it,
+/// without asking for its mail or waiting, isn't responding (Android's ANR, its input's 5 s):
+/// its looper is stuck (a native that never returns, a handler that never ends), and the
+/// kernel ends it. With no mail waiting a long computation is left alone (its VM looks at its
+/// mail only when it would wait: no instruction budget, it is preempted by the tick).
 const ANR_US: u64 = 5_000_000;
 /// A turn in user mode: ~5 ms (the VMs' `procs::SLICE`).
 const SLICE_US: u64 = 5_000;
@@ -908,8 +910,8 @@ struct VmProc {
     ended: Option<(String, u64)>,
     /// the zygote of the framework of this key
     zygote: Option<u64>,
-    /// its time in user mode since it last asked for its mail or waited: past [`ANR_US`], it
-    /// isn't responding (a native that never returns)
+    /// its time in user mode with mail waiting since it last asked for its mail or waited: past
+    /// [`ANR_US`], it isn't responding
     quiet_us: u64,
     /// where its native libraries are, as it says (`msg::Call::Libraries`): a fault's place
     /// named by them
@@ -1032,12 +1034,15 @@ async fn task(start: Start, at: usize) {
         p.busy_us += us(now - t0);
         // (the first thread's: the one that looks at the mail)
         if let Some(vm) = p.vm.as_deref_mut().filter(|_| p.tid == 0) {
-            vm.quiet_us += us(now - t0);
+            match procs::pending(p.pid) {
+                true => vm.quiet_us += us(now - t0),
+                false => vm.quiet_us = 0,
+            }
         }
         let then = match exit {
             Exit::Interrupt if p.tid == 0 && p.vm.as_ref().is_some_and(|v| v.zygote.is_none() && v.quiet_us > ANR_US) => {
                 Then::Fail(format!(
-                    "not responding: {} s without looking at its mail (at {:#010x}{})",
+                    "not responding: {} s with mail it doesn't look at (at {:#010x}{})",
                     ANR_US / 1_000_000,
                     p.context.pc,
                     in_library(&p, p.context.pc)

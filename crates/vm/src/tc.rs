@@ -79,16 +79,19 @@ unsafe fn rt(vm: &Vm, i: usize) -> &Rt {
     unsafe { vm.rt.get_unchecked(i) }
 }
 
+/// No budget (feature `preempted`): `$n` stays as it came, nothing counted.
+const PREEMPTED: bool = cfg!(feature = "preempted");
+
 /// Run the instruction at `$pc` (`$n`: the budget left).
 macro_rules! next {
     ($vm:ident, $pc:expr, $r:expr, $n:ident) => {{
         let pc: *const u8 = $pc;
-        if $n == 0 {
+        if !PREEMPTED && $n == 0 {
             become out_budget($vm, pc, $r, 0)
         }
         // SAFETY: an instruction start (module docs).
         let o = unsafe { *pc };
-        become TABLE[o as usize]($vm, pc, $r, $n - 1)
+        become TABLE[o as usize]($vm, pc, $r, if PREEMPTED { $n } else { $n - 1 })
     }};
 }
 

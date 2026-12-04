@@ -170,7 +170,10 @@ Working branch: `main`.
   inline cache of `call.virt` / `call.iface` targets) for the hot opcodes,
   `Vm::step` (`lib.rs`) for the rest and the reference semantics. `no_std` +
   alloc; must build for `armv7a-none-eabihf`. Feature `prof`: per-opcode
-  counts and time (`fr run --prof`, firmware `-Prof`).
+  counts and time (`fr run --prof`, firmware `-Prof`); feature
+  `preempted` (`user/rt`'s: the kernel's tick preempts it): no
+  instruction budget, `resume` back after each looper entry, `steps`
+  only `step`'s; the sim and tests keep the budget.
 - `crates/wm` — the window manager (`no_std`, tested on the host): the
   apps' order (a stack, the one in front has the focus), the status bar,
   transitions as layers moving between `Pose`s (corner, scale, alpha;

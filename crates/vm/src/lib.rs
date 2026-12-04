@@ -1389,6 +1389,9 @@ impl Vm {
                 }
             }
             match self.run(host, 0) {
+                // (preempted: no budget, back after each entry as a looper's message, so the
+                // host sends its frame and looks at its mail)
+                Ok(true) if cfg!(feature = "preempted") => return Ok(Slice::Yield),
                 Ok(true) => continue,
                 Ok(false) => return Ok(Slice::Yield),
                 Err(fault) => {
