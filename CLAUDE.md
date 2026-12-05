@@ -260,8 +260,9 @@ Working branch: `main`.
   moveTaskToBack); Ctrl+S on the console
   prints the screen: `python tools/screen5410.py --port COM8 shot.png`);
   `wifi.rs`: the BCM4335 for `bsp/common/net.rs` (the HAL's
-  `embassy::wifi`, feature `wifi-net`; the host wake by its EINT
-  pending bit, polled), so the HTTP API and `fr run --host
+  `embassy::wifi`, feature `wifi-net`; the host wake's edge latched
+  by its EINT pending bit, its interrupt (SPI 32, shared with the keys:
+  `irq::register_shared`) waking the runner), so the HTTP API and `fr run --host
   192.168.88.160` work; the HAL's uart_boot boots `ferrite/ferrite.bin`
   5 s after its WiFi is up unless asked to stay (volume down, `s`, an
   image sent), so `fr firmware --host 192.168.88.160` replaces it;

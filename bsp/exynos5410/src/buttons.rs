@@ -1,7 +1,9 @@
-//! The phone's power and volume keys, read by CPU0's [`task`] every 10
-//! ms: power (GPX2-2), volume up (GPX0-2), volume down (GPX0-3), all
-//! active low (the HAL's `gpio::keys`; the input's interrupts set their
-//! pins up, their levels are read here). As the tablet's:
+//! The phone's power and volume keys, read by CPU0's [`task`]: power
+//! (GPX2-2), volume up (GPX0-2), volume down (GPX0-3), all active low (the
+//! HAL's `gpio::keys`; the input's interrupts set their pins up, their
+//! levels are read here), every 10 ms while one is down, else when an
+//! edge's interrupt signals [`EDGE`] (`input`), at the latest every
+//! [`IDLE`] (the screen's timeout). As the tablet's:
 //!
 //! - Power, a short press: the screen to sleep, or awake again
 //!   (`display::set_asleep`; Android's).
@@ -20,6 +22,9 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use embassy_futures::select::select;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use exynos_5410_rs::console;
 use exynos_5410_rs::drivers::gpio::{Pin, keys};
@@ -35,6 +40,12 @@ const VOLUME_UP: Pin = keys::VOLUME_UP;
 const VOLUME_DOWN: Pin = keys::VOLUME_DOWN;
 
 const POLL: Duration = Duration::from_millis(10);
+/// Every key up: looked at again after this without an edge.
+const IDLE: Duration = Duration::from_millis(500);
+
+/// The input's interrupts flagged something, a key's edge perhaps (IRQ
+/// mode, `input`'s notify): [`task`] looks at once.
+pub static EDGE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// Shorter: contact bounce, not a press.
 const DEBOUNCE_US: u64 = 30_000;
 /// The power key held this long: off (or a restart).
@@ -100,7 +111,12 @@ pub async fn task() {
     let mut armed: Option<Action> = None;
     let mut released_since: Option<u64> = None;
     loop {
-        Timer::after(POLL).await;
+        let held = armed.is_some() || power_since.is_some() || up.down_since.is_some() || down.down_since.is_some();
+        if held {
+            Timer::after(POLL).await;
+        } else {
+            select(EDGE.wait(), Timer::after(IDLE)).await;
+        }
         let now = Instant::now().as_micros();
         let (power, plus, minus) = (!POWER.read(), !VOLUME_UP.read(), !VOLUME_DOWN.read());
         if let Some(action) = armed {

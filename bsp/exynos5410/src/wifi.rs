@@ -1,6 +1,6 @@
 //! The phone's WiFi chip for `net` (both boards'): the BCM4335 on DW MMC
 //! channel 1, the HAL's `embassy::wifi` serving it to embassy-net (the
-//! host wake line's edges seen by its pending bit, no interrupt).
+//! host wake line's edges latched by its pending bit, their interrupt, SPI 32, waking it).
 
 use alloc::string::String;
 
@@ -40,5 +40,6 @@ pub fn core_init() {
     irq::enable();
 }
 
-/// Nothing: the line's edges are no interrupt here.
+/// Nothing: the line's interrupt stays where SPI 32 is routed, with the keys' (CPU0), and wakes
+/// the network's core by `sev`.
 pub fn host_wake_here(_core: usize) {}

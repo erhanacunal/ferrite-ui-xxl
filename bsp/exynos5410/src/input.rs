@@ -1,6 +1,6 @@
 //! The touch screen and the keys (CPU0), by the HAL's `input::Input` (its
-//! interrupt handlers flag what came; [`task`] reads it every
-//! [`POLL_MS`]).
+//! interrupt handlers flag what came and signal [`task`], which reads it;
+//! at the latest every [`BACKSTOP`]).
 //!
 //! A finger on the Synaptics screen goes as the tablet's do
 //! (`bsp/exynos4412/src/touch.rs`): to the window under it where it went
@@ -18,6 +18,9 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use embassy_futures::select::select;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use exynos_5410_rs::input::{Button, Config, EventKind, Input, Phase, SourceState};
 
@@ -26,8 +29,12 @@ use crate::out::say;
 use crate::screen::{HEIGHT, WIDTH};
 use crate::{display, procs};
 
-/// Between looks at what the interrupts flagged.
-const POLL_MS: u64 = 4;
+/// The longest between looks at what the interrupts flagged, without a
+/// signal (none should be missed: a look costs little).
+const BACKSTOP: Duration = Duration::from_millis(250);
+
+/// A handler flagged something (the HAL's `input::set_notify`, IRQ mode).
+static FLAGGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 /// Touches that went nowhere (no window there, or its queue full).
 pub static UNSENT: AtomicU32 = AtomicU32::new(0);
@@ -44,6 +51,10 @@ pub fn with<R>(f: impl FnOnce(Option<&mut Input>) -> R) -> R {
 /// keys task reads it), kept for [`task`]. Between `irq::init` and
 /// `irq::enable`.
 pub fn init() {
+    exynos_5410_rs::input::set_notify(|| {
+        FLAGGED.signal(());
+        crate::buttons::EDGE.signal(());
+    });
     let input = Input::start(Config { console: false, ..Config::default() });
     let s = input.started();
     for (name, state) in [("touch", s.touch), ("touch keys", s.touch_keys), ("keys", s.buttons)] {
@@ -92,7 +103,8 @@ pub async fn task() {
                 _ => {}
             }
         }
-        Timer::after(Duration::from_millis(POLL_MS)).await;
+        // (a flag raised while the loop above read is signalled: no wait then)
+        select(FLAGGED.wait(), Timer::after(BACKSTOP)).await;
     }
 }
 
