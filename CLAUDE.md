@@ -239,7 +239,8 @@ Working branch: `main`.
 - `bsp/exynos5410` — the Galaxy S4's firmware (GT-I9500, its own
   workspace as the tablet's, tuned for the Cortex-A15, `memory.x`: a
   heap up to the HAL's `pstore`, the last MiB, whose record (a HAL
-  test's report: `user_test`) it logs at boot): so far the console, USERDATA (ours only: label
+  test's report: `user_test`) it logs at boot and keeps in
+  `xxl/pstore.txt`, `GET /api/pstore`): so far the console, USERDATA (ours only: label
   `exynos5410`), the processes on CPU1-2 (in user mode as the tablet's,
   feature `user`; `user/` built for the A15: the BSP's `USER_CPU`, the
   tablet's the A9), the screen (`screen.rs`: the

@@ -114,7 +114,9 @@ fn main(_args: BootArgs) -> ! {
         Err(e) => stop(&format!("heap::init: {e:?}")),
     }
     // what the previous program left (a HAL test's report: `user_test`)
-    if let Some(text) = pstore::take() {
+    // read, not taken: cleared once saved below, so a boot that stops before keeps it
+    let previous = pstore::read().map(<[u8]>::to_vec);
+    if let Some(text) = &previous {
         say!("pstore: the previous program's report:");
         for line in String::from_utf8_lossy(text).lines() {
             say!("| {line}");
@@ -150,6 +152,13 @@ fn main(_args: BootArgs) -> ! {
 
     clock::init();
     storage::init();
+    // the report kept on USERDATA too (`GET /api/pstore`): a boot whose log is lost loses it not
+    if let Some(text) = &previous {
+        match storage::write(storage::DIR, storage::PSTORE_FILE, text) {
+            Ok(()) => pstore::clear(),
+            Err(e) => say!("pstore: not saved: {e}"),
+        }
+    }
     settings::load();
     irq::init();
     embassy::init();

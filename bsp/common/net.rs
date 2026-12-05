@@ -30,6 +30,7 @@
 //! | `POST /api/front?pid=<n>[&anim=slide\|fade\|scale\|none]` | puts that app's window in front (the window manager's `raise`; default: it slides in) |
 //! | `POST /api/recents` | the recent apps (the apps as cards: a drag scrolls, a tap puts one in front); while they show, back to the app in front |
 //! | `POST /api/boot?app=<id>` | the app to run at boot (`xxl/boot.txt`); empty: the image's |
+//! | `GET /api/pstore` | the last report a HAL test left in the pstore (`xxl/pstore.txt`; the phone's) |
 //! | `GET /api/log?from=<position>` | the output since then (`out`); headers `X-Next` (the position after it), `X-Running` (the running pids) |
 //! | `GET /api/setting?key=<key>`, `POST /api/setting?key=<key>&value=<v>` | a setting (`Ferrite.Settings`: `brightness`, `net.dns`, `time.zone`, ...), changed by a POST; `key=value` |
 //! | `POST /api/restart[?fastboot=1]` | restarts the board |
@@ -1604,7 +1605,7 @@ async fn json(socket: &mut TcpSocket<'_>, body: &str) -> TcpResult<()> {
 /// `POST /api/send`'s text, at most.
 const SEND_MAX: usize = 4096;
 
-const USAGE: &str = "GET /api/status | /api/packages | /api/log?from=N | /api/screen[?scale=N]\n\
+const USAGE: &str = "GET /api/status | /api/packages | /api/log?from=N | /api/screen[?scale=N] | /api/pstore\n\
 PUT /api/packages/<id> (a .frx) | DELETE /api/packages/<id>\n\
 POST /api/run?app=<id> | /api/stop[?pid=N] | /api/boot?app=<id> | /api/restart[?fastboot=1]\n\
 POST /api/exec?name=<program> (a user-mode program of the image)\n\
@@ -1662,6 +1663,10 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
                 None => text(socket, "404 Not Found", "no display\n").await,
             }
         }
+        ("GET", "/api/pstore") => match storage::read(storage::DIR, storage::PSTORE_FILE, 1 << 20) {
+            Some(t) => answer(socket, "200 OK", "text/plain; charset=utf-8", "", &t).await,
+            None => text(socket, "404 Not Found", "no report\n").await,
+        },
         ("GET", "/api/touches") => text(socket, "200 OK", &crate::touch::trace_text()).await,
         ("GET", "/api/log") => {
             let from = query(q, "from").and_then(|v| v.parse().ok()).unwrap_or(0);

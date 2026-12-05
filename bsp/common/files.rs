@@ -5,6 +5,8 @@
 //!
 //! - [`PACKAGES`] (`xxl/packages/<id>.frx`): installed modules, apps and
 //!   libraries (`net` saves them, `apps` loads them);
+//! - [`PSTORE_FILE`] in [`DIR`] (`xxl/pstore.txt`): the last report a HAL
+//!   test left in the pstore (the phone's firmware saves it at boot);
 //! - [`BOOT_FILE`] in [`DIR`] (`xxl/boot.txt`): the package id of the app to
 //!   run at boot;
 //! - [`DATA`] (`xxl/data/<id>/`): each app's own files (`Ferrite.Files`,
@@ -28,6 +30,8 @@ pub const DIR: &str = "xxl";
 pub const PACKAGES: &str = "xxl/packages";
 pub const DATA: &str = "xxl/data";
 pub const BOOT_FILE: &str = "boot.txt";
+/// In [`DIR`]: the last report a HAL test left in the pstore (the phone's firmware).
+pub const PSTORE_FILE: &str = "pstore.txt";
 pub const SYSTEM_DIR: &str = "system";
 
 /// The file system on the board's block device.
