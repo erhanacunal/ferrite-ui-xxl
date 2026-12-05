@@ -48,6 +48,7 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::ptr::addr_of_mut;
 use core::sync::atomic::{
@@ -119,6 +120,9 @@ const NTP_FALLBACK: [u8; 4] = [216, 239, 35, 0];
 const NTP_2000: u64 = 3_155_673_600;
 /// Asks the SNTP task for the time now (the setting turned on).
 static SYNC: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// The address came (`dhcp_task`, the only waiter on the stack's config: embassy-net keeps one
+/// waker for it, and two tasks waiting there wake each other without end).
+static CONFIG_UP: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 // --- settings (CPU0, boot) --------------------------------------------------------------------
 
@@ -721,8 +725,8 @@ fn cpu3(_core: usize) -> ! {
         }
         spawner.spawn(sntp_task(stack).unwrap());
         let tls: &'static _ = Box::leak(Box::new(ferrite_net::client::tls_config(unix_seconds)));
-        for _ in 0..CLIENTS {
-            spawner.spawn(client_task(stack, tls).unwrap());
+        for k in 0..CLIENTS {
+            spawner.spawn(client_task(stack, tls, k).unwrap());
         }
         for i in 0..CONNS {
             spawner.spawn(conn_task(stack, i).unwrap());
@@ -847,7 +851,9 @@ pub fn sync_time() {
 #[embassy_executor::task]
 async fn sntp_task(stack: Stack<'static>) {
     loop {
-        stack.wait_config_up().await;
+        while IP.load(Ordering::Acquire) == 0 {
+            CONFIG_UP.wait().await;
+        }
         let next = if crate::settings::TIME_AUTO.load(Ordering::Relaxed) {
             match sntp(stack).await {
                 Ok(us) => {
@@ -1087,8 +1093,9 @@ async fn dhcp_task(stack: Stack<'static>) {
         if let Some(c) = stack.config_v4() {
             IP.store(
                 u32::from_be_bytes(c.address.address().octets()),
-                Ordering::Relaxed,
+                Ordering::Release,
             );
+            CONFIG_UP.signal(());
             STATE.store(State::Up as u8, Ordering::Release);
             *DHCP_DNS.lock() = c.dns_servers.iter().map(|d| d.octets()).collect();
             say!(
@@ -1115,8 +1122,14 @@ struct Job {
     request: ferrite_net::Request,
 }
 
-static REQUESTS: embassy_sync::channel::Channel<CriticalSectionRawMutex, Job, 64> =
-    embassy_sync::channel::Channel::new();
+/// The requests not taken yet, oldest first. (Not an embassy `Channel`: it keeps one waker for
+/// its receivers, and the client tasks waiting on it woke each other without end, every core
+/// awake.)
+static REQUESTS: SpinLock<VecDeque<Job>> = SpinLock::new(VecDeque::new());
+/// At most this many wait.
+const REQUESTS_MAX: usize = 64;
+/// A request came: to each client task, its own.
+static REQUEST_CAME: [Signal<CriticalSectionRawMutex, ()>; CLIENTS] = [const { Signal::new() }; CLIENTS];
 /// Requests their processes no longer wait for: (pid, id), the newest last.
 static CANCELLED: SpinLock<Vec<(u32, u32)>> = SpinLock::new(Vec::new());
 
@@ -1124,7 +1137,18 @@ static CANCELLED: SpinLock<Vec<(u32, u32)>> = SpinLock::new(Vec::new());
 /// mailbox. False: no WiFi chip, or too many waiting.
 pub fn http_start(pid: u32, id: u32, request: ferrite_net::Request) -> bool {
     crate::random::stir(u64::from(pid) << 32 | u64::from(id));
-    CHIP.load(Ordering::Acquire) && REQUESTS.try_send(Job { pid, id, request }).is_ok()
+    if !CHIP.load(Ordering::Acquire) {
+        return false;
+    }
+    {
+        let mut q = REQUESTS.lock();
+        if q.len() >= REQUESTS_MAX {
+            return false;
+        }
+        q.push_back(Job { pid, id, request });
+    }
+    REQUEST_CAME.iter().for_each(|s| s.signal(()));
+    true
 }
 
 /// Process `pid` no longer waits for request `id` (any core): not sent if
@@ -1153,14 +1177,17 @@ fn unix_seconds() -> Option<u64> {
 /// Takes the apps' requests one at a time, each on a connection of its
 /// own, bounded by its time.
 #[embassy_executor::task(pool_size = CLIENTS)]
-async fn client_task(stack: Stack<'static>, tls: &'static alloc::sync::Arc<ferrite_net::client::ClientConfig>) {
+async fn client_task(stack: Stack<'static>, tls: &'static alloc::sync::Arc<ferrite_net::client::ClientConfig>, k: usize) {
     let mut net = BoardNet {
         stack,
         rx: alloc::vec![0u8; CLIENT_RX],
         tx: alloc::vec![0u8; CLIENT_TX],
     };
     loop {
-        let job = REQUESTS.receive().await;
+        let Some(job) = REQUESTS.lock().pop_front() else {
+            REQUEST_CAME[k].wait().await;
+            continue;
+        };
         if cancelled(job.pid, job.id) {
             continue;
         }

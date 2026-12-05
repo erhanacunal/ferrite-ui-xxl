@@ -112,6 +112,9 @@ pub async fn task() {
     // the rates the last samples asked for (newest last)
     let mut asked = [u32::MAX; CPU_HOLD];
     let mut report_at = last;
+    // each core's time awake since the last report, in µs, and its sleeps then
+    let mut awake = [0u64; CPU_COUNT];
+    let mut sleeps_at: [u32; CPU_COUNT] = core::array::from_fn(load::sleeps);
     loop {
         select(Timer::after(Duration::from_micros(CPU_SAMPLE_US)), TOUCH.wait()).await;
         if let Some(r) = governor.poll()
@@ -128,6 +131,7 @@ pub async fn task() {
             let asleep = load::asleep(c);
             let slept = asleep.wrapping_sub(*a) / load::COUNTS_PER_US;
             *a = asleep;
+            awake[c] += elapsed.saturating_sub(u64::from(slept));
             busy = busy.max(1.0 - (slept as f32 / elapsed as f32).min(1.0));
         }
         let cur = governor.mhz();
@@ -156,8 +160,12 @@ pub async fn task() {
             }
         }
         if now - report_at >= 10_000_000 {
+            let sleeps_now: [u32; CPU_COUNT] = core::array::from_fn(load::sleeps);
+            let woke: [u32; CPU_COUNT] = core::array::from_fn(|c| sleeps_now[c].wrapping_sub(sleeps_at[c]));
+            report(&awake, &woke, now - report_at);
             report_at = now;
-            report();
+            awake = [0; CPU_COUNT];
+            sleeps_at = sleeps_now;
         }
     }
 }
@@ -277,8 +285,9 @@ mod rates {
     }
 }
 
-/// The share of the time at each rate since the last report, said.
-fn report() {
+/// The share of the time at each rate since the last report, and each
+/// core's share awake (`awake` µs of `span`) and its wake-ups a second, said.
+fn report(awake: &[u64; CPU_COUNT], woke: &[u32; CPU_COUNT], span: u64) {
     let share = |at: &[AtomicU32], mhz: &dyn Fn(usize) -> u32| {
         let us: alloc::vec::Vec<u32> = at.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
         let total: u64 = us.iter().map(|&u| u64::from(u)).sum::<u64>().max(1);
@@ -289,12 +298,16 @@ fn report() {
             .collect::<alloc::vec::Vec<_>>()
             .join(", ")
     };
-    if GPU_AT.iter().all(|a| a.load(Ordering::Relaxed) == 0) {
-        // (nothing drawn: nothing to tell)
+    let floor = cpufreq::LEVELS.iter().position(|l| l.mhz == CPU_FLOOR_MHZ);
+    let above_floor = CPU_AT.iter().enumerate().any(|(i, a)| Some(i) != floor && a.load(Ordering::Relaxed) > 0);
+    if GPU_AT.iter().all(|a| a.load(Ordering::Relaxed) == 0) && !above_floor {
+        // (nothing drawn, the CPUs at their slowest: nothing to tell)
         CPU_AT.iter().for_each(|a| a.store(0, Ordering::Relaxed));
         return;
     }
     let cpu = share(&CPU_AT, &|i| cpufreq::LEVELS[i].mhz);
     let gpu = share(&GPU_AT, &|i| exynos_5410_rs::drivers::sgx::RATES[i].0);
-    say!("dvfs: CPU {cpu}; GPU {gpu}");
+    let cores = awake.iter().map(|&a| alloc::format!("{}%", a * 100 / span.max(1))).collect::<alloc::vec::Vec<_>>().join(" ");
+    let rate = woke.iter().map(|&w| alloc::format!("{}", u64::from(w) * 1_000_000 / span.max(1))).collect::<alloc::vec::Vec<_>>().join(" ");
+    say!("dvfs: CPU {cpu}; GPU {gpu}; awake {cores}; wakes/s {rate}");
 }
