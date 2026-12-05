@@ -35,6 +35,12 @@ pub fn bring_up(firmware: &[u8], nvram: &[u8], mct: Mct) -> Result<Chip, Error> 
     Ok(chip)
 }
 
+/// The radio's power saving once joined: none here (PM off, as
+/// `prepare_radio` leaves it).
+pub fn power_save(_chip: &mut Chip) -> Result<(), Error> {
+    Ok(())
+}
+
 /// The network's core, first thing: its GIC interface, interrupts on.
 pub fn core_init() {
     Gic::new().init_this_cpu();

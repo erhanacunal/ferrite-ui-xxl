@@ -34,6 +34,11 @@ pub fn bring_up(firmware: &[u8], nvram: &[u8], _mct: Mct) -> Result<Chip, Error>
     Ok(chip)
 }
 
+/// The radio's power saving once joined: PM2 (`Bcm4335::set_power_save`).
+pub fn power_save(chip: &mut Chip) -> Result<(), Error> {
+    chip.set_power_save(true)
+}
+
 /// The network's core, first thing: its GIC interface, interrupts on.
 pub fn core_init() {
     Gic::new().init_this_cpu();

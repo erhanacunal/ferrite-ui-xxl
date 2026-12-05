@@ -659,6 +659,10 @@ fn join(
         }
         Err(e) => return Err(e),
     }
+    // (the board's: the phone's radio sleeps between beacons, PM2)
+    if let Err(e) = wifi::power_save(chip) {
+        say!("net: power saving: {e:?}");
+    }
     SIGNAL.store(i32::from(target.rssi), Ordering::Relaxed);
     CHANNEL.store(target.channel, Ordering::Release);
     say!(
