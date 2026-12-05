@@ -13,6 +13,7 @@ Working branch: `main`.
 - `docs/plan.md` — decisions, Android mapping, phases, progress.
 - `docs/language.md` — the language: what is implemented, what is next.
 - `docs/bytecode.md` — module format and instruction set.
+- `docs/aot.md` — compiling to ARM on the device: design, steps.
 - Reference implementation for the platform (BSP, HAL, display lists, GPU
   player, fonts, storage, net): `../ferrite-ui-xl` and its `docs/notes/`.
 

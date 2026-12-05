@@ -78,7 +78,8 @@ platform port, so the render tree is ported once, onto the new view model.
    package manager (install = verify + optimize), permissions, status bar,
    Settings, setup.
 7. **Performance** (ongoing): inline caches, quickening, threaded code,
-   generational / concurrent GC, AOT to ARM.
+   generational / concurrent GC, AOT to ARM (design and steps:
+   `docs/aot.md`).
 8. **Processes isolated by the MMU** (2026-12-03): each process in user
    mode with its own page tables, the firmware a kernel; then native
    libraries. "Processes isolated by the MMU" below.
