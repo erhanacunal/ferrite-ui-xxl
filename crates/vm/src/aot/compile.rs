@@ -14,9 +14,13 @@
 //! a return pops it and continues in the caller's code, or leaves (`AGAIN`) when the caller
 //! has none, or (`DONE`) at `Vm::depth`. So the frames stay the truth for everything else.
 //!
-//! Registers (all callee-saved: the stub saves them; a helper called keeps them):
-//! r4 `Ctx`, r5 the frame's registers, r6 the handle table, r7 the arena, r8 the table's
-//! length, r9 the budget left (a counting build); r0-r3, r10-r12, lr, s0, s1 scratch.
+//! Registers: r4 `Ctx`, r5 the frame's registers, r9 the budget left (a counting build);
+//! r6-r8, r10, r11, lr what the code knows at that point (`POOL`, `Fact`: frame registers'
+//! values, written through, and objects' blocks, checked: an operand used again isn't
+//! loaded again, an array's handle isn't checked again), from a branch's target on (it holds
+//! nothing there) until a call, a helper's or `step`'s; r0-r3, r12, s0, s1 scratch. Where
+//! the code is entered again (a resume) it has a way in that loads what it holds there
+//! (`pad`): the frame stays the truth, so nothing is written back where it leaves.
 
 use super::asm::*;
 use alloc::vec;
@@ -137,9 +141,6 @@ pub fn stub() -> Vec<u8> {
     a.mov(R4, R0);
     a.mov(R5, R2);
     a.mov(R9, R3);
-    a.ldr(R6, R4, TABLE);
-    a.ldr(R8, R4, TABLE_LEN);
-    a.ldr(R7, R4, ARENA);
     a.bx(R1);
     a.finish().expect("no branches")
 }
@@ -215,9 +216,14 @@ pub fn compile(
 ) -> Option<Code> {
     // the instruction starts (the loader checked the code: whole, its branch targets starts)
     let mut starts = Vec::new();
+    let mut joins = vec![false; code.len()];
     let mut pc = 0;
     while pc < code.len() {
         starts.push(pc);
+        if let Some(i) = branch_at(code[pc]) {
+            let t = u16::from_le_bytes([*code.get(pc + i)?, *code.get(pc + i + 1)?]) as usize;
+            *joins.get_mut(t)? = true;
+        }
         pc += op::len(code, pc)?;
     }
     let mut a = Asm::new();
@@ -233,22 +239,85 @@ pub fn compile(
         at: vec![None; code.len()],
         slow: vec![None; code.len()],
         budget: vec![None; code.len()],
+        fail: vec![None; code.len()],
+        held: State::default(),
+        tick: 0,
+        locked: 0,
+        states: vec![None; code.len()],
     };
     for &pc in &starts {
         c.at[pc] = Some(c.a.label());
     }
     for &pc in &starts {
+        if joins[pc] {
+            // a branch's target: the code that branches here holds nothing for it
+            c.forget_all();
+        }
+        c.states[pc] = Some(c.held.clone());
+        c.locked = 0;
         c.instruction(pc);
     }
-    c.exits();
+    // the way in at each start: what the code there holds, loaded, then the code
     let mut resume = vec![NONE; code.len()];
+    let mut pads = vec![None; code.len()];
     for &pc in &starts {
-        resume[pc] = c.a.offset(c.at[pc].unwrap()).unwrap();
+        let state = c.states[pc].take().unwrap_or_default();
+        if state.is_empty() {
+            continue;
+        }
+        let pad = c.a.label();
+        c.a.bind(pad);
+        c.pad(pc, &state);
+        pads[pc] = Some(pad);
+    }
+    c.exits();
+    for &pc in &starts {
+        let l = pads[pc].or(c.at[pc]).unwrap();
+        resume[pc] = c.a.offset(l).unwrap();
     }
     Some(Code {
         bytes: c.a.finish().ok()?,
         resume,
     })
+}
+
+/// Where a branch the code makes has its target (`JMP`, `J*`).
+fn branch_at(o: u8) -> Option<usize> {
+    match o {
+        op::JMP => Some(1),
+        op::JZ | op::JNZ => Some(2),
+        op::JEQ..=op::JGE => Some(3),
+        op::JEQI..=op::JGEI => Some(4),
+        _ => None,
+    }
+}
+
+/// The registers that hold what the code knows (callee-saved but lr: a helper's call ends
+/// what they hold).
+const POOL: [Reg; 6] = [R6, R7, R8, R10, R11, LR];
+
+/// What a register of `POOL` holds, as of the instruction being compiled.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Fact {
+    /// the frame's register `v` (written through: the frame's register is always right)
+    Value(u8),
+    /// the block of the object whose handle is in register `v` (a handle, not freed);
+    /// `true`: a word array's (`ARRAY_PRIM` / `ARRAY_REF`). Until `v` is written or the
+    /// heap may move: a helper's call, `step`'s, a call.
+    Block(u8, bool),
+}
+
+#[derive(Clone, Default, Debug)]
+struct State {
+    facts: [Option<Fact>; POOL.len()],
+    /// when each was last used (the one to give up: the oldest)
+    used: [u32; POOL.len()],
+}
+
+impl State {
+    fn is_empty(&self) -> bool {
+        self.facts.iter().all(Option::is_none)
+    }
 }
 
 struct Compiler<'a> {
@@ -265,6 +334,14 @@ struct Compiler<'a> {
     /// the exits to `step` at an instruction, made when one is first asked for
     slow: Vec<Option<Label>>,
     budget: Vec<Option<Label>>,
+    /// the exits to `step` from an instruction's way in (what it holds can't be loaded)
+    fail: Vec<Option<Label>>,
+    /// what `POOL` holds now; the registers of it the instruction uses (bits)
+    held: State,
+    tick: u32,
+    locked: u8,
+    /// what it holds at each start
+    states: Vec<Option<State>>,
 }
 
 impl Compiler<'_> {
@@ -285,38 +362,151 @@ impl Compiler<'_> {
     }
 
     fn slow(&mut self, pc: usize) -> Label {
-        match self.slow[pc] {
-            Some(l) => l,
-            None => {
-                let l = self.a.label();
-                self.slow[pc] = Some(l);
-                l
-            }
-        }
+        *self.slow[pc].get_or_insert_with(|| self.a.label())
     }
 
-    /// Register operand `i` of the instruction at `pc` into `r`.
+    fn fail(&mut self, pc: usize) -> Label {
+        *self.fail[pc].get_or_insert_with(|| self.a.label())
+    }
+
+    /// Register operand `i` of the instruction at `pc` into `r`, from the frame.
     fn ld(&mut self, r: Reg, pc: usize, i: usize) {
         let v = self.byte(pc, i) as i32;
         self.a.ldr(r, R5, 4 * v);
     }
 
-    fn st(&mut self, r: Reg, pc: usize, i: usize) {
-        let v = self.byte(pc, i) as i32;
-        self.a.str(r, R5, 4 * v);
+    // What the pool holds.
+
+    fn forget_all(&mut self) {
+        self.held.facts = [None; POOL.len()];
     }
 
-    fn vld(&mut self, s: SReg, pc: usize, i: usize) {
-        let v = self.byte(pc, i) as i32;
-        self.a.vldr(s, R5, 4 * v);
+    /// Register `v` written: what was known of it is no longer.
+    fn forget(&mut self, v: u8) {
+        for f in &mut self.held.facts {
+            if matches!(*f, Some(Fact::Value(w) | Fact::Block(w, _)) if w == v) {
+                *f = None;
+            }
+        }
     }
 
-    fn vst(&mut self, s: SReg, pc: usize, i: usize) {
-        let v = self.byte(pc, i) as i32;
-        self.a.vstr(s, R5, 4 * v);
+    fn find(&self, want: impl Fn(Fact) -> bool) -> Option<usize> {
+        self.held.facts.iter().position(|f| f.is_some_and(&want))
     }
 
-    /// `cmp r, #k` however `k` fits.
+    fn use_(&mut self, i: usize) -> Reg {
+        self.tick += 1;
+        self.held.used[i] = self.tick;
+        self.locked |= 1 << i;
+        POOL[i]
+    }
+
+    /// A register of the pool for this instruction: a free one, else the oldest not in use.
+    fn take(&mut self) -> usize {
+        let i = (0..POOL.len())
+            .filter(|&i| self.locked & 1 << i == 0)
+            .min_by_key(|&i| (self.held.facts[i].is_some(), self.held.used[i]))
+            .expect("an instruction uses at most five");
+        self.held.facts[i] = None;
+        i
+    }
+
+    /// Frame register `v`'s value in a register.
+    fn get(&mut self, v: u8) -> Reg {
+        if let Some(i) = self.find(|f| f == Fact::Value(v)) {
+            return self.use_(i);
+        }
+        let i = self.take();
+        self.a.ldr(POOL[i], R5, 4 * v as i32);
+        self.held.facts[i] = Some(Fact::Value(v));
+        self.use_(i)
+    }
+
+    /// Register operand `i` of the instruction at `pc`'s value.
+    fn op(&mut self, pc: usize, i: usize) -> Reg {
+        let v = self.byte(pc, i);
+        self.get(v)
+    }
+
+    /// Where a value for frame register `v` is made: the one that holds it (an operand may
+    /// be it too: read before it is written), else one taken. `set` then.
+    fn dst(&mut self, v: u8) -> usize {
+        let i = match self.find(|f| f == Fact::Value(v)) {
+            Some(i) => i,
+            None => self.take(),
+        };
+        self.use_(i);
+        i
+    }
+
+    /// The value made in `POOL[i]` written to frame register `v`, and known.
+    fn set(&mut self, v: u8, i: usize) {
+        self.a.str(POOL[i], R5, 4 * v as i32);
+        self.forget(v);
+        self.held.facts[i] = Some(Fact::Value(v));
+    }
+
+    /// `dst` and `set` for the instruction's register operand 1 around `make`.
+    fn def(&mut self, pc: usize, make: impl FnOnce(&mut Self, Reg)) {
+        let v = self.byte(pc, 1);
+        let i = self.dst(v);
+        make(self, POOL[i]);
+        self.set(v, i);
+    }
+
+    /// The block of the object in frame register `v` (a word array's, `words`), else (null,
+    /// freed, not a handle, not a word array) to `step` at `pc`.
+    fn block(&mut self, pc: usize, v: u8, words: bool) -> Reg {
+        if let Some(i) = self.find(|f| matches!(f, Fact::Block(w, a) if w == v && (a || !words))) {
+            return self.use_(i);
+        }
+        let h = self.get(v);
+        let i = self.take();
+        let slow = self.slow(pc);
+        self.check(slow, h, POOL[i], words);
+        self.held.facts[i] = Some(Fact::Block(v, words));
+        self.use_(i)
+    }
+
+    /// The handle in `h` checked into its block's address in `out` (scratch: r12).
+    fn check(&mut self, slow: Label, h: Reg, out: Reg, words: bool) {
+        self.a.ldr(R12, R4, TABLE_LEN);
+        self.a.cmp(h, R12);
+        self.a.b_if(Cond::Hs, slow);
+        self.a.ldr(R12, R4, TABLE);
+        self.a.ldr_idx(R12, R12, h, 2);
+        self.a.cmn(R12, Op2::Imm(1));
+        self.a.b_if(Cond::Eq, slow);
+        self.a.ldr(out, R4, ARENA);
+        self.a.add(out, out, Op2::Shifted(R12, Shift::Lsl, 2));
+        if words {
+            self.a.ldr(R12, out, CLASS);
+            // the two classes are 0xFFFF_FF00 and 0xFFFF_FF01
+            self.a.orr(R12, R12, Op2::Imm(1));
+            self.a.cmn(R12, Op2::Imm(0xFF));
+            self.a.b_if(Cond::Ne, slow);
+        }
+    }
+
+    /// The way in at `pc` (a resume): `state` loaded, then its code; what can't be (an
+    /// object no longer one, after `step`) leaves for `step` at `pc`.
+    fn pad(&mut self, pc: usize, state: &State) {
+        for (i, f) in state.facts.iter().enumerate() {
+            match *f {
+                None => {}
+                Some(Fact::Value(v)) => self.a.ldr(POOL[i], R5, 4 * v as i32),
+                Some(Fact::Block(v, words)) => {
+                    let fail = self.fail(pc);
+                    self.a.ldr(R0, R5, 4 * v as i32);
+                    self.check(fail, R0, POOL[i], words);
+                }
+            }
+        }
+        let at = self.at[pc].unwrap();
+        self.a.b(at);
+    }
+
+    /// `cmp r, #k` however `k` fits (r12 taken).
     fn cmp_imm(&mut self, r: Reg, k: i32) {
         if Op2::imm(k as u32).is_some() {
             self.a.cmp(r, Op2::Imm(k as u32));
@@ -328,42 +518,48 @@ impl Compiler<'_> {
         }
     }
 
-    /// The object whose handle is in r0: its block's address into r1, else (null, freed,
-    /// not a handle) to `step`.
-    fn object(&mut self, pc: usize) {
+    /// The address of slot `slot` of the block `b` as the returned register + offset, else
+    /// (too few slots) to `step` (r3, r12 taken).
+    fn field(&mut self, pc: usize, b: Reg, slot: usize) -> (Reg, i32) {
         let slow = self.slow(pc);
-        self.a.cmp(R0, R8);
-        self.a.b_if(Cond::Hs, slow);
-        self.a.ldr_idx(R1, R6, R0, 2);
-        self.a.cmn(R1, Op2::Imm(1));
-        self.a.b_if(Cond::Eq, slow);
-        self.a.add(R1, R7, Op2::Shifted(R1, Shift::Lsl, 2));
-    }
-
-    /// The block in r1 a word array (`ARRAY_PRIM` / `ARRAY_REF`), else to `step`.
-    fn word_array(&mut self, pc: usize) {
-        let slow = self.slow(pc);
-        self.a.ldr(R2, R1, CLASS);
-        // the two classes are 0xFFFF_FF00 and 0xFFFF_FF01
-        self.a.orr(R2, R2, Op2::Imm(1));
-        self.a.cmn(R2, Op2::Imm(0xFF));
-        self.a.b_if(Cond::Ne, slow);
-    }
-
-    /// The address of slot `slot` of the block in r1 into r1 + the returned offset.
-    fn field(&mut self, pc: usize, slot: usize) -> i32 {
-        let slow = self.slow(pc);
-        self.a.ldr(R2, R1, SLOTS);
-        self.cmp_imm(R2, slot as i32);
+        self.a.ldr(R3, b, SLOTS);
+        if Op2::imm(slot as u32).is_some() {
+            self.a.cmp(R3, Op2::Imm(slot as u32));
+        } else {
+            self.a.mov32(R12, slot as u32);
+            self.a.cmp(R3, R12);
+        }
         // slots <= slot
         self.a.b_if(Cond::Ls, slow);
         let off = HDR as usize + 4 * slot;
         if off < 4096 {
-            off as i32
+            (b, off as i32)
         } else {
             self.a.mov32(R12, off as u32);
-            self.a.add(R1, R1, R12);
-            0
+            self.a.add(R12, b, R12);
+            (R12, 0)
+        }
+    }
+
+    /// The address of element (register operand) `i` of the word array `b`, as r12 + `HDR`,
+    /// else (out of range) to `step`.
+    fn element(&mut self, pc: usize, b: Reg, i: usize) {
+        let slow = self.slow(pc);
+        let ri = self.op(pc, i);
+        self.a.ldr(R12, b, SLOTS);
+        // unsigned: a negative index is out of range too
+        self.a.cmp(ri, R12);
+        self.a.b_if(Cond::Hs, slow);
+        self.a.add(R12, b, Op2::Shifted(ri, Shift::Lsl, 2));
+    }
+
+    /// s0 (and s1) from float operands `i` (and `j`).
+    fn floats(&mut self, pc: usize, i: usize, j: Option<usize>) {
+        let r = self.op(pc, i);
+        self.a.vmov_to(S0, r);
+        if let Some(j) = j {
+            let r = self.op(pc, j);
+            self.a.vmov_to(S1, r);
         }
     }
 
@@ -381,18 +577,28 @@ impl Compiler<'_> {
         let o = self.code[pc];
         match kind(o) {
             Kind::Code => {}
-            Kind::Helper => return self.helper(pc),
+            Kind::Helper => {
+                self.helper(pc);
+                // lr taken; the heap may have moved, registers been written
+                self.forget_all();
+                return;
+            }
             Kind::Step => {
                 let slow = self.slow(pc);
                 self.a.b(slow);
+                self.forget_all();
                 return;
             }
         }
         match o {
             op::NOP => {}
             op::MOV => {
-                self.ld(R0, pc, 2);
-                self.st(R0, pc, 1);
+                let b = self.op(pc, 2);
+                self.def(pc, |c, d| {
+                    if d != b {
+                        c.a.mov(d, b)
+                    }
+                });
             }
             op::CONST => {
                 let v = u32::from_le_bytes([
@@ -401,8 +607,7 @@ impl Compiler<'_> {
                     self.byte(pc, 4),
                     self.byte(pc, 5),
                 ]);
-                self.a.mov32(R0, v);
-                self.st(R0, pc, 1);
+                self.def(pc, |c, d| c.a.mov32(d, v));
             }
             op::JMP => {
                 let t = self.target(pc, 1);
@@ -410,58 +615,55 @@ impl Compiler<'_> {
             }
             op::JZ | op::JNZ => {
                 let t = self.target(pc, 2);
-                self.ld(R0, pc, 1);
-                self.a.cmp(R0, Op2::Imm(0));
+                let r = self.op(pc, 1);
+                self.a.cmp(r, Op2::Imm(0));
                 self.a.b_if(if o == op::JZ { Cond::Eq } else { Cond::Ne }, t);
             }
             op::ADD..=op::USHR | op::EQ..=op::GE => self.binary(pc, o),
             op::NEG | op::NOT | op::INV => {
-                self.ld(R0, pc, 2);
-                match o {
-                    op::NEG => self.a.rsb(R0, R0, Op2::Imm(0)),
+                let b = self.op(pc, 2);
+                self.def(pc, |c, d| match o {
+                    op::NEG => c.a.rsb(d, b, Op2::Imm(0)),
                     op::NOT => {
-                        self.a.cmp(R0, Op2::Imm(0));
-                        self.a.mov(R0, Op2::Imm(0));
-                        self.a.mov_if(Cond::Eq, R0, Op2::Imm(1));
+                        c.a.cmp(b, Op2::Imm(0));
+                        c.a.mov(d, Op2::Imm(0));
+                        c.a.mov_if(Cond::Eq, d, Op2::Imm(1));
                     }
-                    _ => self.a.mvn(R0, R0),
-                }
-                self.st(R0, pc, 1);
+                    _ => c.a.mvn(d, b),
+                });
             }
             op::JEQ..=op::JGE => {
                 let t = self.target(pc, 3);
-                self.ld(R0, pc, 1);
-                self.ld(R1, pc, 2);
-                self.a.cmp(R0, R1);
+                let a = self.op(pc, 1);
+                let b = self.op(pc, 2);
+                self.a.cmp(a, b);
                 self.a.b_if(int_cond(o - op::JEQ), t);
             }
             op::ADDI..=op::USHRI => self.immediate(pc, o),
             op::JEQI..=op::JGEI => {
                 let t = self.target(pc, 4);
                 let k = self.i16(pc, 2);
-                self.ld(R0, pc, 1);
-                self.cmp_imm(R0, k);
+                let r = self.op(pc, 1);
+                self.cmp_imm(r, k);
                 self.a.b_if(int_cond(o - op::JEQI), t);
             }
             op::FADD | op::FSUB | op::FMUL | op::FDIV => {
-                self.vld(S0, pc, 2);
-                self.vld(S1, pc, 3);
+                self.floats(pc, 2, Some(3));
                 match o {
                     op::FADD => self.a.vadd(S0, S0, S1),
                     op::FSUB => self.a.vsub(S0, S0, S1),
                     op::FMUL => self.a.vmul(S0, S0, S1),
                     _ => self.a.vdiv(S0, S0, S1),
                 }
-                self.vst(S0, pc, 1);
+                self.def(pc, |c, d| c.a.vmov_from(d, S0));
             }
             op::FEQ..=op::FGE => {
-                self.vld(S0, pc, 2);
-                self.vld(S1, pc, 3);
+                self.floats(pc, 2, Some(3));
                 self.a.vcmp(S0, S1);
                 self.a.vmrs();
                 // after `vmrs`: unordered (a NaN) is N=0 Z=0 C=1 V=1, so each of these is
                 // false with a NaN but `ne`, as Rust's comparisons
-                let c = match o {
+                let cond = match o {
                     op::FEQ => Cond::Eq,
                     op::FNE => Cond::Ne,
                     op::FLT => Cond::Mi,
@@ -469,74 +671,68 @@ impl Compiler<'_> {
                     op::FGT => Cond::Gt,
                     _ => Cond::Ge,
                 };
-                self.a.mov(R0, Op2::Imm(0));
-                self.a.mov_if(c, R0, Op2::Imm(1));
-                self.st(R0, pc, 1);
+                self.def(pc, |c, d| {
+                    c.a.mov(d, Op2::Imm(0));
+                    c.a.mov_if(cond, d, Op2::Imm(1));
+                });
             }
             op::FNEG => {
                 // the sign bit, as Rust's `-x`
-                self.ld(R0, pc, 2);
-                self.a.eor(R0, R0, Op2::Imm(0x8000_0000));
-                self.st(R0, pc, 1);
+                let b = self.op(pc, 2);
+                self.def(pc, |c, d| c.a.eor(d, b, Op2::Imm(0x8000_0000)));
             }
             op::I2F | op::F2I => {
-                self.vld(S0, pc, 2);
+                self.floats(pc, 2, None);
                 if o == op::I2F {
                     self.a.vcvt_f32_s32(S0, S0);
                 } else {
                     // toward zero, saturating, NaN 0: Rust's `as`
                     self.a.vcvt_s32_f32(S0, S0);
                 }
-                self.vst(S0, pc, 1);
+                self.def(pc, |c, d| c.a.vmov_from(d, S0));
             }
             op::GETF | op::PUTF => {
                 let slot = self.u16(pc, 3);
-                self.ld(R0, pc, 2);
-                self.object(pc);
-                let off = self.field(pc, slot);
+                let v = self.byte(pc, 2);
+                let b = self.block(pc, v, false);
                 if o == op::GETF {
-                    self.a.ldr(R0, R1, off);
-                    self.st(R0, pc, 1);
+                    let (at, off) = self.field(pc, b, slot);
+                    self.def(pc, |c, d| c.a.ldr(d, at, off));
                 } else {
-                    self.ld(R0, pc, 1);
-                    self.a.str(R0, R1, off);
+                    let r = self.op(pc, 1);
+                    let (at, off) = self.field(pc, b, slot);
+                    self.a.str(r, at, off);
                 }
             }
             op::ALEN => {
                 // a byte array's length is `step`'s
-                self.ld(R0, pc, 2);
-                self.object(pc);
-                self.word_array(pc);
-                self.a.ldr(R0, R1, SLOTS);
-                self.st(R0, pc, 1);
+                let v = self.byte(pc, 2);
+                let b = self.block(pc, v, true);
+                self.def(pc, |c, d| c.a.ldr(d, b, SLOTS));
             }
             op::AGET | op::APUT => {
-                let slow = self.slow(pc);
-                self.ld(R0, pc, 2);
-                self.object(pc);
-                self.word_array(pc);
-                self.a.ldr(R2, R1, SLOTS);
-                self.ld(R3, pc, 3);
-                // unsigned: a negative index is out of range too
-                self.a.cmp(R3, R2);
-                self.a.b_if(Cond::Hs, slow);
-                self.a.add(R1, R1, Op2::Imm(HDR));
+                let v = self.byte(pc, 2);
+                let b = self.block(pc, v, true);
                 if o == op::AGET {
-                    self.a.ldr_idx(R0, R1, R3, 2);
-                    self.st(R0, pc, 1);
+                    self.element(pc, b, 3);
+                    self.def(pc, |c, d| c.a.ldr(d, R12, HDR as i32));
                 } else {
-                    self.ld(R0, pc, 1);
-                    self.a.str_idx(R0, R1, R3, 2);
+                    let r = self.op(pc, 1);
+                    self.element(pc, b, 3);
+                    self.a.str(r, R12, HDR as i32);
                 }
             }
             op::RET | op::RET_VOID => self.ret(pc, o == op::RET),
-            op::CALL..=op::CALL_IFACE => self.call(pc, o),
+            op::CALL..=op::CALL_IFACE => {
+                self.call(pc, o);
+                // what follows is entered by the return (its way in)
+                self.forget_all();
+            }
             _ => unreachable!("not Kind::Code: {o:#x}"),
         }
     }
 
-    /// `Ctx::op` does the instruction (or 0: `step` does); the heap may have moved or grown
-    /// (an allocation): its places again.
+    /// `Ctx::op` does the instruction (or 0: `step` does).
     fn helper(&mut self, pc: usize) {
         let slow = self.slow(pc);
         self.a.ldr(R0, R4, VM);
@@ -547,108 +743,110 @@ impl Compiler<'_> {
         self.a.blx(R12);
         self.a.cmp(R0, Op2::Imm(0));
         self.a.b_if(Cond::Eq, slow);
-        self.a.ldr(R6, R4, TABLE);
-        self.a.ldr(R8, R4, TABLE_LEN);
-        self.a.ldr(R7, R4, ARENA);
     }
 
     /// `a = b op c` on ints.
     fn binary(&mut self, pc: usize, o: u8) {
-        self.ld(R0, pc, 2);
-        self.ld(R1, pc, 3);
-        match o {
-            op::ADD => self.a.add(R0, R0, R1),
-            op::SUB => self.a.sub(R0, R0, R1),
-            op::MUL => self.a.mul(R0, R0, R1),
-            op::AND => self.a.and(R0, R0, R1),
-            op::OR => self.a.orr(R0, R0, R1),
-            op::XOR => self.a.eor(R0, R0, R1),
+        let b = self.op(pc, 2);
+        let c = self.op(pc, 3);
+        if matches!(o, op::DIV | op::REM) {
+            let slow = self.slow(pc);
+            if !self.opts.sdiv {
+                self.a.b(slow);
+                let v = self.byte(pc, 1);
+                self.forget(v);
+                return;
+            }
+            self.a.cmp(c, Op2::Imm(0));
+            self.a.b_if(Cond::Eq, slow);
+        }
+        self.def(pc, |s, d| match o {
+            op::ADD => s.a.add(d, b, c),
+            op::SUB => s.a.sub(d, b, c),
+            op::MUL => s.a.mul(d, b, c),
+            op::AND => s.a.and(d, b, c),
+            op::OR => s.a.orr(d, b, c),
+            op::XOR => s.a.eor(d, b, c),
             op::SHL | op::SHR | op::USHR => {
                 // Rust's `wrapping_sh*`: the count's low five bits (ARM's takes eight)
-                self.a.and(R1, R1, Op2::Imm(31));
-                let s = match o {
+                s.a.and(R12, c, Op2::Imm(31));
+                let sh = match o {
                     op::SHL => Shift::Lsl,
                     op::SHR => Shift::Asr,
                     _ => Shift::Lsr,
                 };
-                self.a.mov(R0, Op2::ShiftedBy(R0, s, R1));
+                s.a.mov(d, Op2::ShiftedBy(b, sh, R12));
             }
-            op::DIV | op::REM => {
-                let slow = self.slow(pc);
-                if !self.opts.sdiv {
-                    self.a.b(slow);
-                    return;
-                }
-                self.a.cmp(R1, Op2::Imm(0));
-                self.a.b_if(Cond::Eq, slow);
-                self.divide(o == op::REM);
-            }
+            op::DIV | op::REM => s.divide(d, b, c, o == op::REM),
             _ => {
-                self.a.cmp(R0, R1);
-                self.a.mov(R0, Op2::Imm(0));
-                self.a.mov_if(int_cond(o - op::EQ), R0, Op2::Imm(1));
+                s.a.cmp(b, c);
+                s.a.mov(d, Op2::Imm(0));
+                s.a.mov_if(int_cond(o - op::EQ), d, Op2::Imm(1));
             }
-        }
-        self.st(R0, pc, 1);
+        });
     }
 
-    /// r0 = r0 / r1 (or r0 % r1), r1 not 0: `sdiv` gives `i32::MIN / -1` as `i32::MIN`,
+    /// d = b / c (or b % c), c not 0: `sdiv` gives `i32::MIN / -1` as `i32::MIN`,
     /// `wrapping_div`'s, and the remainder from it 0, `wrapping_rem`'s.
-    fn divide(&mut self, rem: bool) {
+    fn divide(&mut self, d: Reg, b: Reg, c: Reg, rem: bool) {
         if rem {
-            self.a.sdiv(R2, R0, R1);
-            self.a.mls(R0, R2, R1, R0);
+            self.a.sdiv(R12, b, c);
+            self.a.mls(d, R12, c, b);
         } else {
-            self.a.sdiv(R0, R0, R1);
+            self.a.sdiv(d, b, c);
         }
     }
 
     /// `a = b op imm`.
     fn immediate(&mut self, pc: usize, o: u8) {
         let k = self.i16(pc, 3);
-        self.ld(R0, pc, 2);
+        if matches!(o, op::DIVI | op::REMI) && (k == 0 || !self.opts.sdiv) {
+            // (by 0 doesn't load; kept out as `tc`'s)
+            let slow = self.slow(pc);
+            self.a.b(slow);
+            let v = self.byte(pc, 1);
+            self.forget(v);
+            return;
+        }
+        let b = self.op(pc, 2);
         let fits = Op2::imm(k as u32).is_some();
-        match o {
-            op::ADDI if fits => self.a.add(R0, R0, Op2::Imm(k as u32)),
-            op::ADDI if Op2::imm(k.wrapping_neg() as u32).is_some() => {
-                self.a.sub(R0, R0, Op2::Imm(k.wrapping_neg() as u32))
-            }
-            op::ANDI if fits => self.a.and(R0, R0, Op2::Imm(k as u32)),
-            op::ORI if fits => self.a.orr(R0, R0, Op2::Imm(k as u32)),
-            op::XORI if fits => self.a.eor(R0, R0, Op2::Imm(k as u32)),
+        let negated = Op2::imm(k.wrapping_neg() as u32).is_some();
+        self.def(pc, |s, d| match o {
+            op::ADDI if fits => s.a.add(d, b, Op2::Imm(k as u32)),
+            op::ADDI if negated => s.a.sub(d, b, Op2::Imm(k.wrapping_neg() as u32)),
+            op::ANDI if fits => s.a.and(d, b, Op2::Imm(k as u32)),
+            op::ORI if fits => s.a.orr(d, b, Op2::Imm(k as u32)),
+            op::XORI if fits => s.a.eor(d, b, Op2::Imm(k as u32)),
             op::SHLI | op::SHRI | op::USHRI => {
                 let n = (k & 31) as u8;
-                if n != 0 {
-                    let s = match o {
+                if n == 0 {
+                    if d != b {
+                        s.a.mov(d, b);
+                    }
+                } else {
+                    let sh = match o {
                         op::SHLI => Shift::Lsl,
                         op::SHRI => Shift::Asr,
                         _ => Shift::Lsr,
                     };
-                    self.a.mov(R0, Op2::Shifted(R0, s, n));
+                    s.a.mov(d, Op2::Shifted(b, sh, n));
                 }
             }
             op::DIVI | op::REMI => {
-                if k == 0 || !self.opts.sdiv {
-                    // (by 0 doesn't load; kept out as `tc`'s)
-                    let slow = self.slow(pc);
-                    self.a.b(slow);
-                    return;
-                }
-                self.a.mov32(R1, k as u32);
-                self.divide(o == op::REMI);
+                s.a.mov32(R1, k as u32);
+                s.divide(d, b, R1, o == op::REMI);
             }
             _ => {
-                self.a.mov32(R1, k as u32);
+                s.a.mov32(R12, k as u32);
                 match o {
-                    op::ADDI => self.a.add(R0, R0, R1),
-                    op::MULI => self.a.mul(R0, R0, R1),
-                    op::ANDI => self.a.and(R0, R0, R1),
-                    op::ORI => self.a.orr(R0, R0, R1),
-                    _ => self.a.eor(R0, R0, R1),
+                    op::ADDI => s.a.add(d, b, R12),
+                    op::MULI => s.a.mul(d, b, R12),
+                    op::ANDI => s.a.and(d, b, R12),
+                    op::ORI => s.a.orr(d, b, R12),
+                    _ => s.a.eor(d, b, R12),
                 }
             }
-        }
-        self.st(R0, pc, 1);
+        });
     }
 
     /// r1 = the address of frame r2 (r3, r12 taken).
@@ -816,6 +1014,15 @@ impl Compiler<'_> {
                 if self.opts.count {
                     // `step` counts it (as `tc::out_slow`)
                     self.a.add(R9, R9, Op2::Imm(1));
+                }
+                self.leave(pc, SLOW);
+            }
+            if let Some(l) = self.fail[pc] {
+                // `step` does the instruction, as a slow one, if the budget has it
+                self.a.bind(l);
+                if let Some(b) = self.budget[pc] {
+                    self.a.cmp(R9, Op2::Imm(0));
+                    self.a.b_if(Cond::Eq, b);
                 }
                 self.leave(pc, SLOW);
             }

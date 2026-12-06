@@ -181,7 +181,10 @@ Working branch: `main`.
   and the template compiler (`compile.rs`: each opcode the code's own, a
   helper's (`aot::helper`: allocations, strings, as `tc`'s handlers) or
   `step`'s; calls and returns in the code, frames in `Vm::frames` in
-  place; every uncommon case an exit to `step`; the loops compiled as
+  place; frame registers' values and checked objects' blocks kept in
+  registers within a block (`POOL`, `Fact`; written through), a
+  resume's way in (`pad`) loading them; every uncommon case an exit to
+  `step`; the loops compiled as
   they first run, what compiled code calls as it first calls it, into a
   host's `CodeMem` (`user/rt`'s `code.rs`, setting `vm.aot`); feature
   `aot`, ARM only; a call from `tc` into a loop leaves for `step`,

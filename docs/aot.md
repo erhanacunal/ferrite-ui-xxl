@@ -323,3 +323,18 @@ Because nothing moves under compiled code, these need no new GC support:
   the process compiles 37 methods, 100 KB, its views' layout and
   drawing among them. The system apps (~115 loops a process) start and
   run with it.
+- 2026-12-06: what the code knows kept in registers (`compile.rs`'s
+  `POOL`, `Fact`): r6-r8, r10, r11, lr hold frame registers' values
+  (written through: the frame stays the truth, nothing written back on
+  an exit) and objects' blocks once checked (a handle checked once, an
+  array's class once: an `aget` after the first is its bounds and its
+  load), from a branch's target on until a call, a helper's or
+  `step`'s (the heap may move there). The table, the arena and the
+  table's length are read from `Ctx` by a check, no longer pinned.
+  Every resume has a way in (`pad`) that loads what the code holds
+  there, checking a block again (no longer one: `step` does the
+  instruction). On the phone: plasma's VM fill 13 ms -> 4.85 ms a frame
+  (the native's 1 ms); the bench's `arith` 13.8 -> 2.5 ns, `field`
+  14.4 -> 9.8, `array` 20.5 -> 12.0, `branch` 4.8 -> 0.3. The code
+  grows by the ways in: plasma's 100 KB -> 183 KB. Next: what a loop
+  holds kept across its back edge (each iteration loads it again now).
