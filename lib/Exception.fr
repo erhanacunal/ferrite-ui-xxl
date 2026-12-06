@@ -116,3 +116,13 @@ public class NotImplementedException : Exception {
         return "The method or operation is not implemented.";
     }
 }
+
+// An operation the app has no permission for (C#'s; `Storage` throws it
+// for the shared storage without `storage`, another app's files without
+// `all_files`).
+public class UnauthorizedAccessException : Exception {
+    public UnauthorizedAccessException(string message = null) : base(message) { }
+    protected override string DefaultMessage() {
+        return "Attempted to perform an unauthorized operation.";
+    }
+}

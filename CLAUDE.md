@@ -241,7 +241,7 @@ Working branch: `main`.
   inputs give the same pixels. `tests/golden.rs` drives it (launcher, two
   apps, switching, the recent apps, a close) against hashes of the screen
   and the windows in `tests/golden/<test>.txt` (`switching`, `scroll`,
-  `recycler`, `errors`, `dialogs`, `freecell`, `settings`, `apps`,
+  `recycler`, `errors`, `dialogs`, `freecell`, `settings`, `apps`, `files`,
   `shared_memory_between_processes`, `binder_between_processes`); a
   difference writes the pictures into `target/golden/<test>/`,
   `FERRITE_BLESS=1` takes new ones (look first).
@@ -443,7 +443,12 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   `msg::Call::FileReadAt` ...), by `Vm::files`: `ferrite_vm::Files`, the
   board's USERDATA (`files.rs`' `write_at`: in place, committed by
   `sync`), the host's `ferrite_cc::files` in memory or `--data DIR`),
-  `Preferences.fr` (SharedPreferences on a `NAME.prefs`), `Settings.fr`
+  `Preferences.fr` (SharedPreferences on a `NAME.prefs`), `Storage.fr`
+  (Android's shared storage: paths from `/`, the permission `storage`;
+  `/Android/data/<id>/` an app's own files, every app's with
+  `all_files`; `crates/vm/src/storage.rs` what a path names, `Files`'
+  `entries` / `read_in` / ... by a volume, `msg::Call::Storage*`; the
+  board's `xxl/shared/`, `files::entries_path` ...), `Settings.fr`
   (the system's settings by key: `System::setting` / `set_setting`, the
   permission `settings` to change one), `Device.fr` (facts by key:
   `System::info`, the WiFi's from `net::info`, the storage's from
@@ -544,6 +549,10 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   `POST /api/counters?on=1`, `userland::COUNTERS`, `PMUSERENR`; its
   answer gives `DBGAUTHSTATUS`: the phone's SBOOT forbids events, only
   the cycle counter counts; the tablet's count, its A9's own events).
+  `examples/files`: Files, the system's file manager (in the image;
+  `Ferrite.Storage`: places on the left, a long press selects, Copy /
+  Move / Paste, Rename, Info, Delete, New folder; text / hex, picture,
+  sound viewers; golden `files`).
 
 ## Commands
 

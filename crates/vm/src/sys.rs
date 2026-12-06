@@ -22,7 +22,9 @@ use crate::{Files, PackageInfo, System};
 /// instead. The VM's checks (`intrinsics::permission`, an app not removing or stopping itself),
 /// a message to another process only of the app's own kinds (`what` not negative),
 /// and the files: an app's own (a name, not a path), another's only listed, sized and deleted,
-/// with `packages` (Settings' storage and "clear storage").
+/// with `packages` (Settings' storage and "clear storage"); the storage's (`crate::storage`):
+/// the shared volume with `storage`, another app's with `all_files`, paths checked, no
+/// volume's top removed or moved, no folder into itself.
 pub fn permit(call: Call, app: &str, permissions: u32) -> Result<Call, Answer> {
     use ferrite_format::permissions::{APPS, INTERNET, PACKAGES, SETTINGS};
     use crate::{FILE_MAX, FILE_SIZE_MAX};
@@ -62,6 +64,17 @@ pub fn permit(call: Call, app: &str, permissions: u32) -> Result<Call, Answer> {
         Call::FileWriteAt(_, n, at, d) => Call::FileWriteAt(own(), n, at, d),
         Call::FileSetLen(_, n, len) => Call::FileSetLen(own(), n, len),
         Call::FileSync(_, n) => Call::FileSync(own(), n),
+        // the storage
+        Call::StorageApps if !may(ferrite_format::permissions::ALL_FILES) => return Err(Answer::Strs(alloc::vec![own()])),
+        c @ (Call::StorageList(..)
+        | Call::StorageEntry(..)
+        | Call::StorageRead(..)
+        | Call::StorageWrite(..)
+        | Call::StorageSetLen(..)
+        | Call::StorageSync(..)
+        | Call::StorageMakeDir(..)
+        | Call::StorageRemove(..)
+        | Call::StorageRename(..)) => return storage_permit(c, app, permissions),
         // (the system's own, not a process's)
         Call::Ended(..) | Call::Libraries(_) => return Err(Answer::Unit),
         // (a region is the board's kernel's: its userland answers it before this)
@@ -74,6 +87,43 @@ pub fn permit(call: Call, app: &str, permissions: u32) -> Result<Call, Answer> {
         }
         c => c,
     })
+}
+
+/// [`permit`] for a call of the storage's.
+fn storage_permit(call: Call, app: &str, permissions: u32) -> Result<Call, Answer> {
+    use crate::storage::{may, rel_ok, volume_ok};
+    use crate::{FILE_MAX, FILE_SIZE_MAX};
+    let ok = |v: &str, r: &str| volume_ok(v) && rel_ok(r) && may(v, app, permissions);
+    let no = Answer::Bool(false);
+    let refused = match &call {
+        Call::StorageList(v, r) if !ok(v, r) => Answer::Entries(None),
+        Call::StorageEntry(v, r) if !ok(v, r) => Answer::Entry(None),
+        Call::StorageRead(v, r, ..) if !ok(v, r) || r.is_empty() => Answer::OptBytes(None),
+        Call::StorageWrite(v, r, at, d)
+            if !ok(v, r) || r.is_empty() || d.len() > FILE_MAX || at.saturating_add(d.len() as u64) > FILE_SIZE_MAX =>
+        {
+            no
+        }
+        Call::StorageSetLen(v, r, len) if !ok(v, r) || r.is_empty() || *len > FILE_SIZE_MAX => no,
+        Call::StorageSync(v, r) | Call::StorageMakeDir(v, r) | Call::StorageRemove(v, r)
+            if !ok(v, r) || r.is_empty() =>
+        {
+            no
+        }
+        Call::StorageRename(v, r, v2, r2) => {
+            let into = v == v2 && (r2 == r || r2.strip_prefix(r.as_str()).is_some_and(|t| t.starts_with('/')));
+            if !ok(v, r) || !ok(v2, r2) || r.is_empty() || r2.is_empty() || into {
+                no
+            } else {
+                return Ok(call);
+            }
+        }
+        Call::StorageRead(v, r, at, len) => {
+            return Ok(Call::StorageRead(v.clone(), r.clone(), *at, (*len).min(FILE_MAX as u32)));
+        }
+        _ => return Ok(call),
+    };
+    Err(refused)
 }
 
 /// [`permit`], then [`serve`]: what a process's call gets.
@@ -267,6 +317,46 @@ impl Files for Client {
     fn sync(&self, app: &str, name: &str) -> bool {
         self.bool(Call::FileSync(app.into(), name.into()))
     }
+    fn entries(&self, vol: &str, rel: &str) -> Option<Vec<crate::FileEntry>> {
+        match self.ask(Call::StorageList(vol.into(), rel.into())) {
+            Some(Answer::Entries(v)) => v,
+            _ => None,
+        }
+    }
+    fn entry(&self, vol: &str, rel: &str) -> Option<crate::FileEntry> {
+        match self.ask(Call::StorageEntry(vol.into(), rel.into())) {
+            Some(Answer::Entry(v)) => v,
+            _ => None,
+        }
+    }
+    fn read_in(&self, vol: &str, rel: &str, offset: u64, len: usize) -> Option<Vec<u8>> {
+        let len = len.min(crate::FILE_MAX) as u32;
+        match self.ask(Call::StorageRead(vol.into(), rel.into(), offset, len)) {
+            Some(Answer::OptBytes(Some(v))) if v.len() <= len as usize => Some(v),
+            _ => None,
+        }
+    }
+    fn write_in(&self, vol: &str, rel: &str, offset: u64, data: &[u8]) -> bool {
+        self.bool(Call::StorageWrite(vol.into(), rel.into(), offset, data.to_vec()))
+    }
+    fn set_len_in(&self, vol: &str, rel: &str, len: u64) -> bool {
+        self.bool(Call::StorageSetLen(vol.into(), rel.into(), len))
+    }
+    fn sync_in(&self, vol: &str, rel: &str) -> bool {
+        self.bool(Call::StorageSync(vol.into(), rel.into()))
+    }
+    fn make_dir(&self, vol: &str, rel: &str) -> bool {
+        self.bool(Call::StorageMakeDir(vol.into(), rel.into()))
+    }
+    fn remove(&self, vol: &str, rel: &str) -> bool {
+        self.bool(Call::StorageRemove(vol.into(), rel.into()))
+    }
+    fn rename(&self, vol: &str, rel: &str, to_vol: &str, to: &str) -> bool {
+        self.bool(Call::StorageRename(vol.into(), rel.into(), to_vol.into(), to.into()))
+    }
+    fn apps(&self) -> Vec<String> {
+        self.strs(Call::StorageApps)
+    }
 }
 
 /// The host's side: call `bytes` of process `pid` run on `system` and `files` (none: the
@@ -320,6 +410,16 @@ pub fn serve_call(system: &dyn System, files: Option<&dyn Files>, pid: u32, call
         }
         Call::FileSetLen(app, name, len) => Answer::Bool(files.is_some_and(|f| f.set_len(&app, &name, len))),
         Call::FileSync(app, name) => Answer::Bool(files.is_some_and(|f| f.sync(&app, &name))),
+        Call::StorageList(v, r) => Answer::Entries(files.and_then(|f| f.entries(&v, &r))),
+        Call::StorageEntry(v, r) => Answer::Entry(files.and_then(|f| f.entry(&v, &r))),
+        Call::StorageRead(v, r, at, len) => Answer::OptBytes(files.and_then(|f| f.read_in(&v, &r, at, len as usize))),
+        Call::StorageWrite(v, r, at, d) => Answer::Bool(files.is_some_and(|f| f.write_in(&v, &r, at, &d))),
+        Call::StorageSetLen(v, r, len) => Answer::Bool(files.is_some_and(|f| f.set_len_in(&v, &r, len))),
+        Call::StorageSync(v, r) => Answer::Bool(files.is_some_and(|f| f.sync_in(&v, &r))),
+        Call::StorageMakeDir(v, r) => Answer::Bool(files.is_some_and(|f| f.make_dir(&v, &r))),
+        Call::StorageRemove(v, r) => Answer::Bool(files.is_some_and(|f| f.remove(&v, &r))),
+        Call::StorageRename(v, r, v2, r2) => Answer::Bool(files.is_some_and(|f| f.rename(&v, &r, &v2, &r2))),
+        Call::StorageApps => Answer::Strs(files.map(|f| f.apps()).unwrap_or_default()),
         Call::Log(t) => (system.log(pid, &t), Answer::Unit).1,
         // (the kernel's own, about the process: not the system's)
         Call::Ended(..) | Call::Libraries(_) => Answer::Unit,
@@ -414,5 +514,46 @@ mod tests {
             assert_eq!(p(Call::FileSetLen(s("com.a"), s(n), 0), 0), Err(Answer::Bool(false)), "{n}");
             assert_eq!(p(Call::FileSync(s("com.a"), s(n)), 0), Err(Answer::Bool(false)), "{n}");
         }
+    }
+
+    #[test]
+    fn the_storage_by_its_permissions() {
+        use ferrite_format::permissions::{ALL_FILES, STORAGE};
+        let p = |c: Call, perms: u32| permit(c, "com.a", perms);
+        let list = |v: &str, r: &str| Call::StorageList(s(v), s(r));
+        // the shared volume: `storage`
+        assert_eq!(p(list("", "Download"), 0), Err(Answer::Entries(None)));
+        assert_eq!(p(list("", "Download"), STORAGE), Ok(list("", "Download")));
+        // its own files: always; another's: `all_files`
+        assert_eq!(p(list("com.a", ""), 0), Ok(list("com.a", "")));
+        assert_eq!(p(list("com.b", ""), STORAGE), Err(Answer::Entries(None)));
+        assert_eq!(p(list("com.b", ""), ALL_FILES), Ok(list("com.b", "")));
+        assert_eq!(p(Call::StorageApps, STORAGE), Err(Answer::Strs(vec![s("com.a")])));
+        assert_eq!(p(Call::StorageApps, ALL_FILES), Ok(Call::StorageApps));
+        // paths checked
+        let all = STORAGE | ALL_FILES;
+        for r in ["..", "a/../b", "/a", "a//b", "a\\b", "a/"] {
+            assert_eq!(p(list("", r), all), Err(Answer::Entries(None)), "{r}");
+        }
+        assert_eq!(p(list("@shared", ""), all), Err(Answer::Entries(None)));
+        // no volume's top removed, moved, written; no folder into itself
+        assert_eq!(p(Call::StorageRemove(s(""), s("")), all), Err(Answer::Bool(false)));
+        assert_eq!(p(Call::StorageMakeDir(s("com.a"), s("")), all), Err(Answer::Bool(false)));
+        assert_eq!(p(Call::StorageWrite(s(""), s(""), 0, vec![]), all), Err(Answer::Bool(false)));
+        let mv = |a: &str, b: &str| Call::StorageRename(s(""), s(a), s(""), s(b));
+        assert_eq!(p(mv("a", "a/b"), all), Err(Answer::Bool(false)));
+        assert_eq!(p(mv("a", "a"), all), Err(Answer::Bool(false)));
+        assert_eq!(p(mv("a", "ab"), all), Ok(mv("a", "ab")));
+        assert_eq!(p(mv("a", ""), all), Err(Answer::Bool(false)));
+        let across = Call::StorageRename(s(""), s("x"), s("com.b"), s("x"));
+        assert_eq!(p(across.clone(), STORAGE), Err(Answer::Bool(false)));
+        assert_eq!(p(across.clone(), all), Ok(across));
+        // a read bounded
+        assert_eq!(
+            p(Call::StorageRead(s(""), s("f"), 0, u32::MAX), STORAGE),
+            Ok(Call::StorageRead(s(""), s("f"), 0, crate::FILE_MAX as u32))
+        );
+        let big = vec![0; crate::FILE_MAX + 1];
+        assert_eq!(p(Call::StorageWrite(s(""), s("f"), 0, big), STORAGE), Err(Answer::Bool(false)));
     }
 }

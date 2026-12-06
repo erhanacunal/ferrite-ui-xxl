@@ -1,0 +1,354 @@
+namespace Ferrite;
+
+// The storage, by paths (Android's shared storage, `/sdcard`, and
+// java.io.File / .NET's File and Directory on it): folders and the files in
+// them, any size up to 2 GiB.
+//
+//   /                        the shared storage (the permission `storage`):
+//                            Download, Pictures, Music, ... (the board's
+//                            USERDATA `xxl/shared/`)
+//   /Android/data/<id>/      app <id>'s own files (`Files`' are the ones at
+//                            its top): its own without a permission, every
+//                            app's with `all_files` (a file manager; Android's
+//                            MANAGE_EXTERNAL_STORAGE)
+//
+// A path starts with '/', its parts joined by '/' (one at the end is
+// nothing), each a name: 1 to 255 bytes of UTF-8, not "." or "..", no '/',
+// '\' or control character (anything else is an ArgumentException; a place
+// the app may not reach, an UnauthorizedAccessException). `/`, `/Android`
+// and `/Android/data` are the system's: nothing is made, moved or removed
+// there but in `/` itself, where `Android` is taken.
+//
+//     foreach (StorageEntry e in Storage.List("/Download")) {
+//         Debug.Log($"{e.Name} {e.Size}");
+//     }
+//     Storage.WriteText("/Documents/notes.txt", "hello");
+//
+// A part of a file at a time as `Files`: ReadAt, WriteAt (in place, lasting
+// when it returns), Append, SetLength; whole: Read / ReadText (at most
+// `ReadMax`), Write / WriteText (written aside, then put in its place: a
+// power cut leaves the old file or the new one). Folders: List, Info,
+// CreateDirectory, Delete (with what is in it: `recursive`), Move (to another
+// folder, another app's too), Copy. Names compare as they are written (no
+// case folded).
+public class Storage {
+    private static extern int Access(string path);
+    private static extern string[] ListOf(string path);
+    private static extern string InfoOf(string path);
+    private static extern byte[] ReadOf(string path, int offset, int count);
+    private static extern bool WriteOf(string path, int offset, byte[] data, int start, int count);
+    private static extern bool SetLengthOf(string path, int length);
+    private static extern bool MakeDirOf(string path);
+    private static extern bool DeleteOf(string path);
+    private static extern bool MoveOf(string from, string to);
+
+    // the shared storage's top
+    public static string Root => "/";
+    // the folder of the apps' own files
+    public static string AppsData => "/Android/data";
+    // app `id`'s own files
+    public static string AppData(string id) {
+        return "/Android/data/" + id;
+    }
+
+    // the most bytes one ReadAt or WriteAt takes
+    public static int PartMax => 1048576;
+    // the largest file Read takes whole
+    public static int ReadMax => 16777216;
+
+    // what is in folder `path`, by name (ordinal); null if it isn't a folder
+    public static StorageEntry[] List(string path) {
+        Check(path);
+        string[] lines = ListOf(path);
+        if (lines == null) { return null; }
+        string dir = Trimmed(path);
+        StorageEntry[] all = new StorageEntry[lines.Length];
+        for (int i = 0; i < lines.Length; i++) {
+            all[i] = StorageEntry.Of(lines[i], dir);
+        }
+        return all;
+    }
+
+    // what `path` is (a file or a folder), null if there is nothing
+    public static StorageEntry Info(string path) {
+        Check(path);
+        string line = InfoOf(path);
+        if (line == null) { return null; }
+        string p = Trimmed(path);
+        return StorageEntry.Of(line, p == "/" ? "" : Parent(p), p == "/" ? "/" : null);
+    }
+
+    public static bool Exists(string path) {
+        return Info(path) != null;
+    }
+
+    public static bool IsDirectory(string path) {
+        StorageEntry e = Info(path);
+        return e != null && e.IsDirectory;
+    }
+
+    // file `path`'s length in bytes, or -1 if it isn't a file
+    public static int Size(string path) {
+        StorageEntry e = Info(path);
+        return e == null || e.IsDirectory ? -1 : e.Size;
+    }
+
+    // up to `count` bytes (at most PartMax) of file `path` from `offset`:
+    // fewer at its end, none past it; null if it isn't a file
+    public static byte[] ReadAt(string path, int offset, int count) {
+        Check(path);
+        if (offset < 0) { throw new ArgumentOutOfRangeException("offset"); }
+        if (count < 0 || count > PartMax) { throw new ArgumentOutOfRangeException("count"); }
+        return ReadOf(path, offset, count);
+    }
+
+    // file `path`'s bytes, or null if it isn't a file or is larger than ReadMax
+    public static byte[] Read(string path) {
+        int size = Size(path);
+        if (size < 0 || size > ReadMax) { return null; }
+        if (size <= PartMax) { return ReadOf(path, 0, PartMax); }
+        byte[] all = new byte[size];
+        int at = 0;
+        while (at < size) {
+            byte[] part = ReadOf(path, at, int.Min(PartMax, size - at));
+            if (part == null || part.Length == 0) { return null; }
+            for (int i = 0; i < part.Length; i++) { all[at + i] = part[i]; }
+            at += part.Length;
+        }
+        return all;
+    }
+
+    // file `path` as UTF-8 text, or null
+    public static string ReadText(string path) {
+        byte[] b = Read(path);
+        return b == null ? null : string.FromUtf8(b);
+    }
+
+    // file `path` made `data` (any size): written beside it first, then put
+    // in its place. Whether it was written (its folder isn't there, no room:
+    // false).
+    public static bool Write(string path, byte[] data) {
+        Check(path);
+        if (data == null) { throw new ArgumentNullException("data"); }
+        string p = Trimmed(path);
+        string name = NameOf(p);
+        string aside = Combine(Parent(p), ".~" + name);
+        if (name.ToUtf8().Length > 253) { aside = p; }
+        if (!SetLengthOf(aside, 0)) { return false; }
+        int at = 0;
+        while (at < data.Length) {
+            int n = int.Min(PartMax, data.Length - at);
+            if (!WriteOf(aside, at, data, at, n)) {
+                if (aside != p) { DeleteOf(aside); }
+                return false;
+            }
+            at += n;
+        }
+        if (aside == p) { return true; }
+        if (!MoveOf(aside, p)) {
+            DeleteOf(aside);
+            return false;
+        }
+        return true;
+    }
+
+    public static bool WriteText(string path, string text) {
+        if (text == null) { throw new ArgumentNullException("text"); }
+        return Write(path, text.ToUtf8());
+    }
+
+    // `count` bytes of `data` from `start` (all of it after `start` when
+    // `count` is -1, at most PartMax) written into file `path` at `offset`,
+    // in place: the file made if it isn't there (its folder must be), zeros
+    // between its end and `offset`. Whether it was written.
+    public static bool WriteAt(string path, int offset, byte[] data, int start = 0, int count = -1) {
+        Check(path);
+        if (data == null) { throw new ArgumentNullException("data"); }
+        if (count == -1) { count = data.Length - start; }
+        if (offset < 0) { throw new ArgumentOutOfRangeException("offset"); }
+        if (start < 0 || start > data.Length) { throw new ArgumentOutOfRangeException("start"); }
+        if (count < 0 || count > data.Length - start || count > PartMax) { throw new ArgumentOutOfRangeException("count"); }
+        return WriteOf(path, offset, data, start, count);
+    }
+
+    // `data` added at the end of file `path` (made if it isn't there)
+    public static bool Append(string path, byte[] data) {
+        int size = Size(path);
+        return WriteAt(path, size < 0 ? 0 : size, data);
+    }
+
+    // file `path` made `length` bytes long: cut, or zeros added (made if it
+    // isn't there)
+    public static bool SetLength(string path, int length) {
+        Check(path);
+        if (length < 0) { throw new ArgumentOutOfRangeException("length"); }
+        return SetLengthOf(path, length);
+    }
+
+    // folder `path` and those above it made: whether it is one now
+    public static bool CreateDirectory(string path) {
+        Check(path);
+        StorageEntry e = Info(path);
+        if (e != null) { return e.IsDirectory; }
+        string up = Parent(Trimmed(path));
+        if (up != null && !CreateDirectory(up)) { return false; }
+        return MakeDirOf(path);
+    }
+
+    // file or folder `path` removed (a folder with what is in it only when
+    // `recursive`): whether it is gone
+    public static bool Delete(string path, bool recursive = false) {
+        Check(path);
+        if (recursive) {
+            StorageEntry[] inside = List(path);
+            if (inside != null) {
+                foreach (StorageEntry e in inside) {
+                    if (!Delete(e.Path, true)) { return false; }
+                }
+            }
+        }
+        return DeleteOf(path);
+    }
+
+    // file or folder `from` moved to `to` (its folder must be there; a file
+    // there is replaced by a file, an empty folder by a folder). Not a
+    // folder into itself.
+    public static bool Move(string from, string to) {
+        Check(from);
+        Check(to);
+        return MoveOf(from, to);
+    }
+
+    // file or folder `from` (with what is in it) copied to `to`, which
+    // mustn't be there (its folder must). Whether all of it was; what was
+    // copied stays.
+    public static bool Copy(string from, string to) {
+        Check(from);
+        Check(to);
+        string f = Trimmed(from);
+        string t = Trimmed(to);
+        if (t == f || t.StartsWith(f + "/") || Exists(t)) { return false; }
+        StorageEntry e = Info(f);
+        if (e == null) { return false; }
+        if (e.IsDirectory) {
+            StorageEntry[] inside = List(f);
+            if (inside == null || !MakeDirOf(t)) { return false; }
+            foreach (StorageEntry c in inside) {
+                if (!Copy(c.Path, Combine(t, c.Name))) { return false; }
+            }
+            return true;
+        }
+        if (!SetLengthOf(t, 0)) { return false; }
+        int at = 0;
+        while (at < e.Size) {
+            byte[] part = ReadOf(f, at, PartMax);
+            if (part == null || part.Length == 0) { return false; }
+            if (!WriteOf(t, at, part, 0, part.Length)) { return false; }
+            at += part.Length;
+        }
+        return true;
+    }
+
+    // `name` in folder `dir`
+    public static string Combine(string dir, string name) {
+        string d = Trimmed(dir);
+        return d == "/" ? "/" + name : d + "/" + name;
+    }
+
+    // the folder `path` is in; null for "/"
+    public static string Parent(string path) {
+        string p = Trimmed(path);
+        if (p == "/") { return null; }
+        int at = p.LastIndexOf("/");
+        return at <= 0 ? "/" : p.Substring(0, at);
+    }
+
+    // `path`'s last part ("" for "/")
+    public static string NameOf(string path) {
+        string p = Trimmed(path);
+        return p.Substring(p.LastIndexOf("/") + 1, p.Length - p.LastIndexOf("/") - 1);
+    }
+
+    // a name's extension, in lower case, without its dot ("" for none)
+    public static string ExtensionOf(string name) {
+        int dot = name.LastIndexOf(".");
+        if (dot <= 0) { return ""; }
+        return name.Substring(dot + 1, name.Length - dot - 1).ToLower();
+    }
+
+    // whether `name` can name a file or a folder
+    public static bool IsValidName(string name) {
+        if (name == null || name.Length == 0 || name == "." || name == ".." || name.ToUtf8().Length > 255) { return false; }
+        foreach (char c in name) {
+            if (c == '/' || c == '\\' || c < ' ' || c == (char)127) { return false; }
+        }
+        return true;
+    }
+
+    // `path` without the '/'s at its end, nor two together
+    private static string Trimmed(string path) {
+        StringBuilder b = new StringBuilder();
+        bool slash = false;
+        foreach (char c in path) {
+            if (c == '/') {
+                slash = true;
+            } else {
+                if (slash) { b.AppendChar('/'); }
+                slash = false;
+                b.AppendChar(c);
+            }
+        }
+        return b.Length == 0 ? "/" : b.ToString();
+    }
+
+    private static void Check(string path) {
+        if (path == null) { throw new ArgumentNullException("path"); }
+        int a = Access(path);
+        if (a == 1) { throw new ArgumentException($"Not a path: '{path}'"); }
+        if (a == 2) { throw new UnauthorizedAccessException($"'{path}' needs the permission `storage`"); }
+        if (a == 3) { throw new UnauthorizedAccessException($"'{path}' needs the permission `all_files`"); }
+    }
+}
+
+// A file or a folder of the storage, as `Storage.List` / `Info` found it.
+public class StorageEntry {
+    // its name ("/" for the top)
+    public string Name { get; private set; }
+    // its whole path
+    public string Path { get; private set; }
+    public bool IsDirectory { get; private set; }
+    // a file's bytes (an int's most past 2 GiB); a folder's 0
+    public int Size { get; private set; }
+    // when it last changed: seconds since 2000 UTC (DateTime's), 0 if not
+    // known
+    public int Modified { get; private set; }
+
+    public StorageEntry(string name, string path, bool directory, int size, int modified) {
+        Name = name;
+        Path = path;
+        IsDirectory = directory;
+        Size = size;
+        Modified = modified;
+    }
+
+    // its extension, in lower case ("" for none, or a folder)
+    public string Extension => IsDirectory ? "" : Storage.ExtensionOf(Name);
+
+    // when it last changed in the device's time zone, null if not known
+    public DateTime ModifiedLocal => Modified == 0 ? null : new DateTime(Modified + Clock.Zone * 60);
+
+    // (the natives' line: d|f, size, modified, name, between tabs)
+    public static StorageEntry Of(string line, string dir, string name = null) {
+        int a = line.IndexOf("\t");
+        int b = a + 1 + line.Substring(a + 1, line.Length - a - 1).IndexOf("\t");
+        int c = b + 1 + line.Substring(b + 1, line.Length - b - 1).IndexOf("\t");
+        string n = line.Substring(c + 1, line.Length - c - 1);
+        string path = name != null ? name : (dir == "/" || dir == "" ? "/" + n : dir + "/" + n);
+        return new StorageEntry(name != null ? name : n, path, line[0] == 'd',
+            int.Parse(line.Substring(a + 1, b - a - 1)), int.Parse(line.Substring(b + 1, c - b - 1)));
+    }
+
+    public string ToString() {
+        return Path;
+    }
+}

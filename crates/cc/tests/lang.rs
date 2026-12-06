@@ -6763,3 +6763,97 @@ fn sqlite_databases() {
     );
     assert_eq!(file().unwrap().len(), image.len());
 }
+
+/// `Ferrite.Storage`: the shared storage's folders and files, the apps' own under
+/// `/Android/data`, each by its permission; on the host's files in memory.
+#[test]
+fn shared_storage() {
+    use permissions::{ALL_FILES, STORAGE};
+    let fw = framework();
+    let run = |id: &str, perms: u32, src: &str| {
+        let app = build_pkg(id, src, std::slice::from_ref(&fw), perms, &[]).unwrap();
+        let mut vm = Vm::new(load(vec![fw.clone(), app]).unwrap(), Limits::default());
+        vm.files = Some(&ferrite_cc::files::HOST_FILES);
+        let mut host = Rec::default();
+        let r = vm.run_main(&mut host).map_err(|f| f.fault);
+        if let Err(Fault::Thrown(h)) = r { panic!("{} after {:?}", vm.exception_text(h), host.log); }
+        r.unwrap();
+        host.log
+    };
+    ferrite_cc::files::use_memory();
+    let names = r#"
+        string Names(string path) {
+            StorageEntry[] all = Storage.List(path);
+            if (all == null) { return "null"; }
+            StringBuilder b = new StringBuilder();
+            foreach (StorageEntry e in all) {
+                b.Append(e.IsDirectory ? "[" + e.Name + "]" : $"{e.Name}:{e.Size}").Append(" ");
+            }
+            return b.ToString().Trim();
+        }"#;
+    let first = format!(
+        r#"class Program {{ {names}
+        void Main() {{
+            Debug.Log(Names("/"));
+            Debug.Log($"{{Storage.CreateDirectory("/Documents/Notes/Old")}} {{Storage.CreateDirectory("/Music")}}");
+            Debug.Log($"{{Storage.WriteText("/Documents/Notes/a.txt", "héllo")}} {{Storage.WriteText("/Missing/a.txt", "x")}}");
+            Debug.Log(Names("/") + " | " + Names("/Documents/Notes") + " | " + Names("/Documents/Notes/a.txt"));
+            StorageEntry e = Storage.Info("/Documents/Notes/a.txt");
+            Debug.Log($"{{e.Name}} {{e.Path}} {{e.Size}} {{e.Extension}} {{e.IsDirectory}} {{Storage.Info("/").Path}} {{Storage.Info("/Documents").IsDirectory}}");
+            Debug.Log(Storage.ReadText("/Documents/Notes/a.txt") + " " + (Storage.Info("/Nothing") == null));
+            byte[] b = new byte[] {{ 1, 2, 3 }};
+            Debug.Log($"{{Storage.WriteAt("/Music/p.bin", 2, b)}} {{Storage.Append("/Music/p.bin", b)}} {{Storage.Size("/Music/p.bin")}} {{Storage.ReadAt("/Music/p.bin", 1, 3)[2]}}");
+            Debug.Log($"{{Storage.Copy("/Documents", "/Backup")}} {{Storage.Copy("/Documents", "/Documents/x")}} {{Names("/Backup/Notes")}}");
+            Debug.Log($"{{Storage.Move("/Backup/Notes/a.txt", "/Music/b.txt")}} {{Storage.Move("/Music", "/Music/Deeper")}} {{Names("/Music")}}");
+            Debug.Log($"{{Storage.Delete("/Backup")}} {{Storage.Delete("/Backup", true)}} {{Storage.Exists("/Backup")}}");
+            Debug.Log(Names("/Android") + " | " + Names("/Android/data") + " | " + Names("/Android/data/com.one"));
+            Debug.Log($"{{Storage.WriteText("/Android/data/com.one/own.txt", "mine")}} {{Files.ReadText("own.txt")}} {{Storage.Delete("/Android")}}");
+            foreach (string p in new string[] {{ "x", "/a/../b", "/android/x", "/Android/obb" }}) {{
+                try {{ Storage.Info(p); }} catch (ArgumentException x) {{ Debug.Log(x.Message); }}
+            }}
+            try {{ Storage.List("/Android/data/com.two"); }} catch (UnauthorizedAccessException x) {{ Debug.Log(x.Message); }}
+            Debug.Log($"{{Storage.Combine("/", "a")}} {{Storage.Combine("/a/", "b")}} {{Storage.Parent("/a/b")}} {{Storage.Parent("/a")}} {{Storage.Parent("/") == null}} {{Storage.NameOf("/a/b.TXT/")}} {{Storage.ExtensionOf("b.TXT")}} {{Storage.IsValidName("a/b")}}");
+        }} }}"#
+    );
+    let log = run("com.one", STORAGE, &first);
+    assert_eq!(
+        log,
+        [
+            "[Android]",
+            "true true",
+            "true false",
+            "[Android] [Documents] [Music] | [Old] a.txt:6 | null",
+            "a.txt /Documents/Notes/a.txt 6 txt false / true",
+            "héllo true",
+            "true true 8 2",
+            "true false [Old] a.txt:6",
+            "true false b.txt:6 p.bin:8",
+            "false true false",
+            "[data] | [com.one] | ",
+            "true mine false",
+            "Not a path: 'x'",
+            "Not a path: '/a/../b'",
+            "Not a path: '/android/x'",
+            "Not a path: '/Android/obb'",
+            "'/Android/data/com.two' needs the permission `all_files`",
+            "/a /a/b /a / true b.TXT txt false",
+        ]
+    );
+    // another app: the shared storage only with `storage`; every app's with `all_files`
+    let second = format!(
+        r#"class Program {{ {names}
+        void Main() {{
+            try {{ Storage.List("/Music"); }} catch (UnauthorizedAccessException x) {{ Debug.Log(x.Message); }}
+            Debug.Log(Names("/") + " | " + Names("/Android/data") + " | " + Names("/Android/data/com.one"));
+            Debug.Log(Storage.ReadText("/Android/data/com.one/own.txt"));
+        }} }}"#
+    );
+    assert_eq!(
+        run("com.two", ALL_FILES, &second),
+        [
+            "'/Music' needs the permission `storage`",
+            "[Android] | [com.one] [com.two] | own.txt:4",
+            "mine",
+        ]
+    );
+}

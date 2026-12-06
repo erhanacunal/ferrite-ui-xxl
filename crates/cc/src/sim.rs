@@ -613,9 +613,7 @@ impl Sim {
                 Ask::Uninstall(id) => {
                     self.stop_package(&id);
                     self.packages.remove(&id);
-                    for name in crate::files::list(&id) {
-                        crate::files::delete(&id, &name);
-                    }
+                    crate::files::clear_app(&id);
                     self.say(format!("{id}: uninstalled"));
                     let pids: Vec<u32> = self.procs.iter().map(|p| p.pid).collect();
                     for pid in pids {

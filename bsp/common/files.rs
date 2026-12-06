@@ -287,3 +287,146 @@ pub fn list(dir: &str) -> Result<Vec<(String, u64)>, String> {
     })
     .map_err(error_text)
 }
+
+// ---- the storage (`Ferrite.Storage`): whole paths, their case kept ----
+
+/// The shared storage's folder (`Ferrite.Storage`'s `/`): Android's `/sdcard`.
+pub const SHARED: &str = "xxl/shared";
+
+/// What is at path `at` (from `/`): a folder, its bytes, when it changed (seconds since 1970).
+pub fn stat_path(at: &str) -> Option<(bool, u64, u32)> {
+    with(|fs| match fs.lookup(at)? {
+        Some(ino) => {
+            let m = fs.metadata(ino)?;
+            Ok(Some((m.kind == Kind::Dir, m.size, m.mtime)))
+        }
+        None => Ok(None),
+    })
+    .ok()
+    .flatten()
+}
+
+/// What is in folder `at`: (name, folder, bytes, when it changed), if it is one.
+pub fn entries_path(at: &str) -> Option<Vec<(String, bool, u64, u32)>> {
+    with(|fs| {
+        let Some(ino) = fs.lookup(at)? else {
+            return Ok(None);
+        };
+        if fs.metadata(ino)?.kind != Kind::Dir {
+            return Ok(None);
+        }
+        let mut found = Vec::new();
+        fs.read_dir(ino, |e| {
+            if e.kind != Kind::Other {
+                found.push((String::from_utf8_lossy(e.name).into_owned(), e.ino));
+            }
+            true
+        })?;
+        let mut out = Vec::with_capacity(found.len());
+        for (name, ino) in found {
+            let m = fs.metadata(ino)?;
+            let dir = m.kind == Kind::Dir;
+            out.push((name, dir, if dir { 0 } else { m.size }, m.mtime));
+        }
+        Ok(Some(out))
+    })
+    .ok()
+    .flatten()
+}
+
+/// At most `len` bytes of file `at` from `offset`, if it is a file.
+pub fn read_path(at: &str, offset: u64, len: usize) -> Option<Vec<u8>> {
+    with(|fs| {
+        let Some(ino) = fs.lookup(at)? else {
+            return Ok(None);
+        };
+        let m = fs.metadata(ino)?;
+        if m.kind != Kind::File {
+            return Ok(None);
+        }
+        let n = m.size.saturating_sub(offset).min(len as u64) as usize;
+        let mut buf = alloc::vec![0u8; n];
+        let got = if n == 0 { 0 } else { fs.read_at(ino, offset, &mut buf)? };
+        buf.truncate(got);
+        Ok(Some(buf))
+    })
+    .ok()
+    .flatten()
+}
+
+/// File `at`'s inode, made if it isn't there (its folder must be).
+fn file_at(fs: &mut Fs, at: &str) -> Result<ext4_rs::Ino, E> {
+    let ino = match fs.lookup(at)? {
+        Some(ino) => ino,
+        None => fs.create(at)?,
+    };
+    if fs.metadata(ino)?.kind != Kind::File {
+        return Err(E::IsDir);
+    }
+    Ok(ino)
+}
+
+/// `data` written into file `at` at `offset`, in place (made if it isn't there and its folder
+/// is); not committed: [`sync`] does.
+pub fn write_path(at: &str, offset: u64, data: &[u8]) -> bool {
+    with(|fs| {
+        let ino = file_at(fs, at)?;
+        if !data.is_empty() && fs.write_at(ino, offset, data)? != data.len() {
+            return Err(E::NoSpace);
+        }
+        Ok(())
+    })
+    .is_ok()
+}
+
+/// File `at` made `len` bytes long (made if it isn't there and its folder is); not committed.
+pub fn set_len_path(at: &str, len: u64) -> bool {
+    with(|fs| {
+        let ino = file_at(fs, at)?;
+        fs.set_len(ino, len)
+    })
+    .is_ok()
+}
+
+/// Folder `dir` (from the top, without `/`; lower case) and those above it made.
+pub fn make_dirs(dir: &str) -> bool {
+    with(|fs| ensure_dirs(fs, dir)).is_ok()
+}
+
+/// A folder `at` made (its parent there, the name not taken), committed.
+pub fn mkdir_path(at: &str) -> bool {
+    with(|fs| {
+        fs.mkdir(at)?;
+        fs.sync()
+    })
+    .is_ok()
+}
+
+/// File or empty folder `at` removed, committed.
+pub fn remove_path(at: &str) -> bool {
+    with(|fs| {
+        fs.remove(at)?;
+        fs.sync()
+    })
+    .is_ok()
+}
+
+/// `from` moved to `to` (a file there replaced, an empty folder by a folder), committed.
+pub fn rename_path(from: &str, to: &str) -> bool {
+    with(|fs| {
+        fs.rename(from, to)?;
+        fs.sync()
+    })
+    .is_ok()
+}
+
+/// The folders in folder `dir` (from the top, without `/`).
+pub fn folders(dir: &str) -> Vec<String> {
+    let at = format!("/{dir}").to_ascii_lowercase();
+    entries_path(&at)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| e.1)
+        .map(|e| e.0)
+        .collect()
+}

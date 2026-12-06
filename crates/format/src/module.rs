@@ -92,9 +92,12 @@ pub mod permissions {
     /// list the apps, start them, put one in front (`Ferrite.System`: a
     /// launcher, the status bar's buttons)
     pub const APPS: u32 = 1 << 7;
+    /// every app's own files (`Ferrite.Storage`'s `/Android/data/<id>/`: a file manager;
+    /// Android's MANAGE_EXTERNAL_STORAGE); the shared storage is `STORAGE`'s
+    pub const ALL_FILES: u32 = 1 << 8;
 
     /// Manifest names, by bit.
-    pub const NAMES: [(&str, u32); 8] = [
+    pub const NAMES: [(&str, u32); 9] = [
         ("internet", INTERNET),
         ("storage", STORAGE),
         ("location", LOCATION),
@@ -103,6 +106,7 @@ pub mod permissions {
         ("packages", PACKAGES),
         ("windows", WINDOWS),
         ("apps", APPS),
+        ("all_files", ALL_FILES),
     ];
     pub const ALL: u32 = (1 << NAMES.len()) - 1;
 

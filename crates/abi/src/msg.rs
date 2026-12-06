@@ -13,6 +13,18 @@ use alloc::vec::Vec;
 
 use ferrite_net::{Outcome, Request, Response};
 
+/// A file or a directory of the storage (`Ferrite.Storage`, `Files::entries` / `entry`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileEntry {
+    /// its name in its directory (the volume's own: "")
+    pub name: String,
+    pub dir: bool,
+    /// a file's bytes (a directory's: 0)
+    pub size: u64,
+    /// when it last changed: seconds since 1970 UTC (0: not known)
+    pub modified: u64,
+}
+
 /// A package as `Ferrite.PackageManager` tells of it (`System::package`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PackageInfo {
@@ -137,6 +149,29 @@ pub enum Call {
     FileSetLen(String, String, u64),
     /// `Files::sync` (app, name): [`Answer::Bool`].
     FileSync(String, String),
+    /// The storage (`Ferrite.Storage`): a volume (`""` the shared one, else an app's own
+    /// files, by its id) and a path in it (`a/b`, `""` the volume itself; each part checked by
+    /// `ferrite_vm::storage`). `Files::entries` (volume, path): [`Answer::Entries`], none if it
+    /// isn't a directory.
+    StorageList(String, String),
+    /// `Files::entry` (volume, path): [`Answer::Entry`].
+    StorageEntry(String, String),
+    /// `Files::read_in` (volume, path, offset, most bytes): [`Answer::OptBytes`].
+    StorageRead(String, String, u64, u32),
+    /// `Files::write_in` (volume, path, offset, data): [`Answer::Bool`].
+    StorageWrite(String, String, u64, Vec<u8>),
+    /// `Files::set_len_in` (volume, path, length): [`Answer::Bool`].
+    StorageSetLen(String, String, u64),
+    /// `Files::sync_in` (volume, path): [`Answer::Bool`].
+    StorageSync(String, String),
+    /// `Files::make_dir` (volume, path): [`Answer::Bool`].
+    StorageMakeDir(String, String),
+    /// `Files::remove` (volume, path; a file or an empty directory): [`Answer::Bool`].
+    StorageRemove(String, String),
+    /// `Files::rename` (volume, path, to volume, to path): [`Answer::Bool`].
+    StorageRename(String, String, String, String),
+    /// `Files::apps`: the ids of the apps with files ([`Answer::Strs`]).
+    StorageApps,
     /// `System::log`: a line of `Ferrite.Debug`'s: [`Answer::Unit`].
     Log(String),
     /// The process is ending (the runtime's last call before `EXIT`): how (`ok`, a fault's
@@ -232,6 +267,8 @@ pub enum Answer {
     Package(Option<PackageInfo>),
     Done(Result<(), String>),
     OptBytes(Option<Vec<u8>>),
+    Entries(Option<Vec<FileEntry>>),
+    Entry(Option<FileEntry>),
 }
 
 /// Bytes being written.
@@ -368,6 +405,17 @@ fn read_package(r: &mut Reader<'_>) -> Option<PackageInfo> {
     })
 }
 
+fn entry(w: &mut Writer, e: &FileEntry) {
+    w.str(&e.name);
+    w.bool(e.dir);
+    w.u64(e.size);
+    w.u64(e.modified);
+}
+
+fn read_entry(r: &mut Reader<'_>) -> Option<FileEntry> {
+    Some(FileEntry { name: r.str()?, dir: r.bool()?, size: r.u64()?, modified: r.u64()? })
+}
+
 fn request(w: &mut Writer, q: &Request) {
     w.str(&q.method);
     w.str(&q.url);
@@ -436,6 +484,16 @@ impl Call {
             }
             Call::FileSetLen(app, name, len) => (w.u8(37), w.str(app), w.str(name), w.u64(*len)).3,
             Call::FileSync(app, name) => (w.u8(38), w.str(app), w.str(name)).2,
+            Call::StorageList(v, p) => (w.u8(50), w.str(v), w.str(p)).2,
+            Call::StorageEntry(v, p) => (w.u8(51), w.str(v), w.str(p)).2,
+            Call::StorageRead(v, p, at, n) => (w.u8(52), w.str(v), w.str(p), w.u64(*at), w.u32(*n)).4,
+            Call::StorageWrite(v, p, at, data) => (w.u8(53), w.str(v), w.str(p), w.u64(*at), w.bytes(data)).4,
+            Call::StorageSetLen(v, p, len) => (w.u8(54), w.str(v), w.str(p), w.u64(*len)).3,
+            Call::StorageSync(v, p) => (w.u8(55), w.str(v), w.str(p)).2,
+            Call::StorageMakeDir(v, p) => (w.u8(56), w.str(v), w.str(p)).2,
+            Call::StorageRemove(v, p) => (w.u8(57), w.str(v), w.str(p)).2,
+            Call::StorageRename(v, p, v2, p2) => (w.u8(58), w.str(v), w.str(p), w.str(v2), w.str(p2)).4,
+            Call::StorageApps => w.u8(59),
             Call::Log(t) => (w.u8(40), w.str(t)).1,
             Call::Ended(result, steps) => {
                 w.u8(41);
@@ -502,6 +560,16 @@ impl Call {
             36 => Call::FileWriteAt(r.str()?, r.str()?, r.u64()?, r.bytes()?),
             37 => Call::FileSetLen(r.str()?, r.str()?, r.u64()?),
             38 => Call::FileSync(r.str()?, r.str()?),
+            50 => Call::StorageList(r.str()?, r.str()?),
+            51 => Call::StorageEntry(r.str()?, r.str()?),
+            52 => Call::StorageRead(r.str()?, r.str()?, r.u64()?, r.u32()?),
+            53 => Call::StorageWrite(r.str()?, r.str()?, r.u64()?, r.bytes()?),
+            54 => Call::StorageSetLen(r.str()?, r.str()?, r.u64()?),
+            55 => Call::StorageSync(r.str()?, r.str()?),
+            56 => Call::StorageMakeDir(r.str()?, r.str()?),
+            57 => Call::StorageRemove(r.str()?, r.str()?),
+            58 => Call::StorageRename(r.str()?, r.str()?, r.str()?, r.str()?),
+            59 => Call::StorageApps,
             40 => Call::Log(r.str()?),
             41 => Call::Ended(r.str()?, r.u64()?),
             42 => Call::Libraries(r.seq(12, |r| Some((r.str()?, r.u32()?, r.u32()?)))?),
@@ -532,6 +600,8 @@ impl Answer {
                 w.opt(d.as_ref().err().map(String::as_str), Writer::str);
             }
             Answer::OptBytes(v) => (w.u8(10), w.opt(v.as_deref(), Writer::bytes)).1,
+            Answer::Entries(v) => (w.u8(11), w.opt(v.as_deref(), |w, v| w.seq(v, entry))).1,
+            Answer::Entry(v) => (w.u8(12), w.opt(v.as_ref(), entry)).1,
         }
         w.0
     }
@@ -554,6 +624,9 @@ impl Answer {
                 None => Ok(()),
             }),
             10 => Answer::OptBytes(r.opt(Reader::bytes)?),
+            // (21 bytes an entry at least)
+            11 => Answer::Entries(r.opt(|r| r.seq(21, read_entry))?),
+            12 => Answer::Entry(r.opt(read_entry)?),
             _ => return None,
         };
         r.done().then_some(a)
@@ -714,6 +787,16 @@ mod tests {
             Call::FileWriteAt(s("com.a"), s("f.db"), 8192, vec![7; 4096]),
             Call::FileSetLen(s("com.a"), s("f.db"), 12288),
             Call::FileSync(s("com.a"), s("f.db-journal")),
+            Call::StorageList(s(""), s("Download")),
+            Call::StorageEntry(s("com.a"), s("a/b.txt")),
+            Call::StorageRead(s(""), s("Music/ş.wav"), 1 << 33, 4096),
+            Call::StorageWrite(s(""), s("x"), 9, vec![1; 70]),
+            Call::StorageSetLen(s("com.a"), s("f"), 3),
+            Call::StorageSync(s(""), s("x")),
+            Call::StorageMakeDir(s(""), s("New folder")),
+            Call::StorageRemove(s("com.b"), s("old")),
+            Call::StorageRename(s(""), s("a"), s("com.a"), s("b")),
+            Call::StorageApps,
             Call::Log(s("a line")),
             Call::Ended(s("uncaught X"), 12345),
             Call::Libraries(vec![(s("libplasma.so"), 0x3800_0000, 0x3801_0000), (s("libc.so"), 1, 2)]),
@@ -748,6 +831,13 @@ mod tests {
             Answer::Done(Ok(())),
             Answer::Done(Err(s("no"))),
             Answer::OptBytes(Some(vec![1, 2])),
+            Answer::Entries(None),
+            Answer::Entries(Some(vec![
+                FileEntry { name: s("Download"), dir: true, size: 0, modified: 1_700_000_000 },
+                FileEntry { name: s("a.txt"), dir: false, size: 1 << 40, modified: 0 },
+            ])),
+            Answer::Entry(Some(FileEntry::default())),
+            Answer::Entry(None),
         ]
     }
 

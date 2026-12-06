@@ -1,0 +1,1312 @@
+namespace FileManager;
+
+using Ferrite;
+
+// Files, the system's file manager (Android's Files on a tablet): the
+// shared storage (Ferrite.Storage's `/`: Download, Documents, Pictures,
+// Music, ...; the permission `storage`) and every app's own files
+// (`/Android/data/<id>`, shown by the app's label; the permission
+// `all_files`). On a tablet the places on the left, the folder on the
+// right; on a narrow screen (a phone's, under 600 units) the folder alone,
+// its path over it.
+//
+// A folder lists its folders, then its files, by name; a tap opens one: a
+// folder, a text (its lines; a file that isn't text as hex), a picture
+// (PNG, JPEG: pinch or double tap to zoom), a sound (WAV: play, stop). A
+// long press selects (then taps add and take away): Copy and Move (then
+// Paste in the folder they go to), Rename, Info (a folder's size counted),
+// Delete (asked first). New folder in the bar. Back: the viewer, the
+// selection, the folder above, then the system's.
+//
+// Messages (`fr send`): what 1 opens the path in the text; what 2 selects
+// item `arg` of the folder (or takes it away); what 0 or key q quits.
+
+// The colors (Material 3's dark scheme), the layout's width.
+class C {
+    // a phone's screen: one pane (Android's, under 600 units)
+    public static bool Narrow => Screen.Width() < 600;
+
+    // a text's size: the tablet's, three quarters of it on a narrow screen
+    public static int T(int size) {
+        if (Narrow) { return size * 3 / 4; }
+        return size;
+    }
+
+    public static int Background => 0xff141218;
+    public static int Pane => 0xff1d1b20;
+    public static int Bar => 0xff211f26;
+    public static int Chosen => 0xff4a4458;
+    public static int Selected => 0xff3b3352;
+    public static int Pressed => 0x14e6e0e9;
+    public static int Title => 0xffe6e0e9;
+    public static int Summary => 0xffcac4d0;
+    public static int Faint => 0xff938f99;
+    public static int Accent => 0xffd0bcff;
+    public static int OnAccent => 0xff381e72;
+    public static int Ink => 0xff1d1b20;
+    public static int Folder => 0xff8ab4f8;
+    public static int AppFolder => 0xff78d9ec;
+    public static int Text => 0xffc58af9;
+    public static int Picture => 0xff81c995;
+    public static int Sound => 0xfff6aea9;
+    public static int Other => 0xff938f99;
+    public static int Track => 0xff4a4458;
+}
+
+// What a file is, by its name (else by its bytes: text or not).
+class Kind {
+    public static int Folder => 0;
+    public static int Text => 1;
+    public static int Picture => 2;
+    public static int Sound => 3;
+    public static int Other => 4;
+    public static int App => 5;
+    public static int Storage => 6;
+
+    public static int Of(StorageEntry e) {
+        if (e.IsDirectory) { return Folder; }
+        return OfName(e.Name);
+    }
+
+    public static int OfName(string name) {
+        string x = Ferrite.Storage.ExtensionOf(name);
+        if (x == "png" || x == "jpg" || x == "jpeg") { return Picture; }
+        if (x == "wav") { return Sound; }
+        string[] texts = new string[] { "txt", "md", "json", "xml", "csv", "log", "fr", "toml", "ini", "cfg",
+            "html", "htm", "css", "js", "rs", "c", "h", "py", "sh", "prefs", "yml", "yaml", "svg" };
+        foreach (string t in texts) {
+            if (x == t) { return Text; }
+        }
+        return Other;
+    }
+
+    public static int Color(int kind) {
+        if (kind == Folder || kind == Storage) { return C.Folder; }
+        if (kind == App) { return C.AppFolder; }
+        if (kind == Text) { return C.Text; }
+        if (kind == Picture) { return C.Picture; }
+        if (kind == Sound) { return C.Sound; }
+        return C.Other;
+    }
+}
+
+// A file's icon: a folder of its color, or a rounded square of the
+// kind's color with its glyph (lines of text, a picture's hill and sun, a
+// note, a page).
+class FileIcon : View {
+    Paint paint = new Paint();
+    Path path = new Path();
+    int kind;
+    int size;
+    string letter = "";
+
+    public FileIcon(int kind, int size = 40) {
+        this.kind = kind;
+        this.size = size;
+    }
+
+    // its kind (and an app folder's letter)
+    public void Set(int kind, string letter = "") {
+        if (this.kind != kind || this.letter != letter) {
+            this.kind = kind;
+            this.letter = letter;
+            Invalidate();
+        }
+    }
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(int.Max(minWidth, size), int.Max(minHeight, size));
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        float s = size;
+        float x = (Width - s) / 2;
+        float y = (Height - s) / 2;
+        int color = Kind.Color(kind);
+        paint.Style = Paint.Fill;
+        paint.Color = color;
+        if (kind == Kind.Folder || kind == Kind.App || kind == Kind.Storage) {
+            // the tab, then the body
+            canvas.DrawRoundRect(x + s * 0.06, y + s * 0.16, x + s * 0.46, y + s * 0.36, s * 0.06, s * 0.06, paint);
+            canvas.DrawRoundRect(x + s * 0.06, y + s * 0.26, x + s * 0.94, y + s * 0.84, s * 0.08, s * 0.08, paint);
+            if (kind == Kind.App && letter.Length > 0) {
+                int t = size * 2 / 5;
+                int w = Screen.TextWidth(letter, t);
+                canvas.DrawText((int)(x + (s - w) / 2), (int)(y + s * 0.55 - Screen.LineHeight(t) / 2 + Screen.TextAscent(t)),
+                    letter, t, C.Ink);
+            }
+            if (kind == Kind.Storage) {
+                paint.Color = C.Ink;
+                canvas.DrawRoundRect(x + s * 0.3, y + s * 0.62, x + s * 0.7, y + s * 0.7, s * 0.03, s * 0.03, paint);
+            }
+            return;
+        }
+        canvas.DrawRoundRect(x + s * 0.12, y + s * 0.06, x + s * 0.88, y + s * 0.94, s * 0.14, s * 0.14, paint);
+        paint.Color = C.Ink;
+        if (kind == Kind.Text) {
+            paint.Style = Paint.Stroke;
+            paint.StrokeWidth = int.Max(2, size / 16);
+            paint.StrokeCap = Paint.CapRound;
+            for (int i = 0; i < 4; i++) {
+                float ly = y + s * (0.28 + 0.15 * i);
+                canvas.DrawLine(x + s * 0.3, ly, x + s * (i == 3 ? 0.52 : 0.7), ly, paint);
+            }
+        } else if (kind == Kind.Picture) {
+            canvas.DrawCircle(x + s * 0.64, y + s * 0.32, s * 0.08, paint);
+            path.Reset();
+            path.MoveTo(x + s * 0.24, y + s * 0.76);
+            path.LineTo(x + s * 0.44, y + s * 0.44);
+            path.LineTo(x + s * 0.58, y + s * 0.64);
+            path.LineTo(x + s * 0.66, y + s * 0.54);
+            path.LineTo(x + s * 0.78, y + s * 0.76);
+            path.Close();
+            canvas.DrawPath(path, paint);
+        } else if (kind == Kind.Sound) {
+            canvas.DrawOval(x + s * 0.28, y + s * 0.6, x + s * 0.48, y + s * 0.76, paint);
+            canvas.DrawRect(x + s * 0.43, y + s * 0.24, x + s * 0.48, y + s * 0.68, paint);
+            path.Reset();
+            path.MoveTo(x + s * 0.48, y + s * 0.24);
+            path.LineTo(x + s * 0.72, y + s * 0.32);
+            path.LineTo(x + s * 0.72, y + s * 0.42);
+            path.LineTo(x + s * 0.48, y + s * 0.36);
+            path.Close();
+            canvas.DrawPath(path, paint);
+        } else {
+            paint.Style = Paint.Stroke;
+            paint.StrokeWidth = int.Max(2, size / 16);
+            canvas.DrawRoundRect(x + s * 0.32, y + s * 0.28, x + s * 0.68, y + s * 0.72, s * 0.06, s * 0.06, paint);
+        }
+    }
+}
+
+// What a bar's button shows.
+class Glyph {
+    public static int Back => 0;
+    public static int Close => 1;
+    public static int NewFolder => 2;
+    public static int Copy => 3;
+    public static int Move => 4;
+    public static int Rename => 5;
+    public static int Delete => 6;
+    public static int Info => 7;
+    public static int All => 8;
+    public static int Play => 9;
+    public static int Stop => 10;
+}
+
+// A button of a bar: a glyph in strokes, a disc behind it while pressed.
+class BarButton : View {
+    Paint paint = new Paint();
+    int glyph;
+    int size;
+
+    public BarButton(int glyph, ClickHandler onClick, int size = 48) {
+        this.glyph = glyph;
+        this.size = size;
+        OnClick += onClick;
+    }
+
+    public int Shape {
+        get { return glyph; }
+        set {
+            if (glyph != value) {
+                glyph = value;
+                Invalidate();
+            }
+        }
+    }
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(int.Max(minWidth, size), int.Max(minHeight, size));
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        float s = size;
+        float cx = Width / 2.0;
+        float cy = Height / 2.0;
+        if (Pressed) {
+            paint.Style = Paint.Fill;
+            paint.Color = C.Pressed;
+            canvas.DrawCircle(cx, cy, s / 2 - 2, paint);
+        }
+        float u = s / 48.0;
+        paint.Style = Paint.Stroke;
+        paint.StrokeWidth = 2 * u;
+        paint.StrokeCap = Paint.CapRound;
+        paint.Color = C.Title;
+        float l = cx - 8 * u;
+        float r = cx + 8 * u;
+        float t = cy - 8 * u;
+        float b = cy + 8 * u;
+        if (glyph == Glyph.Back) {
+            canvas.DrawLine(l, cy, r, cy, paint);
+            canvas.DrawLine(l, cy, l + 7 * u, cy - 7 * u, paint);
+            canvas.DrawLine(l, cy, l + 7 * u, cy + 7 * u, paint);
+        } else if (glyph == Glyph.Close) {
+            canvas.DrawLine(l + u, t + u, r - u, b - u, paint);
+            canvas.DrawLine(l + u, b - u, r - u, t + u, paint);
+        } else if (glyph == Glyph.NewFolder) {
+            canvas.DrawRoundRect(l - 2 * u, t + 2 * u, r + 2 * u, b + u, 2 * u, 2 * u, paint);
+            canvas.DrawLine(l - 2 * u, t + 2 * u, l - 2 * u, t - u, paint);
+            canvas.DrawLine(l - 2 * u, t - u, cx - 2 * u, t - u, paint);
+            canvas.DrawLine(cx, cy - 2 * u, cx, cy + 6 * u, paint);
+            canvas.DrawLine(cx - 4 * u, cy + 2 * u, cx + 4 * u, cy + 2 * u, paint);
+        } else if (glyph == Glyph.Copy) {
+            canvas.DrawRoundRect(l + 3 * u, t + 3 * u, r + 2 * u, b + 2 * u, 2 * u, 2 * u, paint);
+            canvas.DrawLine(l - 2 * u, b - 3 * u, l - 2 * u, t - 2 * u, paint);
+            canvas.DrawLine(l - 2 * u, t - 2 * u, r - 3 * u, t - 2 * u, paint);
+        } else if (glyph == Glyph.Move) {
+            canvas.DrawRoundRect(cx, t, r + 2 * u, b, 2 * u, 2 * u, paint);
+            canvas.DrawLine(l - 4 * u, cy, cx + 4 * u, cy, paint);
+            canvas.DrawLine(cx + 4 * u, cy, cx, cy - 4 * u, paint);
+            canvas.DrawLine(cx + 4 * u, cy, cx, cy + 4 * u, paint);
+        } else if (glyph == Glyph.Rename) {
+            paint.StrokeWidth = 3 * u;
+            canvas.DrawLine(l, b, r - 2 * u, t + 2 * u, paint);
+            paint.StrokeWidth = 2 * u;
+            canvas.DrawLine(l - 2 * u, b + 3 * u, r + 2 * u, b + 3 * u, paint);
+        } else if (glyph == Glyph.Delete) {
+            canvas.DrawLine(l - 2 * u, t, r + 2 * u, t, paint);
+            canvas.DrawLine(cx - 3 * u, t - 3 * u, cx + 3 * u, t - 3 * u, paint);
+            canvas.DrawRoundRect(l, t, r, b + 2 * u, 2 * u, 2 * u, paint);
+            canvas.DrawLine(cx - 3 * u, t + 4 * u, cx - 3 * u, b - 2 * u, paint);
+            canvas.DrawLine(cx + 3 * u, t + 4 * u, cx + 3 * u, b - 2 * u, paint);
+        } else if (glyph == Glyph.Info) {
+            canvas.DrawCircle(cx, cy, 10 * u, paint);
+            canvas.DrawLine(cx, cy - u, cx, cy + 5 * u, paint);
+            canvas.DrawLine(cx, cy - 5 * u, cx, cy - 4.5 * u, paint);
+        } else if (glyph == Glyph.All) {
+            canvas.DrawRoundRect(l - u, t - u, r + u, b + u, 3 * u, 3 * u, paint);
+            canvas.DrawLine(l + 3 * u, cy, cx - u, cy + 4 * u, paint);
+            canvas.DrawLine(cx - u, cy + 4 * u, r - 2 * u, cy - 4 * u, paint);
+        } else if (glyph == Glyph.Play) {
+            paint.Style = Paint.Fill;
+            Path p = new Path();
+            p.MoveTo(cx - 5 * u, cy - 8 * u);
+            p.LineTo(cx + 8 * u, cy);
+            p.LineTo(cx - 5 * u, cy + 8 * u);
+            p.Close();
+            canvas.DrawPath(p, paint);
+        } else if (glyph == Glyph.Stop) {
+            paint.Style = Paint.Fill;
+            canvas.DrawRoundRect(l + u, t + u, r - u, b - u, 2 * u, 2 * u, paint);
+        }
+    }
+}
+
+// A row that can be tapped: rounded, tinted while pressed.
+class Tile : Container {
+    Paint shade = new Paint();
+    int round;
+
+    public Tile(View child, int radius = 16, int padding = 12) : base(child, padding: padding, radius: radius) {
+        round = radius;
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        base.OnDraw(canvas);
+        if (Pressed && IsClickable) {
+            shade.Color = C.Pressed;
+            canvas.DrawRoundRect(0, 0, Width, Height, round, round, shade);
+        }
+    }
+}
+
+// A row's mark while selecting: a ring, filled and checked when chosen.
+class Mark : View {
+    Paint paint = new Paint();
+    bool on;
+
+    public bool On {
+        get { return on; }
+        set {
+            if (on != value) {
+                on = value;
+                Invalidate();
+            }
+        }
+    }
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(int.Max(minWidth, 28), int.Max(minHeight, 28));
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        float cx = Width / 2.0;
+        float cy = Height / 2.0;
+        paint.StrokeWidth = 2;
+        paint.StrokeCap = Paint.CapRound;
+        if (on) {
+            paint.Style = Paint.Fill;
+            paint.Color = C.Accent;
+            canvas.DrawCircle(cx, cy, 11, paint);
+            paint.Style = Paint.Stroke;
+            paint.Color = C.OnAccent;
+            canvas.DrawLine(cx - 5, cy, cx - 1, cy + 4, paint);
+            canvas.DrawLine(cx - 1, cy + 4, cx + 5, cy - 4, paint);
+        } else {
+            paint.Style = Paint.Stroke;
+            paint.Color = C.Faint;
+            canvas.DrawCircle(cx, cy, 10, paint);
+        }
+    }
+}
+
+// A file's or a folder's row: its mark (while selecting), its icon, its
+// name and what it is. A tap opens it (or, selecting, chooses it); a long
+// press selects it.
+class FileRow : GestureDetector {
+    public int Item;
+    public Tile Box;
+    public Mark Check;
+    public FileIcon Icon;
+    public TextView Name;
+    public TextView About;
+
+    public FileRow(Program app) : base(null) {
+        Check = new Mark();
+        Icon = new FileIcon(Kind.Folder, C.Narrow ? 36 : 44);
+        Name = new TextView("", size: C.T(24), color: C.Title, maxLines: 1);
+        About = new TextView("", size: C.T(18), color: C.Summary, maxLines: 1);
+        Box = new Tile(new Row(spacing: 16, children: new View[] {
+            Check,
+            Icon,
+            new Expanded(new Column(spacing: 2, crossAxis: CrossAxis.Start, children: new View[] { Name, About }))
+        }));
+        Box.OnClick += v => app.Tap(Item);
+        Add(Box);
+        OnLongPress += () => app.LongPress(Item);
+    }
+}
+
+// A place on the left (a tablet's): its icon and name; the one shown tinted.
+class PlaceRow : Tile {
+    public string Path;
+
+    public PlaceRow(Program app, string name, string path, int kind) : base(null, radius: 28, padding: 14) {
+        Path = path;
+        Add(new Row(spacing: 16, children: new View[] {
+            new FileIcon(kind, 32),
+            new Expanded(new TextView(name, size: C.T(22), color: C.Title, maxLines: 1))
+        }));
+        OnClick += v => app.Go(Path);
+    }
+}
+
+// A line of a text (or of a file's bytes as hex) in the viewer.
+class LineRow : TextView {
+    public LineRow(int size, int color) : base("", size: size, color: color) { }
+}
+
+// The program: the folder shown, what is selected, what waits to be pasted,
+// the viewer.
+class Program {
+    Window window;
+    // the screen: the browser or a viewer
+    Wrapper frame;
+    View browser;
+    bool narrow = C.Narrow;
+
+    // the folder shown and what is in it (folders first, by name)
+    string path = "/";
+    StorageEntry[] items = new StorageEntry[0];
+    // an app's label by its folder (under /Android/data)
+    string[] labels = new string[0];
+    bool[] chosen = new bool[0];
+    int chosenCount;
+    bool selecting;
+
+    // copied or cut, waiting for Paste
+    string[] clip;
+    bool clipMove;
+
+    // the browser's parts
+    ItemAdapter adapter;
+    RecyclerView list;
+    TextView empty;
+    Wrapper bar;
+    View normalBar;
+    View selectBar;
+    BarButton up;
+    TextView title;
+    TextView count;
+    BarButton newFolder;
+    BarButton rename;
+    BarButton info;
+    Row crumbs;
+    ScrollView crumbScroll;
+    View pasteBar;
+    TextView pasteText;
+    Column places;
+    TextView usage;
+    ProgressBar usageBar;
+
+    // the viewer's: what it shows; a sound playing
+    string viewing;
+    Sound sound;
+    int stream;
+    int playStart;
+    BarButton playButton;
+    ProgressBar playBar;
+    TextView playTime;
+    // a picture's zoom
+    ImageView picture;
+    float zoom = 1;
+    float zoomStart = 1;
+    // a text's lines
+    string[] lines;
+
+    // --- names, sizes, dates ---
+
+    public static string SizeText(int bytes) {
+        if (bytes < 1024) { return bytes + " B"; }
+        if (bytes < 1024 * 1024) { return Tenths(bytes, 1024) + " KB"; }
+        if (bytes < 1024 * 1024 * 1024) { return Tenths(bytes / 1024, 1024) + " MB"; }
+        return Tenths(bytes / 1024 / 1024, 1024) + " GB";
+    }
+
+    // `n` / `unit` with a tenth under 100
+    static string Tenths(int n, int unit) {
+        int tenths = (int)((float)n * 10 / unit + 0.5);
+        if (tenths >= 1000) { return "" + (tenths + 5) / 10; }
+        return tenths / 10 + "." + tenths % 10;
+    }
+
+    public static string DateText(int seconds) {
+        if (seconds == 0) { return ""; }
+        DateTime d = new DateTime(seconds + Clock.Zone * 60);
+        string[] months = new string[] { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+        return $"{months[d.Month - 1]} {d.Day}, {d.Year} {d.Hour:D2}:{d.Minute:D2}";
+    }
+
+    // what a path is called on the screen
+    string PlaceName(string p) {
+        if (p == "/") { return "Internal storage"; }
+        string parent = Storage.Parent(p);
+        string name = Storage.NameOf(p);
+        if (parent == Storage.AppsData) { return AppLabel(name); }
+        if (p == Storage.AppsData) { return "Apps' data"; }
+        return name;
+    }
+
+    string AppLabel(string id) {
+        PackageInfo p = PackageManager.GetPackageInfo(id);
+        return p == null ? id : p.Label;
+    }
+
+    // whether something can be made in the folder shown
+    bool CanMake => path != "/Android" && path != Storage.AppsData;
+
+    // --- the folder ---
+
+    // folder `p` shown (its top again, nothing selected)
+    public void Go(string p) {
+        StorageEntry[] found;
+        try {
+            found = Storage.List(p);
+        } catch (UnauthorizedAccessException e) {
+            Snackbar.Make(list, e.Message).Show();
+            return;
+        } catch (ArgumentException e) {
+            Snackbar.Make(list, e.Message).Show();
+            return;
+        }
+        if (found == null) {
+            Snackbar.Make(list, $"{PlaceName(p)} isn't there").Show();
+            return;
+        }
+        path = p == "/" ? "/" : Storage.Combine(Storage.Parent(p), Storage.NameOf(p));
+        Show(found);
+        list.ScrollToPosition(0);
+    }
+
+    // the folder shown read again (after a change), where the list was
+    void Reload() {
+        StorageEntry[] found = Storage.List(path);
+        if (found == null) {
+            Go("/");
+            return;
+        }
+        Show(found);
+    }
+
+    void Show(StorageEntry[] found) {
+        int n = 0;
+        foreach (StorageEntry e in found) {
+            if (!e.Name.StartsWith(".")) { n++; }
+        }
+        items = new StorageEntry[n];
+        int i = 0;
+        foreach (StorageEntry e in found) {
+            if (!e.Name.StartsWith(".")) {
+                items[i] = e;
+                i++;
+            }
+        }
+        Sort(items);
+        labels = new string[n];
+        if (path == Storage.AppsData) {
+            // the apps by their labels
+            for (int k = 0; k < n; k++) { labels[k] = AppLabel(items[k].Name); }
+            for (int k = 1; k < n; k++) {
+                for (int j = k; j > 0 && labels[j].ToLower().CompareTo(labels[j - 1].ToLower()) < 0; j--) {
+                    string l = labels[j];
+                    labels[j] = labels[j - 1];
+                    labels[j - 1] = l;
+                    StorageEntry e = items[j];
+                    items[j] = items[j - 1];
+                    items[j - 1] = e;
+                }
+            }
+        }
+        chosen = new bool[n];
+        chosenCount = 0;
+        selecting = false;
+        adapter.SetCount(n);
+        empty.Visible = n == 0;
+        empty.Text = path == Storage.AppsData ? "No app has files yet" : "This folder is empty";
+        Bars();
+        Crumbs();
+        Places();
+    }
+
+    // folders first, then files, by name (case aside): a merge sort
+    void Sort(StorageEntry[] a) {
+        if (a.Length < 2) { return; }
+        StorageEntry[] tmp = new StorageEntry[a.Length];
+        for (int width = 1; width < a.Length; width *= 2) {
+            for (int lo = 0; lo < a.Length; lo += 2 * width) {
+                int mid = int.Min(lo + width, a.Length);
+                int hi = int.Min(lo + 2 * width, a.Length);
+                int x = lo;
+                int y = mid;
+                int k = lo;
+                while (x < mid && y < hi) {
+                    if (Before(a[y], a[x])) {
+                        tmp[k] = a[y];
+                        y++;
+                    } else {
+                        tmp[k] = a[x];
+                        x++;
+                    }
+                    k++;
+                }
+                while (x < mid) { tmp[k] = a[x]; x++; k++; }
+                while (y < hi) { tmp[k] = a[y]; y++; k++; }
+            }
+            for (int k = 0; k < a.Length; k++) { a[k] = tmp[k]; }
+        }
+    }
+
+    bool Before(StorageEntry a, StorageEntry b) {
+        if (a.IsDirectory != b.IsDirectory) { return a.IsDirectory; }
+        int c = a.Name.ToLower().CompareTo(b.Name.ToLower());
+        return c != 0 ? c < 0 : a.Name.CompareTo(b.Name) < 0;
+    }
+
+    View CreateRow(int type) {
+        return new FileRow(this);
+    }
+
+    void BindRow(View view, int position) {
+        FileRow r = (FileRow)view;
+        StorageEntry e = items[position];
+        r.Item = position;
+        r.Check.Visible = selecting;
+        r.Check.On = chosen[position];
+        r.Box.Color = chosen[position] ? C.Selected : 0;
+        if (path == Storage.AppsData) {
+            string label = labels[position];
+            r.Icon.Set(Kind.App, label.Length > 0 ? label.Substring(0, 1).ToUpper() : "?");
+            r.Name.Text = label;
+            r.About.Text = e.Name;
+            return;
+        }
+        r.Icon.Set(Kind.Of(e));
+        r.Name.Text = e.Name;
+        string when = DateText(e.Modified);
+        if (e.IsDirectory) {
+            r.About.Text = when == "" ? "Folder" : when;
+        } else {
+            r.About.Text = when == "" ? SizeText(e.Size) : $"{SizeText(e.Size)}  ·  {when}";
+        }
+    }
+
+    // the path over the list: each folder a step back to it
+    void Crumbs() {
+        crumbs.RemoveAll();
+        string[] steps = Steps(path);
+        for (int i = 0; i < steps.Length; i++) {
+            string p = steps[i];
+            bool last = i == steps.Length - 1;
+            if (i > 0) { crumbs.Add(new TextView("›", size: C.T(20), color: C.Faint)); }
+            Tile t = new Tile(new TextView(PlaceName(p), size: C.T(20), color: last ? C.Accent : C.Summary, maxLines: 1),
+                radius: 12, padding: 6);
+            if (!last) { t.OnClick += v => Go(p); }
+            crumbs.Add(t);
+        }
+        // the end in sight
+        Looper.Post(() => { crumbScroll.Offset = crumbScroll.MaxOffset; });
+    }
+
+    // `/`, then each folder down to `p`
+    string[] Steps(string p) {
+        int n = 1;
+        string q = p;
+        while (q != "/") {
+            n++;
+            q = Storage.Parent(q);
+        }
+        string[] all = new string[n];
+        q = p;
+        for (int i = n - 1; i >= 0; i--) {
+            all[i] = q;
+            if (q != "/") { q = Storage.Parent(q); }
+        }
+        return all;
+    }
+
+    // the bar: the folder's title and New folder, or what is selected and
+    // what can be done to it
+    void Bars() {
+        bar.RemoveAll();
+        if (selecting) {
+            count.Text = narrow ? $"{chosenCount}" : $"{chosenCount} selected";
+            bool one = chosenCount == 1;
+            rename.Visible = one && CanMake;
+            info.Visible = one;
+            bar.Add(selectBar);
+        } else {
+            title.Text = PlaceName(path);
+            up.Visible = path != "/";
+            newFolder.Visible = CanMake;
+            bar.Add(normalBar);
+        }
+        pasteBar.Visible = clip != null && !selecting;
+        if (clip != null) {
+            string what = clip.Length == 1 ? "1 item" : $"{clip.Length} items";
+            pasteText.Text = clipMove ? $"{what} to move" : $"{what} to copy";
+        }
+    }
+
+    // the places on the left (a tablet's): the one the folder is in tinted
+    void Places() {
+        if (places == null) { return; }
+        PlaceRow best = null;
+        for (int i = 0; i < places.ChildCount; i++) {
+            PlaceRow r = (PlaceRow)places.ChildAt(i);
+            bool holds = r.Path == "/" || path == r.Path || path.StartsWith(r.Path + "/");
+            if (holds && (best == null || r.Path.Length > best.Path.Length)) { best = r; }
+        }
+        for (int i = 0; i < places.ChildCount; i++) {
+            PlaceRow r = (PlaceRow)places.ChildAt(i);
+            r.Color = r == best ? C.Chosen : 0;
+        }
+        int total = Device.InfoInt(Device.StorageTotal, 0);
+        int free = Device.InfoInt(Device.StorageFree, 0);
+        if (total > 0) {
+            usage.Text = $"{Kib(free)} free of {Kib(total)}";
+            usageBar.Value = 1 - (float)free / total;
+        }
+    }
+
+    // `kib` KiB as text
+    string Kib(int kib) {
+        if (kib < 1024 * 1024) { return Tenths(kib, 1024) + " MB"; }
+        return Tenths(kib / 1024, 1024) + " GB";
+    }
+
+    // --- taps ---
+
+    public void Tap(int item) {
+        if (item < 0 || item >= items.Length) { return; }
+        if (selecting) {
+            Choose(item);
+            return;
+        }
+        StorageEntry e = items[item];
+        if (e.IsDirectory) {
+            Go(e.Path);
+        } else {
+            ViewFile(e);
+        }
+    }
+
+    public void LongPress(int item) {
+        if (item < 0 || item >= items.Length) { return; }
+        if (!selecting) {
+            selecting = true;
+            Choose(item);
+            adapter.NotifyChanged();
+            return;
+        }
+        Choose(item);
+    }
+
+    // item `item` chosen, or not any more (none left: no selection)
+    void Choose(int item) {
+        chosen[item] = !chosen[item];
+        chosenCount += chosen[item] ? 1 : -1;
+        if (chosenCount == 0) {
+            EndSelection();
+            return;
+        }
+        adapter.NotifyItemChanged(item);
+        Bars();
+    }
+
+    void EndSelection() {
+        selecting = false;
+        for (int i = 0; i < chosen.Length; i++) { chosen[i] = false; }
+        chosenCount = 0;
+        adapter.NotifyChanged();
+        Bars();
+    }
+
+    void ChooseAll() {
+        bool all = chosenCount == items.Length;
+        for (int i = 0; i < chosen.Length; i++) { chosen[i] = !all; }
+        chosenCount = all ? 0 : items.Length;
+        if (chosenCount == 0) {
+            EndSelection();
+            return;
+        }
+        adapter.NotifyChanged();
+        Bars();
+    }
+
+    // the paths chosen
+    string[] Chosen() {
+        string[] all = new string[chosenCount];
+        int n = 0;
+        for (int i = 0; i < items.Length; i++) {
+            if (chosen[i]) {
+                all[n] = items[i].Path;
+                n++;
+            }
+        }
+        return all;
+    }
+
+    StorageEntry FirstChosen() {
+        for (int i = 0; i < items.Length; i++) {
+            if (chosen[i]) { return items[i]; }
+        }
+        return null;
+    }
+
+    // --- what is done to them ---
+
+    void ToClip(bool move) {
+        clip = Chosen();
+        clipMove = move;
+        EndSelection();
+    }
+
+    void Paste() {
+        if (clip == null) { return; }
+        int done = 0;
+        int failed = 0;
+        foreach (string from in clip) {
+            string to = Free(Storage.Combine(path, Storage.NameOf(from)));
+            bool ok;
+            if (clipMove) {
+                ok = Storage.Parent(from) == path || Storage.Move(from, to);
+                if (!ok && Storage.Copy(from, to)) { ok = Storage.Delete(from, true); }
+            } else {
+                ok = Storage.Copy(from, to);
+            }
+            if (ok) { done++; } else { failed++; }
+        }
+        bool moved = clipMove;
+        clip = null;
+        Reload();
+        string verb = moved ? "Moved" : "Copied";
+        string what = done == 1 ? "1 item" : $"{done} items";
+        Snackbar.Make(list, failed == 0 ? $"{verb} {what}" : $"{verb} {what}, {failed} couldn't be").Show();
+    }
+
+    // `p`, or a name beside it not taken: "a (1).txt", ...
+    string Free(string p) {
+        if (!Storage.Exists(p)) { return p; }
+        string dir = Storage.Parent(p);
+        string name = Storage.NameOf(p);
+        string stem = name;
+        string ext = "";
+        int dot = name.LastIndexOf(".");
+        if (dot > 0 && !Storage.IsDirectory(p)) {
+            stem = name.Substring(0, dot);
+            ext = name.Substring(dot, name.Length - dot);
+        }
+        for (int i = 1; i < 10000; i++) {
+            string q = Storage.Combine(dir, $"{stem} ({i}){ext}");
+            if (!Storage.Exists(q)) { return q; }
+        }
+        return p;
+    }
+
+    void AskDelete() {
+        string[] paths = Chosen();
+        string what = paths.Length == 1 ? $"“{Storage.NameOf(paths[0])}”" : $"{paths.Length} items";
+        Dialog.Ask(list, $"Delete {what}?", "What is in a folder goes with it. This can't be undone.", "Delete", d => {
+            int failed = 0;
+            foreach (string p in paths) {
+                if (!Storage.Delete(p, true)) { failed++; }
+            }
+            Reload();
+            if (failed > 0) { Snackbar.Make(list, $"{failed} couldn't be deleted").Show(); }
+        }).Show();
+    }
+
+    // a name asked in a dialog: `title`, the field holding `text` (its
+    // stem selected), `act` its button; `done` gets the name
+    void AskName(string titleText, string text, string act, TextHandler done) {
+        TextField field = new TextField(text: text, hint: "Name", size: C.T(24));
+        TextView error = new TextView("", size: C.T(18), color: 0xfff2b8b5);
+        error.Visible = false;
+        View content = new Column(spacing: 8, crossAxis: CrossAxis.Stretch, children: new View[] { field, error });
+        Dialog d = new Dialog(list, titleText, "", content).SetNegativeButton("Cancel");
+        d.SetPositiveButton(act, x => done(field.Text.Trim()));
+        d.Show();
+        int dot = text.LastIndexOf(".");
+        field.Select(0, dot > 0 ? dot : text.Length);
+        field.RequestFocus();
+    }
+
+    void AskNewFolder() {
+        AskName("New folder", "New folder", "Create", name => {
+            if (!Storage.IsValidName(name)) {
+                Snackbar.Make(list, "Not a name for a folder").Show();
+                return;
+            }
+            string p = Storage.Combine(path, name);
+            if (Storage.Exists(p)) {
+                Snackbar.Make(list, $"“{name}” is there already").Show();
+                return;
+            }
+            if (!Storage.CreateDirectory(p)) {
+                Snackbar.Make(list, "Couldn't make the folder").Show();
+                return;
+            }
+            Reload();
+        });
+    }
+
+    void AskRename() {
+        StorageEntry e = FirstChosen();
+        if (e == null) { return; }
+        AskName("Rename", e.Name, "Rename", name => {
+            if (name == e.Name) {
+                EndSelection();
+                return;
+            }
+            if (!Storage.IsValidName(name)) {
+                Snackbar.Make(list, "Not a name").Show();
+                return;
+            }
+            string to = Storage.Combine(path, name);
+            if (Storage.Exists(to) && name.ToLower() != e.Name.ToLower()) {
+                Snackbar.Make(list, $"“{name}” is there already").Show();
+                return;
+            }
+            if (!Storage.Move(e.Path, to)) {
+                Snackbar.Make(list, "Couldn't rename it").Show();
+                return;
+            }
+            Reload();
+        });
+    }
+
+    // what it is: its name, where, its size (a folder's counted), when it changed
+    void ShowInfo() {
+        StorageEntry e = FirstChosen();
+        if (e == null) { return; }
+        int[] tally = new int[3];
+        string size;
+        if (e.IsDirectory) {
+            Count(e.Path, tally, 0);
+            string files = tally[1] == 1 ? "1 file" : $"{tally[1]} files";
+            string folders = tally[2] == 1 ? "1 folder" : $"{tally[2]} folders";
+            size = $"{SizeText(tally[0])} ({files}, {folders})";
+        } else {
+            size = $"{SizeText(e.Size)} ({e.Size} bytes)";
+        }
+        string kind = e.IsDirectory ? "Folder" : KindName(Kind.Of(e), e.Extension);
+        Column rows = new Column(spacing: 12, crossAxis: CrossAxis.Stretch, children: new View[] {
+            Fact("Type", kind),
+            Fact("Location", Where(Storage.Parent(e.Path))),
+            Fact("Size", size),
+            Fact("Modified", e.Modified == 0 ? "Unknown" : DateText(e.Modified))
+        });
+        new Dialog(list, e.Name, "", rows).SetPositiveButton("OK").Show();
+    }
+
+    // a folder by its steps' names: "Internal storage › Documents"
+    string Where(string p) {
+        string[] steps = Steps(p);
+        string[] names = new string[steps.Length];
+        for (int i = 0; i < steps.Length; i++) { names[i] = PlaceName(steps[i]); }
+        return string.Join(" › ", names);
+    }
+
+    View Fact(string name, string value) {
+        return new Column(spacing: 2, crossAxis: CrossAxis.Start, children: new View[] {
+            new TextView(name, size: C.T(18), color: C.Accent),
+            new TextView(value, size: C.T(22), color: C.Title)
+        });
+    }
+
+    string KindName(int kind, string ext) {
+        string x = ext.ToUpper();
+        if (kind == Kind.Text) { return x == "" ? "Text" : $"{x} text"; }
+        if (kind == Kind.Picture) { return $"{x} picture"; }
+        if (kind == Kind.Sound) { return $"{x} sound"; }
+        return x == "" ? "File" : $"{x} file";
+    }
+
+    // the bytes, files and folders under folder `p` (at most 16 deep)
+    void Count(string p, int[] tally, int depth) {
+        StorageEntry[] inside = Storage.List(p);
+        if (inside == null || depth > 16) { return; }
+        foreach (StorageEntry e in inside) {
+            if (e.IsDirectory) {
+                tally[2]++;
+                Count(e.Path, tally, depth + 1);
+            } else {
+                tally[0] += e.Size;
+                tally[1]++;
+            }
+        }
+    }
+
+    // --- the viewer ---
+
+    // a file shown: by its kind (a file of no kind known: as text if it
+    // reads as text, else its bytes)
+    void ViewFile(StorageEntry e) {
+        int kind = Kind.Of(e);
+        View body;
+        if (kind == Kind.Picture) {
+            body = PictureBody(e);
+        } else if (kind == Kind.Sound) {
+            body = SoundBody(e);
+        } else {
+            body = TextBody(e);
+        }
+        viewing = e.Path;
+        string about = e.Modified == 0 ? SizeText(e.Size) : $"{SizeText(e.Size)}  ·  {DateText(e.Modified)}";
+        View top = new Container(color: C.Bar, padding: 4, child: new Row(spacing: 8, children: new View[] {
+            new BarButton(Glyph.Back, v => CloseViewer(), narrow ? 44 : 48),
+            new Expanded(new Column(spacing: 0, crossAxis: CrossAxis.Start, children: new View[] {
+                new TextView(e.Name, size: C.T(26), color: C.Title, maxLines: 1),
+                new TextView(about, size: C.T(18), color: C.Summary, maxLines: 1)
+            }))
+        }));
+        frame.RemoveAll();
+        frame.Add(new Container(color: C.Background, child: new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
+            top,
+            new Expanded(body)
+        })));
+    }
+
+    void CloseViewer() {
+        StopSound();
+        sound = null;
+        picture = null;
+        lines = null;
+        viewing = null;
+        frame.RemoveAll();
+        frame.Add(browser);
+    }
+
+    // a text's lines (at most the first 256 KiB), or a file's bytes as hex
+    // (the first 64 KiB)
+    View TextBody(StorageEntry e) {
+        byte[] head = Storage.ReadAt(e.Path, 0, 8192);
+        bool text = head != null;
+        if (head != null) {
+            foreach (byte b in head) {
+                if (b == 0) { text = false; }
+            }
+        }
+        string note = null;
+        int size = C.T(20);
+        if (text) {
+            int most = 262144;
+            byte[] data = Storage.ReadAt(e.Path, 0, int.Min(e.Size, most));
+            if (data == null) { data = new byte[0]; }
+            string all = string.FromUtf8(data).Replace("\r\n", "\n").Replace("\t", "    ");
+            lines = all.Split('\n');
+            if (e.Size > most) { note = $"The first {SizeText(most)} of {SizeText(e.Size)}"; }
+        } else {
+            int most = 65536;
+            int per = narrow ? 8 : 16;
+            byte[] data = Storage.ReadAt(e.Path, 0, int.Min(e.Size, most));
+            if (data == null) { data = new byte[0]; }
+            lines = Hex(data, per);
+            size = C.T(18);
+            note = e.Size > most ? $"Not text: its bytes, the first {SizeText(most)} of {SizeText(e.Size)}" : "Not text: its bytes";
+        }
+        ItemAdapter rows = new ItemAdapter(lines.Length, t => new LineRow(size, C.Title), (v, i) => {
+            ((LineRow)v).Text = lines[i].Length == 0 ? " " : lines[i];
+        });
+        RecyclerView view = new RecyclerView(rows, spacing: 2);
+        View page = new Padding(view, left: narrow ? 12 : 24, right: narrow ? 12 : 24, top: 12);
+        if (note == null) { return page; }
+        return new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
+            new Container(color: C.Pane, padding: 10, child: new TextView(note, size: C.T(18), color: C.Summary)),
+            new Expanded(page)
+        });
+    }
+
+    // `data` as hex: `per` bytes a line, their offset first, the
+    // characters after
+    string[] Hex(byte[] data, int per) {
+        int n = (data.Length + per - 1) / per;
+        string[] all = new string[n];
+        for (int l = 0; l < n; l++) {
+            StringBuilder b = new StringBuilder();
+            int at = l * per;
+            b.Append(at.ToString("X6")).Append("  ");
+            StringBuilder chars = new StringBuilder();
+            for (int i = 0; i < per; i++) {
+                if (at + i < data.Length) {
+                    int v = data[at + i];
+                    b.Append(v.ToString("X2")).Append(" ");
+                    chars.AppendChar(v >= 32 && v < 127 ? (char)v : '.');
+                } else {
+                    b.Append("   ");
+                }
+            }
+            b.Append(" ").Append(chars.ToString());
+            all[l] = b.ToString();
+        }
+        return all;
+    }
+
+    // a picture, as large as fits; pinch or double tap to zoom
+    View PictureBody(StorageEntry e) {
+        byte[] data = Storage.Read(e.Path);
+        Image image = data == null ? null : Image.FromBytes(data);
+        if (image == null) {
+            return Message(e.Size > Storage.ReadMax ? "Too large to show" : "Can't read this picture");
+        }
+        picture = new ImageView(image, Fit.Contain);
+        zoom = 1;
+        GestureDetector g = new GestureDetector(new Container(color: 0xff000000, child: new Center(picture)));
+        g.OnDoubleTap += () => Zoom(zoom > 1 ? 1.0 : 2.5);
+        g.OnScaleStart += () => { zoomStart = zoom; };
+        g.OnScale += (s, fx, fy) => Zoom(zoomStart * s);
+        return new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
+            new Expanded(g),
+            new Container(color: C.Pane, padding: 10, child: new TextView($"{image.Width} × {image.Height} pixels",
+                size: C.T(18), color: C.Summary, centered: true))
+        });
+    }
+
+    void Zoom(float z) {
+        if (picture == null) { return; }
+        zoom = z < 1 ? 1.0 : (z > 6 ? 6.0 : z);
+        picture.ScaleX = zoom;
+        picture.ScaleY = zoom;
+    }
+
+    // a sound: play / stop, how far it is
+    View SoundBody(StorageEntry e) {
+        byte[] data = Storage.Read(e.Path);
+        sound = data == null ? null : Sound.FromBytes(data);
+        if (sound == null) {
+            return Message("Can't play this sound (WAV, up to a minute)");
+        }
+        playButton = new BarButton(Glyph.Play, v => PlayOrStop(), 72);
+        playBar = new ProgressBar(0, height: 6, color: C.Accent, trackColor: C.Track);
+        playTime = new TextView(TimeText(0) + " / " + TimeText(sound.Millis), size: C.T(20), color: C.Summary, centered: true);
+        Container disc = new Container(color: C.Chosen, radius: 48, padding: 8, child: playButton);
+        return new Center(new SizedBox(width: narrow ? 300 : 480, child: new Column(spacing: 24, crossAxis: CrossAxis.Stretch,
+            shrink: true, children: new View[] {
+                new Center(new FileIcon(Kind.Sound, 120)),
+                new TextView(e.Name, size: C.T(28), color: C.Title, centered: true, maxLines: 2),
+                playBar,
+                playTime,
+                new Center(disc)
+            })));
+    }
+
+    string TimeText(int ms) {
+        int s = ms / 1000;
+        return $"{s / 60}:{s % 60:D2}";
+    }
+
+    void PlayOrStop() {
+        if (sound == null) { return; }
+        if (stream != 0 && Sound.IsPlaying(stream)) {
+            StopSound();
+            return;
+        }
+        stream = sound.Play();
+        playStart = Looper.Millis();
+        playButton.Shape = Glyph.Stop;
+        Looper.PostFrame(Played);
+    }
+
+    // how far the sound is, each frame while it plays
+    void Played() {
+        if (sound == null || playBar == null) { return; }
+        int ms = int.Min(Looper.Millis() - playStart, sound.Millis);
+        bool playing = stream != 0 && Sound.IsPlaying(stream);
+        if (!playing) {
+            stream = 0;
+            ms = 0;
+            playButton.Shape = Glyph.Play;
+        }
+        playBar.Value = sound.Millis > 0 ? (float)ms / sound.Millis : 0.0;
+        playTime.Text = TimeText(ms) + " / " + TimeText(sound.Millis);
+        if (playing) { Looper.PostFrame(Played); }
+    }
+
+    void StopSound() {
+        if (stream != 0) { Sound.Stop(stream); }
+        stream = 0;
+        if (playButton != null) { playButton.Shape = Glyph.Play; }
+    }
+
+    View Message(string text) {
+        return new Center(new TextView(text, size: C.T(24), color: C.Summary, centered: true));
+    }
+
+    // --- back, messages ---
+
+    // the back key: the viewer, the selection, the folder above
+    bool Back() {
+        if (viewing != null) {
+            CloseViewer();
+            return true;
+        }
+        if (selecting) {
+            EndSelection();
+            return true;
+        }
+        if (path != "/") {
+            Go(Storage.Parent(path));
+            return true;
+        }
+        return false;
+    }
+
+    // a path opened: a folder, or a file in its folder
+    void Open(string p) {
+        StorageEntry e;
+        try {
+            e = Storage.Info(p);
+        } catch (ArgumentException x) {
+            return;
+        }
+        if (e == null) { return; }
+        if (e.IsDirectory) {
+            if (viewing != null) { CloseViewer(); }
+            Go(e.Path);
+            return;
+        }
+        Go(Storage.Parent(e.Path));
+        ViewFile(e);
+    }
+
+    void On(int what, int arg, string text) {
+        if (what == 0 || (Input.IsKey(what) && arg == 'q')) {
+            Looper.Quit();
+        }
+        if (what == 1 && text != null) { Open(text); }
+        if (what == 2) { LongPress(arg); }
+        if (Input.IsPackagesChanged(what) && path.StartsWith(Storage.AppsData) && viewing == null) { Reload(); }
+    }
+
+    // --- the screen ---
+
+    View Browser() {
+        adapter = new ItemAdapter(0, CreateRow, BindRow);
+        list = new RecyclerView(adapter, spacing: 2);
+        empty = new TextView("", size: C.T(22), color: C.Faint, centered: true);
+        int b = narrow ? 40 : 48;
+
+        up = new BarButton(Glyph.Back, v => Back(), b);
+        title = new TextView("", size: C.T(30), color: C.Title, maxLines: 1);
+        newFolder = new BarButton(Glyph.NewFolder, v => AskNewFolder(), b);
+        normalBar = new Row(spacing: 8, children: new View[] { up, new Expanded(title), newFolder });
+
+        count = new TextView("", size: C.T(26), color: C.Title, maxLines: 1);
+        rename = new BarButton(Glyph.Rename, v => AskRename(), b);
+        info = new BarButton(Glyph.Info, v => ShowInfo(), b);
+        selectBar = new Row(spacing: narrow ? 0 : 4, children: new View[] {
+            new BarButton(Glyph.Close, v => EndSelection(), b),
+            new Expanded(count),
+            new BarButton(Glyph.All, v => ChooseAll(), b),
+            new BarButton(Glyph.Copy, v => ToClip(false), b),
+            new BarButton(Glyph.Move, v => ToClip(true), b),
+            rename,
+            info,
+            new BarButton(Glyph.Delete, v => AskDelete(), b)
+        });
+        bar = new Wrapper();
+
+        crumbs = new Row(spacing: 2);
+        crumbScroll = new ScrollView(crumbs, horizontal: true);
+
+        pasteText = new TextView("", size: C.T(20), color: C.Title, maxLines: 1);
+        pasteBar = new Container(color: C.Chosen, padding: 12, child: new Row(spacing: 12, children: new View[] {
+            new Expanded(pasteText),
+            new Button("Cancel", v => {
+                clip = null;
+                Bars();
+            }, size: C.T(20), padding: 12, color: 0, pressedColor: C.Pressed),
+            new Button("Paste here", v => Paste(), size: C.T(20), padding: 12, color: C.Accent, pressedColor: 0xffb69df8)
+        }));
+        pasteBar.Visible = false;
+
+        View folder = new Column(crossAxis: CrossAxis.Stretch, children: new View[] {
+            new Container(color: C.Bar, padding: 4, child: bar),
+            new Padding(crumbScroll, left: 12, right: 12, top: 6, bottom: 6),
+            new Expanded(new Stack(children: new View[] {
+                new Padding(list, left: 8, right: 8),
+                new Center(empty)
+            })),
+            pasteBar
+        });
+        if (narrow) {
+            return new Container(color: C.Background, child: folder);
+        }
+        places = new Column(spacing: 4, crossAxis: CrossAxis.Stretch, children: new View[] {
+            new PlaceRow(this, "Internal storage", "/", Kind.Storage),
+            new PlaceRow(this, "Download", "/Download", Kind.Folder),
+            new PlaceRow(this, "Documents", "/Documents", Kind.Folder),
+            new PlaceRow(this, "Pictures", "/Pictures", Kind.Folder),
+            new PlaceRow(this, "Music", "/Music", Kind.Folder),
+            new PlaceRow(this, "Apps' data", Storage.AppsData, Kind.App)
+        });
+        usage = new TextView("", size: C.T(18), color: C.Summary);
+        usageBar = new ProgressBar(0, height: 6, color: C.Accent, trackColor: C.Track);
+        View pane = new Container(width: 340, color: C.Pane, padding: 20, child: new Column(crossAxis: CrossAxis.Stretch,
+            spacing: 20, children: new View[] {
+                new Padding(new TextView("Files", size: C.T(40), color: C.Title), left: 14, top: 12),
+                new Expanded(new ScrollView(places)),
+                new Padding(new Column(spacing: 8, crossAxis: CrossAxis.Stretch, children: new View[] { usage, usageBar }),
+                    left: 14, right: 14, bottom: 8)
+            }));
+        return new Container(color: C.Background, child: new Row(crossAxis: CrossAxis.Stretch, children: new View[] {
+            pane,
+            new Expanded(folder)
+        }));
+    }
+
+    void Main() {
+        // the shared storage's usual folders (Android's), there from the start
+        foreach (string d in new string[] { "/Documents", "/Download", "/Music", "/Pictures" }) {
+            Storage.CreateDirectory(d);
+        }
+        browser = Browser();
+        frame = new Wrapper(browser);
+        window = new Window(frame);
+        window.Handler = On;
+        window.OnBack = Back;
+        Go("/");
+    }
+}

@@ -20,6 +20,7 @@ mod inline;
 pub mod table;
 mod intrinsics;
 mod sql;
+pub mod storage;
 pub mod sys;
 pub mod link;
 mod tc;
@@ -269,7 +270,7 @@ const IDLE_AFTER_US: u64 = 51_000;
 const IDLE_DEADLINE_US: u64 = 100_000;
 
 /// A package as `Ferrite.PackageManager` tells of it ([`System::package`]).
-pub use ferrite_abi::msg::PackageInfo;
+pub use ferrite_abi::msg::{FileEntry, PackageInfo};
 
 /// `Vm::system`: the system's services `Ferrite.System` asks for (the
 /// board's packages, processes and window manager).
@@ -480,6 +481,66 @@ pub trait Files {
     fn sync(&self, app: &str, name: &str) -> bool {
         let _ = (app, name);
         true
+    }
+
+    // `Ferrite.Storage` (`storage`): in volume `vol` (`""` the shared one, else app `vol`'s
+    // own files, the ones above), path `rel` (`a/b`, each part `storage::part_ok`; `""` the
+    // volume's top, there even before anything is in it). Without them (the defaults) the
+    // storage is empty and nothing is written.
+
+    /// What is in folder `rel` of volume `vol` (the names, not `.` and `..`), if it is one.
+    fn entries(&self, vol: &str, rel: &str) -> Option<Vec<FileEntry>> {
+        let _ = (vol, rel);
+        None
+    }
+    /// What `rel` of volume `vol` is, if it is there (`name` its last part, the top's `""`).
+    fn entry(&self, vol: &str, rel: &str) -> Option<FileEntry> {
+        let _ = (vol, rel);
+        None
+    }
+    /// At most `len` bytes of file `rel` of volume `vol` from `offset` (fewer at its end, none
+    /// past it), if it is a file.
+    fn read_in(&self, vol: &str, rel: &str, offset: u64, len: usize) -> Option<Vec<u8>> {
+        let _ = (vol, rel, offset, len);
+        None
+    }
+    /// `data` written into file `rel` of volume `vol` at `offset`, in place (made if it isn't
+    /// there and its folder is; zeros up to `offset`): whether it was. Lasting after
+    /// [`Files::sync_in`].
+    fn write_in(&self, vol: &str, rel: &str, offset: u64, data: &[u8]) -> bool {
+        let _ = (vol, rel, offset, data);
+        false
+    }
+    /// File `rel` of volume `vol` made `len` bytes long (made if it isn't there and its folder
+    /// is): whether it was.
+    fn set_len_in(&self, vol: &str, rel: &str, len: u64) -> bool {
+        let _ = (vol, rel, len);
+        false
+    }
+    /// What was written to `rel` of volume `vol` made lasting: whether it was.
+    fn sync_in(&self, vol: &str, rel: &str) -> bool {
+        let _ = (vol, rel);
+        false
+    }
+    /// A folder `rel` made in volume `vol` (its parent there; not taken): whether it was.
+    fn make_dir(&self, vol: &str, rel: &str) -> bool {
+        let _ = (vol, rel);
+        false
+    }
+    /// File or empty folder `rel` of volume `vol` removed: whether it was.
+    fn remove(&self, vol: &str, rel: &str) -> bool {
+        let _ = (vol, rel);
+        false
+    }
+    /// `rel` of volume `vol` moved to `to` of volume `to_vol` (its folder there; a file there
+    /// replaced, as an empty folder by a folder): whether it was. Not a folder into itself.
+    fn rename(&self, vol: &str, rel: &str, to_vol: &str, to: &str) -> bool {
+        let _ = (vol, rel, to_vol, to);
+        false
+    }
+    /// The ids of the apps that have own files (a folder), in order.
+    fn apps(&self) -> Vec<String> {
+        Vec::new()
     }
 }
 

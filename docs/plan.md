@@ -2728,6 +2728,28 @@ phone follows once the tablet runs it (step 9).
   copied: 46 M to 9 M, the run 84 M to 48 M, the pixels the same. Most
   of what is left is the tests' own work (`examples/echo` summing a
   megabyte).
+- 2026-12-06: the storage and Files, the system's file manager.
+  `Ferrite.Storage` (`lib/Storage.fr`, Android's shared storage and
+  java.io.File on it): paths from `/`, the shared volume (the permission
+  `storage`; the board's USERDATA `xxl/shared/`, the host's `@shared/`),
+  `/Android/data/<id>/` each app's own files (`Files`' are its top; its
+  own free, every app's with the new permission `all_files`, Android's
+  MANAGE_EXTERNAL_STORAGE); folders, parts of files as `Files`, whole
+  ones written aside and moved over, `Move` (across volumes too), `Copy`,
+  `Delete(recursive)`. `crates/vm/src/storage.rs` says what a path names
+  (`/`, `/Android`, `/Android/data` the VM's own lists; else a volume and
+  a path in it); `Files` has `entries` / `entry` / `read_in` / `write_in`
+  / `set_len_in` / `sync_in` / `make_dir` / `remove` / `rename` / `apps`,
+  `msg::Call::Storage*` with `Answer::Entries` / `Entry` (`FileEntry`:
+  name, folder, size, when it changed), `permit` checking the volume and
+  each part again. The host's files in memory got folders (`--data`
+  too), the board's ext4 whole paths with their case
+  (`files::entries_path`, ...). `examples/files` (in the image, `fr sim`'s
+  default): places on the left, the folder with its path over it, a
+  long press selects: Copy / Move then Paste, Rename, Info (a folder's
+  size counted), Delete asked; New folder; a text's lines or a file's
+  bytes as hex, a picture (zoom), a sound (play, how far). Lang test
+  `shared_storage`, golden `files`.
 
 ## Next steps
 

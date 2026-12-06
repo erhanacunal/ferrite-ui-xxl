@@ -344,7 +344,7 @@ fn sim(a: &Args) -> Result<(), String> {
     use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
     use sim::{HEIGHT, WIDTH};
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
-    let mut dirs: Vec<PathBuf> = ["statusbar", "launcher", "settings", "views", "animation"]
+    let mut dirs: Vec<PathBuf> = ["statusbar", "launcher", "settings", "files", "views", "animation"]
         .iter()
         .map(|d| root.join(d))
         .collect();

@@ -112,6 +112,15 @@ pub(crate) enum Op {
     FileReadAt,
     FileWriteAt,
     FileSetLength,
+    StorageAccess,
+    StorageList,
+    StorageInfo,
+    StorageRead,
+    StorageWrite,
+    StorageSetLength,
+    StorageMakeDir,
+    StorageDelete,
+    StorageMove,
     ScreenWidth,
     ScreenHeight,
     ScreenInset,
@@ -226,6 +235,7 @@ const PROCESS: &str = "Ferrite.Process";
 const SYSTEM: &str = "Ferrite.System";
 const SCREEN: &str = "Ferrite.Screen";
 const FILES: &str = "Ferrite.Files";
+const STORAGE: &str = "Ferrite.Storage";
 const SETTINGS: &str = "Ferrite.Settings";
 const PACKAGES: &str = "Ferrite.PackageManager";
 const IMAGE: &str = "Ferrite.Image";
@@ -358,6 +368,15 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (FILES, "ReadPart", Op::FileReadAt, &[S, I, I], BS),
     (FILES, "WritePart", Op::FileWriteAt, &[S, I, BS, I, I], B),
     (FILES, "SetLengthOf", Op::FileSetLength, &[S, I], B),
+    (STORAGE, "Access", Op::StorageAccess, &[S], I),
+    (STORAGE, "ListOf", Op::StorageList, &[S], SS),
+    (STORAGE, "InfoOf", Op::StorageInfo, &[S], S),
+    (STORAGE, "ReadOf", Op::StorageRead, &[S, I, I], BS),
+    (STORAGE, "WriteOf", Op::StorageWrite, &[S, I, BS, I, I], B),
+    (STORAGE, "SetLengthOf", Op::StorageSetLength, &[S, I], B),
+    (STORAGE, "MakeDirOf", Op::StorageMakeDir, &[S], B),
+    (STORAGE, "DeleteOf", Op::StorageDelete, &[S], B),
+    (STORAGE, "MoveOf", Op::StorageMove, &[S, S], B),
     (SCREEN, "Width", Op::ScreenWidth, &[], I),
     (SCREEN, "Height", Op::ScreenHeight, &[], I),
     (SCREEN, "Inset", Op::ScreenInset, &[I], I),
@@ -454,6 +473,17 @@ pub fn permission(id: u32) -> u32 {
         }
         _ => 0,
     }
+}
+
+/// A storage entry as `Ferrite.Storage` reads it: `d` or `f`, the size (an int's at most),
+/// when it changed (seconds since 2000 UTC, `Ferrite.DateTime`'s; 0: not known), the name,
+/// between tabs.
+fn entry_line(e: &crate::FileEntry) -> String {
+    // (1970 to 2000: 30 years, 7 of them leap)
+    const Y2000: u64 = 946_684_800;
+    let size = e.size.min(i32::MAX as u64);
+    let at = e.modified.saturating_sub(Y2000).min(i32::MAX as u64);
+    alloc::format!("{}\t{size}\t{at}\t{}", if e.dir { 'd' } else { 'f' }, e.name)
 }
 
 /// The intrinsic `class.method`, if `m` (static) has its signature: its id
@@ -1341,6 +1371,155 @@ impl Vm {
                     _ => 0,
                 }
             }
+            // the storage (`crate::storage`): what the path names, if the app may reach it
+            Op::StorageAccess => {
+                let path = self.text(a(0))?;
+                match crate::storage::place(&path) {
+                    None => 1,
+                    Some(crate::storage::Place::In(v, _)) if !self.may_reach(&v) => {
+                        if v.is_empty() { 2 } else { 3 }
+                    }
+                    Some(_) => 0,
+                }
+            }
+            Op::StorageList => {
+                use crate::storage::{ANDROID, DATA, Place};
+                let path = self.text(a(0))?;
+                let dir = |name: &str| crate::FileEntry { name: name.into(), dir: true, ..Default::default() };
+                let found = match (crate::storage::place(&path), self.files) {
+                    (Some(Place::Root), f) => {
+                        // the shared volume's, Android's folder its own
+                        let mut v = match f {
+                            Some(f) if self.may_reach("") => f.entries("", "").unwrap_or_default(),
+                            _ => Vec::new(),
+                        };
+                        v.retain(|e| !e.name.eq_ignore_ascii_case(ANDROID));
+                        v.push(dir(ANDROID));
+                        Some(v)
+                    }
+                    (Some(Place::Android), _) => Some(alloc::vec![dir(DATA)]),
+                    (Some(Place::Apps), f) => {
+                        let ids = match (f, self.app_id()) {
+                            (Some(f), Some(own)) if self.prog.permissions & ferrite_format::permissions::ALL_FILES != 0 => {
+                                let mut ids = f.apps();
+                                if !ids.contains(&own) {
+                                    ids.push(own);
+                                }
+                                ids
+                            }
+                            (_, Some(own)) => alloc::vec![own],
+                            _ => Vec::new(),
+                        };
+                        Some(ids.iter().filter(|id| crate::storage::volume_ok(id)).map(|id| {
+                            let modified = f.and_then(|f| f.entry(id, "")).map_or(0, |e| e.modified);
+                            crate::FileEntry { modified, ..dir(id) }
+                        }).collect())
+                    }
+                    (Some(Place::In(v, r)), Some(f)) if self.may_reach(&v) => f.entries(&v, &r),
+                    _ => None,
+                };
+                match found {
+                    Some(mut v) => {
+                        v.retain(|e| crate::storage::part_ok(&e.name));
+                        v.sort_by(|x, y| x.name.cmp(&y.name));
+                        let lines: Vec<String> = v.iter().map(entry_line).collect();
+                        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+                        self.new_strings(&refs)?
+                    }
+                    None => 0,
+                }
+            }
+            Op::StorageInfo => {
+                use crate::storage::Place;
+                let path = self.text(a(0))?;
+                let name = path.rsplit('/').find(|p| !p.is_empty()).unwrap_or("");
+                let dir = crate::FileEntry { name: name.into(), dir: true, ..Default::default() };
+                let found = match (crate::storage::place(&path), self.files) {
+                    (Some(Place::Root | Place::Android | Place::Apps), _) => Some(dir),
+                    (Some(Place::In(v, r)), Some(f)) if self.may_reach(&v) => {
+                        match f.entry(&v, &r) {
+                            Some(e) => Some(crate::FileEntry { name: name.into(), ..e }),
+                            // an app's top: there, though it has no files yet
+                            None if r.is_empty() && !v.is_empty() => Some(dir),
+                            None => None,
+                        }
+                    }
+                    _ => None,
+                };
+                match found {
+                    Some(e) => self.new_string(entry_line(&e).as_bytes())?,
+                    None => 0,
+                }
+            }
+            Op::StorageRead => {
+                let path = self.text(a(0))?;
+                let (at, len) = (a(1) as i32, a(2) as i32);
+                if at < 0 || len < 0 {
+                    return Err(Fault::IndexOutOfRange);
+                }
+                let len = (len as usize).min(crate::FILE_MAX);
+                let data = match (self.storage_file(&path), self.files) {
+                    (Some((v, r)), Some(f)) => f.read_in(&v, &r, at as u64, len),
+                    _ => None,
+                };
+                match data {
+                    Some(d) if d.len() <= len => self.new_bytes(&d)?,
+                    _ => 0,
+                }
+            }
+            Op::StorageWrite => {
+                // (path, offset, data, its start, its count)
+                let path = self.text(a(0))?;
+                let at = a(1) as i32;
+                let data = self.bytes_of(a(2))?;
+                let (start, count) = (a(3) as i32, a(4) as i32);
+                if at < 0 || start < 0 || count < 0 || start as i64 + count as i64 > data.len() as i64 {
+                    return Err(Fault::IndexOutOfRange);
+                }
+                let part = &data[start as usize..(start + count) as usize];
+                let end = at as u64 + part.len() as u64;
+                match (self.storage_file(&path), self.files) {
+                    (Some((v, r)), Some(f)) if part.len() <= crate::FILE_MAX && end <= crate::FILE_SIZE_MAX => {
+                        (f.write_in(&v, &r, at as u64, part) && f.sync_in(&v, &r)) as u32
+                    }
+                    _ => 0,
+                }
+            }
+            Op::StorageSetLength => {
+                let path = self.text(a(0))?;
+                let len = a(1) as i32;
+                if len < 0 {
+                    return Err(Fault::IndexOutOfRange);
+                }
+                match (self.storage_file(&path), self.files) {
+                    (Some((v, r)), Some(f)) => (f.set_len_in(&v, &r, len as u64) && f.sync_in(&v, &r)) as u32,
+                    _ => 0,
+                }
+            }
+            Op::StorageMakeDir => {
+                let path = self.text(a(0))?;
+                match (self.storage_file(&path), self.files) {
+                    (Some((v, r)), Some(f)) => f.make_dir(&v, &r) as u32,
+                    _ => 0,
+                }
+            }
+            Op::StorageDelete => {
+                let path = self.text(a(0))?;
+                match (self.storage_file(&path), self.files) {
+                    (Some((v, r)), Some(f)) => f.remove(&v, &r) as u32,
+                    _ => 0,
+                }
+            }
+            Op::StorageMove => {
+                let (from, to) = (self.text(a(0))?, self.text(a(1))?);
+                match (self.storage_file(&from), self.storage_file(&to), self.files) {
+                    (Some((v, r)), Some((v2, r2)), Some(f)) => {
+                        let into = v == v2 && (r2 == r || r2.strip_prefix(r.as_str()).is_some_and(|t| t.starts_with('/')));
+                        (!into && f.rename(&v, &r, &v2, &r2)) as u32
+                    }
+                    _ => 0,
+                }
+            }
             Op::FileList => {
                 let mut names = match (self.files, self.app_id()) {
                     (Some(f), Some(app)) => f.list(&app),
@@ -1534,6 +1713,21 @@ impl Vm {
     /// µs since 2000-01-01 UTC, by the system's wall clock.
     fn wall_us(&self) -> i64 {
         self.now as i64 + self.system.map_or(0, |s| s.wall_offset_us())
+    }
+
+    /// Whether the app may reach storage volume `v` (`""` the shared one, else an app's).
+    fn may_reach(&self, v: &str) -> bool {
+        let own = self.app_id().unwrap_or_default();
+        crate::storage::may(v, &own, self.prog.permissions)
+    }
+
+    /// The volume and the path in it of storage path `path`, if it names something in one
+    /// (not a volume's top) the app may reach.
+    fn storage_file(&self, path: &str) -> Option<(String, String)> {
+        match crate::storage::place(path)? {
+            crate::storage::Place::In(v, r) if !r.is_empty() && self.may_reach(&v) => Some((v, r)),
+            _ => None,
+        }
     }
 
     pub(crate) fn app_id(&self) -> Option<String> {

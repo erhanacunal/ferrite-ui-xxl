@@ -1,0 +1,4 @@
+id = "ferrite.files"
+version = 1
+label = "Files"
+permissions = ["storage", "all_files"]

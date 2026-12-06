@@ -129,7 +129,8 @@ version = 1                 # a positive integer
 label = "Shapes"            # the name shown (optional)
 kind = "app"                # or "library" (default: app)
 permissions = ["storage"]   # an app's: internet, storage, location,
-                            # audio, settings, packages, windows, apps
+                            # audio, settings, packages, windows, apps,
+                            # all_files
 window = "app"              # "app" (default: the screen, one in front),
                             # "statusbar" (a strip along the top, over the
                             # app) or "launcher" (the home screen, under

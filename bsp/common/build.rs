@@ -5,8 +5,8 @@
 // the app requires besides the framework are `<id>.frx` files in the
 // `FERRITE_LIBS` directories (`;`-separated). The status bar
 // (`examples/statusbar`) and the launcher (`examples/launcher`) go in too:
-// the firmware runs them at boot; Settings (`examples/settings`) and two
-// apps for the launcher to start (`SYSTEM`).
+// the firmware runs them at boot; Settings (`examples/settings`), Files
+// (`examples/files`) and two apps for the launcher to start (`SYSTEM`).
 //
 // bundle.bin: count u32, then each module (dependencies first, the
 // system's, the app last): length u32 + its `.frx` bytes.
@@ -27,10 +27,11 @@ use ferrite_cc::package::{Libraries, build_package, requires_ids};
 
 /// The packages in every image besides the app (requiring only the
 /// framework).
-const SYSTEM: [&str; 5] = [
+const SYSTEM: [&str; 6] = [
     "examples/statusbar",
     "examples/launcher",
     "examples/settings",
+    "examples/files",
     "examples/animation",
     "examples/views",
 ];

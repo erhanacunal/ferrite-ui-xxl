@@ -17,7 +17,8 @@ load. A few of its methods are `extern`: the VM or the host implements them
   [Battery and device](#battery-and-device)
 - [The screen](#the-screen-before-views), [Images](#images),
   [Drawing](#drawing-shapes-paths-clips-the-matrix), [Touches](#touches),
-  [Sound](#sound), [HTTP](#http), [JSON and XML](#json-and-xml), [SQLite](#sqlite)
+  [Sound](#sound), [HTTP](#http), [JSON and XML](#json-and-xml), [Files](#files),
+  [Storage](#storage), [SQLite](#sqlite)
 - [Views](#views), [Layout](#layout), [Scrolling and gestures](#scrolling-and-gestures),
   [Layers](#layers), [Springs, ripples, layout changes](#springs-ripples-layout-changes),
   [Text's lines and alignment](#texts-lines-and-alignment),
@@ -313,6 +314,39 @@ board's in place on ext4 (`bsp/common/files.rs`: `write_at` uncommitted
 until `sync` commits the journal). `Preferences` (a `NAME.prefs`) is
 Android's SharedPreferences on them. Lang tests `app_files`,
 `file_parts_and_a_large_database`.
+
+## Storage
+
+`Storage` (`lib/Storage.fr`, Android's shared storage and java.io.File /
+.NET's File and Directory on it): folders and files by path, any size up
+to 2 GiB (`examples/files`, the system's file manager). `/` is the shared
+storage, with the permission `storage` (the board's USERDATA
+`xxl/shared/`, the host's `@shared/` beside the apps' with `--data`, else
+in memory); `/Android/data/<id>/` is app `<id>`'s own files (`Files`' are
+the ones at its top): an app's own without a permission, every app's with
+`all_files` (Android's MANAGE_EXTERNAL_STORAGE: a file manager).
+`Storage.Root`, `AppsData`, `AppData(id)`. A path starts with `/`, its
+parts 1 to 255 bytes, not `.` or `..`, no `/`, `\` or control character
+(else an `ArgumentException`); a place the app may not reach throws
+`UnauthorizedAccessException`. `/`, `/Android` and `/Android/data` are the
+system's: nothing is made there but in `/` itself (where `Android` is
+taken, in any case). `List(path)` (a `StorageEntry[]` by name: `Name`,
+`Path`, `IsDirectory`, `Size`, `Modified` (seconds since 2000 UTC, 0 not
+known), `ModifiedLocal`, `Extension`; null: not a folder; names starting
+with a dot are listed too), `Info`, `Exists`, `IsDirectory`, `Size`;
+`ReadAt` / `WriteAt` / `Append` / `SetLength` as `Files`' (in place,
+`PartMax` a call); `Read` / `ReadText` whole (at most `ReadMax`, 16 MiB),
+`Write` / `WriteText` (any size: written beside it as `.~NAME`, then moved
+over it); `CreateDirectory` (those above too), `Delete(path, recursive)`,
+`Move(from, to)` (another folder, another app's; a file there replaced),
+`Copy(from, to)` (a folder with what is in it); `Combine`, `Parent`,
+`NameOf`, `ExtensionOf`, `IsValidName`. Under them `Vm::files`'
+`entries` / `entry` / `read_in` / `write_in` / `set_len_in` / `sync_in` /
+`make_dir` / `remove` / `rename` / `apps` by a volume (`""` the shared
+one, else an app's id) and a path in it (`crates/vm/src/storage.rs` says
+what a path names; `msg::Call::StorageList`, ...; `permit` checks the
+volume's permission and each part again). Lang test `shared_storage`,
+golden `files`.
 
 ## SQLite
 

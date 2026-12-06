@@ -960,3 +960,113 @@ fn binder_between_processes() {
         assert!(log.contains(line), "{line:?} not in:\n{log}");
     }
 }
+
+const FILES: &str = "ferrite.files";
+
+/// What Files finds in the sim: folders, a text, bytes, a picture, a sound, another app's files.
+fn files_to_browse() {
+    use ferrite_cc::files::{make_dir, write, write_at};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    for d in ["Documents", "Download", "Music", "Pictures", "Documents/Old"] {
+        assert!(make_dir("", d), "{d}");
+    }
+    let text: String = (1..=60).map(|i| format!("Line {i}: the quick brown fox jumps over the lazy dog.\n")).collect();
+    assert!(write_at("", "Documents/notes.txt", 0, format!("Notes\n\n{text}").as_bytes()));
+    let bytes: Vec<u8> = (0..300u32).map(|i| (i * 7 % 256) as u8).collect();
+    assert!(write_at("", "Documents/data.bin", 0, &bytes));
+    let photo = std::fs::read(root.join("gallery/res/photo.jpg")).unwrap();
+    assert!(write_at("", "Pictures/photo.jpg", 0, &photo));
+    let chime = std::fs::read(root.join("sounds/res/chime.wav")).unwrap();
+    assert!(write_at("", "Music/chime.wav", 0, &chime));
+    assert!(write("com.example.notes", "notes.prefs", b"n=1\n"));
+}
+
+/// Files: the shared storage's folders, a text, a file's bytes, a picture, a sound; a long
+/// press selects, Copy, Paste in another folder; a new folder; the apps' files.
+#[test]
+fn files() {
+    let packages = Dirs::examples(&["statusbar", "launcher", "files"]).unwrap();
+    let mut s = Sim::new(Box::new(packages));
+    let mut g = Golden::new_in("files");
+    files_to_browse();
+    s.boot(&[]).unwrap();
+    s.run_for(SECOND);
+    s.tap(tile(0).0, tile(0).1);
+    s.settle(2 * SECOND);
+    assert!(s.pid(FILES).is_some(), "{:?}", s.log);
+    g.step(&s, "01-root", &[FILES]);
+    // Documents: its folder, then its files
+    s.tap(600, 250);
+    s.run_for(SECOND);
+    g.step(&s, "02-documents", &[FILES]);
+    // notes.txt: its lines
+    s.tap(600, 327);
+    s.run_for(SECOND);
+    g.step(&s, "03-text", &[FILES]);
+    s.back();
+    s.run_for(SECOND);
+    // data.bin: not text, its bytes
+    s.tap(600, 250);
+    s.run_for(SECOND);
+    g.step(&s, "04-hex", &[FILES]);
+    s.back();
+    s.run_for(SECOND);
+    // a long press on notes.txt selects it
+    s.touch(-2, 600, 327);
+    s.run_for(SECOND);
+    s.touch(-4, 600, 327);
+    s.run_for(SECOND);
+    g.step(&s, "05-selected", &[FILES]);
+    // Copy; Music (the places on the left): Paste here at the bottom
+    s.tap(1043, 60);
+    s.run_for(SECOND);
+    s.tap(120, 417);
+    s.run_for(SECOND);
+    g.step(&s, "06-to-paste", &[FILES]);
+    s.tap(1190, 770);
+    s.run_for(SECOND);
+    g.step(&s, "07-pasted", &[FILES]);
+    let size = |p: &str| ferrite_cc::files::entry("", p).map(|e| e.size);
+    assert_eq!(size("Music/notes.txt"), size("Documents/notes.txt"));
+    // New folder: its name asked
+    s.tap(1251, 60);
+    s.run_for(SECOND);
+    g.step(&s, "08-new-folder", &[FILES]);
+    s.back();
+    s.run_for(SECOND);
+    // the sound: play, half a second on
+    s.tap(600, 173);
+    s.run_for(SECOND);
+    s.tap(640, 584);
+    s.run_for(SECOND / 2);
+    g.step(&s, "09-sound", &[FILES]);
+    s.back();
+    s.run_for(SECOND);
+    // the picture
+    s.tap(120, 353);
+    s.run_for(SECOND);
+    s.tap(600, 173);
+    s.run_for(SECOND);
+    g.step(&s, "10-picture", &[FILES]);
+    s.back();
+    s.run_for(SECOND);
+    // the apps' files, by their labels
+    s.tap(120, 481);
+    s.run_for(SECOND);
+    g.step(&s, "11-apps", &[FILES]);
+    // Documents again: Old's info (its size counted), then Delete asked
+    s.tap(120, 289);
+    s.run_for(SECOND);
+    let files = s.pid(FILES);
+    assert!(s.send(files, 2, 0, None));
+    s.run_for(SECOND);
+    s.tap(1199, 60);
+    s.run_for(SECOND);
+    g.step(&s, "12-info", &[FILES]);
+    s.back();
+    s.run_for(SECOND);
+    s.tap(1251, 60);
+    s.run_for(SECOND);
+    g.step(&s, "13-delete-asked", &[FILES]);
+    g.finish();
+}

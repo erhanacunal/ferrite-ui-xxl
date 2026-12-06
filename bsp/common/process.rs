@@ -327,6 +327,26 @@ impl BoardFiles {
     fn dir(app: &str) -> String {
         alloc::format!("{}/{app}", storage::DATA)
     }
+
+    /// Storage volume `vol`'s folder (from the top, without `/`): the shared one's, an app's.
+    fn top(vol: &str) -> String {
+        if vol.is_empty() { String::from(storage::SHARED) } else { Self::dir(vol).to_ascii_lowercase() }
+    }
+
+    /// Path `rel` of volume `vol` from `/` (its case kept: the volume's own lower case).
+    fn at(vol: &str, rel: &str) -> String {
+        if rel.is_empty() { alloc::format!("/{}", Self::top(vol)) } else { alloc::format!("/{}/{rel}", Self::top(vol)) }
+    }
+
+    /// The volume's folder made when `rel` would be made at its top.
+    fn ready(vol: &str, rel: &str) -> bool {
+        rel.contains('/') || storage::make_dirs(&Self::top(vol))
+    }
+}
+
+/// (seconds since 1970)
+fn file_entry(name: String, dir: bool, size: u64, mtime: u32) -> ferrite_vm::FileEntry {
+    ferrite_vm::FileEntry { name, dir, size, modified: u64::from(mtime) }
 }
 
 impl ferrite_vm::Files for BoardFiles {
@@ -360,6 +380,58 @@ impl ferrite_vm::Files for BoardFiles {
 
     fn sync(&self, _app: &str, _name: &str) -> bool {
         storage::sync().is_ok()
+    }
+
+    fn entries(&self, vol: &str, rel: &str) -> Option<alloc::vec::Vec<ferrite_vm::FileEntry>> {
+        match storage::entries_path(&Self::at(vol, rel)) {
+            Some(v) => Some(v.into_iter().map(|(n, d, s, t)| file_entry(n, d, s, t)).collect()),
+            // a volume's top, before anything is in it
+            None if rel.is_empty() => Some(alloc::vec::Vec::new()),
+            None => None,
+        }
+    }
+
+    fn entry(&self, vol: &str, rel: &str) -> Option<ferrite_vm::FileEntry> {
+        let name = String::from(rel.rsplit('/').next().unwrap_or(""));
+        match storage::stat_path(&Self::at(vol, rel)) {
+            Some((d, s, t)) => Some(file_entry(name, d, s, t)),
+            None if rel.is_empty() => Some(file_entry(name, true, 0, 0)),
+            None => None,
+        }
+    }
+
+    fn read_in(&self, vol: &str, rel: &str, offset: u64, len: usize) -> Option<alloc::vec::Vec<u8>> {
+        storage::read_path(&Self::at(vol, rel), offset, len.min(ferrite_vm::FILE_MAX))
+    }
+
+    fn write_in(&self, vol: &str, rel: &str, offset: u64, data: &[u8]) -> bool {
+        Self::ready(vol, rel) && storage::write_path(&Self::at(vol, rel), offset, data)
+    }
+
+    fn set_len_in(&self, vol: &str, rel: &str, len: u64) -> bool {
+        Self::ready(vol, rel) && storage::set_len_path(&Self::at(vol, rel), len)
+    }
+
+    fn sync_in(&self, _vol: &str, _rel: &str) -> bool {
+        storage::sync().is_ok()
+    }
+
+    fn make_dir(&self, vol: &str, rel: &str) -> bool {
+        Self::ready(vol, rel) && storage::mkdir_path(&Self::at(vol, rel))
+    }
+
+    fn remove(&self, vol: &str, rel: &str) -> bool {
+        storage::remove_path(&Self::at(vol, rel))
+    }
+
+    fn rename(&self, vol: &str, rel: &str, to_vol: &str, to: &str) -> bool {
+        Self::ready(to_vol, to) && storage::rename_path(&Self::at(vol, rel), &Self::at(to_vol, to))
+    }
+
+    fn apps(&self) -> alloc::vec::Vec<String> {
+        let mut ids = storage::folders(storage::DATA);
+        ids.sort();
+        ids
     }
 
     fn list(&self, app: &str) -> alloc::vec::Vec<String> {
