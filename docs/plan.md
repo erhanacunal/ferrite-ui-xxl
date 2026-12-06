@@ -2767,6 +2767,13 @@ phone follows once the tablet runs it (step 9).
   images): `Image.Frame` / `FrameCount` / `FrameDelay` / `LoopCount` /
   `Duration`; `ImageView` plays it while drawn (`Animating`). Files shows
   `.gif`; `examples/gif`; lang test `images_animated`.
+- 2026-12-06: past an end a `Scroller` bounces instead of stretching
+  (the user: the stretch looked bad): the content goes on along the axis
+  by its `TranslationY` / `TranslationX`, UIScrollView's rubber band
+  (`Resistance` 0.55: `room * (1 - 1 / (1 + 0.55 * over / room))`), and
+  springs back critically damped, a little stiffer (`Spring` 18, back in
+  ~0.5 s); a fling goes on past an end by its speed. `MaxStretch` gone.
+  Goldens `scroll`, `recycler`.
 
 ## Next steps
 

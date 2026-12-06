@@ -482,7 +482,7 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   `TextView` (lines broken between words, `MaxLines`, `AlignX` /
   `AlignY`), `Button`, `Window`, `Controls.fr`: `CheckBox`, `RadioButton`,
   `Switch`, `Slider`, `ProgressBar`, `Divider`, `ImageView.fr`, `Canvas.fr`,
-  `Scroll.fr`: `Scroller` (the touch, fling, Android 12's stretch past an
+  `Scroll.fr`: `Scroller` (the touch, fling, a bounce past an
   end, a fading thumb; a subclass moves its content: `MoveBy`,
   `Position`) and `ScrollView` on it, `Recycler.fr`: `RecyclerView`
   (Android's, with a LinearLayoutManager, or `spans` across: a

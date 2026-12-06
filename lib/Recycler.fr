@@ -96,7 +96,7 @@ public class ItemAdapter : Adapter {
 // list). Scrolling moves them (their boxes: nothing is drawn again); a
 // line that leaves the room is put aside, its views by their ViewType,
 // and bound to the items that come in, so a scroll makes no views and
-// records only what Bind changed. The touch, the fling, the stretch past
+// records only what Bind changed. The touch, the fling, the bounce past
 // an end and the thumb are the Scroller's.
 //
 // Where it is is an item and its edge (the first line's start), not an

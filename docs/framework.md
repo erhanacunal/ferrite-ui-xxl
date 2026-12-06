@@ -477,12 +477,14 @@ while moving it flings the child on (`Fling(pixelsPerSecond)`,
 scrolls at once (its speed from the touches' own times, `Input.Time()`:
 when the message being handled came, as Android's
 `MotionEvent.getEventTime`; outside one, `Looper.Millis()`). Past an end
-it stretches, as Android 12 does: a finger pulling on beyond the start or
-the end scales the child along the axis from that end (its `ScaleY` /
-`ScaleX` about its edge there; less the further it goes, at most `1 +
-MaxStretch`, 0.2), let go it springs back (critically damped, `Spring` 14
-radians a second); a fling that reaches an end stretches it by its speed,
-and back (`Overscroll`: how far, the finger's pixels). The thumb
+it bounces, as UIScrollView does (Flutter's `BouncingScrollPhysics`): a
+finger pulling on beyond the start or the end takes the child on along the
+axis (its `TranslationY` / `TranslationX`), less the further it goes (the
+rubber band: `over` pixels pulled move it `room * (1 - 1 / (1 +
+Resistance * over / room))`, `Resistance` 0.55, never as far as the room);
+let go it springs back (critically damped, `Spring` 18 radians a second);
+a fling that reaches an end goes on past it by its speed, and back
+(`Overscroll`: how far, the finger's pixels). The thumb
 (`ScrollBar`, `ScrollBarColor`; a `ScrollThumb`) shows while it scrolls
 and fades 300 ms after (in 250): its length the part shown, its place the
 offset; it moves and fades as a node. A view that takes a touch for a

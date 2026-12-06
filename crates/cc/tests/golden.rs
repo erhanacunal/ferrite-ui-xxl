@@ -1,7 +1,7 @@
 //! Golden tests of the screen and of each window: the board on the host
 //! (`ferrite_cc::sim`) boots the status bar and the launcher, starts two
 //! apps from the launcher, switches between them, shows the recent apps
-//! and closes one there (`switching`); a list stretched past its ends and
+//! and closes one there (`switching`); a list pulled past its ends (it bounces) and
 //! its thumb (`scroll`); a RecyclerView of ten thousand rows flung,
 //! tapped, changed (`recycler`). At each step a hash of the screen's pixels and of
 //! the windows' is compared with `tests/golden/<test>.txt`.
@@ -233,7 +233,7 @@ fn the_sim_is_deterministic() {
 }
 
 #[test]
-fn scroll_stretches_and_shows_its_thumb() {
+fn scroll_bounces_and_shows_its_thumb() {
     const SCROLL: &str = "com.example.scroll";
     let packages = Dirs::examples(&["statusbar", "launcher", "scroll"]).unwrap();
     let mut s = Sim::new(Box::new(packages));
@@ -242,7 +242,8 @@ fn scroll_stretches_and_shows_its_thumb() {
     s.settle(SECOND);
     let mut g = Golden::new_in("scroll");
     g.step(&s, "1-top", &[]);
-    // pulled down at the top: it stretches from there, the thumb shows
+    // pulled down at the top: it goes on down, less than the finger, the
+    // thumb shows
     s.touch(-2, 900, 300);
     for y in (320..=600).step_by(20) {
         s.run_for(sim::FRAME_US);
@@ -263,10 +264,11 @@ fn scroll_stretches_and_shows_its_thumb() {
     // has faded
     s.run_for(2 * SECOND);
     g.step(&s, "6-faded", &[]);
-    // flung back to the top hard: it reaches it fast, stretches, springs
+    // flung back to the top hard: it reaches it fast, goes on past it,
+    // springs
     s.drag((900, 300), (900, 700), 4);
     s.run_for(50_000);
-    g.step(&s, "7-flung-stretched", &[]);
+    g.step(&s, "7-flung-past", &[]);
     s.run_for(100_000);
     g.step(&s, "8-flung-springing", &[]);
     s.run_for(SECOND);
@@ -312,7 +314,7 @@ fn a_recycler_view_of_ten_thousand_rows() {
     s.send(Some(pid), 4, 0, None);
     s.run_for(SECOND);
     assert_eq!(sim::hash(s.screen()), removed);
-    // the last row, and pulled on past it: it stretches
+    // the last row, and pulled on past it: it goes on up
     s.send(Some(pid), 2, 9999, None);
     s.settle(SECOND);
     g.step(&s, "6-end", &[]);
@@ -322,14 +324,14 @@ fn a_recycler_view_of_ten_thousand_rows() {
         s.touch(-3, 900, y);
     }
     s.run_for(sim::FRAME_US);
-    g.step(&s, "7-stretched", &[]);
-    // let go, and flung back while it springs: the stretch goes all the
-    // same (rows drawn as before, nothing scaled)
+    g.step(&s, "7-pulled-past", &[]);
+    // let go, and flung back while it springs: what is past the end goes
+    // all the same (rows drawn as before, nothing moved)
     s.touch(-4, 900, 300);
     s.run_for(50_000);
     s.send(Some(pid), 1, -3000, None);
     s.run_for(2 * SECOND);
-    g.step(&s, "7a-flung-from-stretch", &[]);
+    g.step(&s, "7a-flung-from-past", &[]);
     // back to the start: the new row first
     s.send(Some(pid), 2, 0, None);
     s.settle(SECOND);
