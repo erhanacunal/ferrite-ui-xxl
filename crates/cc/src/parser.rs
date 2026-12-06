@@ -723,6 +723,43 @@ impl Parser {
                 pos,
             });
         }
+        if self.eat("switch") {
+            self.expect("(")?;
+            let value = self.expr()?;
+            self.expect(")")?;
+            self.expect("{")?;
+            let mut sections = Vec::new();
+            while !self.eat("}") {
+                let mut labels = Vec::new();
+                loop {
+                    let lpos = self.pos();
+                    if self.eat("case") {
+                        labels.push(Label {
+                            value: Some(self.expr()?),
+                            pos: lpos,
+                        });
+                    } else if self.eat("default") {
+                        labels.push(Label { value: None, pos: lpos });
+                    } else {
+                        break;
+                    }
+                    self.expect(":")?;
+                }
+                if labels.is_empty() {
+                    return Err(self.unexpected("`case` or `default`"));
+                }
+                let mut body = Vec::new();
+                while !self.is("case") && !self.is("default") && !self.is("}") {
+                    body.push(self.stmt()?);
+                }
+                sections.push(Section { labels, body });
+            }
+            return Ok(Stmt::Switch {
+                value,
+                sections,
+                pos,
+            });
+        }
         if self.eat("foreach") {
             self.expect("(")?;
             let ty = if self.eat("var") {
@@ -851,6 +888,15 @@ impl Parser {
 
     fn binary(&mut self, min: u8) -> R<Expr> {
         let mut lhs = self.unary()?;
+        // `e switch { ... }` binds tighter than any binary operator
+        while self.is("switch") {
+            let pos = self.pos();
+            self.bump();
+            lhs = Expr {
+                kind: ExprKind::Switch(Box::new(lhs), self.arms()?),
+                pos,
+            };
+        }
         while let Tok::Sym(s) = self.peek() {
             // `is` / `as` bind like the relational operators, a type follows
             if (*s == "is" || *s == "as") && REL >= min {
@@ -880,6 +926,51 @@ impl Parser {
             };
         }
         Ok(lhs)
+    }
+
+    /// A switch expression's `{ K => a, L or M => b, _ => c }`.
+    fn arms(&mut self) -> R<Vec<Arm>> {
+        self.expect("{")?;
+        let mut arms = Vec::new();
+        while !self.eat("}") {
+            let mut labels = vec![self.pattern()?];
+            while matches!(self.peek(), Tok::Ident(w) if w == "or") {
+                self.bump();
+                labels.push(self.pattern()?);
+            }
+            self.expect("=>")?;
+            let value = self.expr()?;
+            arms.push(Arm { labels, value });
+            if !self.eat(",") {
+                self.expect("}")?;
+                break;
+            }
+        }
+        if arms.is_empty() {
+            return Err(Diag::new(self.pos(), "a switch expression needs an arm"));
+        }
+        Ok(arms)
+    }
+
+    /// An arm's constant, or `_` (None).
+    fn pattern(&mut self) -> R<Label> {
+        let pos = self.pos();
+        let ends = |t: &Tok| matches!(t, Tok::Sym("=>")) || matches!(t, Tok::Ident(w) if w == "or");
+        if let Tok::Ident(n) = self.peek().clone()
+            && ends(self.peek_at(1))
+        {
+            // a bare name (not a lambda's parameter)
+            self.bump();
+            let value = (n != "_").then_some(Expr {
+                kind: ExprKind::Name(n),
+                pos,
+            });
+            return Ok(Label { value, pos });
+        }
+        Ok(Label {
+            value: Some(self.binary(0)?),
+            pos,
+        })
     }
 
     fn unary(&mut self) -> R<Expr> {

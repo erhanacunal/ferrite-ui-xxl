@@ -2645,7 +2645,7 @@ impl<'a> Gen<'a> {
                 fx.bind(top);
                 fx.loops.push(Loop {
                     brk: end,
-                    cont: test,
+                    cont: Some(test),
                     trys: fx.trys.len(),
                 });
                 self.block(fx, body)?;
@@ -2678,10 +2678,10 @@ impl<'a> Gen<'a> {
                 }
                 fx.bind(top);
                 fx.loops.push(Loop {
-            brk: end,
-            cont,
-            trys: fx.trys.len(),
-        });
+                    brk: end,
+                    cont: Some(cont),
+                    trys: fx.trys.len(),
+                });
                 self.block(fx, body)?;
                 fx.loops.pop();
                 fx.bind(cont);
@@ -2726,17 +2726,24 @@ impl<'a> Gen<'a> {
                 }
             }
             Stmt::Break(pos) | Stmt::Continue(pos) => {
-                let Some(l) = fx.loops.last() else {
-                    return Err(Diag::new(*pos, "`break` / `continue` outside a loop"));
+                let brk = matches!(s, Stmt::Break(_));
+                // a `break` the innermost loop's or `switch`'s, a `continue`
+                // the innermost loop's
+                let Some(i) = fx.loops.iter().rposition(|l| brk || l.cont.is_some()) else {
+                    return Err(Diag::new(
+                        *pos,
+                        if brk {
+                            "`break` outside a loop or a `switch`"
+                        } else {
+                            "`continue` outside a loop"
+                        },
+                    ));
                 };
-                if fx.finally_loops.last().is_some_and(|&n| fx.loops.len() <= n) {
+                if fx.finally_loops.last().is_some_and(|&n| i < n) {
                     return Err(Diag::new(*pos, "a `finally` can't be left by `break` / `continue`"));
                 }
-                let target = if matches!(s, Stmt::Break(_)) {
-                    l.brk
-                } else {
-                    l.cont
-                };
+                let l = &fx.loops[i];
+                let target = if brk { l.brk } else { l.cont.unwrap() };
                 let n = fx.trys.len() - l.trys;
                 let left = self.leave(fx, n)?;
                 fx.jump(op::JMP, None, target);
@@ -2776,8 +2783,220 @@ impl<'a> Gen<'a> {
                 body,
                 pos,
             } => self.foreach(fx, ty.as_ref(), name, iter, body, *pos)?,
+            Stmt::Switch {
+                value, sections, ..
+            } => self.switch_stmt(fx, value, sections)?,
         }
         Ok(())
+    }
+
+    /// `switch (value) { case K: ... }`: `value` once, compared with each
+    /// label's constant in turn (a jump to its section when equal), then a
+    /// jump to `default`'s section or past the `switch`. A section can't
+    /// run on into the next; a `break` in it leaves the `switch`.
+    fn switch_stmt(&mut self, fx: &mut Fx, value: &Expr, sections: &[Section]) -> R<()> {
+        let v = self.expr(fx, value)?;
+        self.switch_type(v.ty, value.pos)?;
+        let end = fx.label();
+        let starts: Vec<usize> = sections.iter().map(|_| fx.label()).collect();
+        let labels: Vec<(&Label, usize)> = sections
+            .iter()
+            .zip(&starts)
+            .flat_map(|(s, &l)| s.labels.iter().map(move |k| (k, l)))
+            .collect();
+        let default = self.switch_tests(fx, v, &labels)?;
+        fx.jump(op::JMP, None, default.unwrap_or(end));
+        for (s, &start) in sections.iter().zip(&starts) {
+            fx.bind(start);
+            fx.loops.push(Loop {
+                brk: end,
+                cont: None,
+                trys: fx.trys.len(),
+            });
+            self.block(fx, &s.body)?;
+            fx.loops.pop();
+            if completes(&s.body) {
+                return Err(Diag::new(
+                    s.labels[0].pos,
+                    "a `switch` section can't run on into the next: end it with `break`, `return`, `throw` or `continue`",
+                ));
+            }
+        }
+        fx.bind(end);
+        Ok(())
+    }
+
+    /// `value switch { K => a, ... }`: as a `switch` statement whose
+    /// sections give a value; one arm must be `_` (unless the value is a
+    /// `bool` and both are there).
+    fn switch_expr(&mut self, fx: &mut Fx, value: &Expr, arms: &[Arm], pos: Pos) -> R<Val> {
+        let v = self.expr(fx, value)?;
+        let vt = self.switch_type(v.ty, value.pos)?;
+        let end = fx.label();
+        let starts: Vec<usize> = arms.iter().map(|_| fx.label()).collect();
+        if let Some(i) = arms.iter().position(|a| a.labels.iter().any(|k| k.value.is_none()))
+            && i + 1 < arms.len()
+        {
+            return Err(Diag::new(
+                arms[i + 1].labels[0].pos,
+                "this arm is never reached: the `_` before it takes every value",
+            ));
+        }
+        let labels: Vec<(&Label, usize)> = arms
+            .iter()
+            .zip(&starts)
+            .flat_map(|(a, &l)| a.labels.iter().map(move |k| (k, l)))
+            .collect();
+        let both = |b: bool| {
+            labels
+                .iter()
+                .any(|(k, _)| matches!(&k.value, Some(e) if matches!(e.kind, ExprKind::Bool(x) if x == b)))
+        };
+        let default = self.switch_tests(fx, v, &labels)?;
+        match default {
+            Some(d) => fx.jump(op::JMP, None, d),
+            // a bool's two values: the last test is never false
+            None if vt == Ty::Bool && both(true) && both(false) => {
+                fx.jump(op::JMP, None, starts[0])
+            }
+            None => {
+                return Err(Diag::new(
+                    pos,
+                    "a switch expression needs a `_` arm: a value for anything the others leave out",
+                ));
+            }
+        }
+        let mut out: Option<(Ty, u8)> = None;
+        for (i, (a, &start)) in arms.iter().zip(&starts).enumerate() {
+            fx.bind(start);
+            let va = self.expr(fx, &a.value)?;
+            if va.ty == Ty::Void {
+                return Err(Diag::new(a.value.pos, "this has no value (`void`)"));
+            }
+            let (ty, r) = match out {
+                None => (va.ty, fx.temp(va.ty.is_ref(), pos)?),
+                Some((t, r)) if self.assignable(va.ty, t) => (t, r),
+                Some((t, r)) if self.assignable(t, va.ty) => (va.ty, r),
+                Some((t, _)) => {
+                    return Err(Diag::new(
+                        a.value.pos,
+                        format!(
+                            "the arms of a switch expression differ: `{}` and `{}`",
+                            self.ty_name(t),
+                            self.ty_name(va.ty)
+                        ),
+                    ));
+                }
+            };
+            out = Some((ty, r));
+            fx.mov(r, va.reg);
+            fx.release(va);
+            if i + 1 < arms.len() {
+                fx.jump(op::JMP, None, end);
+            }
+        }
+        fx.bind(end);
+        let (ty, r) = out.expect("an arm");
+        Ok(Val::temp(ty, r))
+    }
+
+    /// The type a `switch` is over: `t`, if it is one it can be.
+    fn switch_type(&self, t: Ty, pos: Pos) -> R<Ty> {
+        match t {
+            Ty::Int | Ty::Char | Ty::Byte | Ty::Bool | Ty::Str => Ok(t),
+            _ => Err(Diag::new(
+                pos,
+                format!(
+                    "a `switch` is over an `int`, a `char`, a `byte`, a `bool` or a `string`, not `{}`",
+                    self.ty_name(t)
+                ),
+            )),
+        }
+    }
+
+    /// Compare `v` with each label's constant (to its target when equal),
+    /// in order; then `v` is released. The `default` / `_` label's target,
+    /// if there is one.
+    fn switch_tests(&mut self, fx: &mut Fx, v: Val, labels: &[(&Label, usize)]) -> R<Option<usize>> {
+        let mut default = None;
+        let mut seen: Vec<Lit> = vec![];
+        for &(k, target) in labels {
+            let Some(e) = &k.value else {
+                if default.is_some() {
+                    return Err(Diag::new(k.pos, "a second `default`"));
+                }
+                default = Some(target);
+                continue;
+            };
+            let lit = self.label_value(fx, e, v.ty)?;
+            if seen.contains(&lit) {
+                return Err(Diag::new(e.pos, "this value has a label already"));
+            }
+            match &lit {
+                Lit::Int(_) | Lit::Char(_) => {
+                    let c = match lit {
+                        Lit::Char(c) => c as i32,
+                        Lit::Int(c) => c,
+                        _ => unreachable!(),
+                    };
+                    match i16::try_from(c) {
+                        Ok(c) => fx.jump_rk(op::JEQI, v.reg, c, target),
+                        Err(_) => {
+                            let t = fx.temp(false, e.pos)?;
+                            fx.emit_ri(op::CONST, t, c);
+                            fx.jump_rr(op::JEQ, v.reg, t, target);
+                            fx.free(t);
+                        }
+                    }
+                }
+                Lit::Bool(b) => fx.jump(if *b { op::JNZ } else { op::JZ }, Some(v.reg), target),
+                Lit::Null => {
+                    let t = fx.temp(true, e.pos)?;
+                    fx.emit_ri(op::CONST, t, 0);
+                    fx.jump_rr(op::JEQ, v.reg, t, target);
+                    fx.free(t);
+                }
+                Lit::Str(_) => {
+                    let t = self.const_load(fx, Ty::Str, &lit, e.pos)?;
+                    let r = fx.temp(false, e.pos)?;
+                    fx.emit(&[op::SEQ, r, v.reg, t.reg]);
+                    fx.jump(op::JNZ, Some(r), target);
+                    fx.free(r);
+                    fx.release(t);
+                }
+                Lit::Float(_) => unreachable!("no float switch"),
+            }
+            seen.push(lit);
+        }
+        fx.release(v);
+        Ok(default)
+    }
+
+    /// A label's constant as a value of the switch's type `want`.
+    fn label_value(&mut self, fx: &Fx, e: &Expr, want: Ty) -> R<Lit> {
+        if matches!(e.kind, ExprKind::Null) {
+            if want == Ty::Str {
+                return Ok(Lit::Null);
+            }
+            return Err(Diag::new(e.pos, format!("a `{}` is never null", self.ty_name(want))));
+        }
+        if names_local(fx, e) {
+            return Err(Diag::new(
+                e.pos,
+                "a label is a constant: literals, consts and operators, not a variable",
+            ));
+        }
+        let (got, v) = self.const_expr(fx.class, e)?;
+        self.const_as(got, v, want).ok_or_else(|| {
+            Diag::new(
+                e.pos,
+                format!(
+                    "expected `{}`, found `{}`",
+                    self.ty_name(want),
+                    self.ty_name(got)
+                ),
+            )
+        })
     }
 
     /// `foreach (T x in e) body`: `e` once, then its elements by index.
@@ -2843,7 +3062,7 @@ impl<'a> Gen<'a> {
         self.bind_local(fx, name, var_ty, x, pos)?;
         fx.loops.push(Loop {
             brk: end,
-            cont,
+            cont: Some(cont),
             trys: fx.trys.len(),
         });
         self.block(fx, body)?;
@@ -3184,6 +3403,7 @@ impl<'a> Gen<'a> {
                 fx.emit(&[code, r, v.reg]);
                 Ok(Val::temp(want, r))
             }
+            ExprKind::Switch(v, arms) => self.switch_expr(fx, v, arms, pos),
             ExprKind::Cond(c, a, b) => {
                 let else_l = fx.label();
                 let end = fx.label();
@@ -5152,8 +5372,57 @@ fn always_returns(b: &Block) -> bool {
         Stmt::For {
             cond: None, body, ..
         } => !breaks(body),
+        Stmt::Switch { sections, .. } => {
+            has_default(sections)
+                && sections
+                    .iter()
+                    .all(|s| always_returns(&s.body) && !breaks(&s.body))
+        }
         _ => false,
     })
+}
+
+fn has_default(sections: &[Section]) -> bool {
+    sections.iter().any(|s| s.labels.iter().any(|k| k.value.is_none()))
+}
+
+/// Can the code run off the end of `b`? (Not when a statement in it
+/// always leaves: `return`, `throw`, `break`, `continue`, ...)
+fn completes(b: &Block) -> bool {
+    !b.iter().any(|s| match s {
+        Stmt::Return { .. } | Stmt::Throw { .. } | Stmt::Break(_) | Stmt::Continue(_) => true,
+        Stmt::Block(b) => !completes(b),
+        Stmt::If {
+            then,
+            els: Some(els),
+            ..
+        } => !completes(then) && !completes(els),
+        Stmt::Try { body, catches, .. } => {
+            !completes(body) && catches.iter().all(|c| !completes(&c.body))
+        }
+        Stmt::While { cond, body } => is_true(cond) && !breaks(body),
+        Stmt::For {
+            cond: None, body, ..
+        } => !breaks(body),
+        Stmt::Switch { sections, .. } => {
+            has_default(sections)
+                && sections.iter().all(|s| !completes(&s.body) && !breaks(&s.body))
+        }
+        _ => false,
+    })
+}
+
+/// Does constant-looking `e` name a local or a parameter?
+fn names_local(fx: &Fx, e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Name(n) => fx.find(n).is_some(),
+        ExprKind::Field(a, _) => matches!(&a.kind, ExprKind::Name(n) if fx.find(n).is_some()),
+        ExprKind::Unary(_, a) | ExprKind::Cast(_, a) => names_local(fx, a),
+        ExprKind::Binary(_, a, b) => names_local(fx, a) || names_local(fx, b),
+        ExprKind::Cond(a, b, c) => names_local(fx, a) || names_local(fx, b) || names_local(fx, c),
+        ExprKind::Interp(parts) => parts.iter().any(|p| names_local(fx, p)),
+        _ => false,
+    }
 }
 
 fn is_true(e: &Expr) -> bool {
@@ -5214,9 +5483,11 @@ impl Val {
     }
 }
 
+/// A loop or a `switch` the code is in: where a `break` goes, and a
+/// `continue` (None for a `switch`: its loop's).
 struct Loop {
     brk: usize,
-    cont: usize,
+    cont: Option<usize>,
     /// the `try`s around it (`Fx::trys`' length)
     trys: usize,
 }
@@ -5623,6 +5894,7 @@ fn writes_locals(e: &Expr) -> bool {
         }
         ExprKind::Binary(_, a, b) => writes_locals(a) || writes_locals(b),
         ExprKind::Cond(a, b, c) => writes_locals(a) || writes_locals(b) || writes_locals(c),
+        ExprKind::Switch(a, arms) => writes_locals(a) || arms.iter().any(|x| writes_locals(&x.value)),
         ExprKind::Call(c, args) => writes_locals(c) || args.iter().any(writes_locals),
         ExprKind::New(_, args) | ExprKind::Interp(args) => args.iter().any(writes_locals),
         _ => false,
@@ -5752,6 +6024,13 @@ impl Capture {
                 self.block(body);
                 self.scopes.pop();
             }
+            // the labels are constants
+            Stmt::Switch {
+                value, sections, ..
+            } => {
+                self.expr(value);
+                sections.iter().for_each(|s| self.block(&s.body));
+            }
         }
     }
 
@@ -5779,6 +6058,10 @@ impl Capture {
                 self.expr(a);
                 self.expr(b);
                 self.expr(c);
+            }
+            ExprKind::Switch(a, arms) => {
+                self.expr(a);
+                arms.iter().for_each(|x| self.expr(&x.value));
             }
             ExprKind::Call(c, args) => {
                 self.expr(c);

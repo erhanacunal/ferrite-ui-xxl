@@ -694,6 +694,63 @@ fn compile_errors() {
             "class Program { void Main() { int x = 1 @ 2; } }",
             "unexpected character",
         ),
+        // switch
+        (
+            "class Program { void Main() { switch (1) { case 1: Debug.Print(1); case 2: break; } } }",
+            "can't run on into the next",
+        ),
+        (
+            "class Program { void Main() { switch (1) { case 1: break; default: } } }",
+            "can't run on into the next",
+        ),
+        (
+            "class Program { void Main() { switch (1) { case 1: case 1: break; } } }",
+            "has a label already",
+        ),
+        (
+            "class Program { void Main() { switch (1) { default: break; default: break; } } }",
+            "a second `default`",
+        ),
+        (
+            "class Program { void Main() { int k = 1; switch (1) { case k: break; } } }",
+            "a label is a constant",
+        ),
+        (
+            "class Program { void Main() { switch (1) { case \"a\": break; } } }",
+            "expected `int`, found `string`",
+        ),
+        (
+            "class Program { void Main() { switch ('a') { case 97: break; } } }",
+            "expected `char`, found `int`",
+        ),
+        (
+            "class Program { void Main() { switch (1.5) { default: break; } } }",
+            "not `float`",
+        ),
+        (
+            "class Program { void Main() { switch (1) { case null: break; } } }",
+            "never null",
+        ),
+        (
+            "class Program { void Main() { while (true) { switch (1) { default: break; } } } } class X { void F() { switch (1) { default: continue; } } }",
+            "`continue` outside a loop",
+        ),
+        (
+            "class Program { void Main() { int x = 1 switch { 1 => 2 }; } }",
+            "needs a `_` arm",
+        ),
+        (
+            "class Program { void Main() { int x = 1 switch { _ => 2, 1 => 3 }; } }",
+            "never reached",
+        ),
+        (
+            "class Program { void Main() { var x = 1 switch { 1 => 2, _ => \"a\" }; } }",
+            "the arms of a switch expression differ",
+        ),
+        (
+            "class Program { void Main() {} int F(int x) { switch (x) { case 1: return 1; } } }",
+            "not all code paths return a value",
+        ),
     ];
     for (src, want) in cases {
         let got = error(src);
@@ -4779,6 +4836,110 @@ fn named_and_optional_arguments() {
         let e = error(&format!("class Program {{ {src} }}"));
         assert!(e.contains(msg), "{src}: {e}");
     }
+}
+
+/// `switch` statements and expressions: constants compared in turn, a
+/// `break` the switch's, a `continue` the loop's.
+#[test]
+fn switches() {
+    let out = run(r#"
+        class K { public const int Big = 100000; public const string Hi = "hi"; }
+        class Program {
+            const int Two = 2;
+            int Name(int n) {
+                switch (n) {
+                    case 1: return 10;
+                    case Two: case 3: return 20;
+                    case K.Big: return 30;
+                    case -40000: return 40;
+                    default: return 50;
+                }
+            }
+            int Kind(string s) {
+                switch (s) {
+                    case null: return -1;
+                    case K.Hi: return 1;
+                    case "a" + "b": return 2;
+                }
+                return 0;
+            }
+            int Sign(int x) {
+                switch (x) {
+                    case 0: return 0;
+                    default:
+                        if (x > 0) { return 1; } else { return -1; }
+                }
+            }
+            void Main() {
+                Debug.Print(Name(1)); Debug.Print(Name(2)); Debug.Print(Name(3));
+                Debug.Print(Name(100000)); Debug.Print(Name(-40000)); Debug.Print(Name(7));
+                Debug.Print(Kind(null)); Debug.Print(Kind("hi")); Debug.Print(Kind("ab")); Debug.Print(Kind("x"));
+                Debug.Print(Sign(-5)); Debug.Print(Sign(0)); Debug.Print(Sign(9));
+                // `break` leaves the switch, `continue` goes on with the loop
+                int sum = 0;
+                for (int i = 0; i < 6; i++) {
+                    switch (i % 3) {
+                        case 0: continue;
+                        case 1: sum += 10; break;
+                        default: { sum += 1; break; }
+                    }
+                    sum += 100;
+                }
+                Debug.Print(sum);
+                // the value once; a section assigning it changes nothing
+                int n = 0;
+                int calls = 0;
+                switch (n++) {
+                    case 0: n = 5; calls++; break;
+                    case 5: calls += 10; break;
+                }
+                Debug.Print(n); Debug.Print(calls);
+                // a loop left by a `break` after a switch
+                int k = 0;
+                while (true) {
+                    switch (k) {
+                        case 3: Debug.Print(k * 100); k = -1; break;
+                        default: k++; break;
+                    }
+                    if (k < 0) { break; }
+                }
+                // byte, char, bool, a finally run on the way out
+                byte b = 200;
+                switch (b) { case 200: Debug.Print(200); break; }
+                switch ('z') { case 'a': Debug.Print(0); break; case 'z': Debug.Print(26); break; }
+                switch (k < 0) { case true: Debug.Print(1); break; case false: Debug.Print(0); break; }
+                for (int i = 0; i < 2; i++) {
+                    switch (i) {
+                        case 0:
+                            try { continue; } finally { Debug.Print(77); }
+                        default:
+                            try { break; } finally { Debug.Print(88); }
+                    }
+                }
+                // switch expressions
+                char c = 'b';
+                Debug.Log(c switch { 'a' => "A", 'b' or 'c' => "BC", _ => "?" });
+                bool t = true;
+                Debug.Print(t switch { true => 1, false => 0 } * 5 + 1);
+                string label = 3 switch { 1 => "x", _ => null };
+                Debug.Print(label == null ? 1 : 0);
+                Debug.Print("hi" switch { K.Hi => K.Big, _ => 0 });
+                int x = 4;
+                Debug.Print(x switch { 1 or 2 => 1, 3 => x = 30, _ => x * 2 });
+                Func f = () => x switch { 4 => 40, _ => 0 };
+                Debug.Print(f());
+                Debug.Print(x switch { 4 => 1, _ => 0 } + x switch { 4 => 2, _ => 0 });
+            }
+        }
+        delegate int Func();
+    "#);
+    assert_eq!(
+        out,
+        [
+            10, 20, 20, 30, 40, 50, -1, 1, 2, 0, -1, 0, 1, 422, 5, 1, 300, 200, 26, 1, 77, 88, 6,
+            1, 100000, 8, 40, 3
+        ]
+    );
 }
 
 /// `const`s: values the compiler puts where they are used, worked out

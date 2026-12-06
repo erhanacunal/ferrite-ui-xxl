@@ -162,6 +162,35 @@ pub enum Stmt {
         finally: Option<Block>,
         pos: Pos,
     },
+    /// `switch (value) { case K: ... default: ... }`
+    Switch {
+        value: Expr,
+        sections: Vec<Section>,
+        pos: Pos,
+    },
+}
+
+/// A `switch` statement's section: its labels (`case K:`, `default:`) and
+/// its statements, which must not run on into the next section's.
+#[derive(Clone, Debug)]
+pub struct Section {
+    pub labels: Vec<Label>,
+    pub body: Block,
+}
+
+/// A `case` label's constant, a switch expression arm's (`K or L =>`),
+/// or `default:` / `_` (None).
+#[derive(Clone, Debug)]
+pub struct Label {
+    pub value: Option<Expr>,
+    pub pos: Pos,
+}
+
+/// A switch expression's arm: `K or L => value`, `_ => value`.
+#[derive(Clone, Debug)]
+pub struct Arm {
+    pub labels: Vec<Label>,
+    pub value: Expr,
 }
 
 /// `catch (T name) { }`, `catch (T) { }`, `catch { }` (any exception).
@@ -257,6 +286,8 @@ pub enum ExprKind {
     Coalesce(Box<Expr>, Box<Expr>),
     /// `a ??= b`: `b` into `a` (evaluated then) when `a` is null
     CoalesceAssign(Box<Expr>, Box<Expr>),
+    /// `value switch { K => a, L or M => b, _ => c }`
+    Switch(Box<Expr>, Vec<Arm>),
     /// `new T[n]` (elements of type `T`; `new int[n][]`: `int[]`) or
     /// `new T[] { a, b }`
     NewArray {

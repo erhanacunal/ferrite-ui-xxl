@@ -314,6 +314,7 @@ From the loosest to the tightest:
 | `<< >> >>>` | `>>` keeps the sign, `>>>` shifts zeros in |
 | `+ -` | `+` also joins strings |
 | `* / %` | |
+| `e switch { ... }` | [switch expression](#switch) |
 | `- ! ~ ++ -- (T)` | prefix |
 | `. ?. [] ?[] () ++ --` | postfix |
 
@@ -351,8 +352,50 @@ try { ... } catch (FormatException e) { ... } finally { ... }
 - `foreach` goes over an array or a string; the collection is evaluated
   once and walked by index.
 - A non-void method must return on every path.
-- Not in the language: `switch`, `do ... while`, `goto`, `lock`, `using`
+- Not in the language: `do ... while`, `goto`, `lock`, `using`
   (the statement), `enum`, `struct`, `checked`, labels.
+
+### `switch`
+
+```csharp
+switch (n) {
+    case 0:
+        return "none";
+    case 1: case Limits.Max:              // several labels, consts too
+        Debug.Print(n);
+        break;                            // leaves the switch
+    default:
+        if (n < 0) { throw new ArgumentException("n"); }
+        continue;                         // the loop around's
+}
+
+string name = c switch {                  // a switch expression
+    'a' => "first",
+    'b' or 'c' => "early",
+    _ => "later",                         // anything else
+};
+```
+
+- The value is an `int`, a `char`, a `byte`, a `bool` or a `string`; it
+  is evaluated once. A label is a **constant** of that type (as a
+  `const`'s value: literals, consts and the operators on them); a
+  string's may be `null`. No value is a label twice; one `default` at
+  most, anywhere.
+- The labels are compared in the order written (no jump table): a jump
+  to the first section whose label is equal, else to `default`'s, else
+  past the `switch`.
+- A section can't run on into the next (C#'s rule): its end must not be
+  reachable, so it ends in `break`, `return`, `throw` or `continue`,
+  the last one too. `break` leaves the switch; `continue` goes on with
+  the loop around it.
+- Each section is a scope of its own (in C# the whole switch is one).
+- A switch expression binds tighter than any binary operator
+  (`x switch { ... } + 1` adds to its value). Its arms are `K => value`,
+  `K or L => value` and `_ => value`, separated by commas (one after the
+  last is allowed). A `_` arm is required, and comes last, unless the
+  value is a `bool` and both `true` and `false` are there: no value is
+  left without one. The arms' values have one type, as `?:`'s two.
+- No patterns beyond constants: no types (`case View v:`), no `when`.
 
 ---
 
@@ -946,7 +989,8 @@ What reads like C# but isn't quite:
 | Lambdas in `var` | an error before C# 10 | an error |
 | `-=` of a lambda | removes nothing | removes nothing (two lambdas are never the same) |
 | Value types | structs, enums, `int?` | none |
-| Statements | `switch`, `do`, `using`, `lock`, ... | `if`, `while`, `for`, `foreach`, `try` |
+| Statements | `do`, `using`, `lock`, ... | `if`, `while`, `for`, `foreach`, `switch`, `try` |
+| `switch` | patterns, a whole switch one scope | constants only, a section a scope; an expression needs `_` |
 | Generics | yes | not yet |
 | Threads | `Thread`, `Task`, `async` | one looper; parallel work in another process |
 | Out of memory, stack overflow | exceptions (some) | faults: the process ends |
