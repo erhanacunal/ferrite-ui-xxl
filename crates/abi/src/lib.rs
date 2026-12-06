@@ -40,7 +40,11 @@ pub const STACK_SIZE: usize = 256 * 1024;
 /// heap's addresses (`0x2800_0000` and [`MAP_LIMIT`] more).
 pub const LIBRARIES_START: usize = 0x3800_0000;
 /// Their end.
-pub const LIBRARIES_END: usize = 0x3C00_0000;
+pub const LIBRARIES_END: usize = 0x3B00_0000;
+/// Where the runtime puts the code it compiles (docs/aot.md): written, then made runnable.
+pub const CODE_START: usize = 0x3B00_0000;
+/// Its end.
+pub const CODE_END: usize = 0x3C00_0000;
 /// What a process may map with [`call::MAP`] at most, in all (its threads' stacks count).
 pub const MAP_LIMIT: usize = 256 * 1024 * 1024;
 /// Where the threads' stacks are ([`call::THREAD`]): thread `t`'s (1 to [`THREADS_MAX`] - 1)

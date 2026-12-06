@@ -697,7 +697,8 @@ fn call<const KIND: u8>(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
     };
     // SAFETY: checked, or from a vtable / itable (the linker's)
     let cm = *unsafe { rt(vm, callee) };
-    if cm.is(flags::NATIVE) {
+    // (a compiled callee: `step` calls it, then `run_to` runs it compiled)
+    if cm.is(flags::NATIVE | COMPILED) {
         slow!(vm, pc, r, n);
     }
     let callee_regs = cm.regs as usize;

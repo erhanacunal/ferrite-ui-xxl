@@ -46,6 +46,10 @@ static BATTERY_PERCENT: AtomicBool = AtomicBool::new(true);
 /// step 9).
 pub static ISOLATED: AtomicBool = AtomicBool::new(cfg!(feature = "user"));
 
+/// The apps' loops compiled to ARM (`vm.aot`, docs/aot.md): the runtime asks at its start,
+/// so it holds for the processes started from then on. Off until it has run a while.
+pub static AOT: AtomicBool = AtomicBool::new(false);
+
 fn isolated_available() -> bool {
     cfg!(feature = "user")
 }
@@ -93,6 +97,7 @@ pub fn load() {
             }
             "gpu" => display::GPU.store(v.trim() != "off", Ordering::Relaxed),
             "process.isolated" => ISOLATED.store(isolated_available() && v.trim() != "off", Ordering::Relaxed),
+            "vm.aot" => AOT.store(v.trim() == "on", Ordering::Relaxed),
             "time.auto" => TIME_AUTO.store(v.trim() != "off", Ordering::Relaxed),
             "time.24h" => HOUR_24.store(v.trim() != "off", Ordering::Relaxed),
             "battery.percent" => BATTERY_PERCENT.store(v.trim() != "off", Ordering::Relaxed),
@@ -223,6 +228,7 @@ pub fn get(key: &str) -> Option<String> {
         "gpu.available" => String::from(if gpu_available() { "yes" } else { "no" }),
         "process.isolated" => on_off(ISOLATED.load(Ordering::Relaxed)),
         "process.isolated.available" => String::from(if isolated_available() { "yes" } else { "no" }),
+        "vm.aot" => on_off(AOT.load(Ordering::Relaxed)),
         "time.auto" => on_off(TIME_AUTO.load(Ordering::Relaxed)),
         "time.24h" => on_off(HOUR_24.load(Ordering::Relaxed)),
         "battery.percent" => on_off(BATTERY_PERCENT.load(Ordering::Relaxed)),
@@ -256,6 +262,15 @@ pub fn set(key: &str, value: &str) -> bool {
                 _ => return false,
             };
             if ISOLATED.swap(on, Ordering::Relaxed) != on {
+                changed();
+            }
+            true
+        }
+        "vm.aot" => {
+            let Some(on) = switch(value) else {
+                return false;
+            };
+            if AOT.swap(on, Ordering::Relaxed) != on {
                 changed();
             }
             true
@@ -409,7 +424,7 @@ pub fn service() {
     {
         DIRTY.store(false, Ordering::Release);
         let text = format!(
-            "brightness={}\ngpu={}\ntime.auto={}\ntime.zone={}\ntime.24h={}\nnet.dns={}\nbattery.percent={}\nscreen.timeout={}\nvolume={}\nscreen.stay_awake={}\nprocess.isolated={}\n",
+            "brightness={}\ngpu={}\ntime.auto={}\ntime.zone={}\ntime.24h={}\nnet.dns={}\nbattery.percent={}\nscreen.timeout={}\nvolume={}\nscreen.stay_awake={}\nprocess.isolated={}\nvm.aot={}\n",
             BRIGHTNESS.load(Ordering::Relaxed),
             on_off(display::GPU.load(Ordering::Relaxed)),
             on_off(TIME_AUTO.load(Ordering::Relaxed)),
@@ -421,6 +436,7 @@ pub fn service() {
             VOLUME.load(Ordering::Relaxed),
             on_off(STAY_AWAKE.load(Ordering::Relaxed)),
             on_off(ISOLATED.load(Ordering::Relaxed)),
+            on_off(AOT.load(Ordering::Relaxed)),
         );
         if let Err(e) = storage::write(storage::DIR, FILE, text.as_bytes()) {
             say!("settings: not saved: {e}");

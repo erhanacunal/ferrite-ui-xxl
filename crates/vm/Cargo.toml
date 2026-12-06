@@ -15,6 +15,8 @@ prof = []
 # threaded handlers, `resume` comes back only when the looper would wait or is done, and
 # `steps` counts only what `step` runs.
 preempted = []
+# Compiled code (docs/aot.md): `Vm::compile` on ARM; the compiler itself builds everywhere.
+aot = []
 
 [dependencies]
 ferrite-format = { path = "../format" }

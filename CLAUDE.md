@@ -176,7 +176,13 @@ Working branch: `main`.
   with the heap over half full, `Vm::idle`, Flutter's `NotifyIdle`),
   interpreter: threaded handlers (`tc.rs`, `become`; `Dispatch`: an
   inline cache of `call.virt` / `call.iface` targets) for the hot opcodes,
-  `Vm::step` (`lib.rs`) for the rest and the reference semantics. `no_std` +
+  `Vm::step` (`lib.rs`) for the rest and the reference semantics. `aot/`
+  (docs/aot.md): an A32 assembler (`asm.rs`, checked against GNU as')
+  and the template compiler (`compile.rs`: the loops without calls,
+  strings or allocations, compiled whole; every uncommon case an exit to
+  `step`; `Vm::compile` into a host's `CodeMem` (`user/rt`'s `code.rs`,
+  setting `vm.aot`), feature `aot`, ARM only; a call into one leaves
+  `tc` for `step`, `COMPILED`). `no_std` +
   alloc; must build for `armv7a-none-eabihf`. Feature `prof`: per-opcode
   counts and time (`fr run --prof`, firmware `-Prof`); feature
   `preempted` (`user/rt`'s: the kernel's tick preempts it): no
@@ -547,6 +553,11 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   relocation and checks, the interpreter), the compiler, the disassembler,
   `docs/bytecode.md`. Module-local indices never reach the interpreter: the
   loader rewrites them.
+- Compiled code (`aot/compile.rs`) does only what `Vm::step` does on its
+  happy path; every fault and uncommon case exits to `step`; a new opcode
+  is the compiler's too, or the methods with it stay interpreted. The lang
+  tests run each program compiled under `qemu-arm` too:
+  `wsl -e sh tools/qemu-lang.sh` after a change to the compiler or `tc`.
 - A `tc.rs` handler does only what `Vm::step` does on its happy path; every
   fault and uncommon case goes to `step` (`slow!`), so the two can't
   disagree. The lang tests run each program both ways and compare output,

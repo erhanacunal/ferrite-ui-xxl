@@ -12,6 +12,10 @@ name = "ferrite_cc"
 name = "fr"
 path = "src/main.rs"
 
+[features]
+# The lang tests run each program compiled too (on ARM: `qemu-arm`, docs/aot.md)
+aot = ["ferrite-vm/aot"]
+
 [dependencies]
 ferrite-format = { path = "../format" }
 # `fr run --prof`: the opcode profile

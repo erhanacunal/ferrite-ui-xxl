@@ -212,9 +212,10 @@ Because nothing moves under compiled code, these need no new GC support:
    `run_to`, the helpers (`alloc`, `Dispatch`, division, `frem`),
    `Vm::new` compiling every method when the host gives a `CodeMem`
    (the JIT-at-load form: no files yet, enough to measure).
-5. **Tests on the phone** (no `qemu-arm` here; it would do the same on
-   the host): the lang tests' programs run by `fr run --host` with
-   compiling on and off, compared (output, fault place, heap); a test
+5. **Tests on ARM**: the lang tests built for
+   `armv7-unknown-linux-gnueabihf`, run by `qemu-arm` in WSL
+   (`tools/qemu-lang.sh`): each program compiled too, compared (output,
+   fault place, instruction count, heap); a test
    per exit kind (null, bounds, zero divisor, overflow, collection in
    `new`, exceptions caught in a compiled method and thrown through
    one, `Vm::invoke` from a native into compiled code).
@@ -233,11 +234,12 @@ Because nothing moves under compiled code, these need no new GC support:
 9. **Faster code** (above), each measured on the board, each kept only
    if it pays.
 
-## Rules (into CLAUDE.md when step 4 lands)
+## Rules (in CLAUDE.md too)
 
 - Compiled code does only what `step` does on its happy path; every
   fault and uncommon case exits to `step`. The lang tests compare it with
-  the interpreter (step 5): keep them passing on the phone.
+  the interpreter: keep them passing under `qemu-arm`
+  (`tools/qemu-lang.sh`).
 - A new opcode: the compiler too (or an exit for it: it still runs).
 - Compiled code holds no heap address across anything that may move or
   grow the heap; handles only.
@@ -262,3 +264,28 @@ Because nothing moves under compiled code, these need no new GC support:
   loads and stores, `push` / `pop`, `b` / `bl` to labels, `bx` / `blx`,
   the single-precision VFP the opcodes need; 54 encodings checked
   against GNU as'.
+- 2026-12-06: steps 2-5, the first slice, on the phone. `aot::compile`:
+  the template compiler for the opcodes without calls, strings or
+  allocations (ints, floats, compares and branches, `getf` / `putf`,
+  `alen` / `aget` / `aput`), `ret` / `ret.void` / `frem` / a division
+  without `sdiv` leaving for `step` every time; the stub
+  (`compile::stub`), `Ctx`, exits out of line, a dense resume table.
+  Which methods: those it takes whole, with a loop (`aot::loops`); a
+  call into one leaves `tc` for `step` (`COMPILED`, a bit of
+  `Rt::flags`), so `run_to` runs it compiled; a method of calls stays
+  `tc`'s, never slower than before. `Vm::compile` (feature `aot`, ARM):
+  all of it with the stub in one piece of `CodeMem`, before the
+  program starts; `aot::run` in `run_to` before `tc::run`. The runtime
+  (`user/rt`): `code.rs`, pages from `CODE_START` (the libraries' last
+  16 MiB), mapped, written, `PROTECT`ed `EXEC`; asked by the setting
+  `vm.aot` (off by default; `POST /api/setting?key=vm.aot&value=on`,
+  the processes started after). Tests: the lang tests' every program
+  compiled too under `qemu-arm` (counting: the same instruction counts,
+  in slices of 37 as well), `loops_run_compiled` (faults thrown out of
+  compiled code and caught in it, shifts past 31, `i32::MIN / -1`,
+  NaNs, saturating `f2i`), run by `tools/qemu-lang.sh` in WSL.
+  Measured on the phone (1100 MHz): plasma's VM fill 48-56 ms a frame
+  -> 12.4 ms (4x; the app at 60 frames a second), 12 methods, 8 KB of
+  code, compiled in 1.9 ms; a system app's 11 framework methods, 7 KB,
+  2-7 ms at its start. The bench unchanged (its loops call): calls are
+  next, then `new`, strings.

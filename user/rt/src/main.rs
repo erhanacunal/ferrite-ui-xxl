@@ -11,6 +11,7 @@
 
 extern crate alloc;
 
+mod code;
 mod heap;
 mod http;
 mod native;
@@ -257,6 +258,13 @@ fn main() -> i32 {
     vm.shares = Some(&shares::KERNEL);
     (vm.screen, vm.density) = (boot.screen, boot.density);
     vm.now = ferrite_sys::time_us();
+    // its loops compiled (`vm.aot`, docs/aot.md): `sdiv` on the A15 (whose virtualization
+    // extensions bring it), not on the A9
+    if CLIENT.setting("vm.aot").as_deref() == Some("on") {
+        let t = ferrite_sys::time_us();
+        let (n, bytes) = vm.compile(&code::CODE, cfg!(target_feature = "virtualization"));
+        println!("{}: {n} methods compiled, {bytes} bytes in {} us", boot.app, ferrite_sys::time_us() - t);
+    }
     if let Err(f) = vm.start() {
         let text = vm.fault_text(f);
         end(text, vm.steps);

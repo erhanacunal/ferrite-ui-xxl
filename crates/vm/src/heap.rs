@@ -71,6 +71,17 @@ impl Heap {
         }
     }
 
+    /// Where the handle table and the arena are now, and the table's length: compiled code
+    /// reads them in place (`aot`), until anything that may move them.
+    #[cfg(all(feature = "aot", target_arch = "arm"))]
+    pub(crate) fn raw(&self) -> (usize, u32, usize) {
+        (
+            self.table.as_ptr() as usize,
+            self.table.len() as u32,
+            self.arena.as_ptr() as usize,
+        )
+    }
+
     pub fn stats(&self) -> Stats {
         Stats {
             used_words: self.top,

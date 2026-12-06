@@ -607,6 +607,9 @@ pub(crate) struct Rt {
     pub(crate) flags: u16,
 }
 
+/// `Rt::flags`' own bit, past the module's: the method has compiled code (`aot`).
+pub(crate) const COMPILED: u16 = 1 << 15;
+
 impl Rt {
     #[inline(always)]
     pub(crate) fn is(&self, flag: u16) -> bool {
@@ -765,6 +768,9 @@ pub struct Vm {
     /// what `call.virt` / `call.iface` found, by receiver class and
     /// method (`tc::Dispatch`)
     dispatch: tc::Dispatch,
+    /// compiled code (`Vm::compile`)
+    #[cfg(all(feature = "aot", target_arch = "arm"))]
+    aot: aot::State,
     /// per-opcode counts and time, when a clock is set
     #[cfg(feature = "prof")]
     pub prof: Prof,
@@ -926,6 +932,8 @@ impl Vm {
             tc_exit: tc::Exit::Done,
             tc_left: 0,
             dispatch: tc::Dispatch::new(),
+            #[cfg(all(feature = "aot", target_arch = "arm"))]
+            aot: aot::State::default(),
             #[cfg(feature = "prof")]
             prof: Prof::new(),
         }
@@ -2199,7 +2207,12 @@ impl Vm {
                 } else {
                     u64::MAX
                 };
-                match tc::run(self, left.min(tc::BUDGET as u64) as u32) {
+                let budget = left.min(tc::BUDGET as u64) as u32;
+                #[cfg(all(feature = "aot", target_arch = "arm"))]
+                let exit = aot::run(self, budget).unwrap_or_else(|| tc::run(self, budget));
+                #[cfg(not(all(feature = "aot", target_arch = "arm")))]
+                let exit = tc::run(self, budget);
+                match exit {
                     tc::Exit::Done => return Ok(true),
                     tc::Exit::Budget if self.stop.is_some_and(|f| f()) => {
                         return Err(Fault::Stopped);

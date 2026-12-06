@@ -177,6 +177,44 @@ fn load(modules: Vec<Module>) -> Result<Program, LoadError> {
     Ok(prog)
 }
 
+/// Executable memory on ARM Linux (the tests under `qemu-arm`): pages mapped, written,
+/// made runnable.
+#[cfg(all(target_arch = "arm", feature = "aot"))]
+mod code_mem {
+    use core::ffi::c_void;
+    unsafe extern "C" {
+        fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i32) -> *mut c_void;
+        fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+        fn __clear_cache(start: *mut c_void, end: *mut c_void);
+    }
+    const READ: i32 = 1;
+    const WRITE: i32 = 2;
+    const EXEC: i32 = 4;
+    const PRIVATE: i32 = 2;
+    const ANONYMOUS: i32 = 0x20;
+
+    pub struct Mem;
+
+    impl ferrite_vm::aot::CodeMem for Mem {
+        fn place(&self, code: &[u8]) -> Option<*const u8> {
+            let len = code.len().div_ceil(4096) * 4096;
+            // SAFETY: fresh pages, this one's until made runnable
+            unsafe {
+                let p = mmap(core::ptr::null_mut(), len, READ | WRITE, PRIVATE | ANONYMOUS, -1, 0);
+                if p as isize == -1 {
+                    return None;
+                }
+                core::ptr::copy_nonoverlapping(code.as_ptr(), p as *mut u8, code.len());
+                if mprotect(p, len, READ | EXEC) != 0 {
+                    return None;
+                }
+                __clear_cache(p, (p as *mut u8).add(len) as *mut c_void);
+                Some(p as *const u8)
+            }
+        }
+    }
+}
+
 /// Run `modules` both ways: threaded dispatch and every instruction in
 /// `Vm::step` (the reference) must agree on the output, the fault and where,
 /// the instruction count and the heap. The threaded run is returned.
@@ -198,7 +236,8 @@ fn run_both(modules: Vec<Module>, limits: Limits) -> (Rec, Result<(), FaultAt>, 
         assert!(base.write(7, "test") == image, "the image read back");
         base
     };
-    let go_on = |base: Option<&std::sync::Arc<Base>>, threaded: bool, slice: Option<u64>| {
+    // `compiled`: the methods `Vm::compile` takes run as ARM code (on ARM, feature `aot`)
+    let go_with = |base: Option<&std::sync::Arc<Base>>, threaded: bool, slice: Option<u64>, compiled: bool| {
         let (mut prog, mods) = match base {
             Some(b) => (Program::on(b), app),
             None => (Program::new(), &bytes[..]),
@@ -209,6 +248,12 @@ fn run_both(modules: Vec<Module>, limits: Limits) -> (Rec, Result<(), FaultAt>, 
         }
         let mut vm = Vm::new(prog, limits);
         vm.threaded = threaded;
+        #[cfg(all(target_arch = "arm", feature = "aot"))]
+        if compiled {
+            vm.compile(&code_mem::Mem, true);
+        }
+        #[cfg(not(all(target_arch = "arm", feature = "aot")))]
+        let _ = compiled;
         let mut host = Rec::default();
         let r = match slice {
             None => vm.run_main(&mut host),
@@ -225,13 +270,25 @@ fn run_both(modules: Vec<Module>, limits: Limits) -> (Rec, Result<(), FaultAt>, 
         };
         (host, r, vm)
     };
+    let go_on = |base: Option<&std::sync::Arc<Base>>, threaded: bool, slice: Option<u64>| {
+        go_with(base, threaded, slice, false)
+    };
     let go = |threaded: bool, slice: Option<u64>| go_on(None, threaded, slice);
     let (h0, r0, v0) = go(false, None);
     let (h1, r1, v1) = go(true, None);
     let (h2, r2, v2) = go(true, Some(37));
     let (h3, r3, v3) = go(false, Some(37));
     let (h4, r4, v4) = go_on(Some(&base), true, None);
-    for (h, r, v) in [(&h1, &r1, &v1), (&h2, &r2, &v2), (&h3, &r3, &v3), (&h4, &r4, &v4)] {
+    let (h5, r5, v5) = go_with(None, true, None, true);
+    let (h6, r6, v6) = go_with(None, true, Some(37), true);
+    for (h, r, v) in [
+        (&h1, &r1, &v1),
+        (&h2, &r2, &v2),
+        (&h3, &r3, &v3),
+        (&h4, &r4, &v4),
+        (&h5, &r5, &v5),
+        (&h6, &r6, &v6),
+    ] {
         assert_eq!((&h0.out, &h0.log), (&h.out, &h.log), "output");
         assert_eq!(&r0, r, "fault");
         assert_eq!(v0.steps, v.steps, "instructions");
@@ -6058,4 +6115,91 @@ fn binder_local() {
             "services false true",
         ]
     );
+}
+
+/// Loops compiled to ARM (docs/aot.md): the methods are taken, and what they do, their faults
+/// (thrown out of compiled code, caught in it) and their budget's ends (`run_both`'s slices of
+/// 37) agree with the interpreter's.
+#[cfg(all(target_arch = "arm", feature = "aot"))]
+#[test]
+fn loops_run_compiled() {
+    let src = "
+        class Box { public int v; }
+        class Program {
+            int Sum(int[] a, int n) {
+                int s = 0;
+                for (int i = 0; i < n; i++) { s += a[i] * 3 - (a[i] >> 1) + (a[i] >>> 28); }
+                return s;
+            }
+            int Mix(int x, int n) {
+                int h = x;
+                for (int i = 0; i < n; i++) {
+                    h = h * 31 + i; h = h ^ (h >>> 7); h = h << (i + 30); h = h >> (i - 3);
+                    h += h / (i + 1); h -= h % 7; h = h * -1000; h = h / -1;
+                    if (h == -2147483648) { h = h / -1 + 5; }
+                    h = ~h & 0x7fff00ff | (i ^ 3);
+                }
+                return h;
+            }
+            int Divide(int n) {
+                int s = 0;
+                for (int i = 3; i > -n; i--) { s += 100 / i + 100 % i; }
+                return s;
+            }
+            int Floats(int n) {
+                float f = 0.5;
+                float z = 0;
+                float nan = z / z;
+                int c = 0;
+                for (int i = 0; i < n; i++) {
+                    f = f * 1.5 - (float)i / 3 + -f / 4;
+                    if (nan < f) c += 1;
+                    if (nan == nan) c += 10;
+                    if (nan != nan) c += 100;
+                    if (f >= nan) c += 1000;
+                    if (f > 2) c += 10000;
+                    c += (int)(f * 1000);
+                }
+                return c + (int)(f * 1e30) + (int)nan + (int)(-f * 1e30);
+            }
+            int Bump(Box b, int n) {
+                for (int i = 0; i < n; i++) { b.v += i; }
+                return b.v;
+            }
+            int Fill(int[] a) {
+                int k = 0;
+                for (int i = 0; i <= a.Length; i++) { a[i] = i * i; k = i; }
+                return k;
+            }
+            int Caught(int[] a) {
+                int s = 0;
+                for (int i = 0; i < 6; i++) {
+                    try { s += a[i]; } catch (IndexOutOfRangeException) { s = -s; }
+                }
+                return s;
+            }
+            void Main() {
+                int[] a = new int[50];
+                for (int i = 0; i < 50; i++) { a[i] = i * 7919 - 100000; }
+                Debug.Print(Sum(a, 50));
+                Debug.Print(Mix(12345, 40));
+                try { Debug.Print(Divide(2)); } catch (DivideByZeroException) { Debug.Print(-1); }
+                Debug.Print(Divide(0));
+                Debug.Print(Floats(30));
+                Box b = new Box();
+                Debug.Print(Bump(b, 100));
+                try { Debug.Print(Bump(null, 3)); } catch (NullReferenceException) { Debug.Print(-2); }
+                try { Debug.Print(Fill(new int[4])); } catch (IndexOutOfRangeException) { Debug.Print(-3); }
+                Debug.Print(Caught(new int[3]));
+            }
+        }";
+    // every loop but `Main`'s (it prints, calls) is taken
+    let app = build_app(src, &[framework()]).unwrap();
+    let mut vm = Vm::new(load(vec![framework(), app]).unwrap(), Limits::default());
+    let (taken, _) = vm.compile(&code_mem::Mem, true);
+    assert!(taken >= 7, "{taken} compiled");
+    let out = run(src);
+    assert_eq!(out.len(), 9, "{out:?}");
+    assert_eq!(out[2], -1);
+    assert_eq!(&out[5..8], &[4950, -2, -3]);
 }
