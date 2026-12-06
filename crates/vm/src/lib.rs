@@ -591,6 +591,9 @@ struct Frame {
     end: u32,
     /// where its result goes in `regs` (the caller's `dst`), or `NO_RET`
     ret_to: u32,
+    /// called by compiled code: where its return goes on in it (the value in r0,
+    /// `ret_to` not written), else 0
+    back: u32,
 }
 
 /// `Frame::ret_to` of a frame whose result isn't kept in a register (an
@@ -1741,6 +1744,7 @@ impl Vm {
             base: base as u32,
             end: (base + n) as u32,
             ret_to,
+            back: 0,
         });
     }
 

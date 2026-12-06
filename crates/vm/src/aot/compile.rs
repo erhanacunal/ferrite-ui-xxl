@@ -98,7 +98,8 @@ const FRAME_PC: i32 = 4;
 const FRAME_BASE: i32 = 8;
 const FRAME_END: i32 = 12;
 const FRAME_RET_TO: i32 = 16;
-const FRAME_SIZE: i32 = 20;
+const FRAME_BACK: i32 = 20;
+const FRAME_SIZE: i32 = 24;
 
 /// Why the code left (the stub's result): `SLOW`, `BUDGET` at `exit_pc` of the top frame;
 /// `DONE`: a return reached `depth` (its value `ret`); `AGAIN`: a return to a caller
@@ -202,6 +203,18 @@ pub fn kind(o: u8) -> Kind {
 }
 
 /// Whether `code` is whole instructions (the loader's: always).
+/// How many `call.virt` / `call.iface` the code has: each a cache of four words
+/// (`compile`'s `caches`).
+pub fn sites(code: &[u8]) -> usize {
+    let mut pc = 0;
+    let mut n = 0;
+    while let Some(len) = op::len(code, pc) {
+        n += matches!(code[pc], op::CALL_VIRT | op::CALL_IFACE) as usize;
+        pc += len;
+    }
+    n
+}
+
 pub fn takes_all(code: &[u8]) -> bool {
     let mut pc = 0;
     while pc < code.len() {
@@ -214,8 +227,11 @@ pub fn takes_all(code: &[u8]) -> bool {
 }
 
 /// Method code `code` compiled, or `None` when it has an opcode the compiler doesn't take.
-/// `method`: its index (a helper's argument); `is_static(m)`: method `m` has no receiver (a
-/// call to another checks it isn't null).
+/// `method`: its index (a helper's argument); `callee(m)`: whether method `m` has no receiver
+/// (a call to another checks it isn't null), and its register count. `caches`: the address
+/// of `sites(code)` sets of four words, each the class last seen at a `call.virt` /
+/// `call.iface` (in order), its target, the target's code and register count, the class
+/// `u32::MAX` at first; the code reads and writes them.
 ///
 /// At a branch's target the code assumes what the way there from furthest down holds (a
 /// loop's back edge, the end of its body where its test is first: the way taken each
@@ -227,7 +243,8 @@ pub fn compile(
     code: &[u8],
     method: usize,
     opts: Options,
-    is_static: &dyn Fn(usize) -> bool,
+    callee: &dyn Fn(usize) -> (bool, u32),
+    caches: u32,
 ) -> Option<Code> {
     // the instruction starts (the loader checked the code: whole, its branch targets starts)
     let mut starts = Vec::new();
@@ -245,7 +262,7 @@ pub fn compile(
         .map(|t| joins[t].then(State::default))
         .collect();
     for round in 1..=ROUNDS {
-        let mut c = Compiler::new(code, method, opts, is_static, &entry, &starts);
+        let mut c = Compiler::new(code, method, opts, callee, caches, &entry, &starts);
         for &pc in &starts {
             c.start(pc, joins[pc]);
             c.instruction(pc);
@@ -396,7 +413,9 @@ struct Compiler<'a> {
     code: &'a [u8],
     method: usize,
     opts: Options,
-    is_static: &'a dyn Fn(usize) -> bool,
+    callee: &'a dyn Fn(usize) -> (bool, u32),
+    /// the next `call.virt` / `call.iface`'s cache (`compile`'s `caches`)
+    cache: u32,
     /// the method's exits that don't depend on where
     done: Label,
     again: Label,
@@ -431,7 +450,8 @@ impl<'a> Compiler<'a> {
         code: &'a [u8],
         method: usize,
         opts: Options,
-        is_static: &'a dyn Fn(usize) -> bool,
+        callee: &'a dyn Fn(usize) -> (bool, u32),
+        cache: u32,
         entry: &'a [Option<State>],
         starts: &[usize],
     ) -> Self {
@@ -446,7 +466,8 @@ impl<'a> Compiler<'a> {
             code,
             method,
             opts,
-            is_static,
+            callee,
+            cache,
             done,
             again,
             at,
@@ -1137,8 +1158,15 @@ impl<'a> Compiler<'a> {
             op::CALL..=op::CALL_IFACE => {
                 self.flush();
                 self.call(pc, o);
-                // what follows is entered by the return (its way in)
+                // a compiled return comes back here, the value in r0, nothing held; another
+                // enters what follows by its way in (the value in the frame)
                 self.forget_all();
+                let dst = self.byte(pc, 3);
+                if dst != op::NO_REG {
+                    let i = self.dst(dst);
+                    self.a.mov(POOL[i], R0);
+                    self.set(dst, i);
+                }
             }
             _ => unreachable!("not Kind::Code: {o:#x}"),
         }
@@ -1264,9 +1292,9 @@ impl<'a> Compiler<'a> {
     /// r1 = the address of frame r2 (r3, r12 taken).
     fn frame_at(&mut self) {
         self.a.ldr(R3, R4, FRAMES);
-        // r2 * 20
-        self.a.add(R1, R2, Op2::Shifted(R2, Shift::Lsl, 2));
-        self.a.add(R1, R3, Op2::Shifted(R1, Shift::Lsl, 2));
+        // r2 * 24
+        self.a.add(R1, R2, Op2::Shifted(R2, Shift::Lsl, 1));
+        self.a.add(R1, R3, Op2::Shifted(R1, Shift::Lsl, 3));
     }
 
     /// A call (as `tc::call`): the callee's method into r11, checked, then its frame pushed
@@ -1277,21 +1305,45 @@ impl<'a> Compiler<'a> {
         let method = self.u16(pc, 1);
         let (dst, argc) = (self.byte(pc, 3), self.byte(pc, 4) as usize);
         let next_pc = pc + 5 + argc;
+        // the callee's register count, when the call names the callee (else in r10, or
+        // `METHOD_REGS`')
+        let mut regs = None;
+        let mut in_r10 = false;
         if o == op::CALL {
-            if !(self.is_static)(method) && argc > 0 {
+            let (is_static, n) = (self.callee)(method);
+            if !is_static && argc > 0 {
                 self.ld(R0, pc, 5);
                 self.a.cmp(R0, Op2::Imm(0));
                 self.a.b_if(Cond::Eq, slow);
             }
             self.a.mov32(R11, method as u32);
+            if n as usize >= argc {
+                regs = Some(n as usize);
+            }
+            self.entry(slow);
         } else {
-            // the target, `tc::lookup`'s (a null receiver, none: u32::MAX)
+            let cache = self.cache;
+            self.cache += 16;
             if argc == 0 {
                 self.a.b(slow);
                 return;
             }
+            // the receiver's class (r6) as the one last seen here: its target, its code,
+            // its register count; else `tc::lookup`'s (none: u32::MAX), kept (r6, r7: kept
+            // across the calls)
+            self.ld(R0, pc, 5);
+            self.check(slow, R0, R1, false);
+            self.a.ldr(R6, R1, CLASS);
+            self.a.mov32(R7, cache);
+            self.a.ldr(R3, R7, 0);
+            self.a.cmp(R3, R6);
+            let found = self.a.label();
+            self.a.ldr(R11, R7, 4);
+            self.a.ldr(R12, R7, 8);
+            self.a.ldr(R10, R7, 12);
+            self.a.b_if(Cond::Eq, found);
+            self.a.mov(R1, R0);
             self.a.ldr(R0, R4, VM);
-            self.ld(R1, pc, 5);
             self.a.mov32(R2, method as u32);
             let kind = if o == op::CALL_VIRT { 0 } else { 1 };
             self.a.mov32(R3, argc as u32 | kind << 8);
@@ -1300,20 +1352,16 @@ impl<'a> Compiler<'a> {
             self.a.cmn(R0, Op2::Imm(1));
             self.a.b_if(Cond::Eq, slow);
             self.a.mov(R11, R0);
+            self.entry(slow);
+            self.a.ldr(R10, R4, METHOD_REGS);
+            self.a.ldr_idx(R10, R10, R11, 2);
+            self.a.str(R6, R7, 0);
+            self.a.str(R11, R7, 4);
+            self.a.str(R12, R7, 8);
+            self.a.str(R10, R7, 12);
+            self.a.bind(found);
+            in_r10 = true;
         }
-        // its code; none yet: compiled now (none at all: a native)
-        let have = self.a.label();
-        self.a.ldr(R12, R4, ENTRIES);
-        self.a.ldr_idx(R12, R12, R11, 2);
-        self.a.cmp(R12, Op2::Imm(0));
-        self.a.b_if(Cond::Ne, have);
-        self.a.ldr(R0, R4, VM);
-        self.a.mov(R1, R11);
-        self.a.ldr(R12, R4, COMPILE);
-        self.a.blx(R12);
-        self.a.movs(R12, R0);
-        self.a.b_if(Cond::Eq, slow);
-        self.a.bind(have);
         // room for a frame
         self.a.ldr(R2, R4, NFRAMES);
         self.a.ldr(R3, R4, MAX_FRAMES);
@@ -1322,8 +1370,14 @@ impl<'a> Compiler<'a> {
         self.frame_at();
         // r0: its registers' start, the caller's end; r10: their end
         self.a.ldr(R0, R1, FRAME_END - FRAME_SIZE);
-        self.a.ldr(R10, R4, METHOD_REGS);
-        self.a.ldr_idx(R10, R10, R11, 2);
+        match regs {
+            Some(n) => self.a.mov32(R10, n as u32),
+            None if in_r10 => {}
+            None => {
+                self.a.ldr(R10, R4, METHOD_REGS);
+                self.a.ldr_idx(R10, R10, R11, 2);
+            }
+        }
         self.a.add(R10, R0, R10);
         self.a.ldr(R3, R4, REGS_LEN);
         self.a.cmp(R10, R3);
@@ -1349,23 +1403,52 @@ impl<'a> Compiler<'a> {
         self.a.ldr(R3, R4, REGS);
         self.a.add(R3, R3, Op2::Shifted(R0, Shift::Lsl, 2));
         for i in 0..argc {
-            self.ld(R1, pc, 5 + i);
-            self.a.str(R1, R3, 4 * i as i32);
+            self.ld(R2, pc, 5 + i);
+            self.a.str(R2, R3, 4 * i as i32);
         }
-        self.a.ldr(R1, R4, REGS);
-        self.a.add(R1, R1, Op2::Shifted(R10, Shift::Lsl, 2));
-        self.a.add(R2, R3, Op2::Imm(4 * argc as u32));
         self.a.mov(R0, Op2::Imm(0));
-        let (zero, zeroed) = (self.a.label(), self.a.label());
-        self.a.bind(zero);
-        self.a.cmp(R2, R1);
-        self.a.b_if(Cond::Hs, zeroed);
-        self.a.str(R0, R2, 0);
-        self.a.add(R2, R2, Op2::Imm(4));
-        self.a.b(zero);
-        self.a.bind(zeroed);
+        match regs {
+            Some(n) if n - argc <= 16 => {
+                for i in argc..n {
+                    self.a.str(R0, R3, 4 * i as i32);
+                }
+            }
+            _ => {
+                self.a.ldr(R2, R4, REGS);
+                self.a.add(R10, R2, Op2::Shifted(R10, Shift::Lsl, 2));
+                self.a.add(R2, R3, Op2::Imm(4 * argc as u32));
+                let (zero, zeroed) = (self.a.label(), self.a.label());
+                self.a.bind(zero);
+                self.a.cmp(R2, R10);
+                self.a.b_if(Cond::Hs, zeroed);
+                self.a.str(R0, R2, 0);
+                self.a.add(R2, R2, Op2::Imm(4));
+                self.a.b(zero);
+                self.a.bind(zeroed);
+            }
+        }
         self.a.mov(R5, R3);
+        // a compiled return comes back right after the jump, its value in r0 (`ret`): the
+        // pc reads 8 ahead, so past `str` and `bx`
+        self.a.add(R3, PC, Op2::Imm(4));
+        self.a.str(R3, R1, FRAME_BACK);
         self.a.bx(R12);
+    }
+
+    /// Method r11's code into r12; none yet: compiled now (none at all, a native: `slow`).
+    fn entry(&mut self, slow: Label) {
+        let have = self.a.label();
+        self.a.ldr(R12, R4, ENTRIES);
+        self.a.ldr_idx(R12, R12, R11, 2);
+        self.a.cmp(R12, Op2::Imm(0));
+        self.a.b_if(Cond::Ne, have);
+        self.a.ldr(R0, R4, VM);
+        self.a.mov(R1, R11);
+        self.a.ldr(R12, R4, COMPILE);
+        self.a.blx(R12);
+        self.a.movs(R12, R0);
+        self.a.b_if(Cond::Eq, slow);
+        self.a.bind(have);
     }
 
     /// A return (as `tc`'s `leave!`): the frame popped, the value where the call said, on
@@ -1386,6 +1469,16 @@ impl<'a> Compiler<'a> {
         let done = self.done;
         self.a.b_if(Cond::Eq, done);
         self.frame_at();
+        // called by compiled code: back to it, the value in r0 (its `call` keeps it)
+        let back = self.a.label();
+        self.a.ldr(R12, R1, FRAME_BACK);
+        self.a.cmp(R12, Op2::Imm(0));
+        self.a.b_if(Cond::Eq, back);
+        self.a.ldr(R10, R1, FRAME_BASE - FRAME_SIZE);
+        self.a.ldr(R11, R4, REGS);
+        self.a.add(R5, R11, Op2::Shifted(R10, Shift::Lsl, 2));
+        self.a.bx(R12);
+        self.a.bind(back);
         if value {
             let kept = self.a.label();
             self.a.ldr(R10, R1, FRAME_RET_TO);

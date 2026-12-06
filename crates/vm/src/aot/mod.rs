@@ -39,7 +39,7 @@ pub(crate) struct State {
     entries: Vec<u32>,
     resumes: Vec<u32>,
     method_regs: Vec<u32>,
-    /// the resume tables (`resumes`' addresses are theirs)
+    /// the resume tables (`resumes`' addresses are theirs), the calls' caches
     tables: Vec<Box<[u32]>>,
     /// methods compiled, their code's bytes
     pub(crate) compiled: (usize, usize),
@@ -142,14 +142,17 @@ impl crate::Vm {
             return false;
         }
         let statics: &[crate::Rt] = &self.rt;
-        let is_static = |i: usize| {
-            statics
-                .get(i)
-                .is_some_and(|r| r.is(ferrite_format::module::flags::STATIC))
+        let callee = |i: usize| match statics.get(i) {
+            Some(r) => (r.is(ferrite_format::module::flags::STATIC), r.regs as u32),
+            None => (false, 0),
         };
         // SAFETY: a method index
         let code = &unsafe { self.prog.methods.sealed(m) }.code;
-        let placed = compile::compile(code, m, opts, &is_static)
+        // its calls' caches, as long as the code (a boxed slice's address stays)
+        let caches: Box<[u32]> = (0..4 * compile::sites(code))
+            .map(|i| if i % 4 == 0 { u32::MAX } else { 0 })
+            .collect();
+        let placed = compile::compile(code, m, opts, &callee, caches.as_ptr() as u32)
             .and_then(|c| Some((mem.place(&c.bytes)?, c)));
         let Some((at, c)) = placed else {
             self.rt[m].flags &= !crate::COMPILED;
@@ -161,6 +164,7 @@ impl crate::Vm {
         // (a boxed slice's address stays when it moves into `tables`)
         s.resumes[m] = resume.as_ptr() as u32;
         s.tables.push(resume);
+        s.tables.push(caches);
         s.compiled = (s.compiled.0 + 1, s.compiled.1 + c.bytes.len());
         true
     }

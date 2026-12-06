@@ -749,6 +749,7 @@ fn call<const KIND: u8>(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
             base: callee_base as u32,
             end: need as u32,
             ret_to,
+            back: 0,
         });
         vm.frames.set_len(depth + 1);
     }

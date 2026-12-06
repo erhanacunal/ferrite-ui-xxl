@@ -510,6 +510,30 @@ fn inheritance_fields_methods_and_base_constructor() {
 }
 
 #[test]
+fn a_virtual_call_site_meeting_several_classes() {
+    // one `call.virt` in a loop seeing classes in turn, again and again, and a null
+    let out = run("
+        class Shape { public virtual int Area(int k) { return k; } }
+        class Square : Shape { public int s = 3; public override int Area(int k) { return s * s + k; } }
+        class Wide : Square { public override int Area(int k) { return 2 * s * s + k; } }
+        class Program {
+            void Main() {
+                Shape[] all = new Shape[] { new Shape(), new Square(), new Square(), new Wide(), new Shape(), new Wide() };
+                int sum = 0;
+                for (int round = 0; round < 50; round++) {
+                    for (int i = 0; i < all.Length; i++) { sum = sum + all[(i + round) % all.Length].Area(i); }
+                }
+                Debug.Print(sum);
+                Shape none = null;
+                try { all[2] = none; for (int i = 0; i < 3; i++) { sum = sum + all[i].Area(1); } }
+                catch (NullReferenceException) { Debug.Print(sum); }
+            }
+        }");
+    // each round: the k's 0..5 (15) and the areas 9 + 9 + 18 + 18 (54); then 1 and 10
+    assert_eq!(out, vec![50 * 15 + 50 * 54, 50 * 15 + 50 * 54 + 1 + 10]);
+}
+
+#[test]
 fn static_methods_and_recursion() {
     let out = run("
         class MathX { public static int Fact(int n) { return n <= 1 ? 1 : n * Fact(n - 1); } }

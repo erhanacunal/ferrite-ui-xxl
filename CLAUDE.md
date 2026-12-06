@@ -187,7 +187,9 @@ Working branch: `main`.
   an exit, a helper, a call, `State::dirty`), across branches too (a
   target assumes what its furthest-down way holds, the method compiled
   again for it, `ROUNDS`; other ways through a `fixup`), a resume's way
-  in (`pad`) loading them; every uncommon case an exit to
+  in (`pad`) loading them; a compiled call's frame keeps where its
+  return goes on (`Frame::back`: the value in r0), a `call.virt` /
+  `call.iface` its last class's target and code (`sites`); every uncommon case an exit to
   `step`; the loops compiled as
   they first run, what compiled code calls as it first calls it, into a
   host's `CodeMem` (`user/rt`'s `code.rs`, setting `vm.aot`); feature

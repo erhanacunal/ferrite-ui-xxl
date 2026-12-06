@@ -370,3 +370,18 @@ Because nothing moves under compiled code, these need no new GC support:
   (`fget`); `fneg` a `vneg`. The core pool keeps the ints and blocks.
   On the phone plasma's fill 3.56 -> 2.31 ms a frame (the native's
   1 ms).
+- 2026-12-06: calls. A frame pushed by compiled code keeps where its
+  return goes on in it (`Frame::back`): a compiled `ret` jumps there with
+  the value in r0 (the caller makes it its register's, `ret_to` not
+  written), instead of finding the caller's resume entry through
+  `ENTRIES` / `RESUMES` / its pc; a frame another pushes has 0, the way
+  it was. A `call` names its callee's register count (`compile`'s
+  `callee`): its registers zeroed by as many stores, no loop. Each
+  `call.virt` / `call.iface` keeps the class it last saw, its target, the
+  target's code and register count (four words a site, `sites`, beside
+  the resume table): the same class, no `dispatch` call. On the phone
+  (1M calls): a static call 53 -> 46 ns, an instance one 50, a virtual
+  one 105 -> 90 (its cache hits: one miss in 100000 under qemu; what
+  still costs it the 40 ns over an instance call isn't found yet: ten
+  instructions more, the receiver's checked block and the cache's
+  loads).
