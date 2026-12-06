@@ -136,7 +136,7 @@ them (an exit, a call, a helper).
 ### Entering and leaving
 
 `Rt` gets `entry: *const u8` (null: not compiled) and a **resume table**:
-dense, a `u32` offset in the code per word of the method's bytecode (an
+dense, a `u32` offset in the code per byte of the method's bytecode (an
 instruction's start: its code; inside an instruction: unused). Almost
 every instruction can exit (`getf` on a null), and the interpreter may
 hand over at any one, so a sparse table would hold nearly all of them
@@ -198,7 +198,8 @@ Because nothing moves under compiled code, these need no new GC support:
 0. **Measure first.** Done on the phone (2026-12-06): "What it is for"
    above.
 1. **Assembler** (`crates/vm/src/aot/asm.rs`): A32 + VFP encodings the
-   compiler uses, labels and fixups, a literal pool. Unit tests against
+   compiler uses, labels and fixups; constants by `movw` / `movt` (no
+   literal pool). Unit tests against
    encodings from `arm-none-eabi-as` (in the tests as bytes). Host only.
 2. **Code memory** (`aot::CodeMem`, the host's): memory to write, then
    made executable. `user/rt`: `MAP` + `PROTECT EXEC`.
@@ -255,4 +256,9 @@ Because nothing moves under compiled code, these need no new GC support:
 
 ## Progress
 
-(Nothing yet.)
+- 2026-12-06: step 0 (the phone, above); step 1, the assembler
+  (`aot::asm`): data processing with every operand form, `mul` / `mls` /
+  `sdiv`, `movw` / `movt` (`mov32`), word / byte / halfword / signed
+  loads and stores, `push` / `pop`, `b` / `bl` to labels, `bx` / `blx`,
+  the single-precision VFP the opcodes need; 54 encodings checked
+  against GNU as'.

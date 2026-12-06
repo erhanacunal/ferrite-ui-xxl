@@ -13,6 +13,7 @@ extern crate alloc;
 pub mod heap;
 pub mod hosted;
 mod binder;
+pub mod aot;
 pub mod memory;
 mod image;
 mod inline;
