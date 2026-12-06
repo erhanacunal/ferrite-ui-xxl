@@ -105,21 +105,23 @@ From [exynos-4412-rs](https://github.com/erhanacunal/exynos-4412-rs) (see
 4. **Format USERDATA** (once). USERDATA (p10) must hold ferrite's ext4.
    Installed apps, app data and settings live under `xxl/` on it, and
    `uart_boot` boots `ferrite/ferrite.bin` from it. On a new tablet it still
-   holds Linux's root file system, and xxl's firmware won't use it then. For
-   now ferrite-ui-xl formats it:
-   1. Build [ferrite-ui-xl](https://github.com/erhanacunal/ferrite-ui-xl)'s
-      firmware with its `.\exynos4412.ps1`, and run it once from RAM with
-      `httpboot.py --host <tablet> --wait 30 ferrite.bin`. Until USERDATA is
-      formatted, it takes its WiFi settings from CACHE's `SYSTEM/`, as
-      `uart_boot` does.
-   2. Ask it to format:
-      `curl -X POST http://<tablet>/api/storage/migrate`. This erases
-      USERDATA, makes the ext4 and copies `FERRITE/` and `SYSTEM/` from CACHE
-      onto it, so the WiFi settings come along. It takes a few seconds.
-      `GET /api/storage` then shows `medium=USERDATA`.
-   3. Restart the tablet. From then on `uart_boot` reads USERDATA first and
-      falls back to CACHE only when USERDATA holds no ext4. Then install xxl's
-      firmware as described below.
+   holds Linux's root file system. xxl's firmware leaves that alone until
+   asked, and meanwhile reads its WiFi settings from CACHE's `SYSTEM/`, as
+   `uart_boot` does:
+   1. Build xxl's firmware (`.\exynos4412.ps1`) and save it on CACHE as the
+      one to boot: `httpboot.py --host <tablet> --wait 30 --save ferrite.bin`
+      (`uart_boot` saves it as `FERRITE/FERRITE.BIN` and starts it).
+   2. `curl http://<tablet>/api/storage` says what USERDATA holds.
+   3. Ask the firmware to format it:
+      `curl -X POST "http://<tablet>/api/storage/format?confirm=erase"`.
+      Everything on USERDATA is lost. The firmware makes ferrite's ext4
+      (label `ferrite`), mounts it and copies CACHE's `FERRITE/` (the
+      firmware) and `SYSTEM/` (the WiFi settings) onto it. It takes a few
+      seconds and answers with a report. `GET /api/storage` then shows
+      `medium=USERDATA`. A USERDATA that already holds ferrite's file system
+      is never formatted.
+   4. Restart the tablet (`POST /api/restart`). From then on `uart_boot`
+      reads USERDATA first, and boots the firmware from there.
 
 ### Phone (Galaxy S4, GT-I9500)
 

@@ -356,7 +356,14 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   `storage.rs` (USERDATA ext4: `xxl/packages/<id>.frx`, `xxl/boot.txt`,
   the apps' own files in `xxl/data/<id>/` (`bsp/common/process.rs`'s
   `BoardFiles`);
-  `system/` WiFi files shared with uart_boot and ferrite-ui-xl), `net.rs`
+  `system/` WiFi files shared with uart_boot and ferrite-ui-xl; mounted
+  only when its label is `ferrite`; a USERDATA with no file system or
+  another's ext4 is kept aside, CACHE's `SYSTEM/` (FAT32, the HAL's `fat`)
+  standing in for `system/` (`files::STAND_IN`) so the WiFi comes up,
+  until `POST /api/storage/format?confirm=erase` (`storage::format`:
+  ferrite's ext4, CACHE's `FERRITE/` and `SYSTEM/` copied onto it; never
+  one of ours that failed to mount; the phone refuses); `GET
+  /api/storage`), `net.rs`
   (CPU3: WiFi + the HTTP API, table in its header; `wifi_task` scans,
   joins, leaves as Settings asks: `net::scan` / `connect` / `forget`,
   the network in `system/wifi.txt`; the stack outlives the networks:

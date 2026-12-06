@@ -152,9 +152,8 @@ fn main(_args: BootArgs) -> ! {
         .ok();
     // the sound's output, playing silence (its pop now)
     let sound = audio::init(Max77686::new(pmic_bus), settings::volume());
-    if stored {
-        net::start(Max77686::new(pmic_bus), mct);
-    }
+    // the settings from USERDATA, else CACHE's while it isn't formatted (`storage`)
+    net::start(Max77686::new(pmic_bus), mct);
 
     let boot = storage::read(storage::DIR, storage::BOOT_FILE, 256)
         .map(|b| String::from_utf8_lossy(&b).trim().to_string())

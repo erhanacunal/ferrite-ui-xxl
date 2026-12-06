@@ -12,7 +12,8 @@
 //! - [`DATA`] (`xxl/data/<id>/`): each app's own files (`Ferrite.Files`,
 //!   `BoardFiles` in `process`);
 //! - [`SYSTEM_DIR`] (`system/`): the board's WiFi settings and chip firmware,
-//!   shared with uart_boot (read only here).
+//!   shared with uart_boot (read only here; [`STAND_IN`] while there is no
+//!   file system).
 //!
 //! Files are replaced whole: written as `NAME.new`, renamed over `NAME`,
 //! committed, so a power loss leaves the old file or the new one. The board's
@@ -40,6 +41,11 @@ pub type Fs = Ext4<crate::hal::Blocks>;
 /// The mounted file system (`storage::init` puts it here).
 pub static FS: SpinLock<Option<Box<Fs>>> = SpinLock::new(None);
 
+/// Files [`read`] gives while no file system is mounted: (path as
+/// [`path`] makes it, bytes). The tablet's `storage` puts CACHE's
+/// `SYSTEM/` here while USERDATA isn't formatted, so its WiFi comes up.
+pub static STAND_IN: SpinLock<Vec<(String, Vec<u8>)>> = SpinLock::new(Vec::new());
+
 fn path(dir: &str, name: &str) -> String {
     format!("/{dir}/{name}").to_ascii_lowercase()
 }
@@ -62,7 +68,7 @@ pub fn error_text(e: Option<E>) -> String {
 /// `dir/name` whole, if it is a file of at most `max` bytes.
 pub fn read(dir: &str, name: &str, max: usize) -> Option<Vec<u8>> {
     let at = path(dir, name);
-    with(|fs| {
+    let found = with(|fs| {
         let Some(ino) = fs.lookup(&at)? else {
             return Ok(None);
         };
@@ -74,9 +80,16 @@ pub fn read(dir: &str, name: &str, max: usize) -> Option<Vec<u8>> {
         let n = fs.read_at(ino, 0, &mut buf)?;
         buf.truncate(n);
         Ok(Some(buf))
-    })
-    .ok()
-    .flatten()
+    });
+    match found {
+        Ok(data) => data,
+        Err(None) => STAND_IN
+            .lock()
+            .iter()
+            .find(|(p, d)| *p == at && d.len() <= max)
+            .map(|(_, d)| d.clone()),
+        Err(Some(_)) => None,
+    }
 }
 
 fn ensure_dirs(fs: &mut Fs, dir: &str) -> Result<(), E> {

@@ -96,3 +96,21 @@ pub fn init() -> bool {
         }
     }
 }
+
+/// `GET /api/storage`: where the files are, or that there are none.
+pub fn report() -> alloc::string::String {
+    match usage() {
+        Some((size, free)) => alloc::format!(
+            "medium=USERDATA fs=ext4 size_mib={} free_mib={}\n",
+            size >> 20,
+            free >> 20
+        ),
+        None => "medium=none: USERDATA not mounted (the boot log says why)\n".into(),
+    }
+}
+
+/// `POST /api/storage/format`: not on the phone, whose USERDATA the HAL's
+/// `ext4_test` formats (after the user's key).
+pub fn format() -> Result<alloc::string::String, alloc::string::String> {
+    Err("not on the phone: its USERDATA is formatted by the HAL's ext4_test\n".into())
+}

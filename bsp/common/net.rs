@@ -30,6 +30,8 @@
 //! | `POST /api/front?pid=<n>[&anim=slide\|fade\|scale\|none]` | puts that app's window in front (the window manager's `raise`; default: it slides in) |
 //! | `POST /api/recents` | the recent apps (the apps as cards: a drag scrolls, a tap puts one in front); while they show, back to the app in front |
 //! | `POST /api/boot?app=<id>` | the app to run at boot (`xxl/boot.txt`); empty: the image's |
+//! | `GET /api/storage` | where the files are (`medium=USERDATA fs=ext4 size_mib=… free_mib=…`), or why there are none |
+//! | `POST /api/storage/format?confirm=erase` | the tablet's: makes ferrite's ext4 on a USERDATA that holds none (or one not ferrite's: everything on it lost) and copies CACHE's `FERRITE/` and `SYSTEM/` onto it (`storage::format`); 409 with the report if it refused or failed. Seconds; the phone refuses |
 //! | `GET /api/pstore` | the last report a HAL test left in the pstore (`xxl/pstore.txt`; the phone's) |
 //! | `GET /api/log?from=<position>` | the output since then (`out`); headers `X-Next` (the position after it), `X-Running` (the running pids) |
 //! | `GET /api/setting?key=<key>`, `POST /api/setting?key=<key>&value=<v>` | a setting (`Ferrite.Settings`: `brightness`, `net.dns`, `time.zone`, ...), changed by a POST; `key=value` |
@@ -1617,6 +1619,7 @@ POST /api/send[?pid=N&what=N&arg=N] (the body: the text)\n\
 POST /api/front?pid=N[&anim=slide|fade|scale|none] (an app's window in front)\n\
 POST /api/recents (the recent apps; again: back)\n\
 PUT /api/firmware (a .bin: saved for uart_boot)\n\
+GET /api/storage | POST /api/storage/format?confirm=erase (ferrite's file system on USERDATA: everything on it lost)\n\
 POST /api/gpu?on=0|1[&damage=0|1] (frames by the GPU or in software; damage=0: every tile rendered every frame)\n\
 POST /api/sleep (standby, as the power key's: the WiFi off, the power key wakes the board)\n\
 POST /api/sample?us=N (CPU0 sampled every N us; 0: off) | GET /api/samples (PC, LR pairs)\n";
@@ -1860,6 +1863,21 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
             match r {
                 Ok(()) => text(socket, "200 OK", "saved\n").await,
                 Err(e) => text(socket, "500 Internal Server Error", &format!("{e}\n")).await,
+            }
+        }
+        ("GET", "/api/storage") => text(socket, "200 OK", &storage::report()).await,
+        ("POST", "/api/storage/format") => {
+            if query(q, "confirm") != Some("erase") {
+                return text(
+                    socket,
+                    "400 Bad Request",
+                    "everything on USERDATA is lost: ask with ?confirm=erase\n",
+                )
+                .await;
+            }
+            match storage::format() {
+                Ok(report) => text(socket, "200 OK", &report).await,
+                Err(report) => text(socket, "409 Conflict", &report).await,
             }
         }
         ("POST", "/api/restart") => {

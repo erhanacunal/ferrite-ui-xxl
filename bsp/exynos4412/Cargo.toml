@@ -27,8 +27,9 @@ ferrite-text = { path = "../../crates/text" }
 ferrite-wm = { path = "../../crates/wm" }
 ferrite-audio = { path = "../../crates/audio" }
 ferrite-abi = { path = "../../crates/abi", features = ["msg"] }
-# HAL (MIT): startup, MMU, caches, console, timer, the TLSF heap.
-exynos_4412_rs = { path = "../../vendor/exynos_4412_rs/exynos_4412_rs", features = ["heap", "wifi-net"] }
+# HAL (MIT): startup, MMU, caches, console, timer, the TLSF heap; `fat`:
+# CACHE's files while USERDATA isn't formatted (`storage.rs`).
+exynos_4412_rs = { path = "../../vendor/exynos_4412_rs/exynos_4412_rs", features = ["heap", "wifi-net", "fat"] }
 # USERDATA's journaled ext4 (`storage.rs`).
 exynos_4412_ext4 = { path = "../../vendor/exynos_4412_rs/exynos_4412_ext4" }
 # The network on CPU3 (`net.rs`); the HAL provides the executor and time driver.
