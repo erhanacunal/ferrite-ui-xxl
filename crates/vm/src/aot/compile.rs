@@ -5,31 +5,54 @@
 //! and uncommon case leaves to `Vm::step` at that instruction (an exit: the pc in `Ctx`,
 //! `SLOW`), which decides it; the VM enters again where the frame's pc is then, by the
 //! resume table. A method is compiled only when every opcode in it is one the code does or
-//! leaves for good (`ret`, `frem`, ...): one with calls, strings or allocations stays the
-//! threaded interpreter's for now, so nothing runs slower than it did.
+//! leaves for good (`frem`, ...): one with strings or allocations stays the threaded
+//! interpreter's for now.
 //!
-//! Registers, the whole method long (all callee-saved: the stub saves them):
+//! Calls and returns are the code's, as `tc`'s: a call pushes the callee's `Frame` into
+//! `Vm::frames` in place and jumps to its code when it has some (else leaves for `step`);
+//! a return pops it and continues in the caller's code, or leaves (`AGAIN`) when the caller
+//! has none, or (`DONE`) at `Vm::depth`. So the frames stay the truth for everything else.
+//!
+//! Registers (all callee-saved: the stub saves them; a helper called keeps them):
 //! r4 `Ctx`, r5 the frame's registers, r6 the handle table, r7 the arena, r8 the table's
-//! length, r9 the budget left (a counting build); r0-r3, r12, s0, s1 scratch.
+//! length, r9 the budget left (a counting build); r0-r3, r10-r12, lr, s0, s1 scratch.
 
 use super::asm::*;
 use alloc::vec;
 use alloc::vec::Vec;
 use ferrite_format::op;
 
-/// What compiled code reads and writes of the VM, its address in r4. The heap's places are
-/// filled in before each entry (nothing moves the heap while the code runs: it allocates
-/// nothing and calls nothing).
+/// What compiled code reads and writes of the VM, its address in r4 (32-bit words: on ARM,
+/// where it runs). Filled in before each entry; nothing moves while the code runs (it
+/// allocates nothing, never grows `regs`, `frames` has room for `max_frames`).
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct Ctx {
     pub table: usize,
     pub table_len: u32,
     pub arena: usize,
-    /// where the code left: an instruction's start
+    /// where the code left: an instruction's start of the top frame's method
     pub exit_pc: u32,
     /// the budget left when it did (a counting build's)
     pub left: u32,
+    /// `Vm::regs`: its address, its length
+    pub regs: usize,
+    pub regs_len: u32,
+    /// `Vm::frames`: its address, how many (the code pushes and pops), at most
+    pub frames: usize,
+    pub nframes: u32,
+    pub max_frames: u32,
+    /// `Vm::depth`: a return to it leaves (`DONE`)
+    pub depth: u32,
+    /// per method: its code's address (0: none), its resume table's, its register count
+    pub entries: usize,
+    pub resumes: usize,
+    pub method_regs: usize,
+    /// the VM and `dispatch(vm, receiver, method, argc | kind << 8) -> method or u32::MAX`
+    pub vm: usize,
+    pub dispatch: usize,
+    /// the value a `DONE` return gave
+    pub ret: u32,
 }
 
 const TABLE: i32 = 0;
@@ -37,10 +60,38 @@ const TABLE_LEN: i32 = 4;
 const ARENA: i32 = 8;
 const EXIT_PC: i32 = 12;
 const LEFT: i32 = 16;
+const REGS: i32 = 20;
+const REGS_LEN: i32 = 24;
+const FRAMES: i32 = 28;
+const NFRAMES: i32 = 32;
+const MAX_FRAMES: i32 = 36;
+const DEPTH: i32 = 40;
+const ENTRIES: i32 = 44;
+const RESUMES: i32 = 48;
+const METHOD_REGS: i32 = 52;
+const VM: i32 = 56;
+const DISPATCH: i32 = 60;
+const RET: i32 = 64;
 
-/// Why the code left (the stub's result).
+/// The offsets above are `Ctx`'s where the code runs.
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(core::mem::offset_of!(Ctx, ret) == RET as usize);
+
+/// A `Frame`'s words (`#[repr(C)]`): method, pc, base, end, ret_to.
+const FRAME_METHOD: i32 = 0;
+const FRAME_PC: i32 = 4;
+const FRAME_BASE: i32 = 8;
+const FRAME_END: i32 = 12;
+const FRAME_RET_TO: i32 = 16;
+const FRAME_SIZE: i32 = 20;
+
+/// Why the code left (the stub's result): `SLOW`, `BUDGET` at `exit_pc` of the top frame;
+/// `DONE`: a return reached `depth` (its value `ret`); `AGAIN`: a return to a caller
+/// without code (its frame's pc is right).
 pub const SLOW: u32 = 0;
 pub const BUDGET: u32 = 1;
+pub const DONE: u32 = 2;
+pub const AGAIN: u32 = 3;
 
 /// The CPU and the build the code is for.
 #[derive(Clone, Copy, Debug)]
@@ -107,11 +158,44 @@ fn takes(o: u8) -> bool {
             | op::AGET
             | op::APUT
             | op::ADDI..=op::JGEI
+            | op::CALL..=op::CALL_IFACE
     )
 }
 
+/// Whether the compiler takes every instruction of `code`.
+pub fn takes_all(code: &[u8]) -> bool {
+    let mut pc = 0;
+    while pc < code.len() {
+        if !takes(code[pc]) {
+            return false;
+        }
+        match op::len(code, pc) {
+            Some(n) => pc += n,
+            None => return false,
+        }
+    }
+    true
+}
+
+/// The methods `code` calls directly (`call`: after the loader's analysis, also the
+/// virtual calls that reach one method).
+pub fn direct_calls(code: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    let mut pc = 0;
+    core::iter::from_fn(move || {
+        while pc < code.len() {
+            let at = pc;
+            pc += op::len(code, pc)?;
+            if code[at] == op::CALL {
+                return Some(u16::from_le_bytes([code[at + 1], code[at + 2]]) as usize);
+            }
+        }
+        None
+    })
+}
+
 /// Method code `code` compiled, or `None` when it has an opcode the compiler doesn't take.
-pub fn compile(code: &[u8], opts: Options) -> Option<Code> {
+/// `is_static(m)`: method `m` has no receiver (a call to another checks it isn't null).
+pub fn compile(code: &[u8], opts: Options, is_static: &dyn Fn(usize) -> bool) -> Option<Code> {
     // the instruction starts (the loader checked the code: whole, its branch targets starts)
     let mut starts = Vec::new();
     let mut pc = 0;
@@ -122,10 +206,15 @@ pub fn compile(code: &[u8], opts: Options) -> Option<Code> {
         starts.push(pc);
         pc += op::len(code, pc)?;
     }
+    let mut a = Asm::new();
+    let (done, again) = (a.label(), a.label());
     let mut c = Compiler {
-        a: Asm::new(),
+        a,
         code,
         opts,
+        is_static,
+        done,
+        again,
         at: vec![None; code.len()],
         slow: vec![None; code.len()],
         budget: vec![None; code.len()],
@@ -151,6 +240,10 @@ struct Compiler<'a> {
     a: Asm,
     code: &'a [u8],
     opts: Options,
+    is_static: &'a dyn Fn(usize) -> bool,
+    /// the method's exits that don't depend on where
+    done: Label,
+    again: Label,
     /// each instruction start's label
     at: Vec<Option<Label>>,
     /// the exits to `step` at an instruction, made when one is first asked for
@@ -411,7 +504,9 @@ impl Compiler<'_> {
                     self.a.str_idx(R0, R1, R3, 2);
                 }
             }
-            // `ret`, `ret.void` (a frame popped), `frem`: `step`'s every time
+            op::RET | op::RET_VOID => self.ret(pc, o == op::RET),
+            op::CALL..=op::CALL_IFACE => self.call(pc, o),
+            // `frem`: `step`'s every time
             _ => {
                 let slow = self.slow(pc);
                 self.a.b(slow);
@@ -518,9 +613,157 @@ impl Compiler<'_> {
         self.st(R0, pc, 1);
     }
 
+    /// r1 = the address of frame r2 (r3, r12 taken).
+    fn frame_at(&mut self) {
+        self.a.ldr(R3, R4, FRAMES);
+        // r2 * 20
+        self.a.add(R1, R2, Op2::Shifted(R2, Shift::Lsl, 2));
+        self.a.add(R1, R3, Op2::Shifted(R1, Shift::Lsl, 2));
+    }
+
+    /// A call (as `tc::call`): the callee's method into r11, checked, then its frame pushed
+    /// and its code entered; whatever it can't do (null receiver, no code, too deep, `regs`
+    /// too short) leaves before anything is written, for `step`.
+    fn call(&mut self, pc: usize, o: u8) {
+        let slow = self.slow(pc);
+        let method = self.u16(pc, 1);
+        let (dst, argc) = (self.byte(pc, 3), self.byte(pc, 4) as usize);
+        let next_pc = pc + 5 + argc;
+        if o == op::CALL {
+            if !(self.is_static)(method) && argc > 0 {
+                self.ld(R0, pc, 5);
+                self.a.cmp(R0, Op2::Imm(0));
+                self.a.b_if(Cond::Eq, slow);
+            }
+            self.a.mov32(R11, method as u32);
+        } else {
+            // the target, `tc::lookup`'s (a null receiver, none: u32::MAX)
+            if argc == 0 {
+                self.a.b(slow);
+                return;
+            }
+            self.a.ldr(R0, R4, VM);
+            self.ld(R1, pc, 5);
+            self.a.mov32(R2, method as u32);
+            let kind = if o == op::CALL_VIRT { 0 } else { 1 };
+            self.a.mov32(R3, argc as u32 | kind << 8);
+            self.a.ldr(R12, R4, DISPATCH);
+            self.a.blx(R12);
+            self.a.cmn(R0, Op2::Imm(1));
+            self.a.b_if(Cond::Eq, slow);
+            self.a.mov(R11, R0);
+        }
+        // its code (none: a native, not compiled)
+        self.a.ldr(R12, R4, ENTRIES);
+        self.a.ldr_idx(R12, R12, R11, 2);
+        self.a.cmp(R12, Op2::Imm(0));
+        self.a.b_if(Cond::Eq, slow);
+        // room for a frame
+        self.a.ldr(R2, R4, NFRAMES);
+        self.a.ldr(R3, R4, MAX_FRAMES);
+        self.a.cmp(R2, R3);
+        self.a.b_if(Cond::Hs, slow);
+        self.frame_at();
+        // r0: its registers' start, the caller's end; r10: their end
+        self.a.ldr(R0, R1, FRAME_END - FRAME_SIZE);
+        self.a.ldr(R10, R4, METHOD_REGS);
+        self.a.ldr_idx(R10, R10, R11, 2);
+        self.a.add(R10, R0, R10);
+        self.a.ldr(R3, R4, REGS_LEN);
+        self.a.cmp(R10, R3);
+        self.a.b_if(Cond::Hi, slow);
+        // from here on it is done: the caller's pc past the call, the callee's frame
+        self.a.mov32(R3, next_pc as u32);
+        self.a.str(R3, R1, FRAME_PC - FRAME_SIZE);
+        self.a.str(R11, R1, FRAME_METHOD);
+        self.a.mov(R3, Op2::Imm(0));
+        self.a.str(R3, R1, FRAME_PC);
+        self.a.str(R0, R1, FRAME_BASE);
+        self.a.str(R10, R1, FRAME_END);
+        if dst == op::NO_REG {
+            self.a.mvn(R3, Op2::Imm(0));
+        } else {
+            self.a.ldr(R3, R1, FRAME_BASE - FRAME_SIZE);
+            self.a.add(R3, R3, Op2::Imm(dst as u32));
+        }
+        self.a.str(R3, R1, FRAME_RET_TO);
+        self.a.add(R2, R2, Op2::Imm(1));
+        self.a.str(R2, R4, NFRAMES);
+        // its registers: the arguments, the rest zeroed (references null)
+        self.a.ldr(R3, R4, REGS);
+        self.a.add(R3, R3, Op2::Shifted(R0, Shift::Lsl, 2));
+        for i in 0..argc {
+            self.ld(R1, pc, 5 + i);
+            self.a.str(R1, R3, 4 * i as i32);
+        }
+        self.a.ldr(R1, R4, REGS);
+        self.a.add(R1, R1, Op2::Shifted(R10, Shift::Lsl, 2));
+        self.a.add(R2, R3, Op2::Imm(4 * argc as u32));
+        self.a.mov(R0, Op2::Imm(0));
+        let (zero, zeroed) = (self.a.label(), self.a.label());
+        self.a.bind(zero);
+        self.a.cmp(R2, R1);
+        self.a.b_if(Cond::Hs, zeroed);
+        self.a.str(R0, R2, 0);
+        self.a.add(R2, R2, Op2::Imm(4));
+        self.a.b(zero);
+        self.a.bind(zeroed);
+        self.a.mov(R5, R3);
+        self.a.bx(R12);
+    }
+
+    /// A return (as `tc`'s `leave!`): the frame popped, the value where the call said, on
+    /// in the caller's code at its pc (none: `AGAIN`); at `depth`, `DONE`.
+    fn ret(&mut self, pc: usize, value: bool) {
+        if value {
+            self.ld(R0, pc, 1);
+        } else {
+            self.a.mov(R0, Op2::Imm(0));
+        }
+        self.a.ldr(R2, R4, NFRAMES);
+        self.a.sub(R2, R2, Op2::Imm(1));
+        self.a.str(R2, R4, NFRAMES);
+        self.a.ldr(R10, R4, DEPTH);
+        self.a.cmp(R2, R10);
+        let done = self.done;
+        self.a.b_if(Cond::Eq, done);
+        self.frame_at();
+        if value {
+            let kept = self.a.label();
+            self.a.ldr(R10, R1, FRAME_RET_TO);
+            self.a.cmn(R10, Op2::Imm(1));
+            self.a.b_if(Cond::Eq, kept);
+            self.a.ldr(R11, R4, REGS);
+            self.a.str_idx(R0, R11, R10, 2);
+            self.a.bind(kept);
+        }
+        // the caller: its registers, its code at its pc
+        self.a.ldr(R10, R1, FRAME_BASE - FRAME_SIZE);
+        self.a.ldr(R11, R4, REGS);
+        self.a.add(R5, R11, Op2::Shifted(R10, Shift::Lsl, 2));
+        self.a.ldr(R0, R1, FRAME_METHOD - FRAME_SIZE);
+        self.a.ldr(R12, R4, ENTRIES);
+        self.a.ldr_idx(R12, R12, R0, 2);
+        self.a.cmp(R12, Op2::Imm(0));
+        let again = self.again;
+        self.a.b_if(Cond::Eq, again);
+        self.a.ldr(R11, R4, RESUMES);
+        self.a.ldr_idx(R11, R11, R0, 2);
+        self.a.ldr(R10, R1, FRAME_PC - FRAME_SIZE);
+        self.a.ldr_idx(R10, R11, R10, 2);
+        self.a.add(R12, R12, R10);
+        self.a.bx(R12);
+    }
+
     /// The exits asked for, after the method's code: each writes where it left, the
     /// budget, and returns from the stub.
     fn exits(&mut self) {
+        let (done, again) = (self.done, self.again);
+        self.a.bind(done);
+        self.a.str(R0, R4, RET);
+        self.out(DONE);
+        self.a.bind(again);
+        self.out(AGAIN);
         for pc in 0..self.code.len() {
             if let Some(l) = self.slow[pc] {
                 self.a.bind(l);
@@ -538,11 +781,15 @@ impl Compiler<'_> {
     }
 
     fn leave(&mut self, pc: usize, why: u32) {
+        self.a.mov32(R0, pc as u32);
+        self.a.str(R0, R4, EXIT_PC);
+        self.out(why);
+    }
+
+    fn out(&mut self, why: u32) {
         if self.opts.count {
             self.a.str(R9, R4, LEFT);
         }
-        self.a.mov32(R0, pc as u32);
-        self.a.str(R0, R4, EXIT_PC);
         self.a.mov(R0, Op2::Imm(why));
         self.a.pop(&SAVED_PC);
     }

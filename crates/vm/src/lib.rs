@@ -579,7 +579,9 @@ impl Default for Limits {
     }
 }
 
+// (`repr(C)`: compiled code reads and writes frames in place, `aot::compile`'s `FRAME_*`)
 #[derive(Clone, Copy)]
+#[repr(C)]
 struct Frame {
     method: u32,
     pc: u32,
@@ -2217,7 +2219,7 @@ impl Vm {
                     tc::Exit::Budget if self.stop.is_some_and(|f| f()) => {
                         return Err(Fault::Stopped);
                     }
-                    tc::Exit::Budget => continue,
+                    tc::Exit::Budget | tc::Exit::Again => continue,
                     tc::Exit::Slow => {}
                 }
             }

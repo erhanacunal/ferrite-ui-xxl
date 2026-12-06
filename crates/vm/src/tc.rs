@@ -33,6 +33,10 @@ pub(crate) enum Exit {
     Budget,
     /// a return reached `Vm::depth`
     Done,
+    /// (compiled code's, `aot::run`) a return to a caller without code: `run_to` asks
+    /// again, `step` runs nothing
+    #[cfg_attr(not(all(feature = "aot", target_arch = "arm")), allow(dead_code))]
+    Again,
 }
 
 /// Instructions per `run` before it comes back (a scheduler's time slice
@@ -285,6 +289,7 @@ macro_rules! leave {
         // SAFETY: not the `depth`'s frame: one is under it
         let c = unsafe { *$vm.frames.last().unwrap_unchecked() };
         // SAFETY: a frame's method (checked when it was called)
+        // (a compiled caller goes on here: right, if slower; `step`'s return enters its code)
         $vm.code = unsafe { rt($vm, c.method as usize) }.code;
         // SAFETY: the caller's pc is past its call, an instruction start (a
         // call isn't last); its registers are still reserved.
@@ -643,6 +648,40 @@ impl Dispatch {
     }
 }
 
+/// The method a `call.virt` / `call.iface` of `method` with `argc` arguments reaches on a
+/// receiver of class `class`, through the cache (`None`: `step`'s, which faults).
+#[inline(always)]
+pub(crate) fn lookup<const KIND: u8>(vm: &mut Vm, class: u32, method: usize, argc: usize) -> Option<usize> {
+    let slot = Dispatch::slot(class, method as u32);
+    // SAFETY: `slot` is masked to the table's size
+    let e = unsafe { vm.dispatch.0.get_unchecked(slot) };
+    if e.class == class && e.method == method as u16 {
+        Some(e.target as usize)
+    } else {
+        // SAFETY: a checked method index (`link::check_code`)
+        let vslot = unsafe { vm.prog.methods.sealed(method) }.vslot;
+        let target = vm
+            .prog
+            .classes
+            .get(class as usize)
+            .and_then(|cls| {
+                if KIND == op::CALL_VIRT {
+                    cls.vtable.get(vslot as usize).copied()
+                } else {
+                    cls.itable
+                        .binary_search_by_key(&(method as u32), |&(m, _)| m)
+                        .ok()
+                        .map(|i| cls.itable[i].1)
+                }
+            })
+            // SAFETY: from a vtable / itable (the linker's)
+            .filter(|&t| unsafe { vm.prog.methods.sealed(t as usize) }.params.len() == argc);
+        let t = target?;
+        vm.dispatch.fill(slot, class, method, t);
+        Some(t as usize)
+    }
+}
+
 /// CALL / CALL_VIRT / CALL_IFACE of a bytecode method: push its frame and
 /// continue in it. Natives, null receivers, failed lookups and overflow go
 /// to `step`.
@@ -662,37 +701,9 @@ fn call<const KIND: u8>(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
         let Some(class) = vm.heap.class_of(recv) else {
             slow!(vm, pc, r, n);
         };
-        let slot = Dispatch::slot(class, method as u32);
-        // SAFETY: `slot` is masked to the table's size
-        let e = unsafe { vm.dispatch.0.get_unchecked(slot) };
-        if e.class == class && e.method == method as u16 {
-            e.target as usize
-        } else {
-            // SAFETY: a checked method index (`link::check_code`)
-            let vslot = unsafe { vm.prog.methods.sealed(method) }.vslot;
-            let target = vm
-                .prog
-                .classes
-                .get(class as usize)
-                .and_then(|cls| {
-                    if KIND == op::CALL_VIRT {
-                        cls.vtable.get(vslot as usize).copied()
-                    } else {
-                        cls.itable
-                            .binary_search_by_key(&(method as u32), |&(m, _)| m)
-                            .ok()
-                            .map(|i| cls.itable[i].1)
-                    }
-                })
-                // SAFETY: from a vtable / itable (the linker's)
-                .filter(|&t| unsafe { vm.prog.methods.sealed(t as usize) }.params.len() == argc);
-            match target {
-                Some(t) => {
-                    vm.dispatch.fill(slot, class, method, t);
-                    t as usize
-                }
-                None => slow!(vm, pc, r, n),
-            }
+        match lookup::<KIND>(vm, class, method, argc) {
+            Some(t) => t,
+            None => slow!(vm, pc, r, n),
         }
     };
     // SAFETY: checked, or from a vtable / itable (the linker's)

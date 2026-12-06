@@ -6193,13 +6193,67 @@ fn loops_run_compiled() {
                 Debug.Print(Caught(new int[3]));
             }
         }";
-    // every loop but `Main`'s (it prints, calls) is taken
+    // every loop but `Main`'s (it allocates) is taken
     let app = build_app(src, &[framework()]).unwrap();
     let mut vm = Vm::new(load(vec![framework(), app]).unwrap(), Limits::default());
-    let (taken, _) = vm.compile(&code_mem::Mem, true);
+    let taken = vm.compile(&code_mem::Mem, true);
     assert!(taken >= 7, "{taken} compiled");
     let out = run(src);
     assert_eq!(out.len(), 9, "{out:?}");
     assert_eq!(out[2], -1);
     assert_eq!(&out[5..8], &[4950, -2, -3]);
+}
+
+/// Calls and returns in compiled code (docs/aot.md): direct, virtual and interface calls
+/// between compiled methods, into the interpreter's (a native, a method that allocates) and
+/// back, a null receiver, too deep a recursion, exceptions through compiled frames.
+#[cfg(all(target_arch = "arm", feature = "aot"))]
+#[test]
+fn calls_run_compiled() {
+    let src = "
+        interface IArea { int Area(); }
+        class Shape : IArea {
+            public int k;
+            public virtual int Area() { return k; }
+            public int Twice() { return Area() * 2; }
+        }
+        class Square : Shape { public override int Area() { return k * k; } }
+        class Program {
+            int Fib(int n) { if (n < 2) { return n; } return Fib(n - 1) + Fib(n - 2); }
+            int Deep(int n) { for (int i = 0; i < 2; i++) { n++; } return Deep(n) + 1; }
+            int Sum(IArea[] a) { int s = 0; for (int i = 0; i < a.Length; i++) { s += a[i].Area(); } return s; }
+            int Twices(Shape[] a) { int s = 0; for (int i = 0; i < a.Length; i++) { s += a[i].Twice(); } return s; }
+            int[] Make(int n) { return new int[n]; }
+            int Mixed(int n) { int s = 0; for (int i = 0; i < n; i++) { s += Make(i).Length + Fib(i % 5); } return s; }
+            int Throws(int[] a, int n) { if (n == 0) { return a[3]; } return Throws(a, n - 1) + 1; }
+            int Catches(int[] a, int n) {
+                int s = 0;
+                for (int i = 0; i < 2; i++) {
+                    try { s += Throws(a, n); } catch (IndexOutOfRangeException) { s -= n; }
+                }
+                return s;
+            }
+            void Main() {
+                Debug.Print(Fib(20));
+                Shape s = new Shape(); s.k = 3;
+                Square q = new Square(); q.k = 5;
+                IArea[] a = new IArea[4]; a[0] = s; a[1] = q; a[2] = q; a[3] = s;
+                Debug.Print(Sum(a));
+                Shape[] b = new Shape[2]; b[0] = s; b[1] = q;
+                Debug.Print(Twices(b));
+                Debug.Print(Mixed(30));
+                Debug.Print(Catches(new int[1], 10));
+                a[2] = null;
+                try { Debug.Print(Sum(a)); } catch (NullReferenceException) { Debug.Print(-1); }
+                try { Debug.Print(Deep(0)); } catch (Exception) { Debug.Print(-2); }
+            }
+        }";
+    let app = build_app(src, &[framework()]).unwrap();
+    let mut vm = Vm::new(load(vec![framework(), app]).unwrap(), Limits::default());
+    let taken = vm.compile(&code_mem::Mem, true);
+    assert!(taken >= 6, "{taken} compiled");
+    let (out, r, _) = exec(src, Limits::default());
+    // (too deep a recursion is a fault, not an exception to catch)
+    assert_eq!(r, Err(Fault::StackOverflow), "{out:?}");
+    assert_eq!(out, vec![6765, 3 + 25 + 25 + 3, 6 + 50, 435 + 42, -20, -1]);
 }

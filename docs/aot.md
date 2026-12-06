@@ -289,3 +289,21 @@ Because nothing moves under compiled code, these need no new GC support:
   code, compiled in 1.9 ms; a system app's 11 framework methods, 7 KB,
   2-7 ms at its start. The bench unchanged (its loops call): calls are
   next, then `new`, strings.
+- 2026-12-06: calls and returns in compiled code. `call` (direct;
+  `call.virt` / `call.iface` through `tc::lookup`, the `Dispatch` cache,
+  a helper the code calls) pushes the callee's `Frame` into
+  `Vm::frames` in place and jumps to its code (`Ctx`: the frames, the
+  registers, the methods' entries, resume tables and register counts);
+  no code, a native, too deep, `regs` too short: `step`. `ret` pops it
+  and goes on in the caller's code at its pc (none: `AGAIN`, `run_to`
+  asks again; at `Vm::depth`: `DONE`). Which methods: all it takes
+  measured badly: ~900 a process, 476 KB of code, 133-333 ms at start,
+  and every small method called from `tc` crossing over (the bench's
+  `frame` 127 -> 899 ns). Now the loops and what they call directly,
+  transitively (~58 a process), each compiled when it first runs
+  (`compile_now`; the runtime's `CodeMem` appends, the last page
+  writable meanwhile); `tc`'s hot path as before (a call into compiled
+  code leaves for `step`; a return to a compiled caller goes on in
+  `tc`). The bench and plasma as before: the bench's loops are in a
+  `Main` that allocates and builds strings, not taken yet; that is
+  next (`new` by a helper, strings leaving outside loops).

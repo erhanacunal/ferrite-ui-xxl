@@ -261,9 +261,8 @@ fn main() -> i32 {
     // its loops compiled (`vm.aot`, docs/aot.md): `sdiv` on the A15 (whose virtualization
     // extensions bring it), not on the A9
     if CLIENT.setting("vm.aot").as_deref() == Some("on") {
-        let t = ferrite_sys::time_us();
-        let (n, bytes) = vm.compile(&code::CODE, cfg!(target_feature = "virtualization"));
-        println!("{}: {n} methods compiled, {bytes} bytes in {} us", boot.app, ferrite_sys::time_us() - t);
+        let n = vm.compile(&code::CODE, cfg!(target_feature = "virtualization"));
+        println!("{}: {n} methods to compile as they run", boot.app);
     }
     if let Err(f) = vm.start() {
         let text = vm.fault_text(f);
@@ -326,6 +325,13 @@ fn main() -> i32 {
         }
     };
     let st = vm.heap.stats();
+    let (n, bytes) = vm.compiled();
+    if n > 0 {
+        println!("{}: {n} methods compiled, {bytes} bytes", boot.app);
+        for (i, at) in vm.compiled_methods() {
+            println!("  {at:#010x} {}", vm.prog().methods[i].name);
+        }
+    }
     println!(
         // (no steps: without a budget only what `step` runs is counted)
         "{} ended: {result} [{} objects live, {} collections; heap {} KiB]",

@@ -30,7 +30,7 @@ fn a_loop_is_found() {
 #[test]
 fn resume_at_every_instruction_start() {
     let code = counting();
-    let c = compile(&code, COUNT).unwrap();
+    let c = compile(&code, COUNT, &|_| false).unwrap();
     assert_eq!(c.resume.len(), code.len());
     let starts = [0, 6, 11, 17];
     for (pc, &r) in c.resume.iter().enumerate() {
@@ -45,13 +45,14 @@ fn resume_at_every_instruction_start() {
 #[test]
 fn counting_costs_code_only_when_asked() {
     let code = counting();
-    let counted = compile(&code, COUNT).unwrap().bytes.len();
+    let counted = compile(&code, COUNT, &|_| false).unwrap().bytes.len();
     let free = compile(
         &code,
         Options {
             count: false,
             sdiv: true,
         },
+        &|_| false,
     )
     .unwrap()
     .bytes
@@ -61,10 +62,11 @@ fn counting_costs_code_only_when_asked() {
 
 #[test]
 fn what_it_does_not_take_stays_interpreted() {
-    // a call
-    let mut code = vec![op::CALL, 0, 0, op::NO_REG, 0];
-    code.extend([op::RET_VOID]);
-    assert!(compile(&code, COUNT).is_none());
+    // a call is taken
+    let code = [op::CALL, 0, 0, op::NO_REG, 0, op::RET_VOID];
+    assert!(compile(&code, COUNT, &|_| true).is_some());
+    // an allocation isn't
+    assert!(compile(&[op::NEW, 0, 0, 0, op::RET, 0], COUNT, &|_| false).is_none());
     // a string
-    assert!(compile(&[op::SCONST, 0, 0, 0, op::RET, 0], COUNT).is_none());
+    assert!(compile(&[op::SCONST, 0, 0, 0, op::RET, 0], COUNT, &|_| false).is_none());
 }

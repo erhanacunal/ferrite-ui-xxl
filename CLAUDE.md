@@ -178,11 +178,13 @@ Working branch: `main`.
   inline cache of `call.virt` / `call.iface` targets) for the hot opcodes,
   `Vm::step` (`lib.rs`) for the rest and the reference semantics. `aot/`
   (docs/aot.md): an A32 assembler (`asm.rs`, checked against GNU as')
-  and the template compiler (`compile.rs`: the loops without calls,
-  strings or allocations, compiled whole; every uncommon case an exit to
-  `step`; `Vm::compile` into a host's `CodeMem` (`user/rt`'s `code.rs`,
-  setting `vm.aot`), feature `aot`, ARM only; a call into one leaves
-  `tc` for `step`, `COMPILED`). `no_std` +
+  and the template compiler (`compile.rs`: methods without strings or
+  allocations, compiled whole, calls and returns between them in the
+  code, frames in `Vm::frames` in place; every uncommon case an exit to
+  `step`; `Vm::compile` picks the loops and what they call directly,
+  each compiled when it first runs into a host's `CodeMem` (`user/rt`'s
+  `code.rs`, setting `vm.aot`); feature `aot`, ARM only; a call from
+  `tc` into one leaves for `step`, `COMPILED`). `no_std` +
   alloc; must build for `armv7a-none-eabihf`. Feature `prof`: per-opcode
   counts and time (`fr run --prof`, firmware `-Prof`); feature
   `preempted` (`user/rt`'s: the kernel's tick preempts it): no
