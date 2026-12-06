@@ -446,7 +446,7 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   `sync`), the host's `ferrite_cc::files` in memory or `--data DIR`),
   `Preferences.fr` (SharedPreferences on a `NAME.prefs`), `Storage.fr`
   (Android's shared storage: paths from `/`, the permission `storage`;
-  `/Android/data/<id>/` an app's own files, every app's with
+  `/Ferrite/data/<id>/` an app's own files, every app's with
   `all_files`; `crates/vm/src/storage.rs` what a path names, `Files`'
   `entries` / `read_in` / ... by a volume, `msg::Call::Storage*`; the
   board's `xxl/shared/`, `files::entries_path` ...), `Settings.fr`

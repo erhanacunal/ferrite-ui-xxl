@@ -2,13 +2,13 @@
 //! may reach it. The tree an app sees:
 //!
 //! - `/`: the shared volume (the board's USERDATA `xxl/shared/`), with the permission
-//!   `storage`; beside its own folders, `Android`:
-//! - `/Android/data/`: one folder an app, `<id>`, each the app's own files (`Ferrite.Files`,
+//!   `storage`; beside its own folders, `Ferrite`:
+//! - `/Ferrite/data/`: one folder an app, `<id>`, each the app's own files (`Ferrite.Files`,
 //!   the board's `xxl/data/<id>/`, Android's `Android/data/<package>`): an app's own without a
 //!   permission, every app's with `all_files` (a file manager; Android's
 //!   MANAGE_EXTERNAL_STORAGE).
 //!
-//! `/`, `/Android` and `/Android/data` are no volume's: [`place`] tells them apart, the VM
+//! `/`, `/Ferrite` and `/Ferrite/data` are no volume's: [`place`] tells them apart, the VM
 //! lists them itself. The rest is a volume ([`Place::In`]: `""` the shared one, else an app's
 //! id) and a path in it (`a/b`; `""` the volume itself), which is what a host's `Files` gets
 //! (`entries`, `read_in`, ...), every part checked ([`part_ok`]) by the VM and again by
@@ -20,7 +20,7 @@ use alloc::vec::Vec;
 use ferrite_format::permissions::{ALL_FILES, STORAGE};
 
 /// The top folder of the shared volume that holds the apps' (Android's).
-pub const ANDROID: &str = "Android";
+pub const FERRITE: &str = "Ferrite";
 /// Its folder of the apps' own files.
 pub const DATA: &str = "data";
 /// The longest path `Ferrite.Storage` takes, in bytes.
@@ -31,11 +31,11 @@ pub const NAME_MAX: usize = 255;
 /// What a path names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Place {
-    /// `/`: the shared volume's top, `Android` in it
+    /// `/`: the shared volume's top, `Ferrite` in it
     Root,
-    /// `/Android`: `data` in it
-    Android,
-    /// `/Android/data`: the apps' folders
+    /// `/Ferrite`: `data` in it
+    Ferrite,
+    /// `/Ferrite/data`: the apps' folders
     Apps,
     /// a volume (`""`: the shared one; else an app's id) and a path in it (`""`: its top)
     In(String, String),
@@ -67,8 +67,8 @@ pub fn volume_ok(id: &str) -> bool {
 }
 
 /// What `path` names: `/` and parts that [`part_ok`] (empty parts, a `/` at the end, are
-/// nothing), at most [`PATH_MAX`] bytes; under `/Android` only `data` and the apps' ids. None:
-/// no such path (a name that differs from `Android` only by case at the top included, so no
+/// nothing), at most [`PATH_MAX`] bytes; under `/Ferrite` only `data` and the apps' ids. None:
+/// no such path (a name that differs from `Ferrite` only by case at the top included, so no
 /// file system that ignores case meets it).
 pub fn place(path: &str) -> Option<Place> {
     if path.len() > PATH_MAX || !path.starts_with('/') {
@@ -81,9 +81,9 @@ pub fn place(path: &str) -> Option<Place> {
     let join = |p: &[&str]| p.join("/");
     Some(match parts.as_slice() {
         [] => Place::Root,
-        [a, rest @ ..] if a.eq_ignore_ascii_case(ANDROID) => match rest {
-            _ if *a != ANDROID => return None,
-            [] => Place::Android,
+        [a, rest @ ..] if a.eq_ignore_ascii_case(FERRITE) => match rest {
+            _ if *a != FERRITE => return None,
+            [] => Place::Ferrite,
             [d] if *d == DATA => Place::Apps,
             [d, id, more @ ..] if *d == DATA && volume_ok(id) && !id.is_empty() => {
                 Place::In(String::from(*id), join(more))
@@ -115,10 +115,10 @@ mod tests {
         assert_eq!(place("//"), Some(Place::Root));
         assert_eq!(place("/Download"), at("", "Download"));
         assert_eq!(place("/Download/a b.txt/"), at("", "Download/a b.txt"));
-        assert_eq!(place("/Android"), Some(Place::Android));
-        assert_eq!(place("/Android/data/"), Some(Place::Apps));
-        assert_eq!(place("/Android/data/com.a"), at("com.a", ""));
-        assert_eq!(place("/Android/data/com.a/x/y.db"), at("com.a", "x/y.db"));
+        assert_eq!(place("/Ferrite"), Some(Place::Ferrite));
+        assert_eq!(place("/Ferrite/data/"), Some(Place::Apps));
+        assert_eq!(place("/Ferrite/data/com.a"), at("com.a", ""));
+        assert_eq!(place("/Ferrite/data/com.a/x/y.db"), at("com.a", "x/y.db"));
         assert_eq!(place("/Müzik/şarkı.wav"), at("", "Müzik/şarkı.wav"));
         for bad in [
             "",
@@ -127,11 +127,11 @@ mod tests {
             "/./a",
             "/a\\b",
             "/a\nb",
-            "/android",
-            "/ANDROID/data",
-            "/Android/obb",
-            "/Android/data/Com.A",
-            "/Android/data/../x",
+            "/ferrite",
+            "/FERRITE/data",
+            "/Ferrite/obb",
+            "/Ferrite/data/Com.A",
+            "/Ferrite/data/../x",
         ] {
             assert_eq!(place(bad), None, "{bad:?}");
         }

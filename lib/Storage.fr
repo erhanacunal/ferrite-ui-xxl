@@ -7,7 +7,7 @@ namespace Ferrite;
 //   /                        the shared storage (the permission `storage`):
 //                            Download, Pictures, Music, ... (the board's
 //                            USERDATA `xxl/shared/`)
-//   /Android/data/<id>/      app <id>'s own files (`Files`' are the ones at
+//   /Ferrite/data/<id>/      app <id>'s own files (`Files`' are the ones at
 //                            its top): its own without a permission, every
 //                            app's with `all_files` (a file manager; Android's
 //                            MANAGE_EXTERNAL_STORAGE)
@@ -15,9 +15,9 @@ namespace Ferrite;
 // A path starts with '/', its parts joined by '/' (one at the end is
 // nothing), each a name: 1 to 255 bytes of UTF-8, not "." or "..", no '/',
 // '\' or control character (anything else is an ArgumentException; a place
-// the app may not reach, an UnauthorizedAccessException). `/`, `/Android`
-// and `/Android/data` are the system's: nothing is made, moved or removed
-// there but in `/` itself, where `Android` is taken.
+// the app may not reach, an UnauthorizedAccessException). `/`, `/Ferrite`
+// and `/Ferrite/data` are the system's: nothing is made, moved or removed
+// there but in `/` itself, where `Ferrite` is taken.
 //
 //     foreach (StorageEntry e in Storage.List("/Download")) {
 //         Debug.Log($"{e.Name} {e.Size}");
@@ -45,10 +45,10 @@ public class Storage {
     // the shared storage's top
     public static string Root => "/";
     // the folder of the apps' own files
-    public static string AppsData => "/Android/data";
+    public static string AppsData => "/Ferrite/data";
     // app `id`'s own files
     public static string AppData(string id) {
-        return "/Android/data/" + id;
+        return "/Ferrite/data/" + id;
     }
 
     // the most bytes one ReadAt or WriteAt takes

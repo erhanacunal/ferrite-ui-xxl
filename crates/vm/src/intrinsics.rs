@@ -1383,7 +1383,7 @@ impl Vm {
                 }
             }
             Op::StorageList => {
-                use crate::storage::{ANDROID, DATA, Place};
+                use crate::storage::{FERRITE, DATA, Place};
                 let path = self.text(a(0))?;
                 let dir = |name: &str| crate::FileEntry { name: name.into(), dir: true, ..Default::default() };
                 let found = match (crate::storage::place(&path), self.files) {
@@ -1393,11 +1393,11 @@ impl Vm {
                             Some(f) if self.may_reach("") => f.entries("", "").unwrap_or_default(),
                             _ => Vec::new(),
                         };
-                        v.retain(|e| !e.name.eq_ignore_ascii_case(ANDROID));
-                        v.push(dir(ANDROID));
+                        v.retain(|e| !e.name.eq_ignore_ascii_case(FERRITE));
+                        v.push(dir(FERRITE));
                         Some(v)
                     }
-                    (Some(Place::Android), _) => Some(alloc::vec![dir(DATA)]),
+                    (Some(Place::Ferrite), _) => Some(alloc::vec![dir(DATA)]),
                     (Some(Place::Apps), f) => {
                         let ids = match (f, self.app_id()) {
                             (Some(f), Some(own)) if self.prog.permissions & ferrite_format::permissions::ALL_FILES != 0 => {
@@ -1435,7 +1435,7 @@ impl Vm {
                 let name = path.rsplit('/').find(|p| !p.is_empty()).unwrap_or("");
                 let dir = crate::FileEntry { name: name.into(), dir: true, ..Default::default() };
                 let found = match (crate::storage::place(&path), self.files) {
-                    (Some(Place::Root | Place::Android | Place::Apps), _) => Some(dir),
+                    (Some(Place::Root | Place::Ferrite | Place::Apps), _) => Some(dir),
                     (Some(Place::In(v, r)), Some(f)) if self.may_reach(&v) => {
                         match f.entry(&v, &r) {
                             Some(e) => Some(crate::FileEntry { name: name.into(), ..e }),

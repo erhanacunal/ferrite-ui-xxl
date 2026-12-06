@@ -322,14 +322,14 @@ Android's SharedPreferences on them. Lang tests `app_files`,
 to 2 GiB (`examples/files`, the system's file manager). `/` is the shared
 storage, with the permission `storage` (the board's USERDATA
 `xxl/shared/`, the host's `@shared/` beside the apps' with `--data`, else
-in memory); `/Android/data/<id>/` is app `<id>`'s own files (`Files`' are
+in memory); `/Ferrite/data/<id>/` is app `<id>`'s own files (`Files`' are
 the ones at its top): an app's own without a permission, every app's with
 `all_files` (Android's MANAGE_EXTERNAL_STORAGE: a file manager).
 `Storage.Root`, `AppsData`, `AppData(id)`. A path starts with `/`, its
 parts 1 to 255 bytes, not `.` or `..`, no `/`, `\` or control character
 (else an `ArgumentException`); a place the app may not reach throws
-`UnauthorizedAccessException`. `/`, `/Android` and `/Android/data` are the
-system's: nothing is made there but in `/` itself (where `Android` is
+`UnauthorizedAccessException`. `/`, `/Ferrite` and `/Ferrite/data` are the
+system's: nothing is made there but in `/` itself (where `Ferrite` is
 taken, in any case). `List(path)` (a `StorageEntry[]` by name: `Name`,
 `Path`, `IsDirectory`, `Size`, `Modified` (seconds since 2000 UTC, 0 not
 known), `ModifiedLocal`, `Extension`; null: not a folder; names starting

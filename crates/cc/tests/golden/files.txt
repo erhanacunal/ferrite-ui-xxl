@@ -1,5 +1,5 @@
-01-root.files af745387f777ab06
-01-root.screen 69ea765425be75e5
+01-root.files d2d152e3a961e068
+01-root.screen 59c796adac62e5e3
 02-documents.files 78dab94f7bc914a4
 02-documents.screen 495f4bd8dedc4f73
 03-text.files 4c9613a3d69cabd3
@@ -18,8 +18,8 @@
 09-sound.screen fe2bf9fe893f7305
 10-picture.files 8b203358233d0fb2
 10-picture.screen efcd97e38f46180d
-11-apps.files d8fe71f1ea526812
-11-apps.screen d1fdf142dc8b11f1
+11-apps.files 83d4a0a7f6a62c18
+11-apps.screen 5be6ac17986cbb0b
 12-info.files baddfbd631d7620c
 12-info.screen 4232e5377846573b
 13-delete-asked.files 5b0c50579778e9b9

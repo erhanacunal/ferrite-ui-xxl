@@ -995,8 +995,8 @@ fn files() {
     s.settle(2 * SECOND);
     assert!(s.pid(FILES).is_some(), "{:?}", s.log);
     g.step(&s, "01-root", &[FILES]);
-    // Documents: its folder, then its files
-    s.tap(600, 250);
+    // Documents (the first, by name): its folder, then its files
+    s.tap(600, 173);
     s.run_for(SECOND);
     g.step(&s, "02-documents", &[FILES]);
     // notes.txt: its lines

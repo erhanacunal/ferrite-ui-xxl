@@ -2732,12 +2732,12 @@ phone follows once the tablet runs it (step 9).
   `Ferrite.Storage` (`lib/Storage.fr`, Android's shared storage and
   java.io.File on it): paths from `/`, the shared volume (the permission
   `storage`; the board's USERDATA `xxl/shared/`, the host's `@shared/`),
-  `/Android/data/<id>/` each app's own files (`Files`' are its top; its
+  `/Ferrite/data/<id>/` each app's own files (`Files`' are its top; its
   own free, every app's with the new permission `all_files`, Android's
   MANAGE_EXTERNAL_STORAGE); folders, parts of files as `Files`, whole
   ones written aside and moved over, `Move` (across volumes too), `Copy`,
   `Delete(recursive)`. `crates/vm/src/storage.rs` says what a path names
-  (`/`, `/Android`, `/Android/data` the VM's own lists; else a volume and
+  (`/`, `/Ferrite`, `/Ferrite/data` the VM's own lists; else a volume and
   a path in it); `Files` has `entries` / `entry` / `read_in` / `write_in`
   / `set_len_in` / `sync_in` / `make_dir` / `remove` / `rename` / `apps`,
   `msg::Call::Storage*` with `Answer::Entries` / `Entry` (`FileEntry`:

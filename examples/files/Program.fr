@@ -5,7 +5,7 @@ using Ferrite;
 // Files, the system's file manager (Android's Files on a tablet): the
 // shared storage (Ferrite.Storage's `/`: Download, Documents, Pictures,
 // Music, ...; the permission `storage`) and every app's own files
-// (`/Android/data/<id>`, shown by the app's label; the permission
+// (`/Ferrite/data/<id>`, shown by the app's label; the permission
 // `all_files`). On a tablet the places on the left, the folder on the
 // right; on a narrow screen (a phone's, under 600 units) the folder alone,
 // its path over it.
@@ -410,7 +410,7 @@ class Program {
     // the folder shown and what is in it (folders first, by name)
     string path = "/";
     StorageEntry[] items = new StorageEntry[0];
-    // an app's label by its folder (under /Android/data)
+    // an app's label by its folder (under /Ferrite/data)
     string[] labels = new string[0];
     bool[] chosen = new bool[0];
     int chosenCount;
@@ -495,7 +495,7 @@ class Program {
     }
 
     // whether something can be made in the folder shown
-    bool CanMake => path != "/Android" && path != Storage.AppsData;
+    bool CanMake => path != "/Ferrite" && path != Storage.AppsData;
 
     // --- the folder ---
 
