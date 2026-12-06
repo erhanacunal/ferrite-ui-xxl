@@ -38,7 +38,7 @@ with it.
 | | Tablet | Phone |
 |---|---|---|
 | | ![tablet](docs/images/etab4.png) | ![Galaxy S4](docs/images/galaxys4_frame.png) |
-| Board | Exynos 4412 tablet | Samsung Galaxy S4 (GT-I9500) |
+| Board | eTab 4 (Exynos 4412) | Samsung Galaxy S4 (GT-I9500) |
 | CPU | 4 × Cortex-A9, 1 GHz | 4 × Cortex-A15, up to 1.1 GHz (the A7 cluster stays off) |
 | RAM | 1 GiB | 2 GiB |
 | Screen | 1280 × 800, LVDS (density 1) | 1080 × 1920, MIPI DSI (density 3: apps see 360 × 640) |
@@ -87,7 +87,7 @@ and apps all go over WiFi.
 The steps are only summarized here. The details are in each HAL's README,
 which is the reference.
 
-### Tablet (Exynos 4412)
+### Tablet (eTab 4, Exynos 4412)
 
 From [exynos-4412-rs](https://github.com/erhanacunal/exynos-4412-rs) (see
 "Flashing the board", "Loading over UART", "Loading over WiFi"):
