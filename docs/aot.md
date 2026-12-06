@@ -403,3 +403,13 @@ Because nothing moves under compiled code, these need no new GC support:
   local before it): entering there with nothing held read whatever the
   registers had (a lang test now). On the phone a virtual call 107 -> 65
   cycles (90 -> 53 ns), an instance one 57.
+- 2026-12-06: a call's fixed cost, its loads. A frame ends where the
+  next starts and every frame of a method has its register count
+  (`end = base + regs`), so the caller finds the callee's registers as
+  `r5 + 4 * its own` and the continuation its own again as `r5 - 4 *
+  its own` (no `REGS`, no base read: a compiled `ret` only jumps), and
+  `ret_to` is the callee's base less its own plus `dst`; the frame's
+  five words in one `stm`; a static callee compiled already when the
+  caller is has its address in the code (no `ENTRIES` read nor check).
+  Phone, cycles a call: static 56.7 -> 37, instance 57 -> 40, virtual
+  65 -> 43 (bench: `frame` 46 -> 29 ns, `virtual` 53 -> 30).

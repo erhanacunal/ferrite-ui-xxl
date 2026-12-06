@@ -58,6 +58,7 @@ fn encodings_match_gnu_as() {
     a.ldrsh(R6, R7, -2); e(0xe15760f2);
     a.push(&[R4, R5, R6, R7, R8, LR]); e(0xe92d41f0);
     a.pop(&[R4, R5, R6, R7, R8, PC]); e(0xe8bd81f0);
+    a.stm(R1, &[R6, R7, R8, R10, R11]); e(0xe8810dc0);
     a.bx(LR); e(0xe12fff1e);
     a.blx(R12); e(0xe12fff3c);
     a.vadd(S0, SReg(1), S2); e(0xee300a81);

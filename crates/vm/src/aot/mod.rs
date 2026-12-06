@@ -141,14 +141,15 @@ impl crate::Vm {
         if self.rt[m].is(ferrite_format::module::flags::NATIVE) || !compile::takes_all(code) {
             return false;
         }
-        let (statics, prog): (&[crate::Rt], _) = (&self.rt, &self.prog);
+        let (statics, prog, entries) = (&self.rt[..], &self.prog, &self.aot.entries);
         let callee = |i: usize| match statics.get(i) {
             Some(r) => {
                 // SAFETY: a method index (`rt`'s are the methods')
                 let params = unsafe { prog.methods.sealed(i) }.params.len() as u32;
-                (r.is(ferrite_format::module::flags::STATIC), r.regs as u32, params)
+                let code = entries.get(i).copied().unwrap_or(0);
+                (r.is(ferrite_format::module::flags::STATIC), r.regs as u32, params, code)
             }
-            None => (false, 0, 0),
+            None => (false, 0, 0, 0),
         };
         // SAFETY: a method index
         let code = &unsafe { self.prog.methods.sealed(m) }.code;

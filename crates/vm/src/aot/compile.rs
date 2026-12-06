@@ -228,7 +228,8 @@ pub fn takes_all(code: &[u8]) -> bool {
 
 /// Method code `code` compiled, or `None` when it has an opcode the compiler doesn't take.
 /// `method`: its index (a helper's argument); `callee(m)`: whether method `m` has no receiver
-/// (a call to another checks it isn't null), its register count and its parameters'.
+/// (a call to another checks it isn't null), its register count and its parameters', its code's
+/// address if it has some already (it stays: a call to it goes there).
 ///
 /// The code starts with its way in for a compiled call (`Ctx::entries`): its registers past
 /// the arguments zeroed (the caller leaves them), then what its first instruction assumes
@@ -247,7 +248,7 @@ pub fn compile(
     code: &[u8],
     method: usize,
     opts: Options,
-    callee: &dyn Fn(usize) -> (bool, u32, u32),
+    callee: &dyn Fn(usize) -> (bool, u32, u32, u32),
     caches: u32,
 ) -> Option<Code> {
     // the instruction starts (the loader checked the code: whole, its branch targets starts)
@@ -418,7 +419,7 @@ struct Compiler<'a> {
     code: &'a [u8],
     method: usize,
     opts: Options,
-    callee: &'a dyn Fn(usize) -> (bool, u32, u32),
+    callee: &'a dyn Fn(usize) -> (bool, u32, u32, u32),
     /// the next `call.virt` / `call.iface`'s cache (`compile`'s `caches`)
     cache: u32,
     /// the method's exits that don't depend on where
@@ -455,7 +456,7 @@ impl<'a> Compiler<'a> {
         code: &'a [u8],
         method: usize,
         opts: Options,
-        callee: &'a dyn Fn(usize) -> (bool, u32, u32),
+        callee: &'a dyn Fn(usize) -> (bool, u32, u32, u32),
         cache: u32,
         entry: &'a [Option<State>],
         starts: &[usize],
@@ -949,6 +950,16 @@ impl<'a> Compiler<'a> {
         self.a.b(at);
     }
 
+    /// `rd = rn - k` however `k` fits (`scratch` taken when it doesn't).
+    fn sub_imm(&mut self, rd: Reg, rn: Reg, k: u32, scratch: Reg) {
+        if Op2::imm(k).is_some() {
+            self.a.sub(rd, rn, Op2::Imm(k));
+        } else {
+            self.a.mov32(scratch, k);
+            self.a.sub(rd, rn, scratch);
+        }
+    }
+
     /// `cmp r, #k` however `k` fits (r12 taken).
     fn cmp_imm(&mut self, r: Reg, k: i32) {
         if Op2::imm(k as u32).is_some() {
@@ -1163,9 +1174,12 @@ impl<'a> Compiler<'a> {
             op::CALL..=op::CALL_IFACE => {
                 self.flush();
                 self.call(pc, o);
-                // a compiled return comes back here, the value in r0, nothing held; another
-                // enters what follows by its way in (the value in the frame)
+                // a compiled return comes back here, the value in r0, nothing held, r5 the
+                // callee's registers (they start where this frame's end); another enters what
+                // follows by its way in (the value in the frame)
                 self.forget_all();
+                let own = (self.callee)(self.method).1;
+                self.sub_imm(R5, R5, 4 * own, R12);
                 let dst = self.byte(pc, 3);
                 if dst != op::NO_REG {
                     let i = self.dst(dst);
@@ -1315,7 +1329,7 @@ impl<'a> Compiler<'a> {
         let mut regs = None;
         let mut in_r10 = false;
         if o == op::CALL {
-            let (is_static, n, _) = (self.callee)(method);
+            let (is_static, n, _, code) = (self.callee)(method);
             if !is_static && argc > 0 {
                 self.ld(R0, pc, 5);
                 self.a.cmp(R0, Op2::Imm(0));
@@ -1325,7 +1339,11 @@ impl<'a> Compiler<'a> {
             if n as usize >= argc {
                 regs = Some(n as usize);
             }
-            self.entry(slow);
+            if code != 0 {
+                self.a.mov32(R12, code);
+            } else {
+                self.entry(slow);
+            }
         } else {
             let cache = self.cache;
             self.cache += 16;
@@ -1387,26 +1405,32 @@ impl<'a> Compiler<'a> {
         self.a.ldr(R3, R4, REGS_LEN);
         self.a.cmp(R10, R3);
         self.a.b_if(Cond::Hi, slow);
-        // from here on it is done: the caller's pc past the call, the callee's frame
+        // from here on it is done: the caller's pc past the call, the callee's frame (its
+        // method, pc, base, end, `ret_to` in one: r6, r7, r8, r10, r11)
         self.a.mov32(R3, next_pc as u32);
         self.a.str(R3, R1, FRAME_PC - FRAME_SIZE);
-        self.a.str(R11, R1, FRAME_METHOD);
-        self.a.mov(R3, Op2::Imm(0));
-        self.a.str(R3, R1, FRAME_PC);
-        self.a.str(R0, R1, FRAME_BASE);
-        self.a.str(R10, R1, FRAME_END);
+        self.a.mov(R6, R11);
+        self.a.mov(R7, Op2::Imm(0));
+        self.a.mov(R8, R0);
         if dst == op::NO_REG {
-            self.a.mvn(R3, Op2::Imm(0));
+            self.a.mvn(R11, Op2::Imm(0));
         } else {
-            self.a.ldr(R3, R1, FRAME_BASE - FRAME_SIZE);
-            self.a.add(R3, R3, Op2::Imm(dst as u32));
+            // the caller's base + dst: its end (the callee's base) less its registers
+            let own = (self.callee)(self.method).1 as usize;
+            self.sub_imm(R11, R0, (own - dst as usize) as u32, R3);
         }
-        self.a.str(R3, R1, FRAME_RET_TO);
+        self.a.stm(R1, &[R6, R7, R8, R10, R11]);
         self.a.add(R2, R2, Op2::Imm(1));
         self.a.str(R2, R4, NFRAMES);
-        // its registers: the arguments (the rest its code zeroes: `called`)
-        self.a.ldr(R3, R4, REGS);
-        self.a.add(R3, R3, Op2::Shifted(R0, Shift::Lsl, 2));
+        // its registers (they start where this frame's end): the arguments (the rest its
+        // code zeroes: `called`)
+        let own = (self.callee)(self.method).1;
+        if Op2::imm(4 * own).is_some() {
+            self.a.add(R3, R5, Op2::Imm(4 * own));
+        } else {
+            self.a.ldr(R3, R4, REGS);
+            self.a.add(R3, R3, Op2::Shifted(R0, Shift::Lsl, 2));
+        }
         for i in 0..argc {
             self.ld(R2, pc, 5 + i);
             self.a.str(R2, R3, 4 * i as i32);
@@ -1423,7 +1447,7 @@ impl<'a> Compiler<'a> {
     /// zeroed (references null), as `Vm::enter` does; then the first instruction's code, what
     /// it assumes loaded (pc 0 a loop's head: `start`'s fixup from nothing held).
     fn called(&mut self) {
-        let (_, regs, params) = (self.callee)(self.method);
+        let (_, regs, params, _) = (self.callee)(self.method);
         let (regs, params) = (regs as usize, params as usize);
         if regs > params {
             self.a.mov(R0, Op2::Imm(0));
@@ -1481,14 +1505,12 @@ impl<'a> Compiler<'a> {
         let done = self.done;
         self.a.b_if(Cond::Eq, done);
         self.frame_at();
-        // called by compiled code: back to it, the value in r0 (its `call` keeps it)
+        // called by compiled code: back to it, the value in r0 (its `call` keeps it, and
+        // finds its registers from these: its frame ends where this one starts)
         let back = self.a.label();
         self.a.ldr(R12, R1, FRAME_BACK);
         self.a.cmp(R12, Op2::Imm(0));
         self.a.b_if(Cond::Eq, back);
-        self.a.ldr(R10, R1, FRAME_BASE - FRAME_SIZE);
-        self.a.ldr(R11, R4, REGS);
-        self.a.add(R5, R11, Op2::Shifted(R10, Shift::Lsl, 2));
         self.a.bx(R12);
         self.a.bind(back);
         if value {

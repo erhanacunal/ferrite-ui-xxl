@@ -432,6 +432,11 @@ impl Asm {
         self.word(0xE92D_0000 | list(regs));
     }
 
+    /// `stmia rn, {regs}` (`rn` not written back): ascending registers to ascending words
+    pub fn stm(&mut self, rn: Reg, regs: &[Reg]) {
+        self.word(0xE880_0000 | (rn.0 as u32) << 16 | list(regs));
+    }
+
     /// `ldmia sp!, {regs}`
     pub fn pop(&mut self, regs: &[Reg]) {
         self.word(0xE8BD_0000 | list(regs));
