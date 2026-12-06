@@ -236,8 +236,9 @@ fn run_both(modules: Vec<Module>, limits: Limits) -> (Rec, Result<(), FaultAt>, 
         assert!(base.write(7, "test") == image, "the image read back");
         base
     };
-    // `compiled`: the methods `Vm::compile` takes run as ARM code (on ARM, feature `aot`)
-    let go_with = |base: Option<&std::sync::Arc<Base>>, threaded: bool, slice: Option<u64>, compiled: bool| {
+    // `compiled`: the methods `Vm::compile` takes run as ARM code (on ARM, feature `aot`);
+    // 2: not counting instructions, as a preempted build's (no budget)
+    let go_with = |base: Option<&std::sync::Arc<Base>>, threaded: bool, slice: Option<u64>, compiled: u8| {
         let (mut prog, mods) = match base {
             Some(b) => (Program::on(b), app),
             None => (Program::new(), &bytes[..]),
@@ -249,8 +250,11 @@ fn run_both(modules: Vec<Module>, limits: Limits) -> (Rec, Result<(), FaultAt>, 
         let mut vm = Vm::new(prog, limits);
         vm.threaded = threaded;
         #[cfg(all(target_arch = "arm", feature = "aot"))]
-        if compiled {
+        if compiled > 0 {
             vm.compile(&code_mem::Mem, true);
+            if compiled == 2 {
+                vm.uncounted();
+            }
         }
         #[cfg(not(all(target_arch = "arm", feature = "aot")))]
         let _ = compiled;
@@ -271,7 +275,7 @@ fn run_both(modules: Vec<Module>, limits: Limits) -> (Rec, Result<(), FaultAt>, 
         (host, r, vm)
     };
     let go_on = |base: Option<&std::sync::Arc<Base>>, threaded: bool, slice: Option<u64>| {
-        go_with(base, threaded, slice, false)
+        go_with(base, threaded, slice, 0)
     };
     let go = |threaded: bool, slice: Option<u64>| go_on(None, threaded, slice);
     let (h0, r0, v0) = go(false, None);
@@ -279,8 +283,13 @@ fn run_both(modules: Vec<Module>, limits: Limits) -> (Rec, Result<(), FaultAt>, 
     let (h2, r2, v2) = go(true, Some(37));
     let (h3, r3, v3) = go(false, Some(37));
     let (h4, r4, v4) = go_on(Some(&base), true, None);
-    let (h5, r5, v5) = go_with(None, true, None, true);
-    let (h6, r6, v6) = go_with(None, true, Some(37), true);
+    let (h5, r5, v5) = go_with(None, true, None, 1);
+    let (h6, r6, v6) = go_with(None, true, Some(37), 1);
+    if cfg!(all(target_arch = "arm", feature = "aot")) {
+        let (h7, r7, _) = go_with(None, true, None, 2);
+        assert_eq!((&h0.out, &h0.log), (&h7.out, &h7.log), "output, uncounted");
+        assert_eq!(&r0, &r7, "fault, uncounted");
+    }
     for (h, r, v) in [
         (&h1, &r1, &v1),
         (&h2, &r2, &v2),

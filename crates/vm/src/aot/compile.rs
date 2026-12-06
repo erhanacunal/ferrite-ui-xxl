@@ -104,6 +104,8 @@ pub const SLOW: u32 = 0;
 pub const BUDGET: u32 = 1;
 pub const DONE: u32 = 2;
 pub const AGAIN: u32 = 3;
+/// (the compiler's: an exit to `step` before the instruction's budget is taken)
+const FAIL: u32 = 4;
 
 /// The CPU and the build the code is for.
 #[derive(Clone, Copy, Debug)]
@@ -252,8 +254,9 @@ pub fn compile(
                 })
             })
             .collect();
-        let same = (0..code.len()).all(|t| {
-            entry[t].as_ref().map(|s| s.facts) == next[t].as_ref().map(|s| s.facts)
+        let same = (0..code.len()).all(|t| match (&entry[t], &next[t]) {
+            (Some(a), Some(b)) => a.same(b),
+            (a, b) => a.is_none() && b.is_none(),
         });
         if same || round == ROUNDS {
             return c.finish(&starts).map(|code| Code {
@@ -315,7 +318,8 @@ const COUNTING_POOL: usize = 6;
 /// What a register of `POOL` holds, as of the instruction being compiled.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Fact {
-    /// the frame's register `v` (written through: the frame's register is always right)
+    /// the frame's register `v` (`State::dirty`: the frame's is behind, written back
+    /// before anything reads the frame)
     Value(u8),
     /// the block of the object whose handle is in register `v` (a handle, not freed);
     /// `true`: a word array's (`ARRAY_PRIM` / `ARRAY_REF`). Until `v` is written or the
@@ -326,6 +330,8 @@ enum Fact {
 #[derive(Clone, Default, Debug)]
 struct State {
     facts: [Option<Fact>; POOL.len()],
+    /// (bits) a `Value` the frame doesn't have yet
+    dirty: u8,
     /// when each was last used (the one to give up: the oldest)
     used: [u32; POOL.len()],
 }
@@ -335,17 +341,39 @@ impl State {
         self.facts.iter().all(Option::is_none)
     }
 
-    /// What both hold, in the same register.
+    /// What both hold, in the same register (dirty if either is).
     fn meet(&self, other: &State) -> State {
         let mut s = self.clone();
-        for (f, g) in s.facts.iter_mut().zip(&other.facts) {
+        s.dirty |= other.dirty;
+        for (i, (f, g)) in s.facts.iter_mut().zip(&other.facts).enumerate() {
             if f != g {
                 *f = None;
+                s.dirty &= !(1 << i);
             }
         }
         s
     }
+
+    fn same(&self, other: &State) -> bool {
+        self.facts == other.facts && self.dirty == other.dirty
+    }
+
+    /// The registers whose values the frame doesn't have yet, and where they go.
+    fn behind(&self) -> Vec<(Reg, u8)> {
+        let mut v = Vec::new();
+        for (i, f) in self.facts.iter().enumerate() {
+            if self.dirty & 1 << i != 0
+                && let Some(Fact::Value(r)) = *f
+            {
+                v.push((POOL[i], r));
+            }
+        }
+        v
+    }
 }
+
+/// An exit: the instruction, why, the values it writes back first, its label.
+type Exit = (usize, u32, Vec<(Reg, u8)>, Label);
 
 struct Compiler<'a> {
     a: Asm,
@@ -358,11 +386,8 @@ struct Compiler<'a> {
     again: Label,
     /// each instruction start's label
     at: Vec<Option<Label>>,
-    /// the exits to `step` at an instruction, made when one is first asked for
-    slow: Vec<Option<Label>>,
-    budget: Vec<Option<Label>>,
-    /// the exits to `step` from an instruction's way in (what it holds can't be loaded)
-    fail: Vec<Option<Label>>,
+    /// the exits made: the instruction, why, the values they write back first
+    exits: Vec<Exit>,
     /// what `POOL` holds now; the registers of it the instruction uses (bits)
     held: State,
     tick: u32,
@@ -409,9 +434,7 @@ impl<'a> Compiler<'a> {
             done,
             again,
             at,
-            slow: vec![None; code.len()],
-            budget: vec![None; code.len()],
-            fail: vec![None; code.len()],
+            exits: Vec::new(),
             held: State::default(),
             tick: 0,
             locked: 0,
@@ -450,12 +473,13 @@ impl<'a> Compiler<'a> {
             Some((from, s)) if from > pc => Some((from, s)),
             _ => Some((pc, self.held.clone())),
         };
-        let assumed = self.entry[t].as_ref().expect("a branch's target");
-        assumed
-            .facts
-            .iter()
-            .zip(&self.held.facts)
-            .all(|(a, h)| a.is_none() || a == h)
+        let to = self.entry[t].as_ref().expect("a branch's target");
+        let held = &self.held;
+        (0..POOL.len()).all(|i| {
+            let same = to.facts[i] == held.facts[i];
+            // what it assumes is there; what is behind, it knows is
+            (to.facts[i].is_none() || same) && (held.dirty & 1 << i == 0 || same && to.dirty & 1 << i != 0)
+        })
     }
 
     /// What `from` holds made what the code at `t` assumes: a block held elsewhere moved
@@ -463,6 +487,20 @@ impl<'a> Compiler<'a> {
     /// not held checked (no longer one: `step` does the instruction at `t`).
     fn fixup(&mut self, from: &State, t: usize) {
         let to = self.entry[t].clone().unwrap_or_default();
+        // the frame's values first, but those the code there keeps as they are (written
+        // back if it leaves for `step` instead)
+        let mut back = Vec::new();
+        for (i, f) in from.facts.iter().enumerate() {
+            if from.dirty & 1 << i != 0
+                && let Some(Fact::Value(v)) = *f
+            {
+                if to.facts[i] == Some(Fact::Value(v)) && to.dirty & 1 << i != 0 {
+                    back.push((POOL[i], v));
+                } else {
+                    self.a.str(POOL[i], R5, 4 * v as i32);
+                }
+            }
+        }
         let mut kept: Vec<(Fact, Reg)> = Vec::new();
         for (i, f) in to.facts.iter().enumerate() {
             if let Some(f @ Fact::Block(..)) = *f
@@ -485,7 +523,7 @@ impl<'a> Compiler<'a> {
                 Fact::Block(v, words) => match kept.iter().find(|(g, _)| *g == f) {
                     Some(&(_, r)) => self.a.mov(POOL[i], r),
                     None => {
-                        let fail = self.fail(t);
+                        let fail = self.fail(t, back.clone());
                         self.a.ldr(R0, R5, 4 * v as i32);
                         self.check(fail, R0, POOL[i], words);
                     }
@@ -552,12 +590,35 @@ impl<'a> Compiler<'a> {
         self.u16(pc, i) as u16 as i16 as i32
     }
 
+    /// The exit to `step` at `pc` from here: it writes back what the frame doesn't have.
+    /// (Asked for right where the code branches to it: what is behind is then's.)
     fn slow(&mut self, pc: usize) -> Label {
-        *self.slow[pc].get_or_insert_with(|| self.a.label())
+        let back = self.held.behind();
+        self.exit(pc, SLOW, back)
     }
 
-    fn fail(&mut self, pc: usize) -> Label {
-        *self.fail[pc].get_or_insert_with(|| self.a.label())
+    fn exit(&mut self, pc: usize, why: u32, back: Vec<(Reg, u8)>) -> Label {
+        if let Some(e) = self.exits.iter().find(|e| e.0 == pc && e.1 == why && e.2 == back) {
+            return e.3;
+        }
+        let l = self.a.label();
+        self.exits.push((pc, why, back, l));
+        l
+    }
+
+    /// Every value the frame doesn't have written to it (before what reads the frame: a
+    /// helper, a call).
+    fn flush(&mut self) {
+        for (r, v) in self.held.behind() {
+            self.a.str(r, R5, 4 * v as i32);
+        }
+        self.held.dirty = 0;
+    }
+
+    /// The exit to `step` at `pc` from its way in or a fixup (what it holds can't be had:
+    /// `step` does the instruction, as a slow one, if the budget has it), writing `back`.
+    fn fail(&mut self, pc: usize, back: Vec<(Reg, u8)>) -> Label {
+        self.exit(pc, FAIL, back)
     }
 
     /// Register operand `i` of the instruction at `pc` into `r`, from the frame.
@@ -568,15 +629,18 @@ impl<'a> Compiler<'a> {
 
     // What the pool holds.
 
+    /// Nothing held (the frame has every value: `flush`, or an exit wrote them).
     fn forget_all(&mut self) {
         self.held.facts = [None; POOL.len()];
+        self.held.dirty = 0;
     }
 
-    /// Register `v` written: what was known of it is no longer.
+    /// Register `v` written: what was known of it is no longer (nor written back).
     fn forget(&mut self, v: u8) {
-        for f in &mut self.held.facts {
+        for (i, f) in self.held.facts.iter_mut().enumerate() {
             if matches!(*f, Some(Fact::Value(w) | Fact::Block(w, _)) if w == v) {
                 *f = None;
+                self.held.dirty &= !(1 << i);
             }
         }
     }
@@ -604,7 +668,13 @@ impl<'a> Compiler<'a> {
                 Some(f) => (true, u32::MAX - self.worth(f), self.held.used[i], false),
             })
             .expect("an instruction uses at most five");
+        if self.held.dirty & 1 << i != 0
+            && let Some(Fact::Value(v)) = self.held.facts[i]
+        {
+            self.a.str(POOL[i], R5, 4 * v as i32);
+        }
         self.held.facts[i] = None;
+        self.held.dirty &= !(1 << i);
         i
     }
 
@@ -689,11 +759,11 @@ impl<'a> Compiler<'a> {
         i
     }
 
-    /// The value made in `POOL[i]` written to frame register `v`, and known.
+    /// The value made in `POOL[i]` frame register `v`'s (the frame's written back later).
     fn set(&mut self, v: u8, i: usize) {
-        self.a.str(POOL[i], R5, 4 * v as i32);
         self.forget(v);
         self.held.facts[i] = Some(Fact::Value(v));
+        self.held.dirty |= 1 << i;
     }
 
     /// `dst` and `set` for the instruction's register operand 1 around `make`.
@@ -753,7 +823,8 @@ impl<'a> Compiler<'a> {
                 None => {}
                 Some(Fact::Value(v)) => self.a.ldr(POOL[i], R5, 4 * v as i32),
                 Some(Fact::Block(v, words)) => {
-                    let fail = self.fail(pc);
+                    // (the frame has every value: they are loaded from it)
+                    let fail = self.fail(pc, Vec::new());
                     self.a.ldr(R0, R5, 4 * v as i32);
                     self.check(fail, R0, POOL[i], words);
                 }
@@ -801,8 +872,8 @@ impl<'a> Compiler<'a> {
     /// The address of element (register operand) `i` of the word array `b`, as r12 + `HDR`,
     /// else (out of range) to `step`.
     fn element(&mut self, pc: usize, b: Reg, i: usize) {
-        let slow = self.slow(pc);
         let ri = self.op(pc, i);
+        let slow = self.slow(pc);
         self.a.ldr(R12, b, SLOTS);
         // unsigned: a negative index is out of range too
         self.a.cmp(ri, R12);
@@ -825,8 +896,8 @@ impl<'a> Compiler<'a> {
         self.a.bind(at);
         if self.opts.count {
             // as `tc::next!`: none left, out before it
-            let out = self.a.label();
-            self.budget[pc] = Some(out);
+            let back = self.held.behind();
+            let out = self.exit(pc, BUDGET, back);
             self.a.cmp(R9, Op2::Imm(0));
             self.a.b_if(Cond::Eq, out);
             self.a.sub(R9, R9, Op2::Imm(1));
@@ -835,6 +906,7 @@ impl<'a> Compiler<'a> {
         match kind(o) {
             Kind::Code => {}
             Kind::Helper => {
+                self.flush();
                 self.helper(pc);
                 // lr taken; the heap may have moved, registers been written
                 self.forget_all();
@@ -982,6 +1054,7 @@ impl<'a> Compiler<'a> {
                 self.falls = false;
             }
             op::CALL..=op::CALL_IFACE => {
+                self.flush();
                 self.call(pc, o);
                 // what follows is entered by the return (its way in)
                 self.forget_all();
@@ -1217,8 +1290,10 @@ impl<'a> Compiler<'a> {
     /// A return (as `tc`'s `leave!`): the frame popped, the value where the call said, on
     /// in the caller's code at its pc (none: `AGAIN`); at `depth`, `DONE`.
     fn ret(&mut self, pc: usize, value: bool) {
+        // (the frame's values are left behind: it is popped)
         if value {
-            self.ld(R0, pc, 1);
+            let r = self.op(pc, 1);
+            self.a.mov(R0, r);
         } else {
             self.a.mov(R0, Op2::Imm(0));
         }
@@ -1266,27 +1341,27 @@ impl<'a> Compiler<'a> {
         self.out(DONE);
         self.a.bind(again);
         self.out(AGAIN);
-        for pc in 0..self.code.len() {
-            if let Some(l) = self.slow[pc] {
-                self.a.bind(l);
-                if self.opts.count {
-                    // `step` counts it (as `tc::out_slow`)
-                    self.a.add(R9, R9, Op2::Imm(1));
-                }
-                self.leave(pc, SLOW);
+        // (a fail asks for a budget exit: made as they are emitted)
+        loop {
+            let exits = core::mem::take(&mut self.exits);
+            if exits.is_empty() {
+                break;
             }
-            if let Some(l) = self.fail[pc] {
-                // `step` does the instruction, as a slow one, if the budget has it
+            for (pc, why, back, l) in exits {
                 self.a.bind(l);
-                if let Some(b) = self.budget[pc] {
+                if why == FAIL && self.opts.count {
+                    let b = self.exit(pc, BUDGET, back.clone());
                     self.a.cmp(R9, Op2::Imm(0));
                     self.a.b_if(Cond::Eq, b);
                 }
-                self.leave(pc, SLOW);
-            }
-            if let Some(l) = self.budget[pc] {
-                self.a.bind(l);
-                self.leave(pc, BUDGET);
+                for (r, v) in back {
+                    self.a.str(r, R5, 4 * v as i32);
+                }
+                if why == SLOW && self.opts.count {
+                    // `step` counts it (as `tc::out_slow`)
+                    self.a.add(R9, R9, Op2::Imm(1));
+                }
+                self.leave(pc, if why == FAIL { SLOW } else { why });
             }
         }
     }

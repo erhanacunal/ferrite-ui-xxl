@@ -182,7 +182,8 @@ Working branch: `main`.
   helper's (`aot::helper`: allocations, strings, as `tc`'s handlers) or
   `step`'s; calls and returns in the code, frames in `Vm::frames` in
   place; frame registers' values and checked objects' blocks kept in
-  registers (`POOL`, `Fact`; written through), across branches too (a
+  registers (`POOL`, `Fact`; written back only where the frame is read:
+  an exit, a helper, a call, `State::dirty`), across branches too (a
   target assumes what its furthest-down way holds, the method compiled
   again for it, `ROUNDS`; other ways through a `fixup`), a resume's way
   in (`pad`) loading them; every uncommon case an exit to
@@ -564,7 +565,8 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
 - Compiled code (`aot/compile.rs`) does only what `Vm::step` does on its
   happy path; every fault and uncommon case exits to `step`; a new opcode
   is the compiler's too, or the methods with it stay interpreted. The lang
-  tests run each program compiled under `qemu-arm` too:
+  tests run each program compiled under `qemu-arm` too (counting and not,
+  `Vm::uncounted`: the phone's way):
   `wsl -e sh tools/qemu-lang.sh` after a change to the compiler or `tc`.
 - A `tc.rs` handler does only what `Vm::step` does on its happy path; every
   fault and uncommon case goes to `step` (`slow!`), so the two can't

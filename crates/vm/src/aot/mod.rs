@@ -78,6 +78,14 @@ impl crate::Vm {
     /// Compiles into `mem` from now on (before the program runs): the loops as they first
     /// run, what compiled code calls as it first calls it. How many loops. `sdiv`: the CPU
     /// divides (the A15).
+    /// The code compiled from now on doesn't count instructions, as a `preempted` build's
+    /// (no budget: `steps` only `step`'s): the lang tests run that way too.
+    pub fn uncounted(&mut self) {
+        if let Some(o) = &mut self.aot.opts {
+            o.count = false;
+        }
+    }
+
     pub fn compile(&mut self, mem: &'static dyn CodeMem, sdiv: bool) -> usize {
         use ferrite_format::module::flags;
         let n = self.rt.len();

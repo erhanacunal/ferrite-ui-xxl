@@ -351,5 +351,15 @@ Because nothing moves under compiled code, these need no new GC support:
   inner loop checks no array (its three in registers round the loop),
   its fill 4.27 ms a frame (~115 cycles a pixel, ~106 instructions):
   what is left is every value written through (~30 stores an iteration)
-  and floats moved between VFP and core registers. Next: values written
-  back only where the frame is read (an exit, a helper, a call).
+  and floats moved between VFP and core registers.
+- 2026-12-06: values written back only where the frame is read
+  (`State::dirty`): a value made stays in its register until it is given
+  up (stored then), an exit to `step` (each exit writes back what is
+  behind where the code leaves: `Compiler::exit`, `behind`), a helper's
+  or a call (`flush`), a fixup whose target doesn't keep it; a return's
+  value from its register (the frame is popped). The lang tests run each
+  program compiled without counting too (`Vm::uncounted`, as the
+  phone's preempted build: r9 in the pool), which caught a fixup leaving
+  for `step` without writing back what it kept. On the phone plasma's
+  fill 4.27 -> 3.56 ms a frame (measured with the screen awake: asleep,
+  the CPU runs at 200-600 MHz).
