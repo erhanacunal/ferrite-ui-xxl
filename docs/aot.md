@@ -3,6 +3,22 @@
 docs/plan.md, phase 7: "AOT to ARM". Not built. This page is the design
 and the steps; progress goes at its end.
 
+## What it is for (measured, step 0)
+
+The phone (GT-I9500, 1100 MHz), 2026-12-06:
+
+- **The UI doesn't need it.** The VM is 0.7 % of a core while a list
+  scrolls (docs/plan.md, "Speed", 2026-12-03); a frame is the display's
+  and the GPU's.
+- **Code that computes does.** `examples/plasma`, the same fill each
+  frame: the native library 990 µs, the VM 48-56 ms: **50×**. The bench:
+  `loop` 25.6 ns (~28 cycles an iteration of a few instructions),
+  `arith` 38.4, `field` 43.4, `array` 69.8, `frame` 126.9, `virtual`
+  115.6, `new` 151.7; the whole 1.16 s.
+- **Targets:** plasma's VM half under 10 ms a frame (60 frames a second
+  with the rest), `loop` under 5 ns. The phone first (the A15: `sdiv`,
+  VFPv4); the tablet after (a division helper).
+
 Android's way: dex2oat compiles an app's verified bytecode on the device,
 at install, into code for that CPU; the boot image's code (the
 framework's) is compiled once and shared by every process from the
@@ -71,7 +87,7 @@ whole method:
 | ARM | holds |
 |---|---|
 | r4 | `Ctx`: the process's VM state the code reads (below) |
-| r5 | the frame's registers (`regs.as_ptr() + base`) |
+| r5 | the frame's registers (`regs.as_ptr() + base`): set on entry, a call, a return |
 | r6 | the handle table's address |
 | r7 | the arena's address |
 | r8 | the budget left (counting builds only) |
@@ -83,6 +99,13 @@ whole method:
 exit's reason and pc. The code holds no absolute address: everything
 through `Ctx`, so it runs at any address (the framework's code mapped
 anywhere, shared after `fork`).
+
+`Vm::regs` grows on a call (`tc::grow`, `Vm::push_frame`'s `resize`):
+with `aot` it is reserved to `max_regs` at `Vm::new` (256 KB of the
+process's heap), so its address never changes and r5 stays right until
+the frame changes. The handle table and the arena do move (a collection,
+growing): r6 / r7 reloaded from `Ctx` after anything that may have moved
+them (an exit, a call, a helper).
 
 - `mov` / `const` / arithmetic / compares / branches: a few instructions
   on `[r5, #4*i]`. Shifts masked to 5 bits first (ARM's use 8). Floats in
@@ -113,9 +136,11 @@ anywhere, shared after `fork`).
 ### Entering and leaving
 
 `Rt` gets `entry: *const u8` (null: not compiled) and a **resume table**:
-for each instruction start where compiled code may be entered (the
-method's start, after every instruction that can exit, after every call,
-every handler target), the offset in the code. `Vm::run_to` asks, before
+dense, a `u32` offset in the code per word of the method's bytecode (an
+instruction's start: its code; inside an instruction: unused). Almost
+every instruction can exit (`getf` on a null), and the interpreter may
+hand over at any one, so a sparse table would hold nearly all of them
+anyway and need a search. `Vm::run_to` asks, before
 `tc::run`: is the top frame's method compiled? Then `aot::run`, which
 enters at the frame's pc and comes back with `tc::Exit`'s reasons
 (`Slow`, `Budget`, `Done`). After `step` (or a `catch` that moved the pc
@@ -130,20 +155,23 @@ sim's if it ever runs ARM) adds each basic block's length at the block's
 start; an exit in the middle gives back what it didn't run (a constant
 per exit site); a block that doesn't fit in the budget left exits to the
 interpreter for it. So `steps` is exact. The board's runtime is
-`preempted`: no counting code at all (a flag in the code's key).
+`preempted`: no counting code at all (a flag in the code's key), so no
+`Vm::stop` check either: a compiled loop that never ends is the
+kernel's to stop (its ANR, `fr stop`), as a native's is.
 
 ### Storage (the AOT part)
 
 - **The framework's code** is compiled where its image is made
   (`Base::write`, `xxl/framework.img`, at install or first boot) and kept
   beside it (`xxl/framework.oat`, or a section of the image), under the
-  image's key + the CPU + the counting flag. The zygote maps it once
+  image's key + the code's version + the CPU + the counting flag. The zygote maps it once
   before `ZYGOTE`; every app's process shares its pages (`Space::fork`,
   never written).
 - **An app's code** at install (`apps.rs`, "install = verify + optimize",
   docs/plan.md phase 6) into `xxl/oat/<id>.oat`: its own methods and the
   base methods its process redoes; keyed by the app's module key, the
-  framework image's key, the firmware's stamp, the CPU. A key that
+  framework image's key, the code's version (the compiler's: not the
+  firmware's stamp, which changes with every build), the CPU. A key that
   doesn't match: compiled again (or interpreted until it is).
 - **Format**: magic, version, keys, a checksum; per method its index, its
   code's offset and length, its resume table; the code. No relocations
@@ -167,16 +195,13 @@ Because nothing moves under compiled code, these need no new GC support:
 
 ## Steps
 
-0. **Measure first.** On the board at 1400 MHz: `examples/bench`; and
-   `tools/samples.py` while real apps run (launcher scrolling, Settings'
-   lists, `examples/list`, plasma's VM half). The interpreter's share of
-   the time sets what can be won; written here with the targets.
-1. **Assembler** (`crates/vm/src/aot/asm.rs`): A32 + VFPv3 encodings the
+0. **Measure first.** Done on the phone (2026-12-06): "What it is for"
+   above.
+1. **Assembler** (`crates/vm/src/aot/asm.rs`): A32 + VFP encodings the
    compiler uses, labels and fixups, a literal pool. Unit tests against
-   encodings from `llvm-mc` (in the tests as bytes). Host only.
+   encodings from `arm-none-eabi-as` (in the tests as bytes). Host only.
 2. **Code memory** (`aot::CodeMem`, the host's): memory to write, then
-   made executable. `user/rt`: `MAP` + `PROTECT EXEC`. The Linux test
-   runner (step 5): `mmap` / `mprotect` / `__clear_cache`.
+   made executable. `user/rt`: `MAP` + `PROTECT EXEC`.
 3. **The template compiler** (`crates/vm/src/aot/compile.rs`): every
    opcode, `Ctx`, exits, resume tables; a method that can't be compiled
    stays interpreted (an opcode it doesn't know: an exit, never an
@@ -186,20 +211,21 @@ Because nothing moves under compiled code, these need no new GC support:
    `run_to`, the helpers (`alloc`, `Dispatch`, division, `frem`),
    `Vm::new` compiling every method when the host gives a `CodeMem`
    (the JIT-at-load form: no files yet, enough to measure).
-5. **Tests on ARM**: `ferrite-vm` and the lang tests built for
-   `armv7-unknown-linux-gnueabihf`, run by `qemu-arm` in WSL: each
-   program interpreted, threaded and compiled, compared (output, fault
-   place, instruction count, heap) as the lang tests compare the first
-   two. A test per exit kind (null, bounds, zero divisor, overflow,
-   collection in `new`, exceptions caught in a compiled method and
-   thrown through one, `Vm::invoke` from a native into compiled code).
+5. **Tests on the phone** (no `qemu-arm` here; it would do the same on
+   the host): the lang tests' programs run by `fr run --host` with
+   compiling on and off, compared (output, fault place, heap); a test
+   per exit kind (null, bounds, zero divisor, overflow, collection in
+   `new`, exceptions caught in a compiled method and thrown through
+   one, `Vm::invoke` from a native into compiled code).
 6. **On the board**: `user/rt` with `aot`, the zygote compiling the
    framework once before `ZYGOTE`, apps at start; a setting to switch it
    (`vm.aot`, `POST /api/aot?on=0|1`, as the GPU's), measured against
    step 0. The phone and the tablet (`sdiv` or not).
-7. **AOT**: the framework's code with its image, the apps' at install,
-   the keys, `PackageManager`'s uninstall removing it; the zygote maps,
-   no compiling at start. Boot time and storage measured.
+7. **AOT** (only if compiling at start costs too much, measured in
+   step 6; else the JIT-at-load form stays, perhaps only for the
+   methods that run hot): the framework's code with its image, the
+   apps' at install, the keys, `PackageManager`'s uninstall removing
+   it; the zygote maps, no compiling at start.
 8. **Tools**: the sampler names compiled code (`GET /api/aot` the
    methods' ranges; `tools/samples.py` reads it), the fault log a
    compiled method's name.
@@ -210,7 +236,7 @@ Because nothing moves under compiled code, these need no new GC support:
 
 - Compiled code does only what `step` does on its happy path; every
   fault and uncommon case exits to `step`. The lang tests compare it with
-  the interpreter (step 5): keep them passing under `qemu-arm`.
+  the interpreter (step 5): keep them passing on the phone.
 - A new opcode: the compiler too (or an exit for it: it still runs).
 - Compiled code holds no heap address across anything that may move or
   grow the heap; handles only.
