@@ -108,6 +108,10 @@ pub(crate) enum Op {
     FileWrite,
     FileDelete,
     FileList,
+    FileSize,
+    FileReadAt,
+    FileWriteAt,
+    FileSetLength,
     ScreenWidth,
     ScreenHeight,
     ScreenInset,
@@ -350,6 +354,10 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (FILES, "WriteFile", Op::FileWrite, &[S, BS], B),
     (FILES, "DeleteFile", Op::FileDelete, &[S], B),
     (FILES, "ListFiles", Op::FileList, &[], SS),
+    (FILES, "SizeOf", Op::FileSize, &[S], I),
+    (FILES, "ReadPart", Op::FileReadAt, &[S, I, I], BS),
+    (FILES, "WritePart", Op::FileWriteAt, &[S, I, BS, I, I], B),
+    (FILES, "SetLengthOf", Op::FileSetLength, &[S, I], B),
     (SCREEN, "Width", Op::ScreenWidth, &[], I),
     (SCREEN, "Height", Op::ScreenHeight, &[], I),
     (SCREEN, "Inset", Op::ScreenInset, &[I], I),
@@ -1271,6 +1279,64 @@ impl Vm {
                 match (self.files, self.app_id()) {
                     (Some(f), Some(app)) if crate::file_name_ok(&name) => {
                         f.delete(&app, &name) as u32
+                    }
+                    _ => 0,
+                }
+            }
+            Op::FileSize => {
+                let name = self.text(a(0))?;
+                let size = match (self.files, self.app_id()) {
+                    (Some(f), Some(app)) if crate::file_name_ok(&name) => f.size(&app, &name),
+                    _ => None,
+                };
+                // (none: -1; past an int: its largest)
+                size.map_or(-1, |n| n.min(i32::MAX as u64) as i32) as u32
+            }
+            Op::FileReadAt => {
+                let name = self.text(a(0))?;
+                let (at, len) = (a(1) as i32, a(2) as i32);
+                if at < 0 || len < 0 {
+                    return Err(Fault::IndexOutOfRange);
+                }
+                let len = (len as usize).min(crate::FILE_MAX);
+                let data = match (self.files, self.app_id()) {
+                    (Some(f), Some(app)) if crate::file_name_ok(&name) => f.read_at(&app, &name, at as u64, len),
+                    _ => None,
+                };
+                match data {
+                    Some(d) if d.len() <= len => self.new_bytes(&d)?,
+                    _ => 0,
+                }
+            }
+            Op::FileWriteAt => {
+                // (name, offset, data, its start, its count)
+                let name = self.text(a(0))?;
+                let at = a(1) as i32;
+                let data = self.bytes_of(a(2))?;
+                let (start, count) = (a(3) as i32, a(4) as i32);
+                if at < 0 || start < 0 || count < 0 || start as i64 + count as i64 > data.len() as i64 {
+                    return Err(Fault::IndexOutOfRange);
+                }
+                let part = &data[start as usize..(start + count) as usize];
+                let end = at as u64 + part.len() as u64;
+                match (self.files, self.app_id()) {
+                    (Some(f), Some(app))
+                        if crate::file_name_ok(&name) && part.len() <= crate::FILE_MAX && end <= crate::FILE_SIZE_MAX =>
+                    {
+                        (f.write_at(&app, &name, at as u64, part) && f.sync(&app, &name)) as u32
+                    }
+                    _ => 0,
+                }
+            }
+            Op::FileSetLength => {
+                let name = self.text(a(0))?;
+                let len = a(1) as i32;
+                if len < 0 {
+                    return Err(Fault::IndexOutOfRange);
+                }
+                match (self.files, self.app_id()) {
+                    (Some(f), Some(app)) if crate::file_name_ok(&name) => {
+                        (f.set_len(&app, &name, len as u64) && f.sync(&app, &name)) as u32
                     }
                     _ => 0,
                 }

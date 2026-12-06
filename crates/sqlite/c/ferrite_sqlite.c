@@ -4,10 +4,12 @@
  *  - memory: Rust's allocator (`ferrite_sqlite_alloc` / `_realloc` /
  *    `_dealloc`), each
  *    block's size in the 8 bytes before it;
- *  - the default VFS, "ferrite": no files. A database is a memdb image
- *    (sqlite3_deserialize), its journal in memory; temporary files are in
- *    memory too (SQLITE_TEMP_STORE=3, statement journals never spilled),
- *    so xOpen is never asked for one. It gives the time
+ *  - the default VFS, "ferrite": a database and its rollback journal are
+ *    files of a store Rust has (an app's own files), read and written a
+ *    part at a time (`ferrite_sqlite_file_*`, by a number Rust gives each
+ *    open file; locks between connections Rust's too); temporary files are
+ *    in memory (SQLITE_TEMP_STORE=3, statement journals never spilled), so
+ *    xOpen is never asked for one. It gives the time
  *    (`ferrite_sqlite_now_ms`: Unix milliseconds) and randomness
  *    (`ferrite_sqlite_random`);
  *  - localtime_r: the date functions' 'localtime' / 'utc', by the zone
@@ -26,6 +28,20 @@ extern void* ferrite_sqlite_realloc( void* p, unsigned int size, unsigned int ne
 extern long long ferrite_sqlite_now_ms( void );
 extern int   ferrite_sqlite_zone_s( void );
 extern void  ferrite_sqlite_random( void* out, int n );
+
+/* the files, Rust's (src/lib.rs, "the VFS"): by the number open gives */
+extern unsigned int  ferrite_sqlite_file_open( const char* name, int flags );
+extern void          ferrite_sqlite_file_close( unsigned int id );
+extern int           ferrite_sqlite_file_read( unsigned int id, void* buf, int n, sqlite3_int64 at );
+extern int           ferrite_sqlite_file_write( unsigned int id, const void* buf, int n, sqlite3_int64 at );
+extern int           ferrite_sqlite_file_truncate( unsigned int id, sqlite3_int64 size );
+extern int           ferrite_sqlite_file_sync( unsigned int id );
+extern sqlite3_int64 ferrite_sqlite_file_size( unsigned int id );
+extern int           ferrite_sqlite_file_lock( unsigned int id, int level );
+extern void          ferrite_sqlite_file_unlock( unsigned int id, int level );
+extern int           ferrite_sqlite_file_reserved( unsigned int id );
+extern int           ferrite_sqlite_file_delete( const char* name );
+extern int           ferrite_sqlite_file_exists( const char* name );
 
 /* memory ---------------------------------------------------------------- */
 
@@ -99,33 +115,172 @@ static const sqlite3_mem_methods mem_methods = {
 
 /* the VFS --------------------------------------------------------------- */
 
+/* A file: Rust's number for it (`ferrite_sqlite_file_*`). */
+typedef struct
+{
+  sqlite3_file base;
+  unsigned int id;
+} File;
+
+static int
+file_close( sqlite3_file* f )
+{
+  ferrite_sqlite_file_close( ( (File*)f )->id );
+  return SQLITE_OK;
+}
+
+static int
+file_read( sqlite3_file* f, void* buf, int n, sqlite3_int64 at )
+{
+  int got = ferrite_sqlite_file_read( ( (File*)f )->id, buf, n, at );
+
+  if ( got < 0 )
+    return SQLITE_IOERR_READ;
+  if ( got < n )
+  {
+    /* what isn't there reads as zeros, as SQLite asks */
+    memset( (unsigned char*)buf + got, 0, (size_t)( n - got ) );
+    return SQLITE_IOERR_SHORT_READ;
+  }
+  return SQLITE_OK;
+}
+
+static int
+file_write( sqlite3_file* f, const void* buf, int n, sqlite3_int64 at )
+{
+  return ferrite_sqlite_file_write( ( (File*)f )->id, buf, n, at ) ? SQLITE_OK : SQLITE_IOERR_WRITE;
+}
+
+static int
+file_truncate( sqlite3_file* f, sqlite3_int64 size )
+{
+  return ferrite_sqlite_file_truncate( ( (File*)f )->id, size ) ? SQLITE_OK : SQLITE_IOERR_TRUNCATE;
+}
+
+static int
+file_sync( sqlite3_file* f, int flags )
+{
+  (void)flags;
+  return ferrite_sqlite_file_sync( ( (File*)f )->id ) ? SQLITE_OK : SQLITE_IOERR_FSYNC;
+}
+
+static int
+file_size( sqlite3_file* f, sqlite3_int64* out )
+{
+  sqlite3_int64 n = ferrite_sqlite_file_size( ( (File*)f )->id );
+
+  if ( n < 0 )
+    return SQLITE_IOERR_FSTAT;
+  *out = n;
+  return SQLITE_OK;
+}
+
+static int
+file_lock( sqlite3_file* f, int level )
+{
+  return ferrite_sqlite_file_lock( ( (File*)f )->id, level );
+}
+
+static int
+file_unlock( sqlite3_file* f, int level )
+{
+  ferrite_sqlite_file_unlock( ( (File*)f )->id, level );
+  return SQLITE_OK;
+}
+
+static int
+file_reserved( sqlite3_file* f, int* out )
+{
+  *out = ferrite_sqlite_file_reserved( ( (File*)f )->id );
+  return SQLITE_OK;
+}
+
+static int
+file_control( sqlite3_file* f, int op, void* arg )
+{
+  (void)f;
+  (void)op;
+  (void)arg;
+  return SQLITE_NOTFOUND;
+}
+
+static int
+file_sector_size( sqlite3_file* f )
+{
+  (void)f;
+  /* the file system's block */
+  return 4096;
+}
+
+static int
+file_device( sqlite3_file* f )
+{
+  (void)f;
+  /* a block is written whole or not at all (ext4's journal holds the data) */
+  return SQLITE_IOCAP_POWERSAFE_OVERWRITE;
+}
+
+static const sqlite3_io_methods io_methods = {
+  1, /* no shared memory (no WAL), no mmap */
+  file_close,
+  file_read,
+  file_write,
+  file_truncate,
+  file_sync,
+  file_size,
+  file_lock,
+  file_unlock,
+  file_reserved,
+  file_control,
+  file_sector_size,
+  file_device,
+};
+
+/* A database or its journal, one of the running call's store's files
+ * (`ferrite_sqlite_file_open` says which names it takes). Temporary files
+ * are in memory and never get here. */
 static int
 vfs_open( sqlite3_vfs* vfs, sqlite3_filename name, sqlite3_file* f, int flags, int* out )
 {
+  unsigned int id;
+
   (void)vfs;
-  (void)name;
-  (void)flags;
-  (void)out;
   f->pMethods = 0;
-  return SQLITE_CANTOPEN;
+  if ( !name )
+    return SQLITE_CANTOPEN;
+  id = ferrite_sqlite_file_open( name, flags );
+  if ( !id )
+    return SQLITE_CANTOPEN;
+  ( (File*)f )->id = id;
+  f->pMethods      = &io_methods;
+  if ( out )
+    *out = flags;
+  return SQLITE_OK;
 }
 
 static int
 vfs_delete( sqlite3_vfs* vfs, const char* name, int sync )
 {
   (void)vfs;
-  (void)name;
   (void)sync;
-  return SQLITE_IOERR_DELETE_NOENT;
+  switch ( ferrite_sqlite_file_delete( name ) )
+  {
+    case 1:
+      return SQLITE_OK;
+    case 0:
+      return SQLITE_IOERR_DELETE_NOENT;
+    default:
+      return SQLITE_IOERR_DELETE;
+  }
 }
 
 static int
 vfs_access( sqlite3_vfs* vfs, const char* name, int flags, int* out )
 {
   (void)vfs;
-  (void)name;
   (void)flags;
-  *out = 0;
+  /* (as unix's: a file there with something in it) */
+  *out = ferrite_sqlite_file_exists( name );
   return SQLITE_OK;
 }
 
@@ -133,6 +288,9 @@ static int
 vfs_full_pathname( sqlite3_vfs* vfs, const char* name, int n, char* out )
 {
   (void)vfs;
+  /* a name is the store's, as it is */
+  if ( (int)strlen( name ) >= n )
+    return SQLITE_CANTOPEN;
   sqlite3_snprintf( n, out, "%s", name );
   return SQLITE_OK;
 }
@@ -184,7 +342,7 @@ vfs_last_error( sqlite3_vfs* vfs, int n, char* out )
 
 static sqlite3_vfs vfs = {
   2,                    /* iVersion: xCurrentTimeInt64 */
-  sizeof( sqlite3_file ),
+  sizeof( File ),
   512,                  /* mxPathname */
   0,
   "ferrite",
@@ -266,15 +424,6 @@ ferrite_sqlite_init( void )
   /* a small lookaside: 8 KiB a connection */
   sqlite3_config( SQLITE_CONFIG_LOOKASIDE, 256, 32 );
   return sqlite3_initialize();
-}
-
-/* `db`'s main database limited to `max` bytes (memdb's size limit) */
-int
-ferrite_sqlite_size_limit( sqlite3* db, sqlite3_int64 max )
-{
-  sqlite3_int64 limit = max;
-
-  return sqlite3_file_control( db, "main", SQLITE_FCNTL_SIZE_LIMIT, &limit );
 }
 
 int

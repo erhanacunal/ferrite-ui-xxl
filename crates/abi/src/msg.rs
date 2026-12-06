@@ -129,6 +129,14 @@ pub enum Call {
     FileList(String),
     /// `Files::size` (app, name): [`Answer::OptU64`].
     FileSize(String, String),
+    /// `Files::read_at` (app, name, offset, most bytes): [`Answer::OptBytes`].
+    FileReadAt(String, String, u64, u32),
+    /// `Files::write_at` (app, name, offset, data): [`Answer::Bool`].
+    FileWriteAt(String, String, u64, Vec<u8>),
+    /// `Files::set_len` (app, name, length): [`Answer::Bool`].
+    FileSetLen(String, String, u64),
+    /// `Files::sync` (app, name): [`Answer::Bool`].
+    FileSync(String, String),
     /// `System::log`: a line of `Ferrite.Debug`'s: [`Answer::Unit`].
     Log(String),
     /// The process is ending (the runtime's last call before `EXIT`): how (`ok`, a fault's
@@ -422,6 +430,12 @@ impl Call {
             Call::FileDelete(app, name) => (w.u8(32), w.str(app), w.str(name)).2,
             Call::FileList(app) => (w.u8(33), w.str(app)).1,
             Call::FileSize(app, name) => (w.u8(34), w.str(app), w.str(name)).2,
+            Call::FileReadAt(app, name, at, n) => (w.u8(35), w.str(app), w.str(name), w.u64(*at), w.u32(*n)).4,
+            Call::FileWriteAt(app, name, at, data) => {
+                (w.u8(36), w.str(app), w.str(name), w.u64(*at), w.bytes(data)).4
+            }
+            Call::FileSetLen(app, name, len) => (w.u8(37), w.str(app), w.str(name), w.u64(*len)).3,
+            Call::FileSync(app, name) => (w.u8(38), w.str(app), w.str(name)).2,
             Call::Log(t) => (w.u8(40), w.str(t)).1,
             Call::Ended(result, steps) => {
                 w.u8(41);
@@ -484,6 +498,10 @@ impl Call {
             32 => Call::FileDelete(r.str()?, r.str()?),
             33 => Call::FileList(r.str()?),
             34 => Call::FileSize(r.str()?, r.str()?),
+            35 => Call::FileReadAt(r.str()?, r.str()?, r.u64()?, r.u32()?),
+            36 => Call::FileWriteAt(r.str()?, r.str()?, r.u64()?, r.bytes()?),
+            37 => Call::FileSetLen(r.str()?, r.str()?, r.u64()?),
+            38 => Call::FileSync(r.str()?, r.str()?),
             40 => Call::Log(r.str()?),
             41 => Call::Ended(r.str()?, r.u64()?),
             42 => Call::Libraries(r.seq(12, |r| Some((r.str()?, r.u32()?, r.u32()?)))?),
@@ -692,6 +710,10 @@ mod tests {
             Call::FileDelete(s("com.a"), s("f.txt")),
             Call::FileList(s("com.a")),
             Call::FileSize(s("com.a"), s("f.txt")),
+            Call::FileReadAt(s("com.a"), s("f.db"), 1 << 33, 4096),
+            Call::FileWriteAt(s("com.a"), s("f.db"), 8192, vec![7; 4096]),
+            Call::FileSetLen(s("com.a"), s("f.db"), 12288),
+            Call::FileSync(s("com.a"), s("f.db-journal")),
             Call::Log(s("a line")),
             Call::Ended(s("uncaught X"), 12345),
             Call::Libraries(vec![(s("libplasma.so"), 0x3800_0000, 0x3801_0000), (s("libc.so"), 1, 2)]),

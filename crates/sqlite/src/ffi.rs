@@ -14,9 +14,12 @@ pub struct sqlite3_stmt {
 
 pub const OK: c_int = 0;
 pub const ERROR: c_int = 1;
+pub const BUSY: c_int = 5;
 pub const NOMEM: c_int = 7;
 pub const IOERR: c_int = 10;
+pub const IOERR_LOCK: c_int = IOERR | 15 << 8;
 pub const FULL: c_int = 13;
+pub const CANTOPEN: c_int = 14;
 pub const TOOBIG: c_int = 18;
 pub const MISUSE: c_int = 21;
 pub const RANGE: c_int = 25;
@@ -33,15 +36,11 @@ pub const OPEN_READWRITE: c_int = 0x0000_0002;
 pub const OPEN_CREATE: c_int = 0x0000_0004;
 pub const OPEN_EXRESCODE: c_int = 0x0200_0000;
 
-pub const DESERIALIZE_FREEONCLOSE: u32 = 1;
-pub const DESERIALIZE_RESIZEABLE: u32 = 2;
-pub const SERIALIZE_NOCOPY: u32 = 1;
 
 type Callback = Option<unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int>;
 
 unsafe extern "C" {
     pub fn ferrite_sqlite_init() -> c_int;
-    pub fn ferrite_sqlite_size_limit(db: *mut sqlite3, max: i64) -> c_int;
     pub fn ferrite_sqlite_bind_text(s: *mut sqlite3_stmt, i: c_int, text: *const c_char, n: c_int) -> c_int;
     pub fn ferrite_sqlite_bind_blob(s: *mut sqlite3_stmt, i: c_int, data: *const c_void, n: c_int) -> c_int;
 
@@ -56,9 +55,6 @@ unsafe extern "C" {
         arg: *mut c_void,
         err: *mut *mut c_char,
     ) -> c_int;
-    pub fn sqlite3_malloc64(n: u64) -> *mut c_void;
-    pub fn sqlite3_deserialize(db: *mut sqlite3, schema: *const c_char, data: *mut u8, size: i64, capacity: i64, flags: u32) -> c_int;
-    pub fn sqlite3_serialize(db: *mut sqlite3, schema: *const c_char, size: *mut i64, flags: u32) -> *mut u8;
     pub fn sqlite3_changes64(db: *mut sqlite3) -> i64;
     pub fn sqlite3_last_insert_rowid(db: *mut sqlite3) -> i64;
     pub fn sqlite3_get_autocommit(db: *mut sqlite3) -> c_int;

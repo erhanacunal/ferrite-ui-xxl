@@ -16,8 +16,10 @@
 //!   file system).
 //!
 //! Files are replaced whole: written as `NAME.new`, renamed over `NAME`,
-//! committed, so a power loss leaves the old file or the new one. The board's
-//! `storage` module re-exports these.
+//! committed, so a power loss leaves the old file or the new one. Or
+//! changed in place, a part at a time ([`read_at`], [`write_at`],
+//! [`set_len`]: an app's SQLite database), lasting once [`sync`] commits.
+//! The board's `storage` module re-exports these.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -130,6 +132,90 @@ pub fn write(dir: &str, name: &str, data: &[u8]) -> Result<(), String> {
         r
     })
     .map_err(error_text)
+}
+
+/// At most `len` bytes of `dir/name` from `offset` (fewer at its end), if
+/// it is a file.
+pub fn read_at(dir: &str, name: &str, offset: u64, len: usize) -> Option<Vec<u8>> {
+    let at = path(dir, name);
+    with(|fs| {
+        let Some(ino) = fs.lookup(&at)? else {
+            return Ok(None);
+        };
+        let m = fs.metadata(ino)?;
+        if m.kind != Kind::File {
+            return Ok(None);
+        }
+        let n = m.size.saturating_sub(offset).min(len as u64) as usize;
+        let mut buf = alloc::vec![0u8; n];
+        let got = if n == 0 { 0 } else { fs.read_at(ino, offset, &mut buf)? };
+        buf.truncate(got);
+        Ok(Some(buf))
+    })
+    .ok()
+    .flatten()
+}
+
+/// The bytes of `dir/name`, if it is a file.
+pub fn size(dir: &str, name: &str) -> Option<u64> {
+    let at = path(dir, name);
+    with(|fs| match fs.lookup(&at)? {
+        Some(ino) => {
+            let m = fs.metadata(ino)?;
+            Ok((m.kind == Kind::File).then_some(m.size))
+        }
+        None => Ok(None),
+    })
+    .ok()
+    .flatten()
+}
+
+/// `dir/name`'s inode, the file (and its directories) made if it isn't there.
+fn open_or_create(fs: &mut Fs, dir: &str, at: &str) -> Result<ext4_rs::Ino, E> {
+    match fs.lookup(at) {
+        Ok(Some(ino)) => Ok(ino),
+        Ok(None) | Err(E::NotFound) => {
+            ensure_dirs(fs, dir)?;
+            fs.create(at)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Writes `data` into `dir/name` at `offset`, in place (the file made if
+/// it isn't there); not committed: [`sync`] does.
+pub fn write_at(dir: &str, name: &str, offset: u64, data: &[u8]) -> Result<(), String> {
+    let at = path(dir, name);
+    with(|fs| {
+        let ino = open_or_create(fs, dir, &at)?;
+        if fs.metadata(ino)?.kind != Kind::File {
+            return Err(E::IsDir);
+        }
+        if !data.is_empty() && fs.write_at(ino, offset, data)? != data.len() {
+            return Err(E::NoSpace);
+        }
+        Ok(())
+    })
+    .map_err(error_text)
+}
+
+/// `dir/name` made `len` bytes long (the file made if it isn't there); not
+/// committed: [`sync`] does.
+pub fn set_len(dir: &str, name: &str, len: u64) -> Result<(), String> {
+    let at = path(dir, name);
+    with(|fs| {
+        let ino = open_or_create(fs, dir, &at)?;
+        if fs.metadata(ino)?.kind != Kind::File {
+            return Err(E::IsDir);
+        }
+        fs.set_len(ino, len)
+    })
+    .map_err(error_text)
+}
+
+/// Everything written so far committed (lasting through a power cut).
+pub fn sync() -> Result<(), String> {
+    with(|fs| fs.sync()).map_err(error_text)
 }
 
 /// Removes `dir/name`; whether it was there.

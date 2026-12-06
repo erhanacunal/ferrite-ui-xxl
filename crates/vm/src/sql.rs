@@ -1,18 +1,90 @@
 //! `Ferrite.SqliteDatabase` and `SqliteStatement` (`lib/Sqlite.fr`): their
 //! SQLite objects (`ferrite_sqlite`) by the objects' handles, dropped after
 //! the collection that frees them, as images are. A database is the app's
-//! file `name` (`Vm::files`) opened as an image in memory; after each call
-//! that may have committed (outside a transaction, the header's change
-//! counter moved) the image is written back whole: `Files::write`
-//! replaces a file at once, so the file is always a committed state.
+//! file `name` (`Vm::files`), read and written a page at a time by SQLite
+//! ([`AppFiles`], `Files::read_at` / `write_at` / `sync`), its rollback
+//! journal the file `NAME-journal` beside it: a commit is SQLite's, a
+//! power cut leaves the last one (the journal rolls back a half-done one
+//! when the database is next opened).
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use ferrite_sqlite::{Database, Statement, Step};
 
 use crate::intrinsics::Op;
-use crate::{Fault, Vm};
+use crate::{Fault, Files, Vm};
+
+/// An app's files as SQLite's store: a database and its journals only.
+struct AppFiles {
+    files: &'static dyn Files,
+    app: String,
+}
+
+// SAFETY: a store is called only holding SQLite's lock, for calls on its
+// own database, which one VM owns; a host's `Files` is a static that any
+// of its processes' VMs calls.
+unsafe impl Send for AppFiles {}
+unsafe impl Sync for AppFiles {}
+
+/// Whether `name` is a database's file: a file's name, its journal
+/// (`NAME-journal`) or a super-journal (`NAME-mj` and 9 hex digits).
+fn db_file_ok(name: &str) -> bool {
+    if crate::file_name_ok(name) {
+        return true;
+    }
+    if let Some(base) = name.strip_suffix("-journal") {
+        return crate::file_name_ok(base);
+    }
+    match name.len().checked_sub(12).and_then(|i| Some((name.get(..i)?, name.get(i..)?))) {
+        Some((base, mj)) => {
+            crate::file_name_ok(base)
+                && mj.starts_with("-mj")
+                && mj[3..].bytes().all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+        }
+        None => false,
+    }
+}
+
+impl ferrite_sqlite::Store for AppFiles {
+    fn id(&self) -> &str {
+        &self.app
+    }
+    fn allows(&self, name: &str) -> bool {
+        db_file_ok(name)
+    }
+    fn read(&self, name: &str, offset: u64, len: usize) -> Option<Vec<u8>> {
+        if !db_file_ok(name) {
+            return None;
+        }
+        // (no file: nothing in it)
+        match self.files.read_at(&self.app, name, offset, len) {
+            Some(d) => Some(d),
+            None => self.files.size(&self.app, name).is_none().then(Vec::new),
+        }
+    }
+    fn write(&self, name: &str, offset: u64, data: &[u8]) -> bool {
+        let end = offset.saturating_add(data.len() as u64);
+        db_file_ok(name) && end <= crate::FILE_SIZE_MAX && self.files.write_at(&self.app, name, offset, data)
+    }
+    fn truncate(&self, name: &str, len: u64) -> bool {
+        db_file_ok(name) && len <= crate::FILE_SIZE_MAX && self.files.set_len(&self.app, name, len)
+    }
+    fn sync(&self, name: &str) -> bool {
+        db_file_ok(name) && self.files.sync(&self.app, name)
+    }
+    fn size(&self, name: &str) -> Option<u64> {
+        if !db_file_ok(name) {
+            return None;
+        }
+        self.files.size(&self.app, name)
+    }
+    fn delete(&self, name: &str) -> bool {
+        db_file_ok(name) && self.files.delete(&self.app, name)
+    }
+}
 
 /// What SQLite's error codes the framework sees beyond SQLite's own: more
 /// than one statement in a `Prepare`, none.
@@ -21,10 +93,6 @@ const NONE: u32 = -2i32 as u32;
 
 pub(crate) struct Db {
     db: Database,
-    /// the app's file (None: in memory only)
-    file: Option<String>,
-    /// the change counter the file has
-    saved: Option<u32>,
     /// the last failure's message
     error: String,
 }
@@ -53,8 +121,8 @@ impl Sql {
     }
 }
 
-/// An app's database: the most bytes, a file's.
-const LIMIT: usize = crate::FILE_MAX;
+/// An app's database: the most bytes (a page short of what an `int` reaches).
+const LIMIT: u64 = crate::FILE_SIZE_MAX - 65536;
 
 impl Vm {
     /// Unix ms and the zone for SQLite's 'now' / 'localtime'.
@@ -82,29 +150,6 @@ impl Vm {
         self.sql.stmts.get_mut(&h).ok_or(Fault::BadAccess)
     }
 
-    /// Database `h`'s image written to its file if a commit moved it:
-    /// SQLite's IOERR when it couldn't be.
-    fn sql_save(&mut self, h: u32) -> u32 {
-        let (files, app) = (self.files, self.app_id());
-        let Some(d) = self.sql.dbs.get_mut(&h) else { return 0 };
-        if !d.db.autocommit() {
-            return 0;
-        }
-        let counter = d.db.change_counter();
-        if counter.is_none() || counter == d.saved {
-            return 0;
-        }
-        if let (Some(name), Some(f), Some(app)) = (&d.file, files, app) {
-            let ok = d.db.with_image(|i| i.is_some_and(|i| f.write(&app, name, i)));
-            if !ok {
-                d.error = "the database's file couldn't be written".into();
-                return ferrite_sqlite::IOERR as u32;
-            }
-        }
-        d.saved = counter;
-        0
-    }
-
     /// A failure's code, its message kept for `ErrorOf`.
     fn sql_failed(slot: &mut String, e: ferrite_sqlite::Error) -> u32 {
         *slot = e.message;
@@ -122,31 +167,21 @@ impl Vm {
                 if file.as_deref().is_some_and(|f| !crate::file_name_ok(f)) {
                     return Err(Fault::BadAccess);
                 }
-                let image = match (&file, self.files, self.app_id()) {
-                    (Some(name), Some(f), Some(app)) => f.read(&app, name).unwrap_or_default(),
-                    _ => alloc::vec::Vec::new(),
-                };
                 self.sql_clock();
-                let opened = if image.len() > LIMIT {
-                    Err(ferrite_sqlite::Error::new(ferrite_sqlite::TOOBIG, "the database's file is too big"))
-                } else {
-                    Database::open(&image, LIMIT).and_then(|db| {
-                        // a file that isn't a database fails here, not later
-                        db.exec("SELECT count(*) FROM sqlite_schema").map(|_| db)
-                    })
+                let opened = match (file, self.files, self.app_id()) {
+                    (Some(name), Some(files), Some(app)) => {
+                        let store = Arc::new(AppFiles { files, app });
+                        Database::open(&name, store, LIMIT).and_then(|db| {
+                            // a file that isn't a database fails here, not later
+                            db.exec("SELECT count(*) FROM sqlite_schema").map(|_| db)
+                        })
+                    }
+                    // no place for files: in memory only
+                    _ => Database::memory(),
                 };
                 match opened {
                     Ok(db) => {
-                        let saved = db.change_counter();
-                        self.sql.dbs.insert(
-                            a[0],
-                            Db {
-                                db,
-                                file,
-                                saved,
-                                error: String::new(),
-                            },
-                        );
+                        self.sql.dbs.insert(a[0], Db { db, error: String::new() });
                         0
                     }
                     Err(e) => {
@@ -166,12 +201,10 @@ impl Vm {
                 let sql = self.text(a[1])?;
                 self.sql_clock();
                 let d = self.sql_db(a[0])?;
-                let r = match d.db.exec(&sql) {
+                match d.db.exec(&sql) {
                     Ok(()) => 0,
                     Err(e) => Self::sql_failed(&mut d.error, e),
-                };
-                let saved = self.sql_save(a[0]);
-                if r != 0 { r } else { saved }
+                }
             }
             Op::SqlError => {
                 let e = match self.sql.dbs.get(&a[0]) {
@@ -227,29 +260,19 @@ impl Vm {
             Op::SqlStep => {
                 self.sql_clock();
                 let st = self.sql_stmt(a[0])?;
-                let db = st.db;
-                let r = match st.stmt.step() {
+                match st.stmt.step() {
                     Ok(Step::Row) => ferrite_sqlite::ROW as u32,
                     Ok(Step::Done) => ferrite_sqlite::DONE as u32,
                     Err(e) => Self::sql_failed(&mut st.error, e),
-                };
-                let saved = self.sql_save(db);
-                if saved != 0 {
-                    let e = self.sql_db(db)?.error.clone();
-                    self.sql_stmt(a[0])?.error = e;
-                    return Ok(saved);
                 }
-                r
             }
             Op::SqlReset | Op::SqlFinalize => {
                 let st = self.sql_stmt(a[0])?;
-                let db = st.db;
                 if matches!(op, Op::SqlReset) {
                     st.stmt.reset();
                 } else {
                     self.sql.stmts.remove(&a[0]);
                 }
-                self.sql_save(db);
                 0
             }
             Op::SqlClear => {

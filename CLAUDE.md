@@ -80,16 +80,22 @@ Working branch: `main`.
 - `crates/sqlite` — SQLite (`vendor/sqlite`, the 3.54.1 amalgamation,
   public domain, checked in) built by its build.rs with `cc` for
   `SQLITE_OS_OTHER` (`c/ferrite_sqlite.c`: memory from Rust's allocator,
-  a VFS with no files, time, randomness, `localtime_r` by the zone; on the
+  the VFS, time, randomness, `localtime_r` by the zone; on the
   board `arm-none-eabi-gcc`, no C library: `c/ferrite_sqlite_libc.c`
   (weak), the math functions renamed to Rust's libm, `src/bare.rs`); FTS5,
-  JSON, math in; no threads, WAL, extensions. A database is a memdb image
-  (`Database::open` from a file's bytes, `with_image`, `change_counter`),
-  its journal and temp files in memory; every call behind a spin lock
-  (`with`; nothing may drop a `Database` / `Statement` inside it). The
-  VM's `sql.rs` (`Ferrite.SqliteDatabase` / `SqliteStatement` by object
-  handle, swept as images): the app's file read at open, written whole
-  after each commit (`Files::write` is atomic), at most `FILE_MAX`.
+  JSON, math in; no threads, WAL, extensions. A database is a file of a
+  `Store` (`Database::open(name, store, limit)`; `memory()`), read and
+  written a page at a time (the VFS's `file_*` call Rust's
+  `ferrite_sqlite_file_*` by a number per open file; a call's store is
+  its `Database` / `Statement`'s, set by `with`), its rollback journal
+  `NAME-journal` beside it (`journal_mode=TRUNCATE`), locks between
+  connections of one store id (`Locks`, os_unix's), temp files in memory;
+  every call behind a spin lock (`with`; nothing may drop a `Database` /
+  `Statement` inside it; a `Store` must not call SQLite). The VM's
+  `sql.rs` (`Ferrite.SqliteDatabase` / `SqliteStatement` by object handle,
+  swept as images): `AppFiles`, the app's files by `Files::read_at` /
+  `write_at` / `set_len` / `sync` (a database's names only: `db_file_ok`),
+  up to 2 GiB.
 - `crates/image` — PNG / JPEG decoding in software (`zune-png` /
   `zune-jpeg`, no_std, MIT / Apache-2.0 / Zlib) into `ferrite_gfx::Image`
   (ARGB, straight alpha). The VM keeps an `Image` object's pixels by its
@@ -432,8 +438,11 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   `String.fr`, `Numbers.fr` (`ToString(format)`: the VM's `Format`
   intrinsics; `Byte`), `StringBuilder.fr`, `Resource.fr` (`res/` files as
   `byte[]`: packed, `ARRAY_BYTE`, `bget` / `bput`), `Files.fr` (the
-  app's own files, whole, by `Vm::files`: `ferrite_vm::Files`, the board's
-  USERDATA, the host's `ferrite_cc::files` in memory or `--data DIR`),
+  app's own files, whole or a part at a time (`ReadAt` / `WriteAt` /
+  `SetLength`: `Files::read_at` / `write_at` / `set_len` / `sync`,
+  `msg::Call::FileReadAt` ...), by `Vm::files`: `ferrite_vm::Files`, the
+  board's USERDATA (`files.rs`' `write_at`: in place, committed by
+  `sync`), the host's `ferrite_cc::files` in memory or `--data DIR`),
   `Preferences.fr` (SharedPreferences on a `NAME.prefs`), `Settings.fr`
   (the system's settings by key: `System::setting` / `set_setting`, the
   permission `settings` to change one), `Device.fr` (facts by key:

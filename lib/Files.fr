@@ -1,10 +1,22 @@
 namespace Ferrite;
 
 // The app's own files (Android's internal storage: Context.openFileInput
-// and the rest, whole files only). Each app has a place of its own, under
-// its package id (on the board USERDATA's `xxl/data/<id>/`); no other app
-// sees it. A file is read and written whole; a write replaces the file at
-// once (a power cut leaves the old one or the new one), at most 1 MiB.
+// and the rest). Each app has a place of its own, under its package id
+// (on the board USERDATA's `xxl/data/<id>/`); no other app sees it.
+//
+// A file is read and written whole (`Read`, `Write`: at most 1 MiB; a
+// write replaces the file at once, a power cut leaves the old one or the
+// new one), or a part at a time, in place (`ReadAt`, `WriteAt`, `Append`,
+// `SetLength`: any size up to 2 GiB, at most 1 MiB a call; a part written
+// is lasting when the call returns, but a power cut during it may leave
+// some of it written and some not). `Size` gives a file's length.
+//
+//     int size = Files.Size("log.bin");
+//     for (int at = 0; at < size; at += 65536) {
+//         byte[] part = Files.ReadAt("log.bin", at, 65536);
+//         ...
+//     }
+//
 // Names: 1 to 64 of a-z, 0-9, '.', '_', '-', not starting with a dot nor
 // ending in ".new" (anything else is an ArgumentException). Without a
 // place for files (a run on the host without one) nothing is there and
@@ -14,6 +26,13 @@ public class Files {
     private static extern bool WriteFile(string name, byte[] data);
     private static extern bool DeleteFile(string name);
     private static extern string[] ListFiles();
+    private static extern int SizeOf(string name);
+    private static extern byte[] ReadPart(string name, int offset, int count);
+    private static extern bool WritePart(string name, int offset, byte[] data, int start, int count);
+    private static extern bool SetLengthOf(string name, int length);
+
+    // The most bytes one ReadAt or WriteAt takes (and Read and Write a whole file).
+    public static int PartMax => 1048576;
 
     // file `name`'s bytes, or null if there is none
     public static byte[] Read(string name) {
@@ -46,7 +65,50 @@ public class Files {
     }
 
     public static bool Exists(string name) {
-        return Read(name) != null;
+        return Size(name) >= 0;
+    }
+
+    // file `name`'s length in bytes, or -1 if there is none
+    public static int Size(string name) {
+        Check(name);
+        return SizeOf(name);
+    }
+
+    // up to `count` bytes (at most PartMax) of file `name` from `offset`:
+    // fewer at its end, none past it; null if there is no file
+    public static byte[] ReadAt(string name, int offset, int count) {
+        Check(name);
+        if (offset < 0) { throw new ArgumentOutOfRangeException("offset"); }
+        if (count < 0 || count > PartMax) { throw new ArgumentOutOfRangeException("count"); }
+        return ReadPart(name, offset, count);
+    }
+
+    // `count` bytes of `data` from `start` (all of it after `start` when
+    // `count` is -1, at most PartMax) written into file `name` at `offset`,
+    // in place: the file made if it isn't there, zeros between its end and
+    // `offset`. Whether it was written (no room, past 2 GiB: false).
+    public static bool WriteAt(string name, int offset, byte[] data, int start = 0, int count = -1) {
+        Check(name);
+        if (data == null) { throw new ArgumentNullException("data"); }
+        if (count == -1) { count = data.Length - start; }
+        if (offset < 0) { throw new ArgumentOutOfRangeException("offset"); }
+        if (start < 0 || start > data.Length) { throw new ArgumentOutOfRangeException("start"); }
+        if (count < 0 || count > data.Length - start || count > PartMax) { throw new ArgumentOutOfRangeException("count"); }
+        return WritePart(name, offset, data, start, count);
+    }
+
+    // `data` added at the end of file `name` (made if it isn't there)
+    public static bool Append(string name, byte[] data) {
+        int size = Size(name);
+        return WriteAt(name, size < 0 ? 0 : size, data);
+    }
+
+    // file `name` made `length` bytes long: cut, or zeros added (made if
+    // it isn't there)
+    public static bool SetLength(string name, int length) {
+        Check(name);
+        if (length < 0) { throw new ArgumentOutOfRangeException("length"); }
+        return SetLengthOf(name, length);
     }
 
     // the names of the app's files, in order

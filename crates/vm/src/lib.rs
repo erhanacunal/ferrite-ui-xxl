@@ -445,10 +445,51 @@ pub trait Files {
     fn size(&self, app: &str, name: &str) -> Option<u64> {
         self.read(app, name).map(|d| d.len() as u64)
     }
+    /// At most `len` bytes of file `name` of app `app` from `offset` (fewer
+    /// at its end, none past it), if there is the file. (These four by
+    /// default through the whole file: a host's own do better.)
+    fn read_at(&self, app: &str, name: &str, offset: u64, len: usize) -> Option<Vec<u8>> {
+        let d = self.read(app, name)?;
+        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(d.len());
+        Some(d[start..start.saturating_add(len).min(d.len())].to_vec())
+    }
+    /// `data` written into file `name` of app `app` at `offset` (the file
+    /// made if it isn't there; past its end, zeros up to `offset`):
+    /// whether it was. Not lasting before [`Files::sync`]: a power cut
+    /// may lose it, or keep a part of it.
+    fn write_at(&self, app: &str, name: &str, offset: u64, data: &[u8]) -> bool {
+        let Ok(at) = usize::try_from(offset) else { return false };
+        let Some(end) = at.checked_add(data.len()) else { return false };
+        let mut d = self.read(app, name).unwrap_or_default();
+        if d.len() < end {
+            d.resize(end, 0);
+        }
+        d[at..end].copy_from_slice(data);
+        self.write(app, name, &d)
+    }
+    /// File `name` of app `app` made `len` bytes long (cut, or zeros
+    /// after it; made if it isn't there): whether it was.
+    fn set_len(&self, app: &str, name: &str, len: u64) -> bool {
+        let Ok(len) = usize::try_from(len) else { return false };
+        let mut d = self.read(app, name).unwrap_or_default();
+        d.resize(len, 0);
+        self.write(app, name, &d)
+    }
+    /// What [`Files::write_at`] and [`Files::set_len`] did to file `name`
+    /// of app `app` made lasting (a power cut keeps it): whether it was.
+    fn sync(&self, app: &str, name: &str) -> bool {
+        let _ = (app, name);
+        true
+    }
 }
 
-/// Largest file `Ferrite.Files` reads or writes, in bytes.
+/// Largest file `Ferrite.Files` reads or writes whole, and the most bytes
+/// one `read_at` / `write_at` takes, in bytes.
 pub const FILE_MAX: usize = 1 << 20;
+
+/// Largest file an app's `write_at` / `set_len` make (an `int`'s offsets
+/// reach it), in bytes.
+pub const FILE_SIZE_MAX: u64 = i32::MAX as u64;
 
 /// Whether `name` may name an app's file: 1 to 64 of `a-z 0-9 . _ -`, not
 /// starting with a dot nor ending in `.new` (the board writes a file as

@@ -25,6 +25,7 @@ use crate::{Files, PackageInfo, System};
 /// with `packages` (Settings' storage and "clear storage").
 pub fn permit(call: Call, app: &str, permissions: u32) -> Result<Call, Answer> {
     use ferrite_format::permissions::{APPS, INTERNET, PACKAGES, SETTINGS};
+    use crate::{FILE_MAX, FILE_SIZE_MAX};
     let may = |p: u32| permissions & p == p;
     let other = |id: &str| id != app;
     let bad = |n: &str| n.is_empty() || n.contains(['/', '\\']) || n == "." || n == "..";
@@ -48,6 +49,19 @@ pub fn permit(call: Call, app: &str, permissions: u32) -> Result<Call, Answer> {
         Call::FileList(a) if other(&a) && !may(PACKAGES) => return Err(Answer::Strs(Vec::new())),
         Call::FileRead(_, n) => Call::FileRead(own(), n),
         Call::FileWrite(_, n, d) => Call::FileWrite(own(), n, d),
+        // a part of a file: the app's own, at most FILE_MAX bytes a call, no file past FILE_SIZE_MAX
+        Call::FileReadAt(_, n, ..) if bad(&n) => return Err(Answer::OptBytes(None)),
+        Call::FileWriteAt(_, n, at, d)
+            if bad(&n) || d.len() > FILE_MAX || at.saturating_add(d.len() as u64) > FILE_SIZE_MAX =>
+        {
+            return Err(Answer::Bool(false));
+        }
+        Call::FileSetLen(_, n, len) if bad(&n) || len > FILE_SIZE_MAX => return Err(Answer::Bool(false)),
+        Call::FileSync(_, n) if bad(&n) => return Err(Answer::Bool(false)),
+        Call::FileReadAt(_, n, at, len) => Call::FileReadAt(own(), n, at, len.min(FILE_MAX as u32)),
+        Call::FileWriteAt(_, n, at, d) => Call::FileWriteAt(own(), n, at, d),
+        Call::FileSetLen(_, n, len) => Call::FileSetLen(own(), n, len),
+        Call::FileSync(_, n) => Call::FileSync(own(), n),
         // (the system's own, not a process's)
         Call::Ended(..) | Call::Libraries(_) => return Err(Answer::Unit),
         // (a region is the board's kernel's: its userland answers it before this)
@@ -237,6 +251,22 @@ impl Files for Client {
             _ => None,
         }
     }
+    fn read_at(&self, app: &str, name: &str, offset: u64, len: usize) -> Option<Vec<u8>> {
+        let len = len.min(crate::FILE_MAX) as u32;
+        match self.ask(Call::FileReadAt(app.into(), name.into(), offset, len)) {
+            Some(Answer::OptBytes(Some(v))) if v.len() <= len as usize => Some(v),
+            _ => None,
+        }
+    }
+    fn write_at(&self, app: &str, name: &str, offset: u64, data: &[u8]) -> bool {
+        self.bool(Call::FileWriteAt(app.into(), name.into(), offset, data.to_vec()))
+    }
+    fn set_len(&self, app: &str, name: &str, len: u64) -> bool {
+        self.bool(Call::FileSetLen(app.into(), name.into(), len))
+    }
+    fn sync(&self, app: &str, name: &str) -> bool {
+        self.bool(Call::FileSync(app.into(), name.into()))
+    }
 }
 
 /// The host's side: call `bytes` of process `pid` run on `system` and `files` (none: the
@@ -282,6 +312,14 @@ pub fn serve_call(system: &dyn System, files: Option<&dyn Files>, pid: u32, call
         Call::FileDelete(app, name) => Answer::Bool(files.is_some_and(|f| f.delete(&app, &name))),
         Call::FileList(app) => Answer::Strs(files.map(|f| f.list(&app)).unwrap_or_default()),
         Call::FileSize(app, name) => Answer::OptU64(files.and_then(|f| f.size(&app, &name))),
+        Call::FileReadAt(app, name, at, len) => {
+            Answer::OptBytes(files.and_then(|f| f.read_at(&app, &name, at, len as usize)))
+        }
+        Call::FileWriteAt(app, name, at, data) => {
+            Answer::Bool(files.is_some_and(|f| f.write_at(&app, &name, at, &data)))
+        }
+        Call::FileSetLen(app, name, len) => Answer::Bool(files.is_some_and(|f| f.set_len(&app, &name, len))),
+        Call::FileSync(app, name) => Answer::Bool(files.is_some_and(|f| f.sync(&app, &name))),
         Call::Log(t) => (system.log(pid, &t), Answer::Unit).1,
         // (the kernel's own, about the process: not the system's)
         Call::Ended(..) | Call::Libraries(_) => Answer::Unit,
@@ -353,5 +391,28 @@ mod tests {
         assert_eq!(p(Call::FileList(s("com.b")), PACKAGES), Ok(Call::FileList(s("com.b"))));
         assert_eq!(p(Call::FileDelete(s("com.b"), s("f")), PACKAGES), Ok(Call::FileDelete(s("com.b"), s("f"))));
         assert_eq!(p(Call::FileList(s("com.a")), 0), Ok(Call::FileList(s("com.a"))));
+        // a part of a file: its own app's, bounded
+        assert_eq!(
+            p(Call::FileReadAt(s("com.b"), s("f"), 5, u32::MAX), PACKAGES),
+            Ok(Call::FileReadAt(s("com.a"), s("f"), 5, crate::FILE_MAX as u32))
+        );
+        assert_eq!(
+            p(Call::FileWriteAt(s("com.b"), s("f"), 4096, vec![1]), PACKAGES),
+            Ok(Call::FileWriteAt(s("com.a"), s("f"), 4096, vec![1]))
+        );
+        assert_eq!(p(Call::FileSync(s("com.b"), s("f")), 0), Ok(Call::FileSync(s("com.a"), s("f"))));
+        assert_eq!(p(Call::FileSetLen(s("com.b"), s("f"), 3), 0), Ok(Call::FileSetLen(s("com.a"), s("f"), 3)));
+        let past = crate::FILE_SIZE_MAX;
+        assert_eq!(p(Call::FileWriteAt(s("com.a"), s("f"), past, vec![1]), 0), Err(Answer::Bool(false)));
+        assert_eq!(p(Call::FileWriteAt(s("com.a"), s("f"), u64::MAX, vec![1]), 0), Err(Answer::Bool(false)));
+        assert_eq!(p(Call::FileSetLen(s("com.a"), s("f"), past + 1), 0), Err(Answer::Bool(false)));
+        let big = vec![0; crate::FILE_MAX + 1];
+        assert_eq!(p(Call::FileWriteAt(s("com.a"), s("f"), 0, big), 0), Err(Answer::Bool(false)));
+        for n in ["", "..", "a/b"] {
+            assert_eq!(p(Call::FileReadAt(s("com.a"), s(n), 0, 1), 0), Err(Answer::OptBytes(None)), "{n}");
+            assert_eq!(p(Call::FileWriteAt(s("com.a"), s(n), 0, vec![]), 0), Err(Answer::Bool(false)), "{n}");
+            assert_eq!(p(Call::FileSetLen(s("com.a"), s(n), 0), 0), Err(Answer::Bool(false)), "{n}");
+            assert_eq!(p(Call::FileSync(s("com.a"), s(n)), 0), Err(Answer::Bool(false)), "{n}");
+        }
     }
 }

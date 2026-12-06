@@ -343,8 +343,23 @@ impl ferrite_vm::Files for BoardFiles {
     }
 
     fn size(&self, app: &str, name: &str) -> Option<u64> {
-        let files = storage::list(&Self::dir(app)).unwrap_or_default();
-        files.into_iter().find(|f| f.0 == name).map(|f| f.1)
+        storage::size(&Self::dir(app), name)
+    }
+
+    fn read_at(&self, app: &str, name: &str, offset: u64, len: usize) -> Option<alloc::vec::Vec<u8>> {
+        storage::read_at(&Self::dir(app), name, offset, len.min(ferrite_vm::FILE_MAX))
+    }
+
+    fn write_at(&self, app: &str, name: &str, offset: u64, data: &[u8]) -> bool {
+        storage::write_at(&Self::dir(app), name, offset, data).is_ok()
+    }
+
+    fn set_len(&self, app: &str, name: &str, len: u64) -> bool {
+        storage::set_len(&Self::dir(app), name, len).is_ok()
+    }
+
+    fn sync(&self, _app: &str, _name: &str) -> bool {
+        storage::sync().is_ok()
     }
 
     fn list(&self, app: &str) -> alloc::vec::Vec<String> {

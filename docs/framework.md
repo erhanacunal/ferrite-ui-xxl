@@ -292,6 +292,28 @@ The tree (LINQ to XML's XElement): `XmlElement.Parse(text)` the root
 Lang tests `json_read_written_and_as_nodes`,
 `xml_read_written_and_as_elements`.
 
+## Files
+
+`Files` (`lib/Files.fr`, Android's internal storage): the app's own files,
+under its package id (the board's USERDATA `xxl/data/<id>/`, the host's in
+memory or `--data DIR`), seen by no other app. Names: 1 to 64 of `a-z 0-9
+. _ -`, not starting with a dot nor ending in `.new` (else an
+`ArgumentException`). Whole: `Read(name)` / `ReadText`, `Write(name, data)`
+/ `WriteText` (at most 1 MiB; a write replaces the file at once: a power
+cut leaves the old one or the new one), `Delete`, `Exists`, `List()`. A
+part at a time, in place, any size up to 2 GiB: `Size(name)` (-1: none),
+`ReadAt(name, offset, count)` (at most `Files.PartMax`, 1 MiB, a call;
+fewer at the end; null: no file), `WriteAt(name, offset, data[, start,
+count])` (the file made if it isn't there, zeros up to `offset`; lasting
+when it returns, but a power cut during it may leave a part of it),
+`Append(name, data)`, `SetLength(name, length)`. Under them `Vm::files`'
+`read_at` / `write_at` / `set_len` / `sync` (`msg::Call::FileReadAt`, ...:
+a process's own files only, 1 MiB a call, none past 2 GiB, `permit`); the
+board's in place on ext4 (`bsp/common/files.rs`: `write_at` uncommitted
+until `sync` commits the journal). `Preferences` (a `NAME.prefs`) is
+Android's SharedPreferences on them. Lang tests `app_files`,
+`file_parts_and_a_large_database`.
+
 ## SQLite
 
 `SqliteDatabase` (`lib/Sqlite.fr`, Android's SQLiteDatabase in the
@@ -300,12 +322,18 @@ the JSON and the math functions, in the VM (`crates/sqlite`,
 `crates/vm/src/sql.rs`), so the same on the board, the simulator and `fr
 run`. `new SqliteDatabase("notes.db")` opens the app's file of that name
 (made if it isn't there; Files' names), `new SqliteDatabase()` one in
-memory. The database is held in memory while it is open and written back
-whole, at once, after each commit (outside a transaction, a statement is
-its own): `Files`' write replaces a file atomically, so a power cut leaves
-the file as before the commit or after it. Hence at most 1 MiB (past it:
-"database or disk is full", `Code` 13) and a write of the file per
-commit: put many changes in one transaction. Without a place for files (a
+memory. SQLite reads and writes the file a page at a time through our VFS
+(`crates/sqlite`'s `Store`, the app's files by `Files::read_at` /
+`write_at` / `set_len` / `sync`), only what a query needs, its page cache
+kept while the file doesn't change; a commit is SQLite's own: the pages
+it changes copied first into a rollback journal, `NAME-journal` beside
+the database (emptied after each commit), so a power cut leaves the last
+commit (a half-done one rolled back when the database is next opened).
+Up to 2 GiB (past it: "database or disk is full", `Code` 13). Each
+commit syncs the file system a few times: put many changes in one
+transaction. Two connections to one file lock each other as SQLite's do
+(a writer waits for the readers: "database is locked", `Code` 5); `ATTACH
+'other.db'` is another of the app's files. Without a place for files (a
 local `fr run` without `--data`) it stays in memory.
 
 `Execute(sql)` runs every statement in `sql`; `Execute(sql, args)` its one

@@ -2,13 +2,13 @@ namespace Ferrite;
 
 // SQLite (3.54, with FTS5, JSON and the math functions), Android's
 // SQLiteDatabase in the language's way. A database is one of the app's
-// files (Files' names: "notes.db"), kept in memory while it is open and
-// written back whole, at once, when a change is committed: a power cut
-// leaves it as it was before the commit or after it, never between. So a
-// database is at most 1 MiB (as a file: past it, "database or disk is
-// full"), and a statement outside a transaction writes the file each
-// time: put many changes in one transaction. Without a place for files
-// (a run on the host without one) it is in memory only.
+// files (Files' names: "notes.db"), read and written a page at a time,
+// with a rollback journal beside it ("notes.db-journal"): a power cut
+// leaves it as it was before a commit or after it, never between. A
+// database is at most 2 GiB (past it, "database or disk is full"); a
+// statement outside a transaction is a commit of its own, with the file
+// system synced: put many changes in one transaction. Without a place for
+// files (a run on the host without one) it is in memory only.
 //
 //     SqliteDatabase db = new SqliteDatabase("notes.db");
 //     db.Execute("CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, text TEXT, at INTEGER)");

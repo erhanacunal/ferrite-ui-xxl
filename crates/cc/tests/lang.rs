@@ -2732,6 +2732,31 @@ impl ferrite_vm::Files for FakeFiles {
         let f = FILES.lock().unwrap();
         f.iter().filter(|e| e.0 == app).map(|e| e.1.clone()).collect()
     }
+    fn read_at(&self, app: &str, name: &str, offset: u64, len: usize) -> Option<Vec<u8>> {
+        let f = FILES.lock().unwrap();
+        let d = &f.iter().find(|e| e.0 == app && e.1 == name)?.2;
+        let start = (offset as usize).min(d.len());
+        Some(d[start..(start + len).min(d.len())].to_vec())
+    }
+    fn write_at(&self, app: &str, name: &str, offset: u64, data: &[u8]) -> bool {
+        let mut f = FILES.lock().unwrap();
+        if !f.iter().any(|e| e.0 == app && e.1 == name) {
+            f.push((app.into(), name.into(), Vec::new()));
+        }
+        let d = &mut f.iter_mut().find(|e| e.0 == app && e.1 == name).unwrap().2;
+        let end = offset as usize + data.len();
+        if d.len() < end {
+            d.resize(end, 0);
+        }
+        d[offset as usize..end].copy_from_slice(data);
+        true
+    }
+    fn set_len(&self, app: &str, name: &str, len: u64) -> bool {
+        self.write_at(app, name, 0, &[]);
+        let mut f = FILES.lock().unwrap();
+        f.iter_mut().find(|e| e.0 == app && e.1 == name).unwrap().2.resize(len as usize, 0);
+        true
+    }
 }
 
 static FAKE_FILES: FakeFiles = FakeFiles;
@@ -6539,6 +6564,63 @@ fn xml_read_written_and_as_elements() {
             "123 EndElement x",
             "EndElement z true r false",
             "<list n=\"2\"><li>one</li><li/></list> one",
+        ]
+    );
+}
+
+/// `Files.fr`'s parts: a file read, written, appended to and cut a part at
+/// a time; a database larger than a file read whole, read in parts.
+#[test]
+fn file_parts_and_a_large_database() {
+    let fw = framework();
+    let src = r#"class Program { void Main() {
+        Debug.Log($"{Files.Size("p.bin")} {Files.ReadAt("p.bin", 0, 4) == null} {Files.Exists("p.bin")}");
+        byte[] b = new byte[] { 1, 2, 3, 4, 5 };
+        Debug.Log($"{Files.WriteAt("p.bin", 3, b, 1, 3)} {Files.Size("p.bin")} {Files.Exists("p.bin")}");
+        byte[] r = Files.ReadAt("p.bin", 2, 10);
+        Debug.Log($"{r.Length} {r[0]} {r[1]} {r[3]}");
+        Debug.Log($"{Files.Append("p.bin", b)} {Files.Size("p.bin")} {Files.ReadAt("p.bin", 100, 4).Length} {Files.ReadAt("p.bin", 10, 4)[0]}");
+        Debug.Log($"{Files.SetLength("p.bin", 2)} {Files.Size("p.bin")} {Files.Read("p.bin").Length}");
+        try { Files.ReadAt("p.bin", -1, 1); } catch (ArgumentOutOfRangeException e) { Debug.Log("offset"); }
+        try { Files.WriteAt("p.bin", 0, b, 3, 5); } catch (ArgumentOutOfRangeException e) { Debug.Log("count"); }
+        try { Files.ReadAt("p.bin", 0, Files.PartMax + 1); } catch (ArgumentOutOfRangeException e) { Debug.Log("max"); }
+
+        SqliteDatabase db = new SqliteDatabase("big.db");
+        db.Execute("CREATE TABLE b(id INTEGER PRIMARY KEY, d BLOB)");
+        db.BeginTransaction();
+        for (int i = 0; i < 30; i++) { db.Execute("INSERT INTO b(d) VALUES (randomblob(100000))"); }
+        db.SetTransactionSuccessful();
+        db.EndTransaction();
+        db.Close();
+        int size = Files.Size("big.db");
+        Debug.Log($"{size > 3000000} {Files.Size("big.db-journal")} {Files.Read("big.db") == null}");
+        db = new SqliteDatabase("big.db");
+        Debug.Log($"{db.QueryInt("SELECT count(*) FROM b")} {db.QueryInt("SELECT sum(length(d)) FROM b")}");
+        db.Close();
+        int total = 0;
+        for (int at = 0; at < size; at += 65536) { total += Files.ReadAt("big.db", at, 65536).Length; }
+        Debug.Log($"{total == size} {string.FromUtf8(Files.ReadAt("big.db", 0, 15))}");
+    } }"#;
+    let app = build_pkg("com.parts", src, std::slice::from_ref(&fw), 0, &[]).unwrap();
+    let mut vm = Vm::new(load(vec![fw.clone(), app]).unwrap(), Limits::default());
+    vm.files = Some(&FAKE_FILES);
+    let mut host = Rec::default();
+    let r = vm.run_main(&mut host).map_err(|f| f.fault);
+    r.unwrap();
+    assert_eq!(
+        host.log,
+        [
+            "-1 true false",
+            "true 6 true",
+            "4 0 2 4",
+            "true 11 0 5",
+            "true 2 2",
+            "offset",
+            "count",
+            "max",
+            "true 0 true",
+            "30 3000000",
+            "true SQLite format 3",
         ]
     );
 }
