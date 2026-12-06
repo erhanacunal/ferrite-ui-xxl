@@ -792,6 +792,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrite-sqlite"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "libm",
+]
+
+[[package]]
 name = "ferrite-text"
 version = "0.1.0"
 dependencies = [
@@ -808,6 +816,7 @@ dependencies = [
  "ferrite-gfx",
  "ferrite-image",
  "ferrite-net",
+ "ferrite-sqlite",
  "ferrite-text",
  "libm",
 ]

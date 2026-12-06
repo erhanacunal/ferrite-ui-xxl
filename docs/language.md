@@ -377,7 +377,8 @@ when absent), `Contains`, `StartsWith`, `EndsWith`, `ToUpper`, `ToLower`,
 `Trim`, `Replace(old, new)`, `Split(char)`, `CompareTo` (ordinal),
 `PadLeft` / `PadRight(width, char)`, `ToChars()`, `ToUtf8()`; static
 `string.Join(sep, parts)`, `string.FromChars(chars)`,
-`string.FromUtf8(bytes)`, `string.IsNullOrEmpty(s)`.
+`string.FromCharRange(chars, start, length)`, `string.FromUtf8(bytes)`,
+`string.IsNullOrEmpty(s)`.
 
 ### Interpolated strings
 

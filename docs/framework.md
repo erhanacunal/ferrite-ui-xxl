@@ -17,7 +17,7 @@ load. A few of its methods are `extern`: the VM or the host implements them
   [Battery and device](#battery-and-device)
 - [The screen](#the-screen-before-views), [Images](#images),
   [Drawing](#drawing-shapes-paths-clips-the-matrix), [Touches](#touches),
-  [Sound](#sound), [HTTP](#http)
+  [Sound](#sound), [HTTP](#http), [JSON and XML](#json-and-xml), [SQLite](#sqlite)
 - [Views](#views), [Layout](#layout), [Scrolling and gestures](#scrolling-and-gestures),
   [Layers](#layers), [Springs, ripples, layout changes](#springs-ripples-layout-changes),
   [Text's lines and alignment](#texts-lines-and-alignment),
@@ -225,6 +225,115 @@ asks the system (`System::http_start` / `http_cancel`; `Vm::http_done`
 brings the outcome); `crates/net` is the client (the board's `net.rs`, the
 host's `crates/cc/src/net.rs`). Lang test `http_requests`,
 `examples/http`.
+
+## JSON and XML
+
+Written in the language (`lib/Json.fr`, `lib/Xml.fr`). There is no
+reflection, so no serializer: a class reads and writes its own fields,
+from a reader's tokens or a tree's lookups.
+
+**JSON** (RFC 8259, strict: no comments, trailing commas or single
+quotes). `JsonReader` (Newtonsoft's JsonTextReader; `new
+JsonReader(text)`, `JsonReader.FromUtf8(bytes)`): `Read()` the next token
+(false at the end), `TokenType` (`JsonToken.StartObject`, `EndObject`,
+`StartArray`, `EndArray`, `PropertyName`, `String`, `Integer` (no
+fraction or exponent; it may not fit an int), `Float`, `Boolean`,
+`Null`), `Value` (a string's text, a name, a number's text), `Depth`;
+`GetString()` / `GetInt()` / `GetFloat()` / `GetBool()` the current
+token's, `ReadAsString()` / `ReadAsInt()` / ... the next one's,
+`Expect(token)`, `Skip()` (a property's value, a container to its end).
+`JsonWriter(indented = false)`: `WriteStartObject()`,
+`WritePropertyName(name)`, `WriteString` / `WriteInt` / `WriteFloat` /
+`WriteBool` / `WriteNull`, `WriteRawValue(json)`, the ends, each returning
+the writer; a token out of place is an `InvalidOperationException`;
+`ToString()` the text. The tree (System.Text.Json.Nodes'):
+`JsonNode.Parse(text)` / `ReadFrom(reader)` gives a `JsonObject`
+(properties in order: `Get(name)`, `Set(name, node)`, `SetString` /
+`SetInt` / ..., `Remove`, `NameAt(i)` / `ValueAt(i)`), a `JsonArray`
+(`At(i)`, `Add(node)`, `AddString` / ..., `Insert`, `Set`, `RemoveAt`)
+or a `JsonValue` (`AsString()` / `AsInt()` / `AsFloat()` / `AsBool()`,
+`IsNull`; a number keeps its text, so one past an int's range is written
+back as read). On any node: `Get(name)` / `At(i)` (null where there is
+nothing), `GetString(name, def)` / `GetInt` / `GetFloat` / `GetBool` /
+`GetObject` / `GetArray` (the default where it isn't of that type),
+`ToJson(indented)`. Text that isn't JSON: a `JsonException` (a
+`FormatException`) with its `Line` and `Column`.
+
+**XML** (1.0 with namespaces; a DOCTYPE read past, its entities not
+known; the five predefined ones and character references are).
+`XmlReader(text, ignoreWhitespace = true, ignoreComments = false)`
+(.NET's; `XmlReader.FromUtf8(bytes)`): `Read()` the next node,
+`NodeType` (`XmlNodeType.Element`, `EndElement`, `Text`, `CDATA`,
+`Comment`, `ProcessingInstruction`, `XmlDeclaration`, `DocumentType`,
+`Whitespace`, .NET's numbers), `Name` (as written), `LocalName`, `Prefix`,
+`NamespaceURI`, `Value`, `IsEmptyElement` (`<a/>`: no EndElement
+follows), `Depth`, `AttributeCount`, `GetAttribute(name)`,
+`AttributeName(i)` / `AttributeValue(i)`, `LookupNamespace(prefix)`;
+`ReadElementText()` (an element's text, its descendants' too, left on its
+end), `Skip()`, `ReadToElement()`. Line ends read as "
+". What isn't
+well-formed (a tag that doesn't match, a second root, text outside it, an
+unknown entity, an attribute twice, an unbound prefix): an
+`XmlException` with `Line` and `Column`. `XmlWriter(indented = false)`:
+`WriteStartDocument()`, `WriteStartElement(name)`,
+`WriteAttributeString(name, value)`, `WriteString(text)` (escaped),
+`WriteCData`, `WriteComment`, `WriteProcessingInstruction`,
+`WriteElementString(name, text)`, `WriteRaw`, `WriteEndElement()` (`<a/>`
+when empty); indented: an element a line, not inside one that holds text.
+The tree (LINQ to XML's XElement): `XmlElement.Parse(text)` the root
+(comments, instructions and white space between elements dropped),
+`ReadFrom(reader)`, `new XmlElement(name)`; `Name`, `LocalName`,
+`NamespaceURI`, `GetAttribute(name, def)` / `SetAttribute(name, value)`
+(null: removed), the children (`Count`, `NodeAt(i)`: `XmlElement`s and
+`XmlText`s), `Add`, `AddElement(name)` (the new child), `AddText`,
+`SetText`, `Element(name)` / `Elements(name)` (by name or local name),
+`ElementText(name, def)`, `Text` (all its text), `ToXml(indented)`.
+
+Lang tests `json_read_written_and_as_nodes`,
+`xml_read_written_and_as_elements`.
+
+## SQLite
+
+`SqliteDatabase` (`lib/Sqlite.fr`, Android's SQLiteDatabase in the
+language's way): SQLite 3.54 (`vendor/sqlite`, public domain) with FTS5,
+the JSON and the math functions, in the VM (`crates/sqlite`,
+`crates/vm/src/sql.rs`), so the same on the board, the simulator and `fr
+run`. `new SqliteDatabase("notes.db")` opens the app's file of that name
+(made if it isn't there; Files' names), `new SqliteDatabase()` one in
+memory. The database is held in memory while it is open and written back
+whole, at once, after each commit (outside a transaction, a statement is
+its own): `Files`' write replaces a file atomically, so a power cut leaves
+the file as before the commit or after it. Hence at most 1 MiB (past it:
+"database or disk is full", `Code` 13) and a write of the file per
+commit: put many changes in one transaction. Without a place for files (a
+local `fr run` without `--data`) it stays in memory.
+
+`Execute(sql)` runs every statement in `sql`; `Execute(sql, args)` its one
+statement with the `?`s bound to `args` (as text: a column's type converts
+"5" to 5; null: NULL). `Prepare(sql)` gives a `SqliteStatement` (one
+statement: more is an `ArgumentException`); `Query(sql, args)` one
+bound; `QueryInt` / `QueryString(sql, args, def)` the first row's first
+column. `Changes`, `LastInsertRowId`, `Version` (PRAGMA user_version),
+`HasTable(name)`; transactions as Android's: `BeginTransaction()`, then
+`SetTransactionSuccessful()` and `EndTransaction()` in a `finally`
+(committed only if marked successful; nested ones are the outermost's),
+`InTransaction`; `Close()` (its statements with it; a database the
+collector frees is closed too).
+
+`SqliteStatement`: parameters from 1 (`?`, `?N`; `:name` / `@name` /
+`$name` by `ParameterIndex`), `BindInt` / `BindFloat` / `BindBool` /
+`BindString` / `BindBlob` / `BindNull`, `BindAll(string[])`,
+`ClearBindings()` (each returns the statement); `Read()` the next row
+(false at the end), `Execute()` to its end (the rows changed), `Reset()`;
+columns from 0: `ColumnCount`, `ColumnName(i)`, `ColumnIndex(name)`,
+`ColumnType(i)` (`SqliteType.Integer`, `Float`, `Text`, `Blob`, `Null`),
+`IsNull`, `GetInt` (an integer past an int's range: an
+`OverflowException`; `GetString` gives it as text), `GetFloat` (SQLite's
+double as a float), `GetBool`, `GetString`, `GetBlob`; `Close()`. What
+SQLite refuses: a `SqliteException`, `Code` SQLite's extended result code
+(`Code & 255` the primary one: 19 a constraint, 1 the SQL, 26 not a
+database) and its message. 'now' and 'localtime' are the system's clock
+and zone. Lang test `sqlite_databases`, `cargo test -p ferrite-sqlite`.
 
 ## Views
 

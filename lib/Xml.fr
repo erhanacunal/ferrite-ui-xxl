@@ -1,0 +1,1082 @@
+namespace Ferrite;
+
+// XML 1.0 with namespaces, read a node at a time as .NET's XmlReader does,
+// written as its XmlWriter does, and a tree of elements on them (LINQ to
+// XML's XElement). No DTDs: a DOCTYPE is read past (its entities aren't
+// known; the five predefined ones and character references are), nothing
+// is validated against a schema.
+//
+//     XmlReader r = new XmlReader(text);
+//     while (r.Read()) {
+//         if (r.NodeType == XmlNodeType.Element && r.Name == "item") {
+//             string id = r.GetAttribute("id");
+//             string title = r.ReadElementText();
+//         }
+//     }
+//
+//     XmlWriter w = new XmlWriter(indented: true);
+//     w.WriteStartElement("items").WriteStartElement("item")
+//      .WriteAttributeString("id", "7").WriteString("Tea").WriteEndElement().WriteEndElement();
+//
+//     XmlElement root = XmlElement.Parse(text);
+//     foreach (XmlElement item in root.Elements("item")) { ... item.GetAttribute("id") ... }
+
+// What an XmlReader stands on (.NET's XmlNodeType, its numbers).
+public class XmlNodeType {
+    public static int None => 0;
+    public static int Element => 1;
+    public static int Text => 3;
+    public static int CDATA => 4;
+    public static int ProcessingInstruction => 7;
+    public static int Comment => 8;
+    public static int DocumentType => 10;
+    // text of white space only (between elements, mostly)
+    public static int Whitespace => 13;
+    public static int EndElement => 15;
+    public static int XmlDeclaration => 17;
+
+    public static string Name(int type) {
+        if (type == 1) { return "Element"; }
+        if (type == 3) { return "Text"; }
+        if (type == 4) { return "CDATA"; }
+        if (type == 7) { return "ProcessingInstruction"; }
+        if (type == 8) { return "Comment"; }
+        if (type == 10) { return "DocumentType"; }
+        if (type == 13) { return "Whitespace"; }
+        if (type == 15) { return "EndElement"; }
+        if (type == 17) { return "XmlDeclaration"; }
+        return "None";
+    }
+}
+
+// Text that isn't well-formed XML; where: `Line` and `Column` from 1.
+public class XmlException : FormatException {
+    public int Line { get; private set; }
+    public int Column { get; private set; }
+
+    public XmlException(string message, int line = 0, int column = 0) : base(line > 0 ? $"{message} (line {line}, column {column})" : message) {
+        Line = line;
+        Column = column;
+    }
+}
+
+// XML read a node at a time (.NET's XmlReader). `Read()` moves to the next
+// node: `NodeType`, `Name` (as written, a prefix too), `LocalName`,
+// `Prefix`, `NamespaceURI`, `Value` (a text's, a comment's, a processing
+// instruction's data), an element's attributes (`AttributeCount`,
+// `GetAttribute`, `AttributeName(i)` / `AttributeValue(i)`) and
+// `IsEmptyElement` (`<a/>`: no EndElement follows), `Depth`. Line ends
+// read as "\n". What isn't well-formed throws an XmlException where it
+// goes wrong: a tag that doesn't match, a second root element, text
+// outside it, an unknown entity, an attribute twice, an unbound prefix.
+// `ignoreWhitespace`: no Whitespace nodes; `ignoreComments`: no comments.
+public class XmlReader {
+    private char[] s;
+    private int n;
+    private int pos;
+    private bool ignoreWhitespace;
+    private bool ignoreComments;
+
+    private int type;
+    private string name;
+    private string value;
+    private bool empty;
+    private string uri;
+    private string[] attrNames = new string[8];
+    private string[] attrValues = new string[8];
+    private int attrCount;
+
+    // the open elements' names, and where their namespaces start in `ns`
+    private string[] open = new string[16];
+    private int[] marks = new int[16];
+    private int level;
+    // the namespaces declared: prefix ("" the default), its URI
+    private string[] nsPrefix = new string[8];
+    private string[] nsUri = new string[8];
+    private int nsCount;
+    // an empty element's namespaces, taken out at the next Read
+    private int emptyMark = -1;
+    private bool rootSeen;
+    private bool rootDone;
+    private char[] buf = new char[64];
+
+    public XmlReader(string text, bool ignoreWhitespace = true, bool ignoreComments = false) {
+        if (text == null) { throw new ArgumentNullException("text"); }
+        s = text.ToChars();
+        n = s.Length;
+        if (n > 0 && s[0] == (char)0xFEFF) { pos = 1; }
+        this.ignoreWhitespace = ignoreWhitespace;
+        this.ignoreComments = ignoreComments;
+    }
+
+    // UTF-8 text (a file's bytes; a byte order mark is skipped)
+    public static XmlReader FromUtf8(byte[] bytes, bool ignoreWhitespace = true, bool ignoreComments = false) {
+        if (bytes == null) { throw new ArgumentNullException("bytes"); }
+        return new XmlReader(string.FromUtf8(bytes), ignoreWhitespace, ignoreComments);
+    }
+
+    public int NodeType => type;
+    public string Name => name;
+    public string Value => value;
+    public bool IsEmptyElement => empty;
+    // an element's namespace (none: "")
+    public string NamespaceURI => uri;
+    // the elements around the node
+    public int Depth => type == XmlNodeType.Element ? level - (empty ? 0 : 1) : level;
+    public int AttributeCount => attrCount;
+
+    // the name without its prefix / the prefix ("" without one)
+    public string LocalName {
+        get {
+            if (name == null) { return null; }
+            int i = name.IndexOf(":");
+            return i < 0 ? name : name.Substring(i + 1, name.Length - i - 1);
+        }
+    }
+
+    public string Prefix {
+        get {
+            if (name == null) { return null; }
+            int i = name.IndexOf(":");
+            return i < 0 ? "" : name.Substring(0, i);
+        }
+    }
+
+    // an element's attribute `name` (as written), or null
+    public string GetAttribute(string name) {
+        for (int i = 0; i < attrCount; i++) {
+            if (attrNames[i] == name) { return attrValues[i]; }
+        }
+        return null;
+    }
+
+    public string AttributeName(int i) {
+        if (i < 0 || i >= attrCount) { throw new IndexOutOfRangeException(); }
+        return attrNames[i];
+    }
+
+    public string AttributeValue(int i) {
+        if (i < 0 || i >= attrCount) { throw new IndexOutOfRangeException(); }
+        return attrValues[i];
+    }
+
+    // the URI `prefix` stands for where the reader is ("": the default
+    // namespace), or null
+    public string LookupNamespace(string prefix) {
+        if (prefix == "xml") { return "http://www.w3.org/XML/1998/namespace"; }
+        if (prefix == "xmlns") { return "http://www.w3.org/2000/xmlns/"; }
+        for (int i = nsCount - 1; i >= 0; i--) {
+            if (nsPrefix[i] == prefix) { return nsUri[i]; }
+        }
+        return prefix == "" ? "" : null;
+    }
+
+    // the next node: false at the end of the text
+    public bool Read() {
+        if (emptyMark >= 0) {
+            nsCount = emptyMark;
+            emptyMark = -1;
+        }
+        attrCount = 0;
+        empty = false;
+        uri = null;
+        while (true) {
+            if (pos >= n) {
+                if (level > 0) { throw Fail($"The element <{open[level - 1]}> isn't closed"); }
+                if (!rootSeen) { throw Fail("No root element"); }
+                type = XmlNodeType.None;
+                name = null;
+                value = null;
+                return false;
+            }
+            if (s[pos] != '<') {
+                if (ReadText()) { return true; }
+                continue;
+            }
+            if (pos + 1 >= n) { throw Fail("Unexpected end of the text"); }
+            char c = s[pos + 1];
+            if (c == '/') {
+                ReadEnd();
+                return true;
+            }
+            if (c == '?') {
+                ReadInstruction();
+                return true;
+            }
+            if (c == '!') {
+                if (Ahead("<!--")) {
+                    pos += 4;
+                    int start = pos;
+                    int end = Find("--");
+                    if (end + 2 >= n || s[end + 2] != '>') { throw Fail("'--' in a comment"); }
+                    pos = end + 3;
+                    if (ignoreComments) { continue; }
+                    Node(XmlNodeType.Comment, null, Lines(start, end));
+                    return true;
+                }
+                if (Ahead("<![CDATA[")) {
+                    if (level == 0) { throw Fail("CDATA outside the root element"); }
+                    pos += 9;
+                    int start = pos;
+                    int end = Find("]]>");
+                    pos = end + 3;
+                    Node(XmlNodeType.CDATA, null, Lines(start, end));
+                    return true;
+                }
+                if (Ahead("<!DOCTYPE")) {
+                    if (rootSeen) { throw Fail("A DOCTYPE after the root element"); }
+                    ReadDocType();
+                    return true;
+                }
+                throw Fail("Unknown markup after '<!'");
+            }
+            ReadStart();
+            return true;
+        }
+        return false;
+    }
+
+    // what an element holds as text (its descendants' too), the reader
+    // left on its EndElement (on itself when empty); on a text node, its
+    // text and the texts right after it
+    public string ReadElementText() {
+        if (type != XmlNodeType.Element) {
+            throw Fail($"Expected an element, found {XmlNodeType.Name(type)}");
+        }
+        if (empty) { return ""; }
+        int outer = level - 1;
+        StringBuilder b = new StringBuilder();
+        while (true) {
+            if (!Read()) { throw Fail("Unexpected end of the text"); }
+            if (type == XmlNodeType.EndElement && level == outer) { return b.ToString(); }
+            if (type == XmlNodeType.Text || type == XmlNodeType.CDATA || type == XmlNodeType.Whitespace) {
+                b.Append(value);
+            }
+        }
+        return null;
+    }
+
+    // past the node: on an element, all to its EndElement (then the
+    // current node)
+    public void Skip() {
+        if (type != XmlNodeType.Element || empty) { return; }
+        int outer = level - 1;
+        while (level > outer) {
+            if (!Read()) { throw Fail("Unexpected end of the text"); }
+        }
+    }
+
+    // on to the next element (or EndElement), past text, comments and the
+    // rest: false at the end
+    public bool ReadToElement() {
+        while (Read()) {
+            if (type == XmlNodeType.Element || type == XmlNodeType.EndElement) { return true; }
+        }
+        return false;
+    }
+
+    // an XmlException at the current place in the text
+    public XmlException Fail(string message) {
+        int line = 1;
+        int start = 0;
+        int end = pos < n ? pos : n;
+        for (int i = 0; i < end; i++) {
+            if (s[i] == '\n') {
+                line++;
+                start = i + 1;
+            }
+        }
+        return new XmlException(message, line, end - start + 1);
+    }
+
+    private void Node(int t, string nm, string v) {
+        type = t;
+        name = nm;
+        value = v;
+    }
+
+    // a text node; false when it is white space to be skipped
+    private bool ReadText() {
+        int start = pos;
+        bool plain = true;
+        bool space = true;
+        while (pos < n) {
+            char c = s[pos];
+            if (c == '<') { break; }
+            if (c == '&' || c == '\r') { plain = false; }
+            if (c != ' ' && c != '\n' && c != '\t' && c != '\r') { space = false; }
+            pos++;
+        }
+        if (level == 0) {
+            if (!space) {
+                pos = start;
+                while (s[pos] == ' ' || s[pos] == '\n' || s[pos] == '\t' || s[pos] == '\r') { pos++; }
+                throw Fail(rootDone ? "Text after the root element" : "Text before the root element");
+            }
+            return false;
+        }
+        if (space && ignoreWhitespace) { return false; }
+        string text = plain ? string.FromCharRange(s, start, pos - start) : Decode(start, pos, false);
+        Node(space ? XmlNodeType.Whitespace : XmlNodeType.Text, null, text);
+        return true;
+    }
+
+    // chars start..end with line ends as "\n"
+    private string Lines(int start, int end) {
+        bool plain = true;
+        for (int i = start; i < end; i++) {
+            if (s[i] == '\r') { plain = false; }
+        }
+        if (plain) { return string.FromCharRange(s, start, end - start); }
+        int len = 0;
+        for (int i = start; i < end; i++) {
+            char c = s[i];
+            if (c == '\r') {
+                if (i + 1 < end && s[i + 1] == '\n') { continue; }
+                c = '\n';
+            }
+            len = Put(len, c);
+        }
+        return string.FromCharRange(buf, 0, len);
+    }
+
+    // chars start..end with references replaced and line ends as "\n";
+    // `attribute`: white space as ' '
+    private string Decode(int start, int end, bool attribute) {
+        int len = 0;
+        int i = start;
+        while (i < end) {
+            char c = s[i];
+            i++;
+            if (c == '\r') {
+                if (i < end && s[i] == '\n') { i++; }
+                c = '\n';
+            }
+            if (attribute && (c == '\n' || c == '\t')) { c = ' '; }
+            if (c != '&') {
+                len = Put(len, c);
+                continue;
+            }
+            int semi = i;
+            while (semi < end && s[semi] != ';' && semi - i < 12) { semi++; }
+            if (semi >= end || s[semi] != ';') {
+                pos = i - 1;
+                throw Fail("'&' without a reference: write &amp;");
+            }
+            string r = string.FromCharRange(s, i, semi - i);
+            char d;
+            if (r == "lt") { d = '<'; }
+            else if (r == "gt") { d = '>'; }
+            else if (r == "amp") { d = '&'; }
+            else if (r == "quot") { d = '"'; }
+            else if (r == "apos") { d = '\''; }
+            else if (r.StartsWith("#")) {
+                int v = 0;
+                bool hex = r.StartsWith("#x");
+                int from = hex ? 2 : 1;
+                if (r.Length <= from) { pos = i - 1; throw Fail($"Not a character reference: &{r};"); }
+                for (int k = from; k < r.Length; k++) {
+                    char h = r[k];
+                    int dv = -1;
+                    if (h >= '0' && h <= '9') { dv = h - '0'; }
+                    else if (hex && h >= 'a' && h <= 'f') { dv = h - 'a' + 10; }
+                    else if (hex && h >= 'A' && h <= 'F') { dv = h - 'A' + 10; }
+                    if (dv < 0 || v > 0x10FFFF) { pos = i - 1; throw Fail($"Not a character reference: &{r};"); }
+                    v = v * (hex ? 16 : 10) + dv;
+                }
+                if (v == 0 || v > 0x10FFFF || (v >= 0xD800 && v < 0xE000)) { pos = i - 1; throw Fail($"Not a character: &{r};"); }
+                d = (char)v;
+            } else {
+                pos = i - 1;
+                throw Fail($"Unknown entity &{r};");
+            }
+            len = Put(len, d);
+            i = semi + 1;
+        }
+        return string.FromCharRange(buf, 0, len);
+    }
+
+    private void ReadStart() {
+        if (rootDone) { throw Fail("A second root element"); }
+        pos++;
+        string nm = ReadName();
+        attrCount = 0;
+        int mark = nsCount;
+        while (true) {
+            bool spaced = SkipSpace();
+            if (pos >= n) { throw Fail("Unexpected end of the text"); }
+            char c = s[pos];
+            if (c == '>') {
+                pos++;
+                empty = false;
+                break;
+            }
+            if (c == '/') {
+                if (pos + 1 >= n || s[pos + 1] != '>') { throw Fail("Expected '/>'"); }
+                pos += 2;
+                empty = true;
+                break;
+            }
+            if (!spaced) { throw Fail("Expected white space before an attribute"); }
+            string an = ReadName();
+            SkipSpace();
+            if (pos >= n || s[pos] != '=') { throw Fail($"Expected '=' after attribute {an}"); }
+            pos++;
+            SkipSpace();
+            if (pos >= n || (s[pos] != '"' && s[pos] != '\'')) { throw Fail("Expected a quoted value"); }
+            char q = s[pos];
+            pos++;
+            int start = pos;
+            bool plain = true;
+            while (pos < n && s[pos] != q) {
+                char v = s[pos];
+                if (v == '<') { throw Fail("'<' in an attribute's value"); }
+                if (v == '&' || v == '\r' || v == '\n' || v == '\t') { plain = false; }
+                pos++;
+            }
+            if (pos >= n) { throw Fail("Unterminated attribute value"); }
+            string av = plain ? string.FromCharRange(s, start, pos - start) : Decode(start, pos, true);
+            pos++;
+            for (int i = 0; i < attrCount; i++) {
+                if (attrNames[i] == an) { throw Fail($"Attribute {an} twice"); }
+            }
+            if (attrCount == attrNames.Length) {
+                string[] k = new string[attrCount * 2];
+                string[] v2 = new string[attrCount * 2];
+                for (int i = 0; i < attrCount; i++) {
+                    k[i] = attrNames[i];
+                    v2[i] = attrValues[i];
+                }
+                attrNames = k;
+                attrValues = v2;
+            }
+            attrNames[attrCount] = an;
+            attrValues[attrCount] = av;
+            attrCount++;
+            if (an == "xmlns") { Declare("", av); }
+            else if (an.StartsWith("xmlns:")) { Declare(an.Substring(6, an.Length - 6), av); }
+        }
+        rootSeen = true;
+        Node(XmlNodeType.Element, nm, null);
+        string p = Prefix;
+        string u = LookupNamespace(p);
+        if (u == null) { throw Fail($"The prefix {p} isn't declared"); }
+        uri = u;
+        for (int i = 0; i < attrCount; i++) {
+            string an = attrNames[i];
+            int colon = an.IndexOf(":");
+            if (colon > 0 && LookupNamespace(an.Substring(0, colon)) == null) {
+                throw Fail($"The prefix of attribute {an} isn't declared");
+            }
+        }
+        if (empty) {
+            emptyMark = mark;
+            if (level == 0) { rootDone = true; }
+            return;
+        }
+        if (level == open.Length) {
+            string[] o = new string[level * 2];
+            int[] m = new int[level * 2];
+            for (int i = 0; i < level; i++) {
+                o[i] = open[i];
+                m[i] = marks[i];
+            }
+            open = o;
+            marks = m;
+        }
+        open[level] = nm;
+        marks[level] = mark;
+        level++;
+    }
+
+    private void Declare(string prefix, string u) {
+        if (prefix != "" && u == "") { throw Fail($"The prefix {prefix} can't be undeclared"); }
+        if (nsCount == nsPrefix.Length) {
+            string[] p = new string[nsCount * 2];
+            string[] v = new string[nsCount * 2];
+            for (int i = 0; i < nsCount; i++) {
+                p[i] = nsPrefix[i];
+                v[i] = nsUri[i];
+            }
+            nsPrefix = p;
+            nsUri = v;
+        }
+        nsPrefix[nsCount] = prefix;
+        nsUri[nsCount] = u;
+        nsCount++;
+    }
+
+    private void ReadEnd() {
+        pos += 2;
+        string nm = ReadName();
+        SkipSpace();
+        if (pos >= n || s[pos] != '>') { throw Fail("Expected '>'"); }
+        if (level == 0) { throw Fail($"</{nm}> closes no element"); }
+        if (open[level - 1] != nm) { throw Fail($"</{nm}> where </{open[level - 1]}> was expected"); }
+        pos++;
+        Node(XmlNodeType.EndElement, nm, null);
+        uri = LookupNamespace(Prefix);
+        level--;
+        nsCount = marks[level];
+        open[level] = null;
+        if (level == 0) { rootDone = true; }
+    }
+
+    private void ReadInstruction() {
+        int at = pos;
+        pos += 2;
+        string target = ReadName();
+        bool spaced = SkipSpace();
+        int start = pos;
+        int end = Find("?>");
+        if (!spaced && end != start) { throw Fail("Expected white space after the target"); }
+        pos = end + 2;
+        if (target.ToLower() == "xml") {
+            if (target != "xml" || at > (n > 0 && s[0] == (char)0xFEFF ? 1 : 0)) {
+                throw Fail("The XML declaration is only at the start");
+            }
+            Node(XmlNodeType.XmlDeclaration, target, Lines(start, end));
+            return;
+        }
+        Node(XmlNodeType.ProcessingInstruction, target, Lines(start, end));
+    }
+
+    private void ReadDocType() {
+        pos += 9;
+        if (!SkipSpace()) { throw Fail("Expected white space after DOCTYPE"); }
+        string nm = ReadName();
+        int start = pos;
+        int depth = 0;
+        while (true) {
+            if (pos >= n) { throw Fail("Unterminated DOCTYPE"); }
+            char c = s[pos];
+            if (c == '"' || c == '\'') {
+                pos++;
+                while (pos < n && s[pos] != c) { pos++; }
+            } else if (c == '[') {
+                depth++;
+            } else if (c == ']') {
+                depth--;
+            } else if (c == '>' && depth <= 0) {
+                break;
+            }
+            pos++;
+        }
+        Node(XmlNodeType.DocumentType, nm, Lines(start, pos).Trim());
+        pos++;
+    }
+
+    private string ReadName() {
+        int start = pos;
+        while (pos < n) {
+            char c = s[pos];
+            bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == ':' || c >= (char)0x80
+                || (pos > start && ((c >= '0' && c <= '9') || c == '-' || c == '.'));
+            if (!ok) { break; }
+            pos++;
+        }
+        if (pos == start) {
+            throw Fail(pos < n ? $"Unexpected character '{s[pos]}' where a name was expected" : "Unexpected end of the text");
+        }
+        return string.FromCharRange(s, start, pos - start);
+    }
+
+    private bool SkipSpace() {
+        int start = pos;
+        while (pos < n) {
+            char c = s[pos];
+            if (c != ' ' && c != '\n' && c != '\r' && c != '\t') { break; }
+            pos++;
+        }
+        return pos > start;
+    }
+
+    private bool Ahead(string w) {
+        int k = w.Length;
+        if (pos + k > n) { return false; }
+        for (int i = 0; i < k; i++) {
+            if (s[pos + i] != w[i]) { return false; }
+        }
+        return true;
+    }
+
+    // where `w` next starts from `pos` (none: an XmlException)
+    private int Find(string w) {
+        char first = w[0];
+        int k = w.Length;
+        for (int i = pos; i + k <= n; i++) {
+            if (s[i] != first) { continue; }
+            bool all = true;
+            for (int j = 1; j < k; j++) {
+                if (s[i + j] != w[j]) {
+                    all = false;
+                    break;
+                }
+            }
+            if (all) { return i; }
+        }
+        throw Fail($"Expected '{w}' before the end of the text");
+    }
+
+    private int Put(int len, char c) {
+        if (len == buf.Length) {
+            char[] more = new char[len * 2];
+            for (int i = 0; i < len; i++) { more[i] = buf[i]; }
+            buf = more;
+        }
+        buf[len] = c;
+        return len + 1;
+    }
+}
+
+// XML written a node at a time (.NET's XmlWriter): each call returns the
+// writer, `ToString()` the text so far. Text and attribute values are
+// escaped. What XML can't have there (an attribute after an element's
+// content, an end with no element open, a second root element) throws an
+// InvalidOperationException. `indented`: each element on a line of its
+// own, two spaces a level, except inside an element that holds text.
+public class XmlWriter {
+    private StringBuilder b = new StringBuilder();
+    private bool indented;
+    private string[] names = new string[16];
+    // the element has content / has text (no indenting inside it)
+    private bool[] content = new bool[16];
+    private bool[] mixed = new bool[16];
+    private int level;
+    // the start tag is still open (attributes may follow)
+    private bool tag;
+    private bool root;
+    private bool started;
+
+    public XmlWriter(bool indented = false) {
+        this.indented = indented;
+    }
+
+    // the elements open
+    public int Depth => level;
+
+    // `<?xml version="1.0" encoding="utf-8"?>`, first
+    public XmlWriter WriteStartDocument() {
+        if (started) { throw new InvalidOperationException("The XML declaration goes first"); }
+        started = true;
+        b.Append("<?xml version=\"1.0\" encoding=\"utf-8\"?>");
+        return this;
+    }
+
+    public XmlWriter WriteStartElement(string name) {
+        CheckName(name);
+        if (level == 0 && root) { throw new InvalidOperationException("XML has one root element"); }
+        Close();
+        Content(false);
+        Indent();
+        b.Append("<").Append(name);
+        if (level == names.Length) {
+            string[] o = new string[level * 2];
+            bool[] c = new bool[level * 2];
+            bool[] m = new bool[level * 2];
+            for (int i = 0; i < level; i++) {
+                o[i] = names[i];
+                c[i] = content[i];
+                m[i] = mixed[i];
+            }
+            names = o;
+            content = c;
+            mixed = m;
+        }
+        names[level] = name;
+        content[level] = false;
+        mixed[level] = false;
+        level++;
+        root = true;
+        tag = true;
+        return this;
+    }
+
+    // on the element just started, before its content (a null value: none)
+    public XmlWriter WriteAttributeString(string name, string value) {
+        CheckName(name);
+        if (!tag) { throw new InvalidOperationException("An attribute goes right after its element's start"); }
+        if (value == null) { return this; }
+        b.Append(" ").Append(name).Append("=\"").Append(Xml.EscapeAttribute(value)).Append("\"");
+        return this;
+    }
+
+    // the element open ended: `<a/>` when it has nothing in it
+    public XmlWriter WriteEndElement() {
+        if (level == 0) { throw new InvalidOperationException("No element to end"); }
+        level--;
+        if (tag) {
+            tag = false;
+            b.Append("/>");
+        } else {
+            if (content[level] && !mixed[level]) { Indent(); }
+            b.Append("</").Append(names[level]).Append(">");
+        }
+        names[level] = null;
+        return this;
+    }
+
+    // text, escaped (null: nothing)
+    public XmlWriter WriteString(string text) {
+        if (text == null || text.Length == 0) { return this; }
+        Inside();
+        Content(true);
+        b.Append(Xml.Escape(text));
+        return this;
+    }
+
+    // `<![CDATA[text]]>` (a "]]>" in it split across two)
+    public XmlWriter WriteCData(string text) {
+        Inside();
+        Content(true);
+        b.Append("<![CDATA[").Append(text == null ? "" : text.Replace("]]>", "]]]]><![CDATA[>")).Append("]]>");
+        return this;
+    }
+
+    // `<!--text-->` (a "--" in it, or a '-' at its end: an ArgumentException)
+    public XmlWriter WriteComment(string text) {
+        if (text == null) { text = ""; }
+        if (text.Contains("--") || text.EndsWith("-")) { throw new ArgumentException("A comment can't hold \"--\" nor end in '-'"); }
+        Close();
+        Content(false);
+        Indent();
+        b.Append("<!--").Append(text).Append("-->");
+        return this;
+    }
+
+    public XmlWriter WriteProcessingInstruction(string target, string data) {
+        CheckName(target);
+        if (target.ToLower() == "xml") { throw new ArgumentException("WriteStartDocument writes the XML declaration"); }
+        if (data != null && data.Contains("?>")) { throw new ArgumentException("Data can't hold \"?>\""); }
+        Close();
+        Content(false);
+        Indent();
+        b.Append("<?").Append(target);
+        if (data != null && data.Length > 0) { b.Append(" ").Append(data); }
+        b.Append("?>");
+        return this;
+    }
+
+    // an element holding only `text`
+    public XmlWriter WriteElementString(string name, string text) {
+        return WriteStartElement(name).WriteString(text).WriteEndElement();
+    }
+
+    // `xml` as it is (not checked)
+    public XmlWriter WriteRaw(string xml) {
+        if (xml == null) { return this; }
+        Close();
+        Content(true);
+        b.Append(xml);
+        return this;
+    }
+
+    public string ToString() {
+        return b.ToString();
+    }
+
+    private void Inside() {
+        if (level == 0) { throw new InvalidOperationException("Text goes inside an element"); }
+        Close();
+    }
+
+    private void Close() {
+        if (tag) {
+            b.Append(">");
+            tag = false;
+        }
+        started = true;
+    }
+
+    private void Content(bool text) {
+        if (level == 0) { return; }
+        content[level - 1] = true;
+        if (text) { mixed[level - 1] = true; }
+    }
+
+    private void Indent() {
+        if (!indented || b.Length == 0) { return; }
+        if (level > 0 && mixed[level - 1]) { return; }
+        b.Append("\n");
+        for (int i = 0; i < level; i++) { b.Append("  "); }
+    }
+
+    private static void CheckName(string name) {
+        if (name == null) { throw new ArgumentNullException("name"); }
+        if (name.Length == 0 || name.Contains(" ") || name.Contains("<") || name.Contains(">") || name.Contains("\"")
+            || name.Contains("&") || name.Contains("=") || name.Contains("/")) {
+            throw new ArgumentException($"Not an XML name: '{name}'");
+        }
+    }
+}
+
+// Escapes for text and attribute values.
+public class Xml {
+    // `&`, `<`, `>` as references
+    public static string Escape(string text) {
+        if (!text.Contains("&") && !text.Contains("<") && !text.Contains(">") && !text.Contains("\r")) { return text; }
+        return text.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;").Replace("\r", "&#xD;");
+    }
+
+    // as Escape, `"` too, and line ends and tabs as references (kept as
+    // they are, not read as spaces)
+    public static string EscapeAttribute(string text) {
+        return Escape(text).Replace("\"", "&quot;").Replace("\n", "&#xA;").Replace("\t", "&#x9;");
+    }
+}
+
+// A node of an XmlElement tree: an element or a text.
+public abstract class XmlNode {
+    public abstract void WriteTo(XmlWriter w);
+
+    // the text in it, its descendants' too
+    public abstract string Text { get; }
+
+    public string ToXml(bool indented = false) {
+        XmlWriter w = new XmlWriter(indented);
+        WriteTo(w);
+        return w.ToString();
+    }
+
+    public string ToString() {
+        return ToXml();
+    }
+}
+
+// A text (a CDATA section's when `IsCData`) in an element.
+public class XmlText : XmlNode {
+    private string text;
+
+    public XmlText(string text, bool cdata = false) {
+        this.text = text == null ? "" : text;
+        IsCData = cdata;
+    }
+
+    public bool IsCData { get; private set; }
+
+    public override string Text => text;
+
+    public override void WriteTo(XmlWriter w) {
+        if (IsCData) { w.WriteCData(text); }
+        else { w.WriteString(text); }
+    }
+}
+
+// An element: its name, attributes in order, child nodes (LINQ to XML's
+// XElement, without namespaces' objects: names as written, a parsed
+// element's NamespaceURI resolved). Parse drops comments, processing
+// instructions and white space between elements.
+public class XmlElement : XmlNode {
+    private string[] attrNames = new string[4];
+    private string[] attrValues = new string[4];
+    private int attrCount;
+    private XmlNode[] nodes = new XmlNode[4];
+    private int count;
+
+    public XmlElement(string name) {
+        if (name == null || name.Length == 0) { throw new ArgumentException("An element needs a name"); }
+        Name = name;
+        NamespaceURI = "";
+    }
+
+    public string Name { get; set; }
+    // as parsed (a new element's: "")
+    public string NamespaceURI { get; set; }
+
+    public string LocalName {
+        get {
+            int i = Name.IndexOf(":");
+            return i < 0 ? Name : Name.Substring(i + 1, Name.Length - i - 1);
+        }
+    }
+
+    // the whole text's root element (an XmlException where it isn't XML)
+    public static XmlElement Parse(string text) {
+        XmlReader r = new XmlReader(text, true, true);
+        while (r.Read()) {
+            if (r.NodeType == XmlNodeType.Element) {
+                XmlElement root = ReadFrom(r);
+                while (r.Read()) { }
+                return root;
+            }
+        }
+        throw r.Fail("No root element");
+    }
+
+    // the element the reader is on, to its end
+    public static XmlElement ReadFrom(XmlReader r) {
+        if (r.NodeType != XmlNodeType.Element) {
+            throw r.Fail($"Expected an element, found {XmlNodeType.Name(r.NodeType)}");
+        }
+        XmlElement e = new XmlElement(r.Name);
+        e.NamespaceURI = r.NamespaceURI;
+        for (int i = 0; i < r.AttributeCount; i++) {
+            e.SetAttribute(r.AttributeName(i), r.AttributeValue(i));
+        }
+        if (r.IsEmptyElement) { return e; }
+        while (true) {
+            if (!r.Read()) { throw r.Fail("Unexpected end of the text"); }
+            int t = r.NodeType;
+            if (t == XmlNodeType.EndElement) { return e; }
+            if (t == XmlNodeType.Element) { e.Add(ReadFrom(r)); }
+            else if (t == XmlNodeType.Text || t == XmlNodeType.Whitespace) { e.Add(new XmlText(r.Value)); }
+            else if (t == XmlNodeType.CDATA) { e.Add(new XmlText(r.Value, true)); }
+        }
+        return e;
+    }
+
+    public int AttributeCount => attrCount;
+
+    public string AttributeName(int i) {
+        if (i < 0 || i >= attrCount) { throw new IndexOutOfRangeException(); }
+        return attrNames[i];
+    }
+
+    public string AttributeValue(int i) {
+        if (i < 0 || i >= attrCount) { throw new IndexOutOfRangeException(); }
+        return attrValues[i];
+    }
+
+    // attribute `name`'s value, or `def`
+    public string GetAttribute(string name, string def = null) {
+        for (int i = 0; i < attrCount; i++) {
+            if (attrNames[i] == name) { return attrValues[i]; }
+        }
+        return def;
+    }
+
+    // attribute `name` made `value` (null: taken out)
+    public XmlElement SetAttribute(string name, string value) {
+        if (name == null) { throw new ArgumentNullException("name"); }
+        for (int i = 0; i < attrCount; i++) {
+            if (attrNames[i] != name) { continue; }
+            if (value != null) {
+                attrValues[i] = value;
+                return this;
+            }
+            for (int j = i; j + 1 < attrCount; j++) {
+                attrNames[j] = attrNames[j + 1];
+                attrValues[j] = attrValues[j + 1];
+            }
+            attrCount--;
+            attrNames[attrCount] = null;
+            attrValues[attrCount] = null;
+            return this;
+        }
+        if (value == null) { return this; }
+        if (attrCount == attrNames.Length) {
+            string[] k = new string[attrCount * 2];
+            string[] v = new string[attrCount * 2];
+            for (int j = 0; j < attrCount; j++) {
+                k[j] = attrNames[j];
+                v[j] = attrValues[j];
+            }
+            attrNames = k;
+            attrValues = v;
+        }
+        attrNames[attrCount] = name;
+        attrValues[attrCount] = value;
+        attrCount++;
+        return this;
+    }
+
+    // the child nodes (elements and texts)
+    public int Count => count;
+
+    public XmlNode NodeAt(int i) {
+        if (i < 0 || i >= count) { throw new IndexOutOfRangeException(); }
+        return nodes[i];
+    }
+
+    // `node` as the last child
+    public XmlElement Add(XmlNode node) {
+        if (node == null) { throw new ArgumentNullException("node"); }
+        if (count == nodes.Length) {
+            XmlNode[] more = new XmlNode[count * 2];
+            for (int j = 0; j < count; j++) { more[j] = nodes[j]; }
+            nodes = more;
+        }
+        nodes[count] = node;
+        count++;
+        return this;
+    }
+
+    // a new child element `name`, returned
+    public XmlElement AddElement(string name) {
+        XmlElement e = new XmlElement(name);
+        Add(e);
+        return e;
+    }
+
+    public XmlElement AddText(string text) {
+        return Add(new XmlText(text));
+    }
+
+    public XmlElement RemoveAt(int i) {
+        if (i < 0 || i >= count) { throw new IndexOutOfRangeException(); }
+        for (int j = i; j + 1 < count; j++) { nodes[j] = nodes[j + 1]; }
+        count--;
+        nodes[count] = null;
+        return this;
+    }
+
+    // the first child element named `name` (as written, or its local
+    // name), or null
+    public XmlElement Element(string name) {
+        for (int i = 0; i < count; i++) {
+            XmlElement e = nodes[i] as XmlElement;
+            if (e != null && (e.Name == name || e.LocalName == name)) { return e; }
+        }
+        return null;
+    }
+
+    // the child elements (named `name`: as Element matches)
+    public XmlElement[] Elements(string name = null) {
+        int k = 0;
+        for (int i = 0; i < count; i++) {
+            XmlElement e = nodes[i] as XmlElement;
+            if (e != null && (name == null || e.Name == name || e.LocalName == name)) { k++; }
+        }
+        XmlElement[] all = new XmlElement[k];
+        k = 0;
+        for (int i = 0; i < count; i++) {
+            XmlElement e = nodes[i] as XmlElement;
+            if (e != null && (name == null || e.Name == name || e.LocalName == name)) { all[k++] = e; }
+        }
+        return all;
+    }
+
+    // child element `name`'s text, or `def` when there is none
+    public string ElementText(string name, string def = null) {
+        XmlElement e = Element(name);
+        return e == null ? def : e.Text;
+    }
+
+    public override string Text {
+        get {
+            if (count == 1) { return nodes[0].Text; }
+            StringBuilder b = new StringBuilder();
+            for (int i = 0; i < count; i++) { b.Append(nodes[i].Text); }
+            return b.ToString();
+        }
+    }
+
+    // the children replaced by one text
+    public XmlElement SetText(string text) {
+        for (int i = 0; i < count; i++) { nodes[i] = null; }
+        count = 0;
+        if (text != null && text.Length > 0) { AddText(text); }
+        return this;
+    }
+
+    public override void WriteTo(XmlWriter w) {
+        w.WriteStartElement(Name);
+        for (int i = 0; i < attrCount; i++) {
+            w.WriteAttributeString(attrNames[i], attrValues[i]);
+        }
+        for (int i = 0; i < count; i++) {
+            nodes[i].WriteTo(w);
+        }
+        w.WriteEndElement();
+    }
+}

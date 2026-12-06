@@ -19,6 +19,7 @@ mod image;
 mod inline;
 pub mod table;
 mod intrinsics;
+mod sql;
 pub mod sys;
 pub mod link;
 mod tc;
@@ -743,6 +744,9 @@ pub struct Vm {
     /// `Ferrite.SharedMemory` objects' regions, by handle (dropped after the collection that
     /// frees one: the host's let go)
     pub(crate) regions: alloc::collections::BTreeMap<u32, memory::Region>,
+    /// `Ferrite.SqliteDatabase` / `SqliteStatement` objects' SQLite
+    /// objects, by handle (`sql.rs`; closed after the collection that frees one)
+    pub(crate) sql: sql::Sql,
     /// the region the message being handled came with, until `Process.Received()` takes it
     pub(crate) received: Option<memory::Region>,
     /// who makes regions and gives them to others (None: [`memory::HeapMemory`], to itself
@@ -925,6 +929,7 @@ impl Vm {
             shown: None,
             images: alloc::collections::BTreeMap::new(),
             regions: alloc::collections::BTreeMap::new(),
+            sql: sql::Sql::default(),
             received: None,
             shares: None,
             binder: binder::State::default(),
@@ -2132,6 +2137,7 @@ impl Vm {
             http,
             images,
             regions,
+            sql,
             sounds,
             nodes,
             system,
@@ -2169,6 +2175,7 @@ impl Vm {
         // freed handles are reused only by later allocations
         images.retain(|&h, _| heap.is_live(h));
         regions.retain(|&h, _| heap.is_live(h));
+        sql.swept(|h| heap.is_live(h));
         let system = *system;
         binder.swept(
             |h| heap.is_live(h),

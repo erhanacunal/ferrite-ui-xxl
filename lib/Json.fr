@@ -1,0 +1,1060 @@
+namespace Ferrite;
+
+// JSON (RFC 8259), read and written a token at a time as Newtonsoft's
+// JsonTextReader / JsonTextWriter do, and a tree of nodes on them
+// (System.Text.Json.Nodes'). Without reflection there is no serializer:
+// a class reads and writes its own fields, by the reader's tokens or a
+// node's lookups.
+//
+//     JsonReader r = new JsonReader(text);
+//     r.Read();
+//     r.Expect(JsonToken.StartObject);
+//     while (r.Read() && r.TokenType == JsonToken.PropertyName) {
+//         string name = r.GetString();
+//         if (name == "x") { x = r.ReadAsInt(); }
+//         else if (name == "tags") { tags = ReadTags(r); }
+//         else { r.Skip(); }
+//     }
+//
+//     JsonWriter w = new JsonWriter(indented: true);
+//     w.WriteStartObject().WritePropertyName("x").WriteInt(x).WriteEndObject();
+//     string json = w.ToString();
+//
+//     JsonNode root = JsonNode.Parse(text);
+//     int x = root.GetInt("x", 0);
+//     string city = root.Get("address")?.GetString("city");
+
+// What a JsonReader stands on (Newtonsoft's JsonToken), also a node's
+// `Type`: an object node's StartObject, an array's StartArray.
+public class JsonToken {
+    public static int None => 0;
+    public static int StartObject => 1;
+    public static int EndObject => 2;
+    public static int StartArray => 3;
+    public static int EndArray => 4;
+    public static int PropertyName => 5;
+    public static int String => 6;
+    // a number without a fraction or an exponent (it may not fit an int)
+    public static int Integer => 7;
+    public static int Float => 8;
+    public static int Boolean => 9;
+    public static int Null => 10;
+
+    public static string Name(int token) {
+        string[] names = new string[] { "None", "StartObject", "EndObject", "StartArray", "EndArray",
+            "PropertyName", "String", "Integer", "Float", "Boolean", "Null" };
+        return token >= 0 && token < names.Length ? names[token] : "?";
+    }
+}
+
+// Text that isn't JSON, or a token that isn't what was asked for; where:
+// `Line` and `Column` from 1 (0 when not from a reader's text).
+public class JsonException : FormatException {
+    public int Line { get; private set; }
+    public int Column { get; private set; }
+
+    public JsonException(string message, int line = 0, int column = 0) : base(line > 0 ? $"{message} (line {line}, column {column})" : message) {
+        Line = line;
+        Column = column;
+    }
+}
+
+// JSON read a token at a time (Newtonsoft's JsonTextReader). `Read()`
+// moves to the next token: `TokenType`, its text `Value` (a string's
+// contents, a property's name, a number's text, "true" / "false"; null
+// for the others), `Depth` (the containers around it). Text that isn't
+// JSON throws a JsonException where it goes wrong; after the one value
+// only white space may follow. Strict: no comments, no trailing commas,
+// no single quotes.
+public class JsonReader {
+    private char[] s;
+    private int n;
+    private int pos;
+    private int token;
+    private string value;
+    // the open containers: true for an object
+    private bool[] stack = new bool[16];
+    private int level;
+    // what comes next: one of the states below
+    private int expect;
+    private char[] buf = new char[64];
+
+    private static int Value_ => 0;
+    private static int NameOrEnd => 1;
+    private static int Name => 2;
+    private static int ValueOrEnd => 3;
+    private static int AfterValue => 4;
+
+    public JsonReader(string text) {
+        if (text == null) { throw new ArgumentNullException("text"); }
+        s = text.ToChars();
+        n = s.Length;
+    }
+
+    // UTF-8 text (a file's bytes)
+    public static JsonReader FromUtf8(byte[] bytes) {
+        if (bytes == null) { throw new ArgumentNullException("bytes"); }
+        return new JsonReader(string.FromUtf8(bytes));
+    }
+
+    public int TokenType => token;
+    public string Value => value;
+
+    // the containers around the current token: a StartObject's and its
+    // EndObject's are those outside it, its properties' one more
+    public int Depth {
+        get {
+            if (token == JsonToken.StartObject || token == JsonToken.StartArray) { return level - 1; }
+            return level;
+        }
+    }
+
+    // the next token: false at the end of the text (after the value)
+    public bool Read() {
+        SkipSpace();
+        if (expect == AfterValue) {
+            if (level == 0) {
+                if (pos < n) { throw Fail("Additional text after the JSON value"); }
+                token = JsonToken.None;
+                value = null;
+                return false;
+            }
+            if (pos >= n) { throw Fail("Unexpected end of the text"); }
+            char c = s[pos];
+            bool inObject = stack[level - 1];
+            if (c == ',') {
+                pos++;
+                SkipSpace();
+                expect = inObject ? Name : Value_;
+            } else if (c == '}' && inObject) {
+                pos++;
+                return End(JsonToken.EndObject);
+            } else if (c == ']' && !inObject) {
+                pos++;
+                return End(JsonToken.EndArray);
+            } else {
+                throw Fail(inObject ? "Expected ',' or '}'" : "Expected ',' or ']'");
+            }
+        }
+        if (pos >= n) {
+            throw Fail(level == 0 && token == JsonToken.None ? "No JSON value in the text" : "Unexpected end of the text");
+        }
+        char c = s[pos];
+        if (expect == NameOrEnd) {
+            if (c == '}') {
+                pos++;
+                return End(JsonToken.EndObject);
+            }
+            expect = Name;
+        }
+        if (expect == Name) {
+            if (c != '"') { throw Fail("Expected a property name"); }
+            value = ReadText();
+            SkipSpace();
+            if (pos >= n || s[pos] != ':') { throw Fail("Expected ':' after a property name"); }
+            pos++;
+            token = JsonToken.PropertyName;
+            expect = Value_;
+            return true;
+        }
+        if (expect == ValueOrEnd) {
+            if (c == ']') {
+                pos++;
+                return End(JsonToken.EndArray);
+            }
+            expect = Value_;
+        }
+        // a value
+        if (c == '{') {
+            pos++;
+            Push(true);
+            token = JsonToken.StartObject;
+            value = null;
+            expect = NameOrEnd;
+            return true;
+        }
+        if (c == '[') {
+            pos++;
+            Push(false);
+            token = JsonToken.StartArray;
+            value = null;
+            expect = ValueOrEnd;
+            return true;
+        }
+        expect = AfterValue;
+        if (c == '"') {
+            value = ReadText();
+            token = JsonToken.String;
+        } else if (c == '-' || (c >= '0' && c <= '9')) {
+            ReadNumber();
+        } else if (Word("true")) {
+            token = JsonToken.Boolean;
+            value = "true";
+        } else if (Word("false")) {
+            token = JsonToken.Boolean;
+            value = "false";
+        } else if (Word("null")) {
+            token = JsonToken.Null;
+            value = null;
+        } else {
+            expect = Value_;
+            throw Fail($"Unexpected character '{c}'");
+        }
+        return true;
+    }
+
+    // throws a JsonException unless the current token is `type`
+    public void Expect(int type) {
+        if (token != type) {
+            throw Fail($"Expected {JsonToken.Name(type)}, found {JsonToken.Name(token)}");
+        }
+    }
+
+    // past the current value: on a PropertyName its value, on a
+    // StartObject / StartArray all up to its end (which is then the
+    // current token); on anything else nothing
+    public void Skip() {
+        if (token == JsonToken.PropertyName) {
+            Next();
+        }
+        if (token == JsonToken.StartObject || token == JsonToken.StartArray) {
+            int outer = level - 1;
+            while (level > outer) {
+                Next();
+            }
+        }
+    }
+
+    // a String's or a PropertyName's text; a Null's null
+    public string GetString() {
+        if (token == JsonToken.String || token == JsonToken.PropertyName) { return value; }
+        if (token == JsonToken.Null) { return null; }
+        throw Fail($"Expected a string, found {JsonToken.Name(token)}");
+    }
+
+    // an Integer's value (one past an int's range: an OverflowException)
+    public int GetInt() {
+        if (token != JsonToken.Integer) {
+            throw Fail($"Expected an integer, found {JsonToken.Name(token)}");
+        }
+        return Json.ParseInt(value);
+    }
+
+    // an Integer's or a Float's value
+    public float GetFloat() {
+        if (token != JsonToken.Integer && token != JsonToken.Float) {
+            throw Fail($"Expected a number, found {JsonToken.Name(token)}");
+        }
+        return float.Parse(value);
+    }
+
+    public bool GetBool() {
+        if (token != JsonToken.Boolean) {
+            throw Fail($"Expected true or false, found {JsonToken.Name(token)}");
+        }
+        return value == "true";
+    }
+
+    // the next token, as GetString etc. take it (Newtonsoft's ReadAs...)
+    public string ReadAsString() {
+        Next();
+        return GetString();
+    }
+
+    public int ReadAsInt() {
+        Next();
+        return GetInt();
+    }
+
+    public float ReadAsFloat() {
+        Next();
+        return GetFloat();
+    }
+
+    public bool ReadAsBool() {
+        Next();
+        return GetBool();
+    }
+
+    // a JsonException at the current place in the text
+    public JsonException Fail(string message) {
+        int line = 1;
+        int start = 0;
+        int end = pos < n ? pos : n;
+        for (int i = 0; i < end; i++) {
+            if (s[i] == '\n') {
+                line++;
+                start = i + 1;
+            }
+        }
+        return new JsonException(message, line, end - start + 1);
+    }
+
+    private void Next() {
+        if (!Read()) { throw Fail("Unexpected end of the text"); }
+    }
+
+    private bool End(int type) {
+        level--;
+        token = type;
+        value = null;
+        expect = AfterValue;
+        return true;
+    }
+
+    private void Push(bool isObject) {
+        if (level == stack.Length) {
+            bool[] more = new bool[level * 2];
+            for (int i = 0; i < level; i++) { more[i] = stack[i]; }
+            stack = more;
+        }
+        stack[level] = isObject;
+        level++;
+    }
+
+    private void SkipSpace() {
+        while (pos < n) {
+            char c = s[pos];
+            if (c != ' ' && c != '\n' && c != '\r' && c != '\t') { return; }
+            pos++;
+        }
+    }
+
+    private bool Word(string w) {
+        int k = w.Length;
+        if (pos + k > n) { return false; }
+        for (int i = 0; i < k; i++) {
+            if (s[pos + i] != w[i]) { return false; }
+        }
+        pos += k;
+        return true;
+    }
+
+    private void ReadNumber() {
+        int start = pos;
+        bool whole = true;
+        if (s[pos] == '-') { pos++; }
+        if (pos >= n || !Digit(s[pos])) { throw Fail("Expected a digit"); }
+        if (s[pos] == '0') {
+            pos++;
+        } else {
+            while (pos < n && Digit(s[pos])) { pos++; }
+        }
+        if (pos < n && s[pos] == '.') {
+            whole = false;
+            pos++;
+            if (pos >= n || !Digit(s[pos])) { throw Fail("Expected a digit after '.'"); }
+            while (pos < n && Digit(s[pos])) { pos++; }
+        }
+        if (pos < n && (s[pos] == 'e' || s[pos] == 'E')) {
+            whole = false;
+            pos++;
+            if (pos < n && (s[pos] == '+' || s[pos] == '-')) { pos++; }
+            if (pos >= n || !Digit(s[pos])) { throw Fail("Expected a digit in the exponent"); }
+            while (pos < n && Digit(s[pos])) { pos++; }
+        }
+        if (pos < n && (Digit(s[pos]) || s[pos] == '.' || char.IsLetter(s[pos]))) {
+            throw Fail("Not a number");
+        }
+        token = whole ? JsonToken.Integer : JsonToken.Float;
+        value = string.FromCharRange(s, start, pos - start);
+    }
+
+    private static bool Digit(char c) {
+        return c >= '0' && c <= '9';
+    }
+
+    // a string's text, `pos` at its opening quote
+    private string ReadText() {
+        pos++;
+        int start = pos;
+        while (pos < n) {
+            char c = s[pos];
+            if (c == '"') {
+                pos++;
+                return string.FromCharRange(s, start, pos - 1 - start);
+            }
+            if (c == '\\' || c < ' ') { break; }
+            pos++;
+        }
+        // escapes: the text into `buf`
+        int len = 0;
+        for (int i = start; i < pos; i++) {
+            len = Put(len, s[i]);
+        }
+        while (true) {
+            if (pos >= n) { throw Fail("Unterminated string"); }
+            char c = s[pos];
+            if (c == '"') {
+                pos++;
+                return string.FromCharRange(buf, 0, len);
+            }
+            if (c < ' ') { throw Fail("A control character in a string"); }
+            pos++;
+            if (c != '\\') {
+                len = Put(len, c);
+                continue;
+            }
+            if (pos >= n) { throw Fail("Unterminated string"); }
+            char e = s[pos];
+            pos++;
+            if (e == '"' || e == '\\' || e == '/') { len = Put(len, e); }
+            else if (e == 'n') { len = Put(len, '\n'); }
+            else if (e == 't') { len = Put(len, '\t'); }
+            else if (e == 'r') { len = Put(len, '\r'); }
+            else if (e == 'b') { len = Put(len, (char)8); }
+            else if (e == 'f') { len = Put(len, (char)12); }
+            else if (e == 'u') {
+                int u = Hex4();
+                if (u >= 0xD800 && u < 0xDC00 && pos + 1 < n && s[pos] == '\\' && s[pos + 1] == 'u') {
+                    int back = pos;
+                    pos += 2;
+                    int low = Hex4();
+                    if (low >= 0xDC00 && low < 0xE000) {
+                        u = 0x10000 + ((u - 0xD800) << 10) + (low - 0xDC00);
+                    } else {
+                        pos = back;
+                        u = 0xFFFD;
+                    }
+                } else if (u >= 0xD800 && u < 0xE000) {
+                    u = 0xFFFD;
+                }
+                len = Put(len, (char)u);
+            } else {
+                pos--;
+                throw Fail($"Unknown escape '\\{e}'");
+            }
+        }
+        return null;
+    }
+
+    private int Hex4() {
+        if (pos + 4 > n) { throw Fail("Expected four hex digits"); }
+        int v = 0;
+        for (int i = 0; i < 4; i++) {
+            char c = s[pos];
+            int d;
+            if (c >= '0' && c <= '9') { d = c - '0'; }
+            else if (c >= 'a' && c <= 'f') { d = c - 'a' + 10; }
+            else if (c >= 'A' && c <= 'F') { d = c - 'A' + 10; }
+            else { throw Fail("Expected four hex digits"); }
+            v = v * 16 + d;
+            pos++;
+        }
+        return v;
+    }
+
+    private int Put(int len, char c) {
+        if (len == buf.Length) {
+            char[] more = new char[len * 2];
+            for (int i = 0; i < len; i++) { more[i] = buf[i]; }
+            buf = more;
+        }
+        buf[len] = c;
+        return len + 1;
+    }
+}
+
+// JSON written a token at a time (Newtonsoft's JsonTextWriter): each call
+// returns the writer, `ToString()` the text so far. A token where JSON
+// can't have it (a value where a property's name must be, an end that
+// doesn't match) throws an InvalidOperationException. `indented`: each
+// property and element on a line of its own, two spaces a level.
+public class JsonWriter {
+    private StringBuilder b = new StringBuilder();
+    private bool indented;
+    // the open containers: true for an object
+    private bool[] stack = new bool[16];
+    private int level;
+    // the open container has something in it already
+    private bool any;
+    // a property's name was written, its value comes next
+    private bool named;
+    private bool done;
+
+    public JsonWriter(bool indented = false) {
+        this.indented = indented;
+    }
+
+    // the containers open
+    public int Depth => level;
+
+    // a whole value was written (every container closed)
+    public bool IsComplete => done;
+
+    public JsonWriter WriteStartObject() {
+        BeforeValue();
+        b.Append("{");
+        Push(true);
+        return this;
+    }
+
+    public JsonWriter WriteEndObject() {
+        return End(true);
+    }
+
+    public JsonWriter WriteStartArray() {
+        BeforeValue();
+        b.Append("[");
+        Push(false);
+        return this;
+    }
+
+    public JsonWriter WriteEndArray() {
+        return End(false);
+    }
+
+    public JsonWriter WritePropertyName(string name) {
+        if (name == null) { throw new ArgumentNullException("name"); }
+        if (level == 0 || !stack[level - 1] || named) {
+            throw new InvalidOperationException("A property's name is written only in an object, before its value");
+        }
+        if (any) { b.Append(","); }
+        NewLine();
+        b.Append(Json.Quote(name)).Append(indented ? ": " : ":");
+        named = true;
+        return this;
+    }
+
+    // a string (null: a null)
+    public JsonWriter WriteString(string value) {
+        if (value == null) { return WriteNull(); }
+        return Raw(Json.Quote(value));
+    }
+
+    public JsonWriter WriteInt(int value) {
+        return Raw("" + value);
+    }
+
+    // a NaN or an infinity has no JSON: an ArgumentException
+    public JsonWriter WriteFloat(float value) {
+        if (value != value || value - value != 0) {
+            throw new ArgumentException("JSON has no NaN or infinity");
+        }
+        return Raw("" + value);
+    }
+
+    public JsonWriter WriteBool(bool value) {
+        return Raw(value ? "true" : "false");
+    }
+
+    public JsonWriter WriteNull() {
+        return Raw("null");
+    }
+
+    // `json` as one value, as it is (not checked)
+    public JsonWriter WriteRawValue(string json) {
+        if (json == null) { throw new ArgumentNullException("json"); }
+        return Raw(json);
+    }
+
+    public string ToString() {
+        return b.ToString();
+    }
+
+    private JsonWriter Raw(string text) {
+        BeforeValue();
+        b.Append(text);
+        if (level == 0) { done = true; }
+        return this;
+    }
+
+    private void BeforeValue() {
+        if (done) { throw new InvalidOperationException("The JSON value is complete"); }
+        if (level == 0) { return; }
+        if (stack[level - 1]) {
+            if (!named) { throw new InvalidOperationException("A value in an object needs a property's name first"); }
+            named = false;
+            any = true;
+            return;
+        }
+        if (any) { b.Append(","); }
+        any = true;
+        NewLine();
+    }
+
+    private void Push(bool isObject) {
+        if (level == stack.Length) {
+            bool[] more = new bool[level * 2];
+            for (int i = 0; i < level; i++) { more[i] = stack[i]; }
+            stack = more;
+        }
+        stack[level] = isObject;
+        level++;
+        any = false;
+        named = false;
+    }
+
+    private JsonWriter End(bool isObject) {
+        if (level == 0 || stack[level - 1] != isObject || named) {
+            throw new InvalidOperationException(isObject ? "No object to end here" : "No array to end here");
+        }
+        level--;
+        if (any) { NewLine(); }
+        b.Append(isObject ? "}" : "]");
+        any = true;
+        if (level == 0) { done = true; }
+        return this;
+    }
+
+    private void NewLine() {
+        if (!indented) { return; }
+        b.Append("\n");
+        for (int i = 0; i < level; i++) { b.Append("  "); }
+    }
+}
+
+// Helpers the reader, the writer and the nodes share.
+public class Json {
+    // `s` as a JSON string, quotes and escapes ("\u001f" for the controls
+    // without a short one)
+    public static string Quote(string s) {
+        char[] cs = s.ToChars();
+        int extra = 0;
+        foreach (char c in cs) {
+            if (c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t' || c == (char)8 || c == (char)12) { extra += 1; }
+            else if (c < ' ') { extra += 5; }
+        }
+        if (extra == 0) { return "\"" + s + "\""; }
+        char[] o = new char[cs.Length + extra + 2];
+        int k = 0;
+        o[k++] = '"';
+        foreach (char c in cs) {
+            char e = '\0';
+            if (c == '"') { e = '"'; }
+            else if (c == '\\') { e = '\\'; }
+            else if (c == '\n') { e = 'n'; }
+            else if (c == '\r') { e = 'r'; }
+            else if (c == '\t') { e = 't'; }
+            else if (c == (char)8) { e = 'b'; }
+            else if (c == (char)12) { e = 'f'; }
+            if (e != '\0') {
+                o[k++] = '\\';
+                o[k++] = e;
+            } else if (c < ' ') {
+                string hex = "0123456789abcdef";
+                o[k++] = '\\';
+                o[k++] = 'u';
+                o[k++] = '0';
+                o[k++] = '0';
+                o[k++] = hex[(int)c / 16];
+                o[k++] = hex[(int)c % 16];
+            } else {
+                o[k++] = c;
+            }
+        }
+        o[k++] = '"';
+        return string.FromChars(o);
+    }
+
+    // an integer's text (as JSON has it) to an int: an OverflowException
+    // past an int's range
+    public static int ParseInt(string text) {
+        int v = 0;
+        int i = 0;
+        bool minus = text.Length > 0 && text[0] == '-';
+        if (minus) { i = 1; }
+        if (i >= text.Length) { throw new FormatException(); }
+        for (; i < text.Length; i++) {
+            int d = text[i] - '0';
+            if (d < 0 || d > 9) { throw new FormatException(); }
+            // v * 10 + d within -2147483648 ..= 2147483647, counted negative
+            if (v < -214748364 || (v == -214748364 && d > 8)) {
+                throw new OverflowException($"{text} is outside an int's range");
+            }
+            v = v * 10 - d;
+        }
+        if (!minus) {
+            if (v == -2147483647 - 1) { throw new OverflowException($"{text} is outside an int's range"); }
+            return -v;
+        }
+        return v;
+    }
+}
+
+// A JSON value as a tree (System.Text.Json.Nodes' JsonNode): a JsonObject,
+// a JsonArray or a JsonValue (a string, a number, true / false, null).
+// Lookups on any node, so a path reads in one line: `Get` gives null where
+// there is nothing (not an object, no such property), the `Get...` with a
+// default the default where the value isn't of that type.
+public abstract class JsonNode {
+    // JsonToken.StartObject, StartArray, String, Integer, Float, Boolean or Null
+    public abstract int Type { get; }
+
+    public abstract void WriteTo(JsonWriter w);
+
+    // the whole text as one value (a JsonException where it isn't JSON)
+    public static JsonNode Parse(string text) {
+        JsonReader r = new JsonReader(text);
+        if (!r.Read()) { throw r.Fail("No JSON value in the text"); }
+        JsonNode node = ReadFrom(r);
+        if (r.Read()) { throw r.Fail("Additional text after the JSON value"); }
+        return node;
+    }
+
+    // the value at the reader's current token (to its end)
+    public static JsonNode ReadFrom(JsonReader r) {
+        int t = r.TokenType;
+        if (t == JsonToken.StartObject) {
+            JsonObject o = new JsonObject();
+            while (true) {
+                if (!r.Read()) { throw r.Fail("Unexpected end of the text"); }
+                if (r.TokenType == JsonToken.EndObject) { return o; }
+                string name = r.GetString();
+                if (!r.Read()) { throw r.Fail("Unexpected end of the text"); }
+                o.Set(name, ReadFrom(r));
+            }
+        }
+        if (t == JsonToken.StartArray) {
+            JsonArray a = new JsonArray();
+            while (true) {
+                if (!r.Read()) { throw r.Fail("Unexpected end of the text"); }
+                if (r.TokenType == JsonToken.EndArray) { return a; }
+                a.Add(ReadFrom(r));
+            }
+        }
+        if (t == JsonToken.String || t == JsonToken.Integer || t == JsonToken.Float || t == JsonToken.Boolean || t == JsonToken.Null) {
+            return new JsonValue(t, r.Value);
+        }
+        throw r.Fail($"Expected a value, found {JsonToken.Name(t)}");
+    }
+
+    public string ToJson(bool indented = false) {
+        JsonWriter w = new JsonWriter(indented);
+        WriteTo(w);
+        return w.ToString();
+    }
+
+    public string ToString() {
+        return ToJson();
+    }
+
+    public bool IsNull => Type == JsonToken.Null;
+
+    // this node as an object / an array (else an InvalidCastException)
+    public JsonObject AsObject() {
+        return (JsonObject)this;
+    }
+
+    public JsonArray AsArray() {
+        return (JsonArray)this;
+    }
+
+    // a value's text, int, float, bool (another type: an InvalidOperationException)
+    public virtual string AsString() {
+        throw new InvalidOperationException($"Not a string but {JsonToken.Name(Type)}");
+    }
+
+    public virtual int AsInt() {
+        throw new InvalidOperationException($"Not an integer but {JsonToken.Name(Type)}");
+    }
+
+    public virtual float AsFloat() {
+        throw new InvalidOperationException($"Not a number but {JsonToken.Name(Type)}");
+    }
+
+    public virtual bool AsBool() {
+        throw new InvalidOperationException($"Not true or false but {JsonToken.Name(Type)}");
+    }
+
+    // an object's property `name` (none, or not an object: null)
+    public virtual JsonNode Get(string name) {
+        return null;
+    }
+
+    // an array's element `index` (outside it, or not an array: null)
+    public virtual JsonNode At(int index) {
+        return null;
+    }
+
+    // an object's or an array's count, else 0
+    public virtual int Count => 0;
+
+    // property `name`'s value when it is of that type, else `def`
+    public string GetString(string name, string def = null) {
+        JsonNode v = Get(name);
+        return v != null && v.Type == JsonToken.String ? v.AsString() : def;
+    }
+
+    public int GetInt(string name, int def = 0) {
+        JsonNode v = Get(name);
+        if (v == null || v.Type != JsonToken.Integer) { return def; }
+        try {
+            return v.AsInt();
+        } catch (OverflowException e) {
+            return def;
+        }
+    }
+
+    public float GetFloat(string name, float def = 0) {
+        JsonNode v = Get(name);
+        return v != null && (v.Type == JsonToken.Integer || v.Type == JsonToken.Float) ? v.AsFloat() : def;
+    }
+
+    public bool GetBool(string name, bool def = false) {
+        JsonNode v = Get(name);
+        return v != null && v.Type == JsonToken.Boolean ? v.AsBool() : def;
+    }
+
+    // property `name` when it is an object / an array, else null
+    public JsonObject GetObject(string name) {
+        JsonNode v = Get(name);
+        return v != null && v.Type == JsonToken.StartObject ? (JsonObject)v : null;
+    }
+
+    public JsonArray GetArray(string name) {
+        JsonNode v = Get(name);
+        return v != null && v.Type == JsonToken.StartArray ? (JsonArray)v : null;
+    }
+}
+
+// An object: properties in the order they were first set, a name once.
+public class JsonObject : JsonNode {
+    private string[] names = new string[4];
+    private JsonNode[] values = new JsonNode[4];
+    private int count;
+
+    public override int Type => JsonToken.StartObject;
+    public override int Count => count;
+
+    public override JsonNode Get(string name) {
+        int i = Find(name);
+        return i >= 0 ? values[i] : null;
+    }
+
+    public bool Contains(string name) {
+        return Find(name) >= 0;
+    }
+
+    // the i-th property's name / value (0 .. Count)
+    public string NameAt(int i) {
+        if (i < 0 || i >= count) { throw new IndexOutOfRangeException(); }
+        return names[i];
+    }
+
+    public JsonNode ValueAt(int i) {
+        if (i < 0 || i >= count) { throw new IndexOutOfRangeException(); }
+        return values[i];
+    }
+
+    public string[] Names {
+        get {
+            string[] k = new string[count];
+            for (int i = 0; i < count; i++) { k[i] = names[i]; }
+            return k;
+        }
+    }
+
+    // property `name` made `value` (null: a JSON null)
+    public JsonObject Set(string name, JsonNode value) {
+        if (name == null) { throw new ArgumentNullException("name"); }
+        if (value == null) { value = JsonValue.Null(); }
+        int i = Find(name);
+        if (i >= 0) {
+            values[i] = value;
+            return this;
+        }
+        if (count == names.Length) {
+            string[] k = new string[count * 2];
+            JsonNode[] v = new JsonNode[count * 2];
+            for (int j = 0; j < count; j++) {
+                k[j] = names[j];
+                v[j] = values[j];
+            }
+            names = k;
+            values = v;
+        }
+        names[count] = name;
+        values[count] = value;
+        count++;
+        return this;
+    }
+
+    public JsonObject SetString(string name, string value) {
+        return Set(name, JsonValue.FromString(value));
+    }
+
+    public JsonObject SetInt(string name, int value) {
+        return Set(name, JsonValue.FromInt(value));
+    }
+
+    public JsonObject SetFloat(string name, float value) {
+        return Set(name, JsonValue.FromFloat(value));
+    }
+
+    public JsonObject SetBool(string name, bool value) {
+        return Set(name, JsonValue.FromBool(value));
+    }
+
+    // whether `name` was there
+    public bool Remove(string name) {
+        int i = Find(name);
+        if (i < 0) { return false; }
+        for (int j = i; j + 1 < count; j++) {
+            names[j] = names[j + 1];
+            values[j] = values[j + 1];
+        }
+        count--;
+        names[count] = null;
+        values[count] = null;
+        return true;
+    }
+
+    public override void WriteTo(JsonWriter w) {
+        w.WriteStartObject();
+        for (int i = 0; i < count; i++) {
+            w.WritePropertyName(names[i]);
+            values[i].WriteTo(w);
+        }
+        w.WriteEndObject();
+    }
+
+    private int Find(string name) {
+        for (int i = 0; i < count; i++) {
+            if (names[i] == name) { return i; }
+        }
+        return -1;
+    }
+}
+
+// An array of nodes.
+public class JsonArray : JsonNode {
+    private JsonNode[] items = new JsonNode[4];
+    private int count;
+
+    public override int Type => JsonToken.StartArray;
+    public override int Count => count;
+
+    public override JsonNode At(int index) {
+        return index >= 0 && index < count ? items[index] : null;
+    }
+
+    // `value` at the end (null: a JSON null)
+    public JsonArray Add(JsonNode value) {
+        return Insert(count, value);
+    }
+
+    public JsonArray AddString(string value) {
+        return Add(JsonValue.FromString(value));
+    }
+
+    public JsonArray AddInt(int value) {
+        return Add(JsonValue.FromInt(value));
+    }
+
+    public JsonArray AddFloat(float value) {
+        return Add(JsonValue.FromFloat(value));
+    }
+
+    public JsonArray AddBool(bool value) {
+        return Add(JsonValue.FromBool(value));
+    }
+
+    // `value` before element `index` (0 .. Count)
+    public JsonArray Insert(int index, JsonNode value) {
+        if (index < 0 || index > count) { throw new IndexOutOfRangeException(); }
+        if (value == null) { value = JsonValue.Null(); }
+        if (count == items.Length) {
+            JsonNode[] more = new JsonNode[count * 2];
+            for (int j = 0; j < count; j++) { more[j] = items[j]; }
+            items = more;
+        }
+        for (int j = count; j > index; j--) { items[j] = items[j - 1]; }
+        items[index] = value;
+        count++;
+        return this;
+    }
+
+    // element `index` made `value`
+    public JsonArray Set(int index, JsonNode value) {
+        if (index < 0 || index >= count) { throw new IndexOutOfRangeException(); }
+        items[index] = value == null ? JsonValue.Null() : value;
+        return this;
+    }
+
+    public JsonArray RemoveAt(int index) {
+        if (index < 0 || index >= count) { throw new IndexOutOfRangeException(); }
+        for (int j = index; j + 1 < count; j++) { items[j] = items[j + 1]; }
+        count--;
+        items[count] = null;
+        return this;
+    }
+
+    public override void WriteTo(JsonWriter w) {
+        w.WriteStartArray();
+        for (int i = 0; i < count; i++) {
+            items[i].WriteTo(w);
+        }
+        w.WriteEndArray();
+    }
+}
+
+// A string, a number, true / false or null. A number keeps its text, so
+// one past an int's or a float's range is written back as it was read.
+public class JsonValue : JsonNode {
+    private int type;
+    // a string's text, a number's, "true" / "false"; null for a null
+    private string text;
+
+    public JsonValue(int type, string text) {
+        if (type != JsonToken.String && type != JsonToken.Integer && type != JsonToken.Float && type != JsonToken.Boolean && type != JsonToken.Null) {
+            throw new ArgumentException($"Not a value's type: {JsonToken.Name(type)}");
+        }
+        this.type = type;
+        this.text = text;
+    }
+
+    // a string (null: a null)
+    public static JsonValue FromString(string value) {
+        return value == null ? Null() : new JsonValue(JsonToken.String, value);
+    }
+
+    public static JsonValue FromInt(int value) {
+        return new JsonValue(JsonToken.Integer, "" + value);
+    }
+
+    // a NaN or an infinity: an ArgumentException
+    public static JsonValue FromFloat(float value) {
+        if (value != value || value - value != 0) {
+            throw new ArgumentException("JSON has no NaN or infinity");
+        }
+        string t = "" + value;
+        return new JsonValue(t.Contains(".") || t.Contains("e") ? JsonToken.Float : JsonToken.Integer, t);
+    }
+
+    public static JsonValue FromBool(bool value) {
+        return new JsonValue(JsonToken.Boolean, value ? "true" : "false");
+    }
+
+    public static JsonValue Null() {
+        return new JsonValue(JsonToken.Null, null);
+    }
+
+    public override int Type => type;
+
+    public override string AsString() {
+        if (type != JsonToken.String) { return base.AsString(); }
+        return text;
+    }
+
+    public override int AsInt() {
+        if (type != JsonToken.Integer) { return base.AsInt(); }
+        return Json.ParseInt(text);
+    }
+
+    public override float AsFloat() {
+        if (type != JsonToken.Integer && type != JsonToken.Float) { return base.AsFloat(); }
+        return float.Parse(text);
+    }
+
+    public override bool AsBool() {
+        if (type != JsonToken.Boolean) { return base.AsBool(); }
+        return text == "true";
+    }
+
+    public override void WriteTo(JsonWriter w) {
+        if (type == JsonToken.String) { w.WriteString(text); }
+        else if (type == JsonToken.Null) { w.WriteNull(); }
+        else { w.WriteRawValue(text); }
+    }
+}

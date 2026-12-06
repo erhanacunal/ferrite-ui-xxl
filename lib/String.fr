@@ -20,6 +20,8 @@ public class String {
     public static extern int CompareTo(string s, string other);
     public static extern string Join(string separator, string[] parts);
     public static extern string FromChars(char[] chars);
+    // `length` chars of `chars` from `start` (outside it: IndexOutOfRange)
+    public static extern string FromCharRange(char[] chars, int start, int length);
     public static extern char[] ToChars(string s);
     // the text's UTF-8 bytes / a text from UTF-8 (a bad sequence as U+FFFD)
     public static extern byte[] ToUtf8(string s);

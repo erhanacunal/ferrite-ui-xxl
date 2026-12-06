@@ -6383,3 +6383,275 @@ fn calls_run_compiled() {
     assert_eq!(r, Err(Fault::StackOverflow), "{out:?}");
     assert_eq!(out, vec![6765, 3 + 25 + 25 + 3, 6 + 50, 435 + 42, -20, -1]);
 }
+
+/// `Json.fr`: the reader's tokens, depths and escapes, `Skip`, errors with
+/// their place; the writer (indented too); nodes parsed, looked up and
+/// written back; `string.FromCharRange`.
+#[test]
+fn json_read_written_and_as_nodes() {
+    let out = logs(
+        r#"
+        class Program {
+            void Main() {
+                string text = "{\"a\": 1, \"b\": [true, null, -2.5e3, \"x\\u00e7\\n\\ud83d\\ude00\"], \"c\": {}, \"big\": 12345678901}";
+                JsonReader r = new JsonReader(text);
+                string seen = "";
+                while (r.Read()) { seen += $"{r.Depth}{JsonToken.Name(r.TokenType)}:{r.Value} "; }
+                Debug.Log(seen);
+                JsonNode n = JsonNode.Parse(text);
+                Debug.Log(n.ToJson());
+                Debug.Log(n.ToJson(true));
+                Debug.Log($"{n.GetInt("a")} {n.GetArray("b").Count} {n.GetInt("big", -1)} {n.Get("b").At(3).AsString().Length} {n.Get("none") == null}");
+                string[] bad = new string[] { "{\"a\":\n [1,]}", "[1] x", "", "{\"a\" 1}", "[\"\\q\"]", "[01]", "[1.]", "tru" };
+                foreach (string b in bad) {
+                    try { JsonNode.Parse(b); Debug.Log("no error"); } catch (JsonException e) { Debug.Log(e.Message); }
+                }
+                try { n.Get("big").AsInt(); } catch (OverflowException e) { Debug.Log("overflow"); }
+                JsonWriter w = new JsonWriter();
+                w.WriteStartObject().WritePropertyName("q\"").WriteString("tab\there").WritePropertyName("f").WriteFloat(0.5f)
+                 .WritePropertyName("l").WriteStartArray().WriteInt(-2147483647 - 1).WriteBool(false).WriteNull().WriteEndArray().WriteEndObject();
+                Debug.Log(w.ToString() + " " + w.IsComplete);
+                try { new JsonWriter().WriteStartObject().WriteInt(1); } catch (InvalidOperationException e) { Debug.Log("no name"); }
+                JsonReader r2 = new JsonReader("{\"skip\": {\"x\": [1, {\"y\": 2}]}, \"k\": 5, \"s\": [1]}");
+                r2.Read();
+                r2.Expect(JsonToken.StartObject);
+                while (r2.Read() && r2.TokenType == JsonToken.PropertyName) {
+                    string name = r2.GetString();
+                    if (name == "k") { Debug.Log("k=" + r2.ReadAsInt()); } else { r2.Skip(); }
+                }
+                Debug.Log(JsonToken.Name(r2.TokenType) + " " + r2.Read());
+                JsonObject o = new JsonObject().SetString("name", "Ada").SetInt("age", 36);
+                o.Set("tags", new JsonArray().AddString("x").AddFloat(1.5f).Add(null));
+                o.SetInt("age", 37);
+                o.Remove("name");
+                Debug.Log(o.ToString() + " " + o.Count + " " + o.NameAt(1));
+                char[] cs = "abcdef".ToChars();
+                Debug.Log(string.FromCharRange(cs, 1, 3) + string.FromCharRange(cs, 6, 0) + "|");
+            }
+        }"#,
+    );
+    assert_eq!(
+        out,
+        [
+            "0StartObject: 1PropertyName:a 1Integer:1 1PropertyName:b 1StartArray: 2Boolean:true 2Null: \
+             2Float:-2.5e3 2String:xç\n😀 1EndArray: 1PropertyName:c 1StartObject: 1EndObject: \
+             1PropertyName:big 1Integer:12345678901 0EndObject: ",
+            "{\"a\":1,\"b\":[true,null,-2.5e3,\"xç\\n😀\"],\"c\":{},\"big\":12345678901}",
+            "{\n  \"a\": 1,\n  \"b\": [\n    true,\n    null,\n    -2.5e3,\n    \"xç\\n😀\"\n  ],\n  \"c\": {},\n  \"big\": 12345678901\n}",
+            "1 4 -1 4 true",
+            "Unexpected character ']' (line 2, column 5)",
+            "Additional text after the JSON value (line 1, column 5)",
+            "No JSON value in the text (line 1, column 1)",
+            "Expected ':' after a property name (line 1, column 6)",
+            "Unknown escape '\\q' (line 1, column 4)",
+            "Not a number (line 1, column 3)",
+            "Expected a digit after '.' (line 1, column 4)",
+            "Unexpected character 't' (line 1, column 1)",
+            "overflow",
+            "{\"q\\\"\":\"tab\\there\",\"f\":0.5,\"l\":[-2147483648,false,null]} true",
+            "no name",
+            "k=5",
+            "EndObject false",
+            "{\"age\":37,\"tags\":[\"x\",1.5,null]} 2 tags",
+            "bcd|",
+        ]
+    );
+}
+
+/// `Xml.fr`: the reader's nodes (declaration, DOCTYPE, comments, CDATA,
+/// entities, namespaces, empty elements), errors with their place,
+/// `ReadElementText`; the writer (indented, escapes); elements parsed and
+/// written back.
+#[test]
+fn xml_read_written_and_as_elements() {
+    let out = logs(
+        r#"
+        class Program {
+            void Main() {
+                string text = "<?xml version=\"1.0\"?>\r\n<!DOCTYPE feed [ <!ENTITY x \"y\"> ]>\n<feed xmlns=\"urn:a\" xmlns:m=\"urn:m\">\n  <!-- c -->\n  <item id='1' m:k=\"a&amp;b&#10;c\">Tea &lt;hot&gt; &#x1F600;</item>\n  <m:item id=\"2\"/>\n  <b><![CDATA[<raw>]]> tail</b>\n</feed>";
+                XmlReader r = new XmlReader(text);
+                while (r.Read()) {
+                    string attrs = "";
+                    for (int i = 0; i < r.AttributeCount; i++) { attrs += " " + r.AttributeName(i) + "=" + r.AttributeValue(i); }
+                    Debug.Log($"{r.Depth} {XmlNodeType.Name(r.NodeType)} {r.Name} [{r.NamespaceURI}] '{r.Value}'{attrs}{(r.IsEmptyElement ? " empty" : "")}");
+                }
+                XmlElement root = XmlElement.Parse(text);
+                Debug.Log(root.ToXml());
+                Debug.Log(root.ToXml(true));
+                Debug.Log($"{root.Elements("item").Length} {root.Element("item").GetAttribute("id")} {root.ElementText("b")} {root.Elements().Length}");
+                string[] bad = new string[] { "<a><b></a>", "<a/><b/>", "<a>&foo;</a>", "text<a/>", "<a x='1' x='2'/>", "<p:a/>", "<a>", "<a>&</a>", "<a/><?xml version='1.0'?>" };
+                foreach (string b in bad) {
+                    try { XmlElement.Parse(b); Debug.Log("no error: " + b); } catch (XmlException e) { Debug.Log(e.Message); }
+                }
+                XmlWriter w = new XmlWriter(true);
+                w.WriteStartDocument().WriteStartElement("a").WriteAttributeString("q", "x\"<\n").WriteComment("hi")
+                 .WriteStartElement("b").WriteString("t & u").WriteStartElement("i").WriteEndElement().WriteEndElement()
+                 .WriteElementString("c", "z").WriteStartElement("d").WriteCData("]]>").WriteEndElement().WriteEndElement();
+                Debug.Log(w.ToString());
+                try { w.WriteStartElement("again"); } catch (InvalidOperationException e) { Debug.Log("one root"); }
+                XmlReader r2 = new XmlReader("<r><x>1<y>2</y>3</x><z>9</z></r>");
+                r2.Read();
+                r2.Read();
+                Debug.Log(r2.ReadElementText() + " " + XmlNodeType.Name(r2.NodeType) + " " + r2.Name);
+                r2.Read();
+                r2.Skip();
+                Debug.Log(XmlNodeType.Name(r2.NodeType) + " " + r2.Name + " " + r2.ReadToElement() + " " + r2.Name + " " + r2.Read());
+                XmlElement e2 = new XmlElement("list").SetAttribute("n", "2");
+                e2.AddElement("li").SetText("one");
+                e2.AddElement("li").SetAttribute("x", "y").SetAttribute("x", null);
+                Debug.Log(e2.ToString() + " " + e2.Text);
+            }
+        }"#,
+    );
+    assert_eq!(
+        out,
+        [
+            "0 XmlDeclaration xml [] 'version=\"1.0\"'",
+            "0 DocumentType feed [] '[ <!ENTITY x \"y\"> ]'",
+            "0 Element feed [urn:a] '' xmlns=urn:a xmlns:m=urn:m",
+            "1 Comment  [] ' c '",
+            "1 Element item [urn:a] '' id=1 m:k=a&b\nc",
+            "2 Text  [] 'Tea <hot> 😀'",
+            "1 EndElement item [urn:a] ''",
+            "1 Element m:item [urn:m] '' id=2 empty",
+            "1 Element b [urn:a] ''",
+            "2 CDATA  [] '<raw>'",
+            "2 Text  [] ' tail'",
+            "1 EndElement b [urn:a] ''",
+            "0 EndElement feed [urn:a] ''",
+            "<feed xmlns=\"urn:a\" xmlns:m=\"urn:m\"><item id=\"1\" m:k=\"a&amp;b&#xA;c\">Tea &lt;hot&gt; 😀</item>\
+             <m:item id=\"2\"/><b><![CDATA[<raw>]]> tail</b></feed>",
+            "<feed xmlns=\"urn:a\" xmlns:m=\"urn:m\">\n  <item id=\"1\" m:k=\"a&amp;b&#xA;c\">Tea &lt;hot&gt; 😀</item>\n  \
+             <m:item id=\"2\"/>\n  <b><![CDATA[<raw>]]> tail</b>\n</feed>",
+            "2 1 <raw> tail 3",
+            "</a> where </b> was expected (line 1, column 10)",
+            "A second root element (line 1, column 5)",
+            "Unknown entity &foo; (line 1, column 4)",
+            "Text before the root element (line 1, column 1)",
+            "Attribute x twice (line 1, column 15)",
+            "The prefix p isn't declared (line 1, column 7)",
+            "The element <a> isn't closed (line 1, column 4)",
+            "'&' without a reference: write &amp; (line 1, column 4)",
+            "The XML declaration is only at the start (line 1, column 26)",
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<a q=\"x&quot;&lt;&#xA;\">\n  <!--hi-->\n  <b>t &amp; u<i/></b>\n  \
+             <c>z</c>\n  <d><![CDATA[]]]]><![CDATA[>]]></d>\n</a>",
+            "one root",
+            "123 EndElement x",
+            "EndElement z true r false",
+            "<list n=\"2\"><li>one</li><li/></list> one",
+        ]
+    );
+}
+
+/// `Sqlite.fr`: a database made in an app's file, written at each commit
+/// (not inside a transaction, not after a rollback), opened again by the
+/// next run; statements bound and read by type; errors as
+/// SqliteExceptions; a database in memory.
+#[test]
+fn sqlite_databases() {
+    let fw = framework();
+    let run = |src: &str| {
+        let app = build_pkg("com.sql", src, std::slice::from_ref(&fw), 0, &[]).unwrap();
+        let mut vm = Vm::new(load(vec![fw.clone(), app]).unwrap(), Limits::default());
+        vm.files = Some(&FAKE_FILES);
+        let mut host = Rec::default();
+        let r = vm.run_main(&mut host).map_err(|f| f.fault);
+        r.unwrap();
+        host.log
+    };
+    let file = || {
+        let f = FILES.lock().unwrap();
+        f.iter().find(|e| e.0 == "com.sql" && e.1 == "notes.db").map(|e| e.2.clone())
+    };
+    let first = r#"class Program { void Main() {
+        SqliteDatabase db = new SqliteDatabase("notes.db");
+        Debug.Log($"{db.Version} {db.HasTable("notes")}");
+        db.Execute("CREATE TABLE notes(id INTEGER PRIMARY KEY, text TEXT NOT NULL UNIQUE, n INTEGER, f REAL, b BLOB)");
+        db.Version = 3;
+        db.Execute("INSERT INTO notes(text, n) VALUES (?, ?)", new string[] { "çay", "42" });
+        Debug.Log($"{db.LastInsertRowId} {db.Changes} {db.HasTable("notes")}");
+        SqliteStatement ins = db.Prepare("INSERT INTO notes(text, n, f, b) VALUES (:t, ?2, ?3, ?4)");
+        Debug.Log($"{ins.ParameterCount} {ins.ParameterIndex(":t")} {ins.ParameterIndex(":none")}");
+        byte[] b = new byte[] { 1, 2, 255 };
+        db.BeginTransaction();
+        try {
+            for (int i = 0; i < 3; i++) {
+                ins.BindString(1, $"note {i}").BindInt(2, i * 10).BindFloat(3, i + 0.5f).BindBlob(4, b);
+                ins.Execute();
+            }
+            Debug.Log($"in {db.InTransaction}");
+            db.SetTransactionSuccessful();
+        } finally {
+            db.EndTransaction();
+        }
+        db.BeginTransaction();
+        db.Execute("DELETE FROM notes");
+        db.EndTransaction();
+        ins.Close();
+        try { db.Execute("INSERT INTO notes(text) VALUES ('çay')"); } catch (SqliteException e) { Debug.Log($"{e.Code} {e.Message}"); }
+        try { db.Execute("SELEC 1"); } catch (SqliteException e) { Debug.Log($"{e.Code} {e.Message}"); }
+        try { db.Prepare("SELECT 1; SELECT 2"); } catch (ArgumentException e) { Debug.Log(e.Message); }
+        try { ins.Read(); } catch (InvalidOperationException e) { Debug.Log(e.Message); }
+        Debug.Log($"{db.QueryInt("SELECT count(*) FROM notes")} {db.QueryString("SELECT text FROM notes WHERE n = ?", new string[] { "20" })}");
+        db.Execute("INSERT INTO notes(text, n) VALUES ('big', 5000000000)");
+        db.Close();
+        try { db.Execute("SELECT 1"); } catch (InvalidOperationException e) { Debug.Log(e.Message); }
+    } }"#;
+    let log = run(first);
+    assert_eq!(
+        log,
+        [
+            "0 false",
+            "1 1 true",
+            "4 1 0",
+            "in true",
+            "2067 UNIQUE constraint failed: notes.text",
+            "1 near \"SELEC\": syntax error",
+            "One statement only",
+            "The statement is closed",
+            "4 note 2",
+            "The database is closed",
+        ]
+    );
+    let image = file().unwrap();
+    assert!(image.starts_with(b"SQLite format 3\0"), "{:?}", &image[..16]);
+
+    let second = r#"class Program { void Main() {
+        SqliteDatabase db = new SqliteDatabase("notes.db");
+        SqliteStatement q = db.Query("SELECT id, text, n, f, b, n IS NULL AS none FROM notes ORDER BY id");
+        string names = "";
+        for (int i = 0; i < q.ColumnCount; i++) { names += q.ColumnName(i) + " "; }
+        Debug.Log(names + q.ColumnIndex("f") + " " + db.Version);
+        while (q.Read()) {
+            string blob = q.IsNull(4) ? "null" : $"{q.GetBlob(4).Length}";
+            string n;
+            try { n = $"{q.GetInt(2)}"; } catch (OverflowException e) { n = "over " + q.GetString(2); }
+            Debug.Log($"{q.GetInt(0)} {q.GetString(1)} {n} {q.GetFloat(3)} {q.ColumnType(3)} {blob} {q.GetBool(5)}");
+        }
+        q.Reset();
+        Debug.Log($"{q.Read()} {q.GetString(1)}");
+        q.Close();
+        SqliteDatabase mem = new SqliteDatabase();
+        mem.Execute("CREATE TABLE t(x); INSERT INTO t VALUES (1), (2)");
+        Debug.Log($"{mem.QueryInt("SELECT sum(x) FROM t")} {mem.Name == null} {mem.QueryString("SELECT upper('ğ') || json_array(1, 2)")}");
+        try { new SqliteDatabase("bad.db"); } catch (SqliteException e) { Debug.Log($"{e.Code} {e.Message}"); }
+        db.Close();
+    } }"#;
+    FILES.lock().unwrap().push(("com.sql".into(), "bad.db".into(), vec![b'x'; 600]));
+    let log = run(second);
+    assert_eq!(
+        log,
+        [
+            "id text n f b none 3 3",
+            "1 çay 42 0 5 null false",
+            "2 note 0 0 0.5 2 3 false",
+            "3 note 1 10 1.5 2 3 false",
+            "4 note 2 20 2.5 2 3 false",
+            "5 big over 5000000000 0 5 null false",
+            "true çay",
+            "3 true ğ[1,2]",
+            "26 file is not a database",
+        ]
+    );
+    assert_eq!(file().unwrap().len(), image.len());
+}

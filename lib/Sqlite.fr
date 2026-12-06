@@ -1,0 +1,437 @@
+namespace Ferrite;
+
+// SQLite (3.54, with FTS5, JSON and the math functions), Android's
+// SQLiteDatabase in the language's way. A database is one of the app's
+// files (Files' names: "notes.db"), kept in memory while it is open and
+// written back whole, at once, when a change is committed: a power cut
+// leaves it as it was before the commit or after it, never between. So a
+// database is at most 1 MiB (as a file: past it, "database or disk is
+// full"), and a statement outside a transaction writes the file each
+// time: put many changes in one transaction. Without a place for files
+// (a run on the host without one) it is in memory only.
+//
+//     SqliteDatabase db = new SqliteDatabase("notes.db");
+//     db.Execute("CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, text TEXT, at INTEGER)");
+//     db.Execute("INSERT INTO notes(text, at) VALUES (?, ?)", new string[] { "Tea", $"{Clock.Seconds()}" });
+//     SqliteStatement q = db.Query("SELECT id, text FROM notes WHERE text LIKE ?", new string[] { "T%" });
+//     while (q.Read()) { Debug.Log($"{q.GetInt(0)}: {q.GetString(1)}"); }
+//     q.Close();
+//
+// Values are SQLite's: an integer (64 bits: `GetInt` takes one that fits
+// an int, `GetString` any as text), a float (a double: `GetFloat` gives
+// a float), text, a blob, null. Arguments given as `string[]` are bound
+// as text (a column's type converts them: "5" in an INTEGER column is 5);
+// a statement's `Bind...` give each its type. What SQLite refuses (bad
+// SQL, a constraint, a full database) is a SqliteException.
+public class SqliteDatabase {
+    private string name;
+    private bool open;
+    private int transaction;
+
+    private static extern int OpenOf(SqliteDatabase db, string name);
+    private static extern void CloseOf(SqliteDatabase db);
+    private static extern int ExecOf(SqliteDatabase db, string sql);
+    private static extern string ErrorOf(SqliteDatabase db);
+    private static extern int ChangesOf(SqliteDatabase db);
+    private static extern int LastRowIdOf(SqliteDatabase db);
+    private static extern bool AutocommitOf(SqliteDatabase db);
+
+    // the app's file `name`, made if it isn't there (null: a database in
+    // memory only); a file that isn't a database: a SqliteException
+    public SqliteDatabase(string name = null) {
+        if (name != null && !Files.IsValidName(name)) { throw new ArgumentException($"Not a file name: '{name}'"); }
+        this.name = name;
+        int rc = OpenOf(this, name);
+        if (rc != 0) { throw new SqliteException(rc, ErrorOf(this)); }
+        open = true;
+    }
+
+    // the file's name (null: in memory)
+    public string Name => name;
+    public bool IsOpen => open;
+
+    // runs `sql`: without `args` every statement in it, with them its one
+    // statement with each `?` bound to the next argument (as text, a null
+    // as NULL)
+    public void Execute(string sql, string[] args = null) {
+        Check();
+        if (sql == null) { throw new ArgumentNullException("sql"); }
+        if (args == null) {
+            int rc = ExecOf(this, sql);
+            if (rc != 0) { throw new SqliteException(rc, ErrorOf(this)); }
+            return;
+        }
+        SqliteStatement s = Prepare(sql);
+        try {
+            s.BindAll(args);
+            s.Execute();
+        } finally {
+            s.Close();
+        }
+    }
+
+    // one statement, prepared to be bound and run (more than one in
+    // `sql`: an ArgumentException)
+    public SqliteStatement Prepare(string sql) {
+        Check();
+        if (sql == null) { throw new ArgumentNullException("sql"); }
+        return new SqliteStatement(this, sql);
+    }
+
+    // a SELECT with its arguments bound (as Execute's), to Read row by
+    // row; Close it when done
+    public SqliteStatement Query(string sql, string[] args = null) {
+        SqliteStatement s = Prepare(sql);
+        if (args != null) { s.BindAll(args); }
+        return s;
+    }
+
+    // the first row's first column as an int / a string (no row, or a
+    // NULL: `def`)
+    public int QueryInt(string sql, string[] args = null, int def = 0) {
+        SqliteStatement s = Query(sql, args);
+        try {
+            return s.Read() && !s.IsNull(0) ? s.GetInt(0) : def;
+        } finally {
+            s.Close();
+        }
+    }
+
+    public string QueryString(string sql, string[] args = null, string def = null) {
+        SqliteStatement s = Query(sql, args);
+        try {
+            return s.Read() && !s.IsNull(0) ? s.GetString(0) : def;
+        } finally {
+            s.Close();
+        }
+    }
+
+    // rows the last INSERT, UPDATE or DELETE changed
+    public int Changes {
+        get {
+            Check();
+            return ChangesOf(this);
+        }
+    }
+
+    // the last row INSERT made (its INTEGER PRIMARY KEY); one past an
+    // int's range: an OverflowException
+    public int LastInsertRowId {
+        get {
+            Check();
+            return LastRowIdOf(this);
+        }
+    }
+
+    // Android's: changes between BeginTransaction and EndTransaction are
+    // kept (written to the file) only if SetTransactionSuccessful was
+    // called; nested ones are part of the outermost
+    //
+    //     db.BeginTransaction();
+    //     try {
+    //         ... db.Execute(...) ...
+    //         db.SetTransactionSuccessful();
+    //     } finally {
+    //         db.EndTransaction();
+    //     }
+    public void BeginTransaction() {
+        Check();
+        if (transaction == 0) {
+            Execute("BEGIN");
+            failed = false;
+        }
+        transaction++;
+        successful = false;
+    }
+
+    private bool successful;
+    private bool failed;
+
+    public void SetTransactionSuccessful() {
+        if (transaction == 0) { throw new InvalidOperationException("No transaction"); }
+        successful = true;
+    }
+
+    public void EndTransaction() {
+        if (transaction == 0) { throw new InvalidOperationException("No transaction"); }
+        if (!successful) { failed = true; }
+        successful = false;
+        transaction--;
+        if (transaction > 0) { return; }
+        if (!open) { return; }
+        if (AutocommitOf(this)) { return; }
+        Execute(failed ? "ROLLBACK" : "COMMIT");
+    }
+
+    public bool InTransaction => open && !AutocommitOf(this);
+
+    // the schema's version (PRAGMA user_version; a new database's: 0)
+    public int Version {
+        get { return QueryInt("PRAGMA user_version"); }
+        set { Execute($"PRAGMA user_version = {value}"); }
+    }
+
+    // whether table `table` is there
+    public bool HasTable(string table) {
+        return QueryInt("SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = ?", new string[] { table }) > 0;
+    }
+
+    // closed, its statements with it; a transaction not committed is
+    // rolled back (what was committed is in the file already)
+    public void Close() {
+        if (!open) { return; }
+        open = false;
+        transaction = 0;
+        CloseOf(this);
+    }
+
+    private void Check() {
+        if (!open) { throw new InvalidOperationException("The database is closed"); }
+    }
+}
+
+// A prepared statement (Android's SQLiteStatement and Cursor in one):
+// parameters bound by index from 1 (`?`, `?N`) or by name (`:name`,
+// `@name`, `$name`: ParameterIndex), `Read()` to the next row, columns
+// read by index from 0. Reset to run it again (the bindings stay).
+public class SqliteStatement {
+    private SqliteDatabase db;
+    private bool open;
+    private bool row;
+
+    private static extern int PrepareOf(SqliteStatement s, SqliteDatabase db, string sql);
+    private static extern int StepOf(SqliteStatement s);
+    private static extern void ResetOf(SqliteStatement s);
+    private static extern void ClearOf(SqliteStatement s);
+    private static extern void FinalizeOf(SqliteStatement s);
+    private static extern string ErrorOf(SqliteStatement s);
+    private static extern int BindIntOf(SqliteStatement s, int i, int value);
+    private static extern int BindFloatOf(SqliteStatement s, int i, float value);
+    private static extern int BindStringOf(SqliteStatement s, int i, string value);
+    private static extern int BindBlobOf(SqliteStatement s, int i, byte[] value);
+    private static extern int BindNullOf(SqliteStatement s, int i);
+    private static extern int ParameterCountOf(SqliteStatement s);
+    private static extern int ParameterIndexOf(SqliteStatement s, string name);
+    private static extern int ColumnCountOf(SqliteStatement s);
+    private static extern string ColumnNameOf(SqliteStatement s, int i);
+    private static extern int ColumnTypeOf(SqliteStatement s, int i);
+    private static extern bool ColumnFitsOf(SqliteStatement s, int i);
+    private static extern int ColumnIntOf(SqliteStatement s, int i);
+    private static extern float ColumnFloatOf(SqliteStatement s, int i);
+    private static extern string ColumnStringOf(SqliteStatement s, int i);
+    private static extern byte[] ColumnBlobOf(SqliteStatement s, int i);
+
+    public SqliteStatement(SqliteDatabase db, string sql) {
+        if (db == null) { throw new ArgumentNullException("db"); }
+        if (!db.IsOpen) { throw new InvalidOperationException("The database is closed"); }
+        this.db = db;
+        int rc = PrepareOf(this, db, sql);
+        if (rc == -1) { throw new ArgumentException("One statement only"); }
+        if (rc == -2) { throw new ArgumentException("No statement in the text"); }
+        if (rc != 0) { throw new SqliteException(rc, ErrorOf(this)); }
+        open = true;
+    }
+
+    public SqliteDatabase Database => db;
+
+    public int ParameterCount {
+        get {
+            Check();
+            return ParameterCountOf(this);
+        }
+    }
+
+    // parameter `name`'s index, with its `:`, `@` or `$` (none: 0)
+    public int ParameterIndex(string name) {
+        Check();
+        if (name == null) { throw new ArgumentNullException("name"); }
+        return ParameterIndexOf(this, name);
+    }
+
+    public SqliteStatement BindInt(int index, int value) {
+        return Bound(BindIntOf(Checked(), index, value));
+    }
+
+    public SqliteStatement BindFloat(int index, float value) {
+        return Bound(BindFloatOf(Checked(), index, value));
+    }
+
+    public SqliteStatement BindBool(int index, bool value) {
+        return Bound(BindIntOf(Checked(), index, value ? 1 : 0));
+    }
+
+    // text (null: NULL)
+    public SqliteStatement BindString(int index, string value) {
+        if (value == null) { return BindNull(index); }
+        return Bound(BindStringOf(Checked(), index, value));
+    }
+
+    // a blob (null: NULL)
+    public SqliteStatement BindBlob(int index, byte[] value) {
+        if (value == null) { return BindNull(index); }
+        return Bound(BindBlobOf(Checked(), index, value));
+    }
+
+    public SqliteStatement BindNull(int index) {
+        return Bound(BindNullOf(Checked(), index));
+    }
+
+    // `args[i]` to parameter i + 1, as text (a null: NULL)
+    public SqliteStatement BindAll(string[] args) {
+        for (int i = 0; i < args.Length; i++) {
+            BindString(i + 1, args[i]);
+        }
+        return this;
+    }
+
+    // every parameter NULL again
+    public SqliteStatement ClearBindings() {
+        ClearOf(Checked());
+        return this;
+    }
+
+    // the next row: false when there are no more (then it is done)
+    public bool Read() {
+        Check();
+        int rc = StepOf(this);
+        if (rc == 100) {
+            row = true;
+            return true;
+        }
+        row = false;
+        if (rc == 101) { return false; }
+        string message = ErrorOf(this);
+        ResetOf(this);
+        throw new SqliteException(rc, message);
+    }
+
+    // runs it to its end and back to its start: the rows it changed
+    public int Execute() {
+        Check();
+        ResetOf(this);
+        while (Read()) { }
+        ResetOf(this);
+        return db.Changes;
+    }
+
+    // back to its start, to run again (the bindings stay)
+    public SqliteStatement Reset() {
+        ResetOf(Checked());
+        row = false;
+        return this;
+    }
+
+    public int ColumnCount {
+        get {
+            Check();
+            return ColumnCountOf(this);
+        }
+    }
+
+    public string ColumnName(int i) {
+        CheckColumn(i);
+        return ColumnNameOf(this, i);
+    }
+
+    // column `name`'s index (as SELECT names it; none: -1)
+    public int ColumnIndex(string name) {
+        int n = ColumnCount;
+        for (int i = 0; i < n; i++) {
+            if (ColumnNameOf(this, i) == name) { return i; }
+        }
+        return -1;
+    }
+
+    // the current row's value's type: SqliteType.Integer, Float, Text,
+    // Blob or Null
+    public int ColumnType(int i) {
+        CheckRow(i);
+        return ColumnTypeOf(this, i);
+    }
+
+    public bool IsNull(int i) {
+        return ColumnType(i) == SqliteType.Null;
+    }
+
+    // as an int (a NULL: 0; text: its number; one past an int's range:
+    // an OverflowException)
+    public int GetInt(int i) {
+        CheckRow(i);
+        if (!ColumnFitsOf(this, i)) { throw new OverflowException($"Column {i}'s value is outside an int's range"); }
+        return ColumnIntOf(this, i);
+    }
+
+    public float GetFloat(int i) {
+        CheckRow(i);
+        return ColumnFloatOf(this, i);
+    }
+
+    public bool GetBool(int i) {
+        return GetInt(i) != 0;
+    }
+
+    // as text (a NULL: null)
+    public string GetString(int i) {
+        CheckRow(i);
+        return ColumnStringOf(this, i);
+    }
+
+    // as bytes (a NULL: null)
+    public byte[] GetBlob(int i) {
+        CheckRow(i);
+        return ColumnBlobOf(this, i);
+    }
+
+    // finalized (also when its database closes)
+    public void Close() {
+        if (!open) { return; }
+        open = false;
+        row = false;
+        FinalizeOf(this);
+    }
+
+    private void Check() {
+        if (!open || !db.IsOpen) { throw new InvalidOperationException("The statement is closed"); }
+    }
+
+    private SqliteStatement Checked() {
+        Check();
+        return this;
+    }
+
+    private SqliteStatement Bound(int rc) {
+        if (rc == 25) { throw new IndexOutOfRangeException("No such parameter"); }
+        if (rc != 0) { throw new SqliteException(rc, ErrorOf(this)); }
+        return this;
+    }
+
+    private void CheckColumn(int i) {
+        Check();
+        if (i < 0 || i >= ColumnCountOf(this)) { throw new IndexOutOfRangeException($"No column {i}"); }
+    }
+
+    private void CheckRow(int i) {
+        CheckColumn(i);
+        if (!row) { throw new InvalidOperationException("No row: Read() first"); }
+    }
+}
+
+// A value's type in a row (SQLite's numbers).
+public class SqliteType {
+    public static int Integer => 1;
+    public static int Float => 2;
+    public static int Text => 3;
+    public static int Blob => 4;
+    public static int Null => 5;
+}
+
+// What SQLite refused: `Code` its result code (19 a constraint, 1 an
+// error in the SQL, 13 full, ...; `Code & 255` the primary one), the
+// message SQLite gave.
+public class SqliteException : Exception {
+    public int Code { get; private set; }
+
+    public SqliteException(int code, string message) : base(message) {
+        Code = code;
+    }
+}

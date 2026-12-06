@@ -21,7 +21,7 @@ const IMAGE_SIDE: i32 = 8192;
 pub const BIT: u32 = 0x8000_0000;
 
 #[derive(Clone, Copy)]
-enum Op {
+pub(crate) enum Op {
     Substring,
     IndexOf,
     LastIndexOf,
@@ -166,6 +166,35 @@ enum Op {
     ViewLayer,
     ViewDraw,
     ViewShow,
+    FromCharRange,
+    SqlOpen,
+    SqlClose,
+    SqlExec,
+    SqlError,
+    SqlChanges,
+    SqlLastRowId,
+    SqlAutocommit,
+    SqlPrepare,
+    SqlStep,
+    SqlReset,
+    SqlClear,
+    SqlFinalize,
+    SqlStmtError,
+    SqlBindInt,
+    SqlBindFloat,
+    SqlBindString,
+    SqlBindBlob,
+    SqlBindNull,
+    SqlParamCount,
+    SqlParamIndex,
+    SqlColCount,
+    SqlColName,
+    SqlColType,
+    SqlColFits,
+    SqlColInt,
+    SqlColFloat,
+    SqlColString,
+    SqlColBlob,
 }
 
 /// A parameter / return type: kind and array dimensions.
@@ -201,6 +230,8 @@ const VIEW: &str = "Ferrite.View";
 const SOUND: &str = "Ferrite.Sound";
 const VIBRATOR: &str = "Ferrite.Vibrator";
 const HTTP: &str = "Ferrite.HttpCall";
+const SQL_DB: &str = "Ferrite.SqliteDatabase";
+const SQL_ST: &str = "Ferrite.SqliteStatement";
 
 /// class, method, op, parameters, return
 const TABLE: &[(&str, &str, Op, &[T], T)] = &[
@@ -218,6 +249,35 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (STR, "CompareTo", Op::CompareTo, &[S, S], I),
     (STR, "Join", Op::Join, &[S, SS], S),
     (STR, "FromChars", Op::FromChars, &[CS], S),
+    (STR, "FromCharRange", Op::FromCharRange, &[CS, I, I], S),
+    (SQL_DB, "OpenOf", Op::SqlOpen, &[R, S], I),
+    (SQL_DB, "CloseOf", Op::SqlClose, &[R], V),
+    (SQL_DB, "ExecOf", Op::SqlExec, &[R, S], I),
+    (SQL_DB, "ErrorOf", Op::SqlError, &[R], S),
+    (SQL_DB, "ChangesOf", Op::SqlChanges, &[R], I),
+    (SQL_DB, "LastRowIdOf", Op::SqlLastRowId, &[R], I),
+    (SQL_DB, "AutocommitOf", Op::SqlAutocommit, &[R], B),
+    (SQL_ST, "PrepareOf", Op::SqlPrepare, &[R, R, S], I),
+    (SQL_ST, "StepOf", Op::SqlStep, &[R], I),
+    (SQL_ST, "ResetOf", Op::SqlReset, &[R], V),
+    (SQL_ST, "ClearOf", Op::SqlClear, &[R], V),
+    (SQL_ST, "FinalizeOf", Op::SqlFinalize, &[R], V),
+    (SQL_ST, "ErrorOf", Op::SqlStmtError, &[R], S),
+    (SQL_ST, "BindIntOf", Op::SqlBindInt, &[R, I, I], I),
+    (SQL_ST, "BindFloatOf", Op::SqlBindFloat, &[R, I, F], I),
+    (SQL_ST, "BindStringOf", Op::SqlBindString, &[R, I, S], I),
+    (SQL_ST, "BindBlobOf", Op::SqlBindBlob, &[R, I, BS], I),
+    (SQL_ST, "BindNullOf", Op::SqlBindNull, &[R, I], I),
+    (SQL_ST, "ParameterCountOf", Op::SqlParamCount, &[R], I),
+    (SQL_ST, "ParameterIndexOf", Op::SqlParamIndex, &[R, S], I),
+    (SQL_ST, "ColumnCountOf", Op::SqlColCount, &[R], I),
+    (SQL_ST, "ColumnNameOf", Op::SqlColName, &[R, I], S),
+    (SQL_ST, "ColumnTypeOf", Op::SqlColType, &[R, I], I),
+    (SQL_ST, "ColumnFitsOf", Op::SqlColFits, &[R, I], B),
+    (SQL_ST, "ColumnIntOf", Op::SqlColInt, &[R, I], I),
+    (SQL_ST, "ColumnFloatOf", Op::SqlColFloat, &[R, I], F),
+    (SQL_ST, "ColumnStringOf", Op::SqlColString, &[R, I], S),
+    (SQL_ST, "ColumnBlobOf", Op::SqlColBlob, &[R, I], BS),
     (STR, "ToChars", Op::ToChars, &[S], CS),
     (STR, "FromUtf8", Op::FromUtf8, &[BS], S),
     (STR, "ToUtf8", Op::ToUtf8, &[S], BS),
@@ -504,6 +564,44 @@ impl Vm {
             Op::FromChars => {
                 let cs = self.array_words(a(0))?;
                 let s: String = cs.iter().map(|&c| ch(c)).collect();
+                self.new_string(s.as_bytes())?
+            }
+            Op::SqlOpen
+            | Op::SqlClose
+            | Op::SqlExec
+            | Op::SqlError
+            | Op::SqlChanges
+            | Op::SqlLastRowId
+            | Op::SqlAutocommit
+            | Op::SqlPrepare
+            | Op::SqlStep
+            | Op::SqlReset
+            | Op::SqlClear
+            | Op::SqlFinalize
+            | Op::SqlStmtError
+            | Op::SqlBindInt
+            | Op::SqlBindFloat
+            | Op::SqlBindString
+            | Op::SqlBindBlob
+            | Op::SqlBindNull
+            | Op::SqlParamCount
+            | Op::SqlParamIndex
+            | Op::SqlColCount
+            | Op::SqlColName
+            | Op::SqlColType
+            | Op::SqlColFits
+            | Op::SqlColInt
+            | Op::SqlColFloat
+            | Op::SqlColString
+            | Op::SqlColBlob => return self.sql(op, args),
+            Op::FromCharRange => {
+                let n = self.array_len(a(0))?;
+                let (start, len) = (a(1) as i32, a(2) as i32);
+                if start < 0 || len < 0 || start as i64 + len as i64 > n as i64 {
+                    return Err(Fault::IndexOutOfRange);
+                }
+                let w = self.heap.words(a(0)).ok_or(Fault::BadAccess)?;
+                let s: String = w[start as usize..(start + len) as usize].iter().map(|&c| ch(c)).collect();
                 self.new_string(s.as_bytes())?
             }
             Op::ToChars => {
@@ -1372,7 +1470,7 @@ impl Vm {
         self.now as i64 + self.system.map_or(0, |s| s.wall_offset_us())
     }
 
-    fn app_id(&self) -> Option<String> {
+    pub(crate) fn app_id(&self) -> Option<String> {
         self.prog.packages.last().map(|p| p.id.clone())
     }
 
@@ -1406,7 +1504,7 @@ impl Vm {
     }
 
     /// String `h` as text (null faults).
-    fn text(&self, h: u32) -> Result<String, Fault> {
+    pub(crate) fn text(&self, h: u32) -> Result<String, Fault> {
         if h == 0 {
             return Err(Fault::NullReference);
         }

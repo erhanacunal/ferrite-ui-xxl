@@ -77,6 +77,19 @@ Working branch: `main`.
   `c/ferrite_libc.c`), `c/ferrite_ft.c` the few calls Rust makes; a glyph
   cache behind a spin lock (any core). Default font Roboto Regular
   (`fonts/`, OFL 1.1). gfx's TEXT op plays through it.
+- `crates/sqlite` — SQLite (`vendor/sqlite`, the 3.54.1 amalgamation,
+  public domain, checked in) built by its build.rs with `cc` for
+  `SQLITE_OS_OTHER` (`c/ferrite_sqlite.c`: memory from Rust's allocator,
+  a VFS with no files, time, randomness, `localtime_r` by the zone; on the
+  board `arm-none-eabi-gcc`, no C library: `c/ferrite_sqlite_libc.c`
+  (weak), the math functions renamed to Rust's libm, `src/bare.rs`); FTS5,
+  JSON, math in; no threads, WAL, extensions. A database is a memdb image
+  (`Database::open` from a file's bytes, `with_image`, `change_counter`),
+  its journal and temp files in memory; every call behind a spin lock
+  (`with`; nothing may drop a `Database` / `Statement` inside it). The
+  VM's `sql.rs` (`Ferrite.SqliteDatabase` / `SqliteStatement` by object
+  handle, swept as images): the app's file read at open, written whole
+  after each commit (`Files::write` is atomic), at most `FILE_MAX`.
 - `crates/image` — PNG / JPEG decoding in software (`zune-png` /
   `zune-jpeg`, no_std, MIT / Apache-2.0 / Zlib) into `ferrite_gfx::Image`
   (ARGB, straight alpha). The VM keeps an `Image` object's pixels by its
@@ -479,7 +492,13 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   view's `InputConnection.fr`, Android's; a strip of learned words) (the focused view kept in sight above it:
   `View.RequestRectangle`, a ScrollView scrolls); keys with modifiers
   (`Input.Shift` / `Ctrl` / `Alt`), a terminal's bytes into keys:
-  `ferrite_wm::keys::Decoder` (the board's console); `Snackbar.fr`: Material's snackbar; `Sound.fr`: sounds (SoundPool's); `Http.fr`: HTTP / HTTPS (OkHttp's way: `Http.Get` / `Post` / `Send`, the callbacks on the looper, `HttpCall.Cancel`; permission `internet`; the VM keeps the calls, `Vm::http`, their actions roots; `examples/http`); `Vibrator.fr`: the motor (`System::vibrate`, a long press's buzz);
+  `ferrite_wm::keys::Decoder` (the board's console); `Json.fr`: JSON (Newtonsoft's `JsonReader` /
+  `JsonWriter`, a `JsonNode` tree); `Xml.fr`: XML (.NET's `XmlReader` /
+  `XmlWriter`, an `XmlElement` tree); no reflection, so no serializer
+  (lang tests `json_...`, `xml_...`); `Sqlite.fr`: SQLite
+  (Android's SQLiteDatabase: `SqliteDatabase`, `SqliteStatement`,
+  `SqliteException`; `crates/sqlite`; lang test `sqlite_databases`);
+  `Snackbar.fr`: Material's snackbar; `Sound.fr`: sounds (SoundPool's); `Http.fr`: HTTP / HTTPS (OkHttp's way: `Http.Get` / `Post` / `Send`, the callbacks on the looper, `HttpCall.Cancel`; permission `internet`; the VM keeps the calls, `Vm::http`, their actions roots; `examples/http`); `Vibrator.fr`: the motor (`System::vibrate`, a long press's buzz);
   `Dialog.fr`: modal dialogs over a scrim (`Cancelable`,
   `CanceledOnTouchOutside`, `ShouldCancel`), the standard ones with an
   icon (`Dialog.Error` / `Info` / ..., `DialogIcon`); the system's

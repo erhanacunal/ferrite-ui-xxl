@@ -1,0 +1,17 @@
+[package]
+name = "ferrite-sqlite"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# SQLite (vendor/sqlite, the amalgamation, public domain) built with `cc`
+# for SQLITE_OS_OTHER: databases are memdb images, the app's files whole;
+# a safe wrapper behind a spin lock (any core). `no_std` + alloc.
+[lib]
+name = "ferrite_sqlite"
+
+[dependencies]
+libm = "0.2"
+
+[build-dependencies]
+cc = "1"
