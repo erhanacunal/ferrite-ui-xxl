@@ -1,0 +1,104 @@
+namespace Counters;
+
+// Calls measured by the core's performance monitors (the phone's A15, the tablet's A9):
+// per call, a static method, an instance one and a virtual one (each a loop of N), the
+// loop alone first; the cycle counter on each line. The firmware must let user code reach them first:
+// `curl -X POST http://BOARD/api/counters?on=1`. Board only (a native library).
+
+class Pmu {
+    public static extern int Setup(int[] events);
+    public static extern int Read(int[] counts);
+    public static extern int Control();
+    public static extern void Filter(int bits);
+}
+
+class Shape { public virtual int V(int a, int b) { return a + b; } }
+class Square : Shape { public override int V(int a, int b) { return a - b; } }
+
+class Program {
+    int n = 1000000;
+    // the six event counters, then the cycle counter
+    int[] before = new int[7];
+    int[] after = new int[7];
+    string[] names = new string[6];
+    int x;
+
+    // not inlined (too long a body): what a call costs
+    static int Kept(int a, int b) {
+        if (b < 0) { return ((a * 3 + b) * 5 - a) * 7 + b * 11 - (a ^ b); }
+        return a + b;
+    }
+
+    int Instance(int a, int b) {
+        if (b < 0) { return ((a * 3 + b) * 5 - a) * 7 + b * 11 - (a ^ b); }
+        return a - b;
+    }
+
+    void Main() {
+        // (PMCR.N: the event counters; 0 counted where the chip's debug authentication
+        // forbids it, the phone's: DBGAUTHSTATUS in `POST /api/counters`' answer; the cycle
+        // counter counts anyway)
+        Debug.Log($"PMCR {Pmu.Control():X}");
+        // the core: PMCR's IDCODE (0x09 the A9, 0x0F the A15)
+        if ((Pmu.Control() >> 16 & 0xFF) == 0x09) {
+            // the A9's own: instructions out of rename, branches mispredicted, L1 data and
+            // instruction refills, stalls on the data cache, the instruction cache
+            Measure(new int[] { 0x68, 0x10, 0x03, 0x01, 0x61, 0x60 },
+                new string[] { "instrs", "br-miss", "l1d-miss", "l1i-miss", "d-stall", "i-stall" });
+            // nothing issued, the issue queue empty, PC writes, predicted returns, main TLB
+            // stalls, write buffer full stalls
+            Measure(new int[] { 0x66, 0x67, 0x0C, 0x6E, 0x62, 0x8B },
+                new string[] { "no-issue", "issue-empty", "pc-write", "ret-pred", "tlb-stall", "wbuf-full" });
+            return;
+        }
+        // ARMv7's common events: cycles, instructions, branches mispredicted, L1 data
+        // refills, L1 instruction refills, data TLB refills
+        Measure(new int[] { 0x11, 0x08, 0x10, 0x03, 0x01, 0x05 },
+            new string[] { "cycles", "instrs", "br-miss", "l1d-miss", "l1i-miss", "dtlb-miss" });
+        // speculated instructions, branches predicted, memory accesses, instruction TLB
+        // refills, exceptions taken, L2 refills
+        Measure(new int[] { 0x1B, 0x12, 0x13, 0x02, 0x09, 0x17 },
+            new string[] { "spec", "br-pred", "mem", "itlb-miss", "exc", "l2-miss" });
+    }
+
+    void Measure(int[] events, string[] what) {
+        names = what;
+        int k = Pmu.Setup(events);
+        if (k < 0) {
+            Debug.Log("the firmware doesn't let user code count: POST /api/counters?on=1");
+            return;
+        }
+        Shape s = new Square();
+        for (int round = 0; round < 2; round++) {
+            int y = 0;
+            Pmu.Read(before);
+            for (int i = 0; i < n; i++) { y = y + i; }
+            Pmu.Read(after);
+            Report("loop", k);
+            Pmu.Read(before);
+            for (int i = 0; i < n; i++) { y = Kept(y, i); }
+            Pmu.Read(after);
+            Report("static", k);
+            Pmu.Read(before);
+            for (int i = 0; i < n; i++) { y = Instance(y, i); }
+            Pmu.Read(after);
+            Report("instance", k);
+            Pmu.Read(before);
+            for (int i = 0; i < n; i++) { y = s.V(y, i); }
+            Pmu.Read(after);
+            Report("virtual", k);
+            x = x + y;
+        }
+    }
+
+    // each counter's difference per pass, to a tenth
+    void Report(string name, int k) {
+        int cycles = (after[6] - before[6]) / (n / 10);
+        string line = $"{name.PadRight(9, ' ')} PMCCNTR {cycles / 10}.{cycles % 10}";
+        for (int i = 0; i < k; i++) {
+            int tenths = (after[i] - before[i]) / (n / 10);
+            line = $"{line} {names[i]} {tenths / 10}.{tenths % 10}";
+        }
+        Debug.Log(line);
+    }
+}

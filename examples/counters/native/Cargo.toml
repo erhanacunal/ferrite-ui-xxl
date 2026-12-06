@@ -1,0 +1,25 @@
+# The counters' native library: the core's performance monitors read from user mode (the
+# firmware lets it: `POST /api/counters?on=1`). Built by `fr build` for the NDK's target.
+[package]
+name = "counters"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ferrite-ndk = { path = "../../../user/ndk" }
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true
+codegen-units = 1
+
+[profile.dev]
+panic = "abort"
+
+# its own workspace: built for the board's NDK target only
+[workspace]

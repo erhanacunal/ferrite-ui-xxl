@@ -385,3 +385,11 @@ Because nothing moves under compiled code, these need no new GC support:
   still costs it the 40 ns over an instance call isn't found yet: ten
   instructions more, the receiver's checked block and the cache's
   loads).
+- 2026-12-06: the performance monitors (`examples/counters`). The
+  phone's events don't count (SBOOT leaves non-invasive debug off:
+  `DBGAUTHSTATUS` 0xaa); its cycle counter does: a static call 56
+  cycles, an instance one 57, a virtual one 101-108. The tablet's A9
+  counts, compiled: 76 / 79 / 95 cycles for 87 / 92 / 108 instructions,
+  no branch mispredicted, no cache refill, no stall: there the virtual
+  call costs its 16 instructions more and nothing else. The A15's 45
+  cycles more are its own, not seen yet.

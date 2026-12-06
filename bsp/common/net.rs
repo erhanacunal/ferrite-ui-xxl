@@ -19,6 +19,7 @@
 //! | `POST /api/gpu?on=0\|1[&damage=0\|1]` | frames by the GPU or in software; `damage=0`: every tile rendered every frame |
 //! | `POST /api/sample?us=<n>` | CPU0 sampled every `n` µs from now (`sampler`; 0: stopped) |
 //! | `GET /api/samples` | the samples since: (PC, LR) pairs of little-endian words (`tools/samples.py`) |
+//! | `POST /api/counters?on=0\|1` | user code may read and program its core's performance counters (`userland::COUNTERS`) |
 //! | `POST /api/sleep` | standby, as the power key's (the WiFi off: the power key wakes the board) |
 //! | `GET /api/packages` | JSON: installed packages (id, bytes) and the image's |
 //! | `PUT /api/packages/<id>` | installs a module (`.frx`): read, linked with what it requires (as a run would), saved |
@@ -1622,7 +1623,8 @@ PUT /api/firmware (a .bin: saved for uart_boot)\n\
 GET /api/storage | POST /api/storage/format?confirm=erase (ferrite's file system on USERDATA: everything on it lost)\n\
 POST /api/gpu?on=0|1[&damage=0|1] (frames by the GPU or in software; damage=0: every tile rendered every frame)\n\
 POST /api/sleep (standby, as the power key's: the WiFi off, the power key wakes the board)\n\
-POST /api/sample?us=N (CPU0 sampled every N us; 0: off) | GET /api/samples (PC, LR pairs)\n";
+POST /api/sample?us=N (CPU0 sampled every N us; 0: off) | GET /api/samples (PC, LR pairs)\n\
+POST /api/counters?on=0|1 (user code may read and program its core's performance counters)\n";
 
 /// The first line says what runs: `ferrite-xxl <version>`.
 fn usage() -> String {
@@ -1722,6 +1724,17 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
                 Some(v) => text(socket, "200 OK", &format!("{key}={v}\n")).await,
                 None => text(socket, "404 Not Found", "no such setting\n").await,
             }
+        }
+        ("POST", "/api/counters") => {
+            let on = query(q, "on") != Some("0");
+            crate::userland::COUNTERS.store(on, core::sync::atomic::Ordering::Relaxed);
+            // whether the chip lets them count at all (the debug authentication signals,
+            // DBGAUTHSTATUS: non-invasive debug, secure and not)
+            let auth: u32;
+            // SAFETY: DBGAUTHSTATUS, read only at PL1
+            unsafe { core::arch::asm!("mrc p14, 0, {}, c7, c14, 6", out(reg) auth) };
+            let says = format!("counters {}, DBGAUTHSTATUS {auth:#x}\n", if on { "on" } else { "off" });
+            text(socket, "200 OK", &says).await
         }
         ("POST", "/api/gpu") => {
             let on = query(q, "on") != Some("0");

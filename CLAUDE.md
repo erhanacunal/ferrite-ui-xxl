@@ -506,7 +506,12 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   (`Image.FromPixels` / `SetPixels`), the VM's same code beside it, a C
   one (`c/shade`: the palette, a mix the Rust one uses), natives calling
   the program's methods and fields, natives that fault and hang (board
-  only: the sim and `fr run` refuse native libraries).
+  only: the sim and `fr run` refuse native libraries). `examples/counters`: calls
+  measured by the core's performance monitors (a native library
+  programs and reads them in user mode; the firmware lets it after
+  `POST /api/counters?on=1`, `userland::COUNTERS`, `PMUSERENR`; its
+  answer gives `DBGAUTHSTATUS`: the phone's SBOOT forbids events, only
+  the cycle counter counts; the tablet's count, its A9's own events).
 
 ## Commands
 

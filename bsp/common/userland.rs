@@ -465,7 +465,15 @@ impl Space {
 static TICKING: [AtomicBool; soc::CPU_COUNT] = [const { AtomicBool::new(false) }; soc::CPU_COUNT];
 static TICK_READY: [AtomicBool; soc::CPU_COUNT] = [const { AtomicBool::new(false) }; soc::CPU_COUNT];
 
+/// User code may read and program its core's performance counters (`PMUSERENR.EN`, set as
+/// it is entered): `POST /api/counters?on=1`; off at boot. A process sees the counts of
+/// whatever ran on its core meanwhile too (`examples/counters`).
+pub static COUNTERS: AtomicBool = AtomicBool::new(false);
+
 fn tick_on() {
+    let on = COUNTERS.load(Ordering::Relaxed) as u32;
+    // SAFETY: PMUSERENR (PL1 only): whether PL0 may reach the performance monitors
+    unsafe { core::arch::asm!("mcr p15, 0, {}, c9, c14, 0", in(reg) on) };
     let core = cpu::id();
     if !TICK_READY[core].swap(true, Ordering::Relaxed) {
         // (by the core it is for: the tablet's a PPI, the phone's an SPI routed here)

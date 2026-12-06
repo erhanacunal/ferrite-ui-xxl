@@ -1,0 +1,10 @@
+# A native library: the NDK's target (position independent, a shared object for the
+# Cortex-A9), core and alloc built for it (alloc's types on the process's heap:
+# ferrite_ndk::Allocator).
+[build]
+target = "../../../user/ndk/armv7a-ferrite-ndk.json"
+
+[unstable]
+json-target-spec = true
+build-std = ["core", "alloc"]
+build-std-features = ["compiler-builtins-mem"]
