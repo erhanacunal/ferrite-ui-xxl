@@ -397,6 +397,8 @@ fn spawn(pid: u32, app: &str, mct: Mct) -> Result<Proc, String> {
     let mut vm = Vm::new(prog, Limits::default());
     vm.clock = Some(cpu::read_cycle_counter);
     vm.clock_per_us = cpufreq::arm_hz() / 1_000_000;
+    // (the MCT's, as `now`: embassy's `Instant` is it in µs)
+    vm.time_us = Some(|| embassy_time::Instant::now().as_micros());
     vm.pid = pid;
     vm.system = Some(&CLIENT);
     vm.files = Some(&CLIENT);

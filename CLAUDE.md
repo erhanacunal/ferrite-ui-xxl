@@ -519,7 +519,9 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   plays a node inside a list (`op::NODE`, the frame's list carrying the
   table; under the node's matrix, every color times its alpha: an
   animation records nothing). Animations step by the VM's frame clock
-  (`Looper.PostFrame`, `Vm::frame_us`). A board keeps the
+  (`Looper.PostFrame`, `Vm::frame_us`); `Looper.Millis()` reads the
+  host's clock live (`Vm::time_us`: the rt's `time_us`, the kernel's
+  `Instant`, `fr run`'s; the sim none: the turn's `now`). A board keeps the
   framework it has installed: after changing `lib/`, `fr run --host`
   installs the new one.
 - `examples/` — programs. The system's apps follow the width as

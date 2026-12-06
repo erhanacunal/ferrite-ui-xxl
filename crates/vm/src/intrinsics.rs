@@ -699,8 +699,8 @@ impl Vm {
                 0
             }
             // (wraps after 49 days: differences stay right)
-            Op::Millis => (self.now / 1000) as u32,
-            Op::InputTime => (self.event.unwrap_or(self.now) / 1000) as u32,
+            Op::Millis => (self.time_now() / 1000) as u32,
+            Op::InputTime => (self.event.unwrap_or_else(|| self.time_now()) / 1000) as u32,
             Op::Exp => libm::expf(f32::from_bits(a(0))).to_bits(),
             Op::Sqrt => libm::sqrtf(f32::from_bits(a(0))).to_bits(),
             Op::Sin => libm::sinf(f32::from_bits(a(0))).to_bits(),

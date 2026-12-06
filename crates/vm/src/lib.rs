@@ -720,6 +720,10 @@ pub struct Vm {
     /// the caller's clock in µs, set before each `resume`: what
     /// `Looper.PostDelayed` counts from and posted messages are due against
     pub now: u64,
+    /// the same clock read as it runs (µs): `Looper.Millis()` moves inside
+    /// a turn (a long `Main` too). None (the sim: its own clock, the same
+    /// inputs the same pixels; the tests): the turn's `now`
+    pub time_us: Option<fn() -> u64>,
     /// the looper's queue (`Looper.Post`): run after `Main`, by time then
     /// posting order; its actions are roots
     messages: Vec<Message>,
@@ -946,6 +950,7 @@ impl Vm {
             slice_end: u64::MAX,
             queued: Vec::new(),
             now: 0,
+            time_us: None,
             messages: Vec::new(),
             posted: 0,
             frame_us: 16_667,
@@ -1563,6 +1568,12 @@ impl Vm {
             }
         }
         slice
+    }
+
+    /// The host's clock now (µs): read live when it can be, never before
+    /// the turn's `now`.
+    pub(crate) fn time_now(&self) -> u64 {
+        self.time_us.map_or(self.now, |f| f().max(self.now))
     }
 
     /// A collection's time now (µs) at the last one's pace (0: unknown).

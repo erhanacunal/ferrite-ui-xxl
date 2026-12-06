@@ -23,8 +23,10 @@ public class Looper {
     public static extern void PostFrame(Action action);
     // ends the app once the running method returns; what's posted is dropped
     public static extern void Quit();
-    // milliseconds on the system's clock, as of this turn of the looper
-    // (for the time between two events; it wraps)
+    // milliseconds on the system's clock, now: it moves inside a turn of
+    // the looper too (a long Main), for the time between two events or
+    // what a piece of work took (it wraps). The simulator's is its own
+    // clock, the turn's time, so the same inputs give the same pixels.
     public static extern int Millis();
     // who gets the messages from outside (null: no one, they are dropped)
     public static extern void SetHandler(MessageHandler handler);

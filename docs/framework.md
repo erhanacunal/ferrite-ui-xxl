@@ -445,8 +445,9 @@ started. The pieces, after Flutter's gestures (as ferrite-ui-xl has them):
 pixels a second), `VelocityTracker` (`Add(ms, x, y)`, `Estimate(now)`,
 then `X` / `Y` in pixels a second, `OffsetX` / `OffsetY`,
 `Fling(horizontal)`: a least-squares fit of the last 100 ms).
-`Looper.Millis()` is the time of the looper's turn (milliseconds; for
-differences), `Math.Exp`, `Math.Sqrt`, `Math.Abs` (floats).
+`Looper.Millis()` is the system's clock now (milliseconds, for
+differences; it moves inside a turn too: `Vm::time_us`, the host's clock
+read live; the sim's is the turn's time, to stay the same run to run), `Math.Exp`, `Math.Sqrt`, `Math.Abs` (floats).
 `examples/scroll`.
 
 ## Layers

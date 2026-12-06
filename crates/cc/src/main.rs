@@ -468,7 +468,10 @@ enum Event {
 fn run_real_time(vm: &mut Vm, host: &mut Console) -> Result<(), ferrite_vm::FaultAt> {
     use std::sync::mpsc::channel;
     use std::time::{Duration, Instant};
-    let t0 = Instant::now();
+    /// When the run began: `vm.now` and `vm.time_us` count from it.
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let t0 = *T0.get_or_init(Instant::now);
+    vm.time_us = Some(|| T0.get().map_or(0, |t| t.elapsed().as_micros() as u64));
     let (tx, rx) = channel();
     let net = std::sync::Mutex::new(tx.clone());
     ferrite_cc::net::on_done(Box::new(move || {

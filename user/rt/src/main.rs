@@ -258,6 +258,7 @@ fn main() -> i32 {
     vm.shares = Some(&shares::KERNEL);
     (vm.screen, vm.density) = (boot.screen, boot.density);
     vm.now = ferrite_sys::time_us();
+    vm.time_us = Some(ferrite_sys::time_us);
     // its loops compiled (`vm.aot`, docs/aot.md): `sdiv` on the A15 (whose virtualization
     // extensions bring it), not on the A9
     if CLIENT.setting("vm.aot").as_deref() == Some("on") {

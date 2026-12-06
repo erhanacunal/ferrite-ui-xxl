@@ -6568,6 +6568,32 @@ fn xml_read_written_and_as_elements() {
     );
 }
 
+/// `Looper.Millis()` moves inside `Main` by the host's live clock
+/// (`Vm::time_us`); without one it is the turn's `now`.
+#[test]
+fn millis_moves_inside_main() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static T: AtomicU64 = AtomicU64::new(5_000_000);
+    let fw = framework();
+    let src = r#"class Program { void Main() {
+        int a = Looper.Millis();
+        int b = Looper.Millis();
+        Debug.Log($"{a} {b - a} {Input.Time() - b}");
+    } }"#;
+    let app = build_pkg("com.millis", src, std::slice::from_ref(&fw), 0, &[]).unwrap();
+    for live in [false, true] {
+        let mut vm = Vm::new(load(vec![fw.clone(), app.clone()]).unwrap(), Limits::default());
+        vm.now = 2_000_000;
+        if live {
+            // 3 ms more at each reading
+            vm.time_us = Some(|| T.fetch_add(3000, Ordering::Relaxed));
+        }
+        let mut host = Rec::default();
+        vm.run_main(&mut host).map_err(|f| f.fault).unwrap();
+        assert_eq!(host.log, [if live { "5000 3 3" } else { "2000 0 0" }]);
+    }
+}
+
 /// `Files.fr`'s parts: a file read, written, appended to and cut a part at
 /// a time; a database larger than a file read whole, read in parts.
 #[test]
