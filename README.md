@@ -102,8 +102,24 @@ From [exynos-4412-rs](https://github.com/erhanacunal/exynos-4412-rs) (see
    `uartboot.py --port COMx --wait 30 --system wifi.txt --system brcmfmac4334-sdio....bin --system brcmfmac4334-sdio....txt`.
    After a restart `uart_boot` joins the network and accepts images over HTTP
    too (`POST /boot`, `/save`).
-4. **USERDATA:** an ext4 file system. Today ferrite-ui-xl formats it. Installed
-   apps, app data and settings live under `xxl/` on it.
+4. **Format USERDATA** (once). USERDATA (p10) must hold ferrite's ext4.
+   Installed apps, app data and settings live under `xxl/` on it, and
+   `uart_boot` boots `ferrite/ferrite.bin` from it. On a new tablet it still
+   holds Linux's root file system, and xxl's firmware won't use it then. For
+   now ferrite-ui-xl formats it:
+   1. Build [ferrite-ui-xl](https://github.com/erhanacunal/ferrite-ui-xl)'s
+      firmware with its `.\exynos4412.ps1`, and run it once from RAM with
+      `httpboot.py --host <tablet> --wait 30 ferrite.bin`. Until USERDATA is
+      formatted, it takes its WiFi settings from CACHE's `SYSTEM/`, as
+      `uart_boot` does.
+   2. Ask it to format:
+      `curl -X POST http://<tablet>/api/storage/migrate`. This erases
+      USERDATA, makes the ext4 and copies `FERRITE/` and `SYSTEM/` from CACHE
+      onto it, so the WiFi settings come along. It takes a few seconds.
+      `GET /api/storage` then shows `medium=USERDATA`.
+   3. Restart the tablet. From then on `uart_boot` reads USERDATA first and
+      falls back to CACHE only when USERDATA holds no ext4. Then install xxl's
+      firmware as described below.
 
 ### Phone (Galaxy S4, GT-I9500)
 
