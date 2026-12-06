@@ -6193,7 +6193,7 @@ fn loops_run_compiled() {
                 Debug.Print(Caught(new int[3]));
             }
         }";
-    // every loop but `Main`'s (it allocates) is taken
+    // every loop is taken (`Main`'s too: its allocations by the helper)
     let app = build_app(src, &[framework()]).unwrap();
     let mut vm = Vm::new(load(vec![framework(), app]).unwrap(), Limits::default());
     let taken = vm.compile(&code_mem::Mem, true);

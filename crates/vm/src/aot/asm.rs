@@ -260,6 +260,11 @@ impl Asm {
         self.mov_if(Cond::Al, rd, op2);
     }
 
+    /// `mov`, the flags set (by the value: Z when 0)
+    pub fn movs(&mut self, rd: Reg, op2: impl Into<Op2>) {
+        self.dp(Cond::Al, MOV, true, R0, rd, op2.into());
+    }
+
     pub fn mov_if(&mut self, c: Cond, rd: Reg, op2: impl Into<Op2>) {
         self.dp(c, MOV, false, R0, rd, op2.into());
     }

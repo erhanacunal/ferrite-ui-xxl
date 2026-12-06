@@ -4,9 +4,10 @@
 //! The code does what `tc`'s handlers do on their happy path and nothing more: every fault
 //! and uncommon case leaves to `Vm::step` at that instruction (an exit: the pc in `Ctx`,
 //! `SLOW`), which decides it; the VM enters again where the frame's pc is then, by the
-//! resume table. A method is compiled only when every opcode in it is one the code does or
-//! leaves for good (`frem`, ...): one with strings or allocations stays the threaded
-//! interpreter's for now.
+//! resume table. Each opcode is the code's own (`Kind::Code`), or a helper's that does what
+//! `tc`'s handler does by the same functions of the VM (`Kind::Helper`: allocations,
+//! strings, byte arrays; `aot::op`), or `step`'s every time as it is `tc`'s
+//! (`Kind::Step`: casts, `throw`, ...).
 //!
 //! Calls and returns are the code's, as `tc`'s: a call pushes the callee's `Frame` into
 //! `Vm::frames` in place and jumps to its code when it has some (else leaves for `step`);
@@ -53,6 +54,11 @@ pub struct Ctx {
     pub dispatch: usize,
     /// the value a `DONE` return gave
     pub ret: u32,
+    /// `op(vm, method, pc, regs) -> 1 done, 0 for step`: a `Kind::Helper` instruction
+    pub op: usize,
+    /// `compile(vm, method) -> its code's address, 0 for none` (a native's, ...): a callee
+    /// compiled when compiled code first calls it
+    pub compile: usize,
 }
 
 const TABLE: i32 = 0;
@@ -72,10 +78,12 @@ const METHOD_REGS: i32 = 52;
 const VM: i32 = 56;
 const DISPATCH: i32 = 60;
 const RET: i32 = 64;
+const OP: i32 = 68;
+const COMPILE: i32 = 72;
 
 /// The offsets above are `Ctx`'s where the code runs.
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::offset_of!(Ctx, ret) == RET as usize);
+const _: () = assert!(core::mem::offset_of!(Ctx, compile) == COMPILE as usize);
 
 /// A `Frame`'s words (`#[repr(C)]`): method, pc, base, end, ret_to.
 const FRAME_METHOD: i32 = 0;
@@ -136,39 +144,58 @@ pub fn stub() -> Vec<u8> {
     a.finish().expect("no branches")
 }
 
-/// Whether the compiler takes `o`: the code does it (`true`), or the method leaves at it
-/// for `step` every time (also `true`); else the method isn't compiled.
-fn takes(o: u8) -> bool {
-    matches!(
-        o,
-        op::NOP
-            | op::MOV
-            | op::CONST
-            | op::RET
-            | op::RET_VOID
-            | op::JMP
-            | op::JZ
-            | op::JNZ
-            | op::ADD..=op::INV
-            | op::EQ..=op::JGE
-            | op::GETF
-            | op::PUTF
-            | op::FADD..=op::F2I
-            | op::ALEN
-            | op::AGET
-            | op::APUT
-            | op::ADDI..=op::JGEI
-            | op::CALL..=op::CALL_IFACE
-    )
+/// How compiled code does an opcode.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// its own instructions
+    Code,
+    /// a call to `Ctx::op` (as `tc`'s handler)
+    Helper,
+    /// an exit to `step`, every time (`tc` has no handler for it either)
+    Step,
 }
 
-/// Whether the compiler takes every instruction of `code`.
+pub fn kind(o: u8) -> Kind {
+    match o {
+        op::NOP
+        | op::MOV
+        | op::CONST
+        | op::RET
+        | op::RET_VOID
+        | op::JMP
+        | op::JZ
+        | op::JNZ
+        | op::ADD..=op::INV
+        | op::EQ..=op::JGE
+        | op::GETF
+        | op::PUTF
+        | op::FADD..=op::FDIV
+        | op::FNEG..=op::F2I
+        | op::ALEN
+        | op::AGET
+        | op::APUT
+        | op::ADDI..=op::JGEI
+        | op::CALL..=op::CALL_IFACE => Kind::Code,
+        op::NEW
+        | op::NEWARR
+        | op::BGET
+        | op::BPUT
+        | op::SLEN
+        | op::SAT
+        | op::SCAT
+        | op::SEQ
+        | op::CONCAT
+        | op::I2S
+        | op::B2S
+        | op::C2S => Kind::Helper,
+        _ => Kind::Step,
+    }
+}
+
+/// Whether `code` is whole instructions (the loader's: always).
 pub fn takes_all(code: &[u8]) -> bool {
     let mut pc = 0;
     while pc < code.len() {
-        if !takes(code[pc]) {
-            return false;
-        }
         match op::len(code, pc) {
             Some(n) => pc += n,
             None => return false,
@@ -177,32 +204,19 @@ pub fn takes_all(code: &[u8]) -> bool {
     true
 }
 
-/// The methods `code` calls directly (`call`: after the loader's analysis, also the
-/// virtual calls that reach one method).
-pub fn direct_calls(code: &[u8]) -> impl Iterator<Item = usize> + '_ {
-    let mut pc = 0;
-    core::iter::from_fn(move || {
-        while pc < code.len() {
-            let at = pc;
-            pc += op::len(code, pc)?;
-            if code[at] == op::CALL {
-                return Some(u16::from_le_bytes([code[at + 1], code[at + 2]]) as usize);
-            }
-        }
-        None
-    })
-}
-
 /// Method code `code` compiled, or `None` when it has an opcode the compiler doesn't take.
-/// `is_static(m)`: method `m` has no receiver (a call to another checks it isn't null).
-pub fn compile(code: &[u8], opts: Options, is_static: &dyn Fn(usize) -> bool) -> Option<Code> {
+/// `method`: its index (a helper's argument); `is_static(m)`: method `m` has no receiver (a
+/// call to another checks it isn't null).
+pub fn compile(
+    code: &[u8],
+    method: usize,
+    opts: Options,
+    is_static: &dyn Fn(usize) -> bool,
+) -> Option<Code> {
     // the instruction starts (the loader checked the code: whole, its branch targets starts)
     let mut starts = Vec::new();
     let mut pc = 0;
     while pc < code.len() {
-        if !takes(code[pc]) {
-            return None;
-        }
         starts.push(pc);
         pc += op::len(code, pc)?;
     }
@@ -211,6 +225,7 @@ pub fn compile(code: &[u8], opts: Options, is_static: &dyn Fn(usize) -> bool) ->
     let mut c = Compiler {
         a,
         code,
+        method,
         opts,
         is_static,
         done,
@@ -239,6 +254,7 @@ pub fn compile(code: &[u8], opts: Options, is_static: &dyn Fn(usize) -> bool) ->
 struct Compiler<'a> {
     a: Asm,
     code: &'a [u8],
+    method: usize,
     opts: Options,
     is_static: &'a dyn Fn(usize) -> bool,
     /// the method's exits that don't depend on where
@@ -363,6 +379,15 @@ impl Compiler<'_> {
             self.a.sub(R9, R9, Op2::Imm(1));
         }
         let o = self.code[pc];
+        match kind(o) {
+            Kind::Code => {}
+            Kind::Helper => return self.helper(pc),
+            Kind::Step => {
+                let slow = self.slow(pc);
+                self.a.b(slow);
+                return;
+            }
+        }
         match o {
             op::NOP => {}
             op::MOV => {
@@ -506,12 +531,25 @@ impl Compiler<'_> {
             }
             op::RET | op::RET_VOID => self.ret(pc, o == op::RET),
             op::CALL..=op::CALL_IFACE => self.call(pc, o),
-            // `frem`: `step`'s every time
-            _ => {
-                let slow = self.slow(pc);
-                self.a.b(slow);
-            }
+            _ => unreachable!("not Kind::Code: {o:#x}"),
         }
+    }
+
+    /// `Ctx::op` does the instruction (or 0: `step` does); the heap may have moved or grown
+    /// (an allocation): its places again.
+    fn helper(&mut self, pc: usize) {
+        let slow = self.slow(pc);
+        self.a.ldr(R0, R4, VM);
+        self.a.mov32(R1, self.method as u32);
+        self.a.mov32(R2, pc as u32);
+        self.a.mov(R3, R5);
+        self.a.ldr(R12, R4, OP);
+        self.a.blx(R12);
+        self.a.cmp(R0, Op2::Imm(0));
+        self.a.b_if(Cond::Eq, slow);
+        self.a.ldr(R6, R4, TABLE);
+        self.a.ldr(R8, R4, TABLE_LEN);
+        self.a.ldr(R7, R4, ARENA);
     }
 
     /// `a = b op c` on ints.
@@ -653,11 +691,19 @@ impl Compiler<'_> {
             self.a.b_if(Cond::Eq, slow);
             self.a.mov(R11, R0);
         }
-        // its code (none: a native, not compiled)
+        // its code; none yet: compiled now (none at all: a native)
+        let have = self.a.label();
         self.a.ldr(R12, R4, ENTRIES);
         self.a.ldr_idx(R12, R12, R11, 2);
         self.a.cmp(R12, Op2::Imm(0));
+        self.a.b_if(Cond::Ne, have);
+        self.a.ldr(R0, R4, VM);
+        self.a.mov(R1, R11);
+        self.a.ldr(R12, R4, COMPILE);
+        self.a.blx(R12);
+        self.a.movs(R12, R0);
         self.a.b_if(Cond::Eq, slow);
+        self.a.bind(have);
         // room for a frame
         self.a.ldr(R2, R4, NFRAMES);
         self.a.ldr(R3, R4, MAX_FRAMES);

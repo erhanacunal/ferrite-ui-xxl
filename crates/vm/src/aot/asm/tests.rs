@@ -28,6 +28,7 @@ fn encodings_match_gnu_as() {
     a.eor(R7, R8, Op2::Shifted(R9, Shift::Lsr, 32)); e(0xe0287029);
     a.bic(R10, R11, Op2::Shifted(R12, Shift::Asr, 5)); e(0xe1cba2cc);
     a.mov(R0, R1); e(0xe1a00001);
+    a.movs(R12, R0); e(0xe1b0c000);
     a.mov_if(Cond::Ne, R2, Op2::Imm(1)); e(0x13a02001);
     a.mvn(R3, Op2::Imm(0)); e(0xe3e03000);
     a.cmp(R4, Op2::Imm(0)); e(0xe3540000);

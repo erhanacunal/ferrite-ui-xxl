@@ -30,7 +30,7 @@ fn a_loop_is_found() {
 #[test]
 fn resume_at_every_instruction_start() {
     let code = counting();
-    let c = compile(&code, COUNT, &|_| false).unwrap();
+    let c = compile(&code, 0, COUNT, &|_| false).unwrap();
     assert_eq!(c.resume.len(), code.len());
     let starts = [0, 6, 11, 17];
     for (pc, &r) in c.resume.iter().enumerate() {
@@ -45,9 +45,10 @@ fn resume_at_every_instruction_start() {
 #[test]
 fn counting_costs_code_only_when_asked() {
     let code = counting();
-    let counted = compile(&code, COUNT, &|_| false).unwrap().bytes.len();
+    let counted = compile(&code, 0, COUNT, &|_| false).unwrap().bytes.len();
     let free = compile(
         &code,
+        0,
         Options {
             count: false,
             sdiv: true,
@@ -61,12 +62,15 @@ fn counting_costs_code_only_when_asked() {
 }
 
 #[test]
-fn what_it_does_not_take_stays_interpreted() {
-    // a call is taken
-    let code = [op::CALL, 0, 0, op::NO_REG, 0, op::RET_VOID];
-    assert!(compile(&code, COUNT, &|_| true).is_some());
-    // an allocation isn't
-    assert!(compile(&[op::NEW, 0, 0, 0, op::RET, 0], COUNT, &|_| false).is_none());
-    // a string
-    assert!(compile(&[op::SCONST, 0, 0, 0, op::RET, 0], COUNT, &|_| false).is_none());
+fn every_opcode_has_a_way() {
+    use super::compile::{Kind, kind};
+    // a call, an allocation, a string's literal: the code's, a helper's, `step`'s
+    let code = [
+        op::CALL, 0, 0, op::NO_REG, 0, op::NEW, 1, 0, 0, op::SCONST, 2, 0, 0, op::RET_VOID,
+    ];
+    assert!(compile(&code, 0, COUNT, &|_| true).is_some());
+    assert_eq!(kind(op::CALL_VIRT), Kind::Code);
+    assert_eq!(kind(op::CONCAT), Kind::Helper);
+    assert_eq!(kind(op::FREM), Kind::Step);
+    assert_eq!(kind(op::THROW), Kind::Step);
 }

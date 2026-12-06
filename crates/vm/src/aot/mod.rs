@@ -2,14 +2,14 @@
 //! everywhere (it writes bytes, tested on the host); only running its code needs ARM:
 //! `Vm::compile` and `run`, feature `aot` on `target_arch = "arm"`.
 //!
-//! Which methods: those `compile::compile` takes whole (no strings or allocations yet) that
-//! loop, and what they call directly, transitively: a loop is where the time goes, and a
-//! call between two compiled methods stays in compiled code. Crossing between `tc` and
-//! compiled code costs `run_to`'s way round (a call from `tc` into compiled code leaves for
-//! `step`, `COMPILED`), more than a small method's body wins, so the rest stays `tc`'s; and
-//! `tc` goes on in a compiled caller it returns to (right, if slower: its hot path stays as
-//! it was). Each is compiled when it first runs (`run`), so a process holds the code of what
-//! it runs.
+//! Which methods: those compiled code calls, compiled when it first calls them (`compile`,
+//! the code's helper), and the loops, compiled when they first run: a loop is where the time
+//! goes, and from one on its callees run compiled too. `tc` hands over only at a loop
+//! (`COMPILED`: a call from `tc` into one leaves for `step`, which `run_to` follows into its
+//! code); a method compiled because compiled code called it stays `tc`'s when `tc` calls it,
+//! and `tc` goes on in a compiled caller it returns to: crossing between the two costs
+//! `run_to`'s way round, more than a small method's body wins, and `tc`'s hot path stays as
+//! it was. So a process holds the code of what it runs from its loops on.
 
 pub mod asm;
 pub mod compile;
@@ -75,29 +75,19 @@ pub fn loops(code: &[u8]) -> bool {
 
 #[cfg(all(feature = "aot", target_arch = "arm"))]
 impl crate::Vm {
-    /// Picks the methods to compile into `mem` (before the program runs), each compiled
-    /// when it first runs: how many. `sdiv`: the CPU divides (the A15).
+    /// Compiles into `mem` from now on (before the program runs): the loops as they first
+    /// run, what compiled code calls as it first calls it. How many loops. `sdiv`: the CPU
+    /// divides (the A15).
     pub fn compile(&mut self, mem: &'static dyn CodeMem, sdiv: bool) -> usize {
         use ferrite_format::module::flags;
         let n = self.rt.len();
-        let code = |i: usize| {
-            // SAFETY: a method index
-            &unsafe { self.prog.methods.sealed(i) }.code
-        };
-        let ok: Vec<bool> = (0..n)
-            .map(|i| !self.rt[i].is(flags::NATIVE) && compile::takes_all(code(i)))
+        let pick: Vec<bool> = (0..n)
+            .map(|i| {
+                // SAFETY: a method index
+                let code = &unsafe { self.prog.methods.sealed(i) }.code;
+                !self.rt[i].is(flags::NATIVE) && compile::takes_all(code) && loops(code)
+            })
             .collect();
-        // the loops, then what they call directly
-        let mut pick: Vec<bool> = (0..n).map(|i| ok[i] && loops(code(i))).collect();
-        let mut work: Vec<usize> = (0..n).filter(|&i| pick[i]).collect();
-        while let Some(i) = work.pop() {
-            for m in compile::direct_calls(code(i)) {
-                if m < n && ok[m] && !pick[m] {
-                    pick[m] = true;
-                    work.push(m);
-                }
-            }
-        }
         let count = pick.iter().filter(|&&p| p).count();
         if count == 0 {
             return 0;
@@ -133,11 +123,16 @@ impl crate::Vm {
         self.aot.entries.iter().enumerate().filter(|e| *e.1 != 0).map(|(i, &a)| (i, a))
     }
 
-    /// Method `m` (picked) compiled now; false: it can't be (it stays `tc`'s from now).
+    /// Method `m` compiled now; false: it can't be (a native; no room: it stays `tc`'s).
     fn compile_now(&mut self, m: usize) -> bool {
         let (Some(mem), Some(opts)) = (self.aot.mem, self.aot.opts) else {
             return false;
         };
+        // SAFETY: a method index
+        let code = &unsafe { self.prog.methods.sealed(m) }.code;
+        if self.rt[m].is(ferrite_format::module::flags::NATIVE) || !compile::takes_all(code) {
+            return false;
+        }
         let statics: &[crate::Rt] = &self.rt;
         let is_static = |i: usize| {
             statics
@@ -146,7 +141,7 @@ impl crate::Vm {
         };
         // SAFETY: a method index
         let code = &unsafe { self.prog.methods.sealed(m) }.code;
-        let placed = compile::compile(code, opts, &is_static)
+        let placed = compile::compile(code, m, opts, &is_static)
             .and_then(|c| Some((mem.place(&c.bytes)?, c)));
         let Some((at, c)) = placed else {
             self.rt[m].flags &= !crate::COMPILED;
@@ -182,6 +177,140 @@ extern "C" fn dispatch(vm: *mut crate::Vm, receiver: u32, method: u32, how: u32)
     t.map_or(u32::MAX, |t| t as u32)
 }
 
+/// A callee for compiled code (`Ctx::compile`): its code's address, compiled now if it has
+/// none yet; 0 for none (a native: `step` calls it). The code's pages are written meanwhile
+/// (`CodeMem`): no compiled code runs until this returns.
+#[cfg(all(feature = "aot", target_arch = "arm"))]
+extern "C" fn compile_for(vm: *mut crate::Vm, method: u32) -> u32 {
+    // SAFETY: `run`'s VM, whose code called this; `entries` keeps its place (`Ctx::entries`)
+    let vm = unsafe { &mut *vm };
+    let m = method as usize;
+    if vm.aot.entries[m] == 0 && !vm.compile_now(m) {
+        return 0;
+    }
+    vm.aot.entries[m]
+}
+
+/// A `Kind::Helper` instruction for compiled code (`Ctx::op`): what `tc`'s handler does, by
+/// the same functions of the VM, so the two can't differ; 0: what `tc` leaves for `step`
+/// (a fault, a collection to make room, a byte array's `newarr`). The heap's places in
+/// `Ctx` after (an allocation may have grown it).
+#[cfg(all(feature = "aot", target_arch = "arm"))]
+extern "C" fn op(vm: *mut crate::Vm, method: u32, pc: u32, r: *mut u32) -> u32 {
+    // SAFETY: `run`'s VM, whose code called this; it moves no frame and no register
+    let vm = unsafe { &mut *vm };
+    // SAFETY: a compiled method's instruction start (the code was compiled from it)
+    let code = unsafe { vm.prog.methods.sealed(method as usize) }.code.as_ptr();
+    // SAFETY: as above; `r` the running frame's registers
+    let done = unsafe { helper(vm, code.add(pc as usize), r) };
+    let (table, table_len, arena) = vm.heap.raw();
+    let c = &mut vm.aot.ctx;
+    (c.table, c.table_len, c.arena) = (table, table_len, arena);
+    done as u32
+}
+
+/// # Safety
+/// `pc` an instruction start of a loaded method's code, `r` its frame's registers.
+#[cfg(all(feature = "aot", target_arch = "arm"))]
+unsafe fn helper(vm: &mut crate::Vm, pc: *const u8, r: *mut u32) -> bool {
+    use crate::builtin;
+    use ferrite_format::op;
+    // (the loader checked the operands: registers below the frame's count, classes)
+    let b = |i: usize| unsafe { *pc.add(i) } as usize;
+    let reg = |i: usize| unsafe { r.add(b(i)) };
+    let get = |i: usize| unsafe { *reg(i) };
+    let set = |i: usize, v: u32| unsafe { *reg(i) = v };
+    match unsafe { *pc } {
+        op::NEW => {
+            let class = u16::from_le_bytes([b(2) as u8, b(3) as u8]) as usize;
+            let slots = vm.slots[class] as usize;
+            match vm.heap.alloc(class as u32, slots) {
+                Some(h) => set(1, h),
+                None => return false,
+            }
+        }
+        op::NEWARR => {
+            let len = get(2) as i32;
+            let class = match b(3) {
+                0 => builtin::ARRAY_PRIM,
+                1 => builtin::ARRAY_REF,
+                _ => return false,
+            };
+            match (len >= 0).then(|| vm.heap.alloc(class, len as usize)).flatten() {
+                Some(h) => set(1, h),
+                None => return false,
+            }
+        }
+        op::BGET => {
+            let h = get(2);
+            match vm
+                .byte_at(h, get(3))
+                .ok()
+                .and_then(|(w, s)| Some(vm.heap.get(h, w)? >> s & 0xff))
+            {
+                Some(v) => set(1, v),
+                None => return false,
+            }
+        }
+        op::BPUT => {
+            let h = get(2);
+            let Some((w, s, old)) = vm
+                .byte_at(h, get(3))
+                .ok()
+                .and_then(|(w, s)| Some((w, s, vm.heap.get(h, w)?)))
+            else {
+                return false;
+            };
+            vm.heap.set(h, w, (old & !(0xff << s)) | (get(1) & 0xff) << s);
+        }
+        op::SLEN => {
+            let h = get(2);
+            if vm.heap.class_of(h) != Some(builtin::STRING) {
+                return false;
+            }
+            match vm.heap.get(h, 1) {
+                Some(len) => set(1, len),
+                None => return false,
+            }
+        }
+        op::SAT => {
+            let h = get(2);
+            if vm.heap.class_of(h) != Some(builtin::STRING) {
+                return false;
+            }
+            match vm.char_at(h, get(3)) {
+                Ok(c) => set(1, c),
+                Err(_) => return false,
+            }
+        }
+        op::SCAT => match vm.concat(get(2), get(3), false) {
+            Ok(Some(h)) => set(1, h),
+            _ => return false,
+        },
+        op::SEQ => match vm.str_eq(get(2), get(3)) {
+            Ok(eq) => set(1, eq as u32),
+            Err(_) => return false,
+        },
+        op::CONCAT => {
+            let k = b(2);
+            // SAFETY: the parts are inside the instruction (checked at load)
+            let parts = unsafe { core::slice::from_raw_parts(pc.add(3), 2 * k) };
+            // SAFETY: `r` points into `regs`
+            let base = unsafe { r.offset_from(vm.regs.as_ptr()) } as usize;
+            match vm.concat_parts(parts, base, false) {
+                Ok(Some(h)) => set(1, h),
+                _ => return false,
+            }
+        }
+        o @ (op::I2S | op::B2S | op::C2S) => match vm.prim_text(o, get(2), false) {
+            Ok(Some(h)) => set(1, h),
+            _ => return false,
+        },
+        _ => return false,
+    }
+    true
+}
+
 /// Runs the top frame's method compiled, if it is: `None` when it isn't (`tc` runs it).
 /// `budget`: as `tc::run`'s.
 #[cfg(all(feature = "aot", target_arch = "arm"))]
@@ -207,6 +336,8 @@ pub(crate) fn run(vm: &mut crate::Vm, budget: u32) -> Option<crate::tc::Exit> {
     c.resumes = vm.aot.resumes.as_ptr() as usize;
     c.method_regs = vm.aot.method_regs.as_ptr() as usize;
     (c.vm, c.dispatch) = (vmp as usize, dispatch as *const () as usize);
+    c.op = op as *const () as usize;
+    c.compile = compile_for as *const () as usize;
     let ctx: *mut compile::Ctx = c;
     let regs = c.regs as *mut u32;
     type Stub = extern "C" fn(*mut compile::Ctx, usize, *mut u32, u32) -> u32;

@@ -307,3 +307,19 @@ Because nothing moves under compiled code, these need no new GC support:
   `tc`). The bench and plasma as before: the bench's loops are in a
   `Main` that allocates and builds strings, not taken yet; that is
   next (`new` by a helper, strings leaving outside loops).
+- 2026-12-06: every opcode has a way (`compile::kind`): the code's own;
+  a helper's (`Ctx::op`, `aot::helper`: `new`, `newarr`, strings, byte
+  arrays, by the VM's functions `tc`'s handlers call; the heap's places
+  loaded again after); `step`'s every time as `tc` leaves it (casts,
+  `throw`, `sconst`, `frem`). Which methods: the loops, as they first
+  run (`COMPILED`: `tc` hands over there only), and what compiled code
+  calls, as it first calls it (`Ctx::compile`, `compile_for`: a callee
+  without code compiled then, its pages written while no compiled code
+  runs). Measured on the phone (1100 MHz), the bench 1.16 s -> 0.61 s:
+  `loop` 25.6 -> 7.7 ns, `arith` 38.4 -> 13.8, `field` 43.4 -> 14.4,
+  `frame` 126.9 -> 49.5, `array` 69.8 -> 20.5, `new` 151.7 -> 112.7,
+  `virtual` 115.6 -> 105.7 (the lookup a helper's call: next, inline),
+  `string+` as before (the VM's). plasma's fill 13 ms (the same code);
+  the process compiles 37 methods, 100 KB, its views' layout and
+  drawing among them. The system apps (~115 loops a process) start and
+  run with it.
