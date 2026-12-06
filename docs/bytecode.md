@@ -5,7 +5,9 @@ it, the VM reads it. This page explains; the code is the reference.
 
 ## Module (`.frx`)
 
-Little-endian. Header `FRX\0`, version (10; 9 is still read, without libraries), flags (bits 0-3: an app's
+Little-endian. Header `FRX\0`, version (11; 10 is still read, without
+consts, and written for a module that has none, so a firmware before them
+reads it; 9 too, without libraries), flags (bits 0-3: an app's
 window, `window::NAMES`: 0 an app's, 1 the status bar; the others 0),
 package id (string),
 package version, entry class (an own class, `Program`, or `NONE` =
@@ -20,7 +22,12 @@ id string + minimum version). Then the tables:
 - **classes:** full name, superclass (an earlier own class, an imported one,
   or `NONE`), flags (`INTERFACE`, `ABSTRACT`, `DELEGATE`), interfaces (implemented; an
   interface: extended), own fields (name, flags (`PRIVATE`, `EVENT`: the compiler's, only `+=` / `-=` from
-  other classes), type).
+  other classes), type), and (version 11) its consts (count u16, each:
+  name, flags (`PRIVATE`), kind (`Int`, `Bool`, `Float`, `Str`, `Char`,
+  `Byte`; another fails the read) and value u32: the word (a float's
+  bits, a bool 0 / 1), a string's index). The compiler puts their values
+  into the code of whoever uses them (docs/language.md, "Constants"); the
+  loader drops them, so nothing in them reaches the VM.
 - **methods:** class, name, flags (`STATIC`, `NATIVE`, `CTOR`, `PRIVATE`,
   `VIRTUAL` = has a vtable slot, `ABSTRACT` = no code),
   return type, parameter types (an instance method's first is the receiver),

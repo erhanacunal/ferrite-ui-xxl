@@ -4767,8 +4767,8 @@ fn named_and_optional_arguments() {
             "isn't a constant of its type",
         ),
         (
-            "int F(int a = 1 + 1) { return a; } void Main() { }",
-            "expected",
+            "int G() { return 1; } int F(int a = G()) { return a; } void Main() { }",
+            "not a constant",
         ),
         ("void Main() { int x = 1; int y = (x: 2); }", "expected"),
         (
@@ -4779,6 +4779,169 @@ fn named_and_optional_arguments() {
         let e = error(&format!("class Program {{ {src} }}"));
         assert!(e.contains(msg), "{src}: {e}");
     }
+}
+
+/// `const`s: values the compiler puts where they are used, worked out
+/// as the VM would; a library's carried by its module (and a public one
+/// also a static property, for modules compiled when it was one).
+#[test]
+fn consts() {
+    let geo = build_lib(
+        r#"
+        namespace Geo;
+        public class Limits {
+            public const int Max = 10;
+            public const int Twice = Max * 2;
+            public const float Half = 0.5;
+            public const string Name = "geo" + ":" + Max;
+            public const char Mark = 'x';
+            public const byte Small = 200;
+            public const bool On = Max > 5 && !false;
+            private const int Hidden = 7;
+            public static int UseHidden() { return Hidden; }
+            public static int Grow(int by = Max + 1) { return by; }
+        }
+        public class Sub : Limits {
+            public const int More = Twice + 1;
+        }
+        "#,
+        &[],
+        "com.example.geo",
+    );
+    // as the board reads it
+    let geo = Module::read(&geo.write()).unwrap();
+    assert_eq!(geo.classes[0].consts.len(), 8);
+    let fw = framework();
+    let app = build_app(
+        r#"
+        using Geo;
+        class Shapes { public const int Sides = Limits.Max - 6; }
+        class Program {
+            const int Local = Later.Value * 2;
+            const int Shift = -1 >>> 28;
+            const int Wrap = 2147483647 + 1;
+            const float F = 3;
+            const int C = 'a';
+            const string S = $"n={Local},{true},{Limits.Mark}";
+            const int Sel = Local > 10 ? 1 : 2;
+            const byte B = (byte)300;
+            const int Neg = -(Limits.Max % 3) << 2;
+            const float Ratio = Local / 4.0;
+            int Small(byte b = Limits.Small) { return b; }
+            void Main() {
+                Debug.Print(Limits.Max);
+                Debug.Print(Limits.Twice);
+                Debug.Print((int)(Limits.Half * 10));
+                Debug.Log(Limits.Name);
+                Debug.Print(Limits.Mark);
+                Debug.Print(Limits.Small);
+                Debug.Print(Limits.On ? 1 : 0);
+                Debug.Print(Limits.UseHidden());
+                Debug.Print(Limits.Grow());
+                Debug.Print(Sub.More);
+                Debug.Print(Sub.Max);
+                Debug.Print(Shapes.Sides);
+                Debug.Print(Local);
+                Debug.Print(Shift);
+                Debug.Print(Wrap == -2147483648 ? 1 : 0);
+                Debug.Print((int)F);
+                Debug.Print(C);
+                Debug.Log(S);
+                Debug.Print(Sel);
+                Debug.Print(B);
+                Debug.Print(Neg);
+                Debug.Print((int)(Ratio * 10));
+                Debug.Print(Small());
+                byte b = Later.Value;
+                Debug.Print(b);
+                Debug.Print(Limits.Name.Length);
+                Debug.Print(Limits.Max + Later.Value);
+                int Local = 99;
+                Debug.Print(Local);
+                Func f = () => Later.Value + Program.Local;
+                Debug.Print(f());
+            }
+        }
+        delegate int Func();
+        class Later { public const int Value = 3; }
+        "#,
+        &[fw.clone(), geo.clone()],
+    )
+    .unwrap();
+    // the values are in the code: no calls for them
+    assert!(
+        app.import_methods.iter().all(|r| !app.str(r.name).starts_with("get_")),
+        "{:?}",
+        app.import_methods.iter().map(|r| app.str(r.name)).collect::<Vec<_>>()
+    );
+    let (h, r, _) = run_both(vec![fw.clone(), geo.clone(), app], Limits::default());
+    r.unwrap();
+    assert_eq!(
+        h.out,
+        [10, 20, 5, 120, 200, 1, 7, 11, 21, 10, 4, 6, 15, 1, 3, 97, 2, 44, -4, 15, 200, 3, 6, 13, 99, 9]
+    );
+    assert_eq!(h.log, ["geo:10", "n=6,true,x"]);
+
+    // an app compiled when `Max` was a static property still runs on the
+    // library with the const: its getter
+    let old_geo = build_lib(
+        "namespace Geo; public class Limits { public static int Max => 1; }",
+        &[],
+        "com.example.geo",
+    );
+    let old_app = build_app(
+        "using Geo; class Program { void Main() { Debug.Print(Limits.Max); } }",
+        &[fw.clone(), old_geo],
+    )
+    .unwrap();
+    let (h, r, _) = run_both(vec![fw.clone(), geo.clone(), old_app], Limits::default());
+    r.unwrap();
+    assert_eq!(h.out, [10]);
+    // an app is used by no one: no getters
+    let plain = build("class Program { const int K = 1; void Main() { } }").unwrap();
+    assert!(plain.methods.iter().all(|m| !plain.str(m.name).starts_with("get_")));
+    // a module without consts is still written as version 10
+    assert_eq!(fw.write()[4..6], 10u16.to_le_bytes());
+
+    let lib_err = |src: &str| {
+        build_app(src, &[fw.clone(), geo.clone()]).expect_err("expected a compile error")
+    };
+    assert!(lib_err("using Geo; class Program { void Main() { Debug.Print(Limits.Hidden); } }")
+        .contains("const `Hidden` is private"));
+    assert!(lib_err("using Geo; class Program { void Main() { Limits.Max = 2; } }")
+        .contains("is a const: it can't be assigned"));
+    assert!(lib_err("using Geo; class Program { const int K = Limits.Grow; void Main() { } }")
+        .contains("`Geo.Limits.Grow` isn't a const"));
+    for (src, msg) in [
+        ("const int X; void Main() { }", "needs a value"),
+        ("const int X = Y; const int Y = X; void Main() { }", "depends on itself"),
+        ("int G() { return 1; } const int X = G(); void Main() { }", "not a constant"),
+        ("const int[] A = null; void Main() { }", "a `const` is an int"),
+        ("static const int X = 1; void Main() { }", "takes no modifier"),
+        ("const int X = 1; void Main() { X = 2; }", "is a const: it can't be assigned"),
+        ("const int X = 1; void Main() { X++; }", "is a const: it can't be assigned"),
+        ("const int X = 1 / 0; void Main() { }", "division by zero in a constant"),
+        ("const byte B = 300; void Main() { }", "expected `byte`, found `int`"),
+        ("const string S = \"a\" + 1.5; void Main() { }", "isn't a constant (its text"),
+        ("const int X = 1; int X; void Main() { }", "already declared"),
+        ("int X; const int X = 1; void Main() { }", "already declared"),
+        ("const int X = 1; int X => 2; void Main() { }", "already declared (a const)"),
+        ("const int X = 1; void X() { } void Main() { }", "already declared (a const)"),
+        ("const int X = true ? 1 : 'a'; void Main() { }", "differ"),
+        ("const int X = 1 + true; void Main() { }", "can't apply `+`"),
+        ("void Main() { const int x = 1; }", "declared in a class"),
+        ("const int F() { return 1; } void Main() { }", "only a field can be `const`"),
+        ("const int X = \"x\"; void Main() { }", "expected `int`, found `string`"),
+    ] {
+        let e = error(&format!("class Program {{ {src} }}"));
+        assert!(e.contains(msg), "{src}: {e}");
+    }
+    let e = error(
+        "class A { private const int P = 1; } class Program { void Main() { Debug.Print(A.P); } }",
+    );
+    assert!(e.contains("const `P` is private"), "{e}");
+    let e = error("class Program { const int X = 1; } class D : Program { int X; }");
+    assert!(e.contains("already declared (a const)"), "{e}");
 }
 
 /// A `ScrollView`: a tap inside still clicks; a finger that moves past

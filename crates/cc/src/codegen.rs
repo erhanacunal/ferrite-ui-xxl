@@ -11,7 +11,9 @@ use ferrite_format::module::{
     Handler, NONE, ParamDefault, ParamInfo, class_flags, field_flags, flags,
 };
 use ferrite_format::op;
-use ferrite_format::{ClassDef, FieldDef, Kind, MemberRef, MethodDef, Module, Require, TypeRef};
+use ferrite_format::{
+    ClassDef, ConstDef, FieldDef, Kind, MemberRef, MethodDef, Module, Require, TypeRef,
+};
 
 use crate::ast::*;
 use crate::{Diag, Pos};
@@ -60,7 +62,8 @@ struct FieldInfo {
     event: bool,
 }
 
-/// A parameter's default: a constant of its type.
+/// A constant's value: a parameter's default, a `const`'s (an `int` and a
+/// `byte` are `Int`s).
 #[derive(Clone, Debug, PartialEq)]
 enum Lit {
     Int(i32),
@@ -95,6 +98,19 @@ fn given<'a>(slots: &'a [Result<&'a Expr, Expr>]) -> Vec<&'a Expr> {
             Err(d) => d,
         })
         .collect()
+}
+
+/// A `const`: a value the compiler puts where it is used.
+struct ConstInfo {
+    ty: Ty,
+    /// None while an own one isn't worked out yet (`const_value`)
+    value: Option<Lit>,
+    private: bool,
+    /// own: its declaration (decl index, index in its fields)
+    src: Option<(usize, usize)>,
+    /// being worked out: met again, it depends on itself
+    busy: bool,
+    pos: Pos,
 }
 
 struct MethodInfo {
@@ -140,6 +156,8 @@ struct ClassInfo {
     is_delegate: bool,
     /// defined by library `libs[i]`
     lib: Option<usize>,
+    /// its own `const`s by name
+    consts: HashMap<String, ConstInfo>,
 }
 
 /// The names a file sees: its namespace and `using`s.
@@ -225,6 +243,9 @@ pub struct Gen<'a> {
     /// the target of a `+=` / `-=` being compiled: an event of another
     /// class may be named there
     event_ok: Option<Pos>,
+    /// a library: its public `const`s get getters too (`get_X`), for
+    /// modules compiled when they were static properties
+    library: bool,
 }
 
 pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
@@ -253,6 +274,7 @@ pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
         multis: HashMap::new(),
         groups: HashMap::new(),
         event_ok: None,
+        library: !opts.require_entry,
     };
     for u in units {
         let s = g.scopes.len();
@@ -657,6 +679,7 @@ impl<'a> Gen<'a> {
         if fx.find(left).is_some()
             || self.has_field(fx.class, left)
             || self.property(fx.class, left).is_some()
+            || self.const_owner(fx.class, left).is_some()
         {
             return Ok(None);
         }
@@ -780,6 +803,7 @@ impl<'a> Gen<'a> {
                 interfaces: vec![],
                 is_delegate: c.is(class_flags::DELEGATE),
                 lib: Some(li),
+                consts: HashMap::new(),
             });
             ids.push(id);
         }
@@ -842,9 +866,42 @@ impl<'a> Gen<'a> {
                 .iter()
                 .map(|&i| class_of(self, i))
                 .collect::<R<Vec<_>>>()?;
+            let mut consts = HashMap::new();
+            for k in &c.consts {
+                let damaged = || {
+                    Diag::new(
+                        at,
+                        format!("library `{pkg}`: const `{}` is damaged", lib.str(k.name)),
+                    )
+                };
+                let (ty, value) = match k.kind {
+                    Kind::Int => (Ty::Int, Lit::Int(k.value as i32)),
+                    Kind::Byte if k.value <= 255 => (Ty::Byte, Lit::Int(k.value as i32)),
+                    Kind::Bool if k.value <= 1 => (Ty::Bool, Lit::Bool(k.value != 0)),
+                    Kind::Float => (Ty::Float, Lit::Float(f32::from_bits(k.value))),
+                    Kind::Char => (Ty::Char, Lit::Char(k.value)),
+                    Kind::Str => {
+                        let s = lib.strings.get(k.value as usize).ok_or_else(damaged)?;
+                        (Ty::Str, Lit::Str(s.clone()))
+                    }
+                    _ => return Err(damaged()),
+                };
+                consts.insert(
+                    lib.str(k.name).to_string(),
+                    ConstInfo {
+                        ty,
+                        value: Some(value),
+                        private: k.flags & field_flags::PRIVATE != 0,
+                        src: None,
+                        busy: false,
+                        pos: at,
+                    },
+                );
+            }
             self.classes[id].base = base;
             self.classes[id].fields = fields;
             self.classes[id].interfaces = interfaces;
+            self.classes[id].consts = consts;
         }
         for m in &lib.methods {
             let class = ids[m.class as usize];
@@ -874,9 +931,16 @@ impl<'a> Gen<'a> {
                 .collect();
             let mi = self.methods.len();
             let name = lib.str(m.name).to_string();
+            // a const's getter (for modules compiled before it was one):
+            // the const is what this module sees
+            let getter = is_static
+                && params.is_empty()
+                && name
+                    .strip_prefix("get_")
+                    .is_some_and(|n| self.classes[class].consts.contains_key(n));
             if m.is(flags::CTOR) {
                 self.classes[class].ctor = Some(mi);
-            } else {
+            } else if !getter {
                 self.classes[class].methods.insert(name.clone(), mi);
             }
             self.methods.push(MethodInfo {
@@ -931,6 +995,7 @@ impl<'a> Gen<'a> {
                 interfaces: vec![],
                 is_delegate: decl.is_delegate,
                 lib: None,
+                consts: HashMap::new(),
             });
         }
         // bases, resolved in each class's scope: a class's base class comes
@@ -1035,17 +1100,27 @@ impl<'a> Gen<'a> {
                     "an interface has methods only (no fields or constructors)",
                 ));
             }
-            for f in &decl.fields {
+            for (k, f) in decl.fields.iter().enumerate() {
+                if f.mods.is_const {
+                    self.declare_const(d, c, k, &fields)?;
+                    continue;
+                }
                 if f.mods.is_static {
                     return Err(Diag::new(
                         f.pos,
-                        "static fields are not allowed (no global state): keep it in an object",
+                        "static fields are not allowed (no global state): keep it in an object, or make it a `const`",
                     ));
                 }
                 if fields.iter().any(|x| x.name == f.name) {
                     return Err(Diag::new(
                         f.pos,
                         format!("field `{}` is already declared", f.name),
+                    ));
+                }
+                if self.const_owner(c, &f.name).is_some() {
+                    return Err(Diag::new(
+                        f.pos,
+                        format!("`{}` is already declared (a const)", f.name),
                     ));
                 }
                 let ty = self.resolve(&f.ty, f.pos)?;
@@ -1064,6 +1139,20 @@ impl<'a> Gen<'a> {
                 });
             }
             self.classes[c].fields = fields;
+        }
+        // the consts' values (in the order written, so the errors are)
+        for &d in &order {
+            let c = first + d;
+            for f in &self.decls[d].0.fields {
+                if f.mods.is_const {
+                    self.const_value(c, &f.name, f.pos)?;
+                }
+            }
+        }
+        for &d in &order {
+            let (decl, scope) = self.decls[d];
+            self.scope = scope;
+            let c = first + d;
             if !decl.is_interface {
                 self.declare_ctor(d, c)?;
             }
@@ -1073,6 +1162,16 @@ impl<'a> Gen<'a> {
         }
         for &c in &self.own_classes.clone() {
             self.check_implemented(c)?;
+            self.check_const_names(c)?;
+        }
+        if self.library {
+            for &d in &order {
+                for f in &self.decls[d].0.fields {
+                    if f.mods.is_const && !f.mods.is_private {
+                        self.const_getter(first + d, &f.name, f.pos)?;
+                    }
+                }
+            }
         }
         if self.own_methods.len() > u16::MAX as usize || self.own_classes.len() > u16::MAX as usize
         {
@@ -1096,7 +1195,7 @@ impl<'a> Gen<'a> {
                 None => (vec![], decl.pos, false),
             };
             let (names, defaults) = match decl.ctors.first() {
-                Some(k) => self.param_info(&k.params, &params)?,
+                Some(k) => self.param_info(c, &k.params, &params)?,
                 None => (vec![], vec![]),
             };
             let ctor = MethodInfo {
@@ -1163,7 +1262,7 @@ impl<'a> Gen<'a> {
             ));
         }
         let params = self.params(&m.params)?;
-        let (names, defaults) = self.param_info(&m.params, &params)?;
+        let (names, defaults) = self.param_info(c, &m.params, &params)?;
         let info = MethodInfo {
             class: c,
             name: n.clone(),
@@ -1305,8 +1404,14 @@ impl<'a> Gen<'a> {
         mi
     }
 
-    /// The parameters' names and defaults (`tys`: their types).
-    fn param_info(&self, ps: &[Param], tys: &[Ty]) -> R<(Vec<String>, Vec<Option<Lit>>)> {
+    /// The parameters' names and defaults (`tys`: their types) of a method
+    /// of class `c`.
+    fn param_info(
+        &mut self,
+        c: usize,
+        ps: &[Param],
+        tys: &[Ty],
+    ) -> R<(Vec<String>, Vec<Option<Lit>>)> {
         let mut defaults: Vec<Option<Lit>> = vec![];
         for (p, &t) in ps.iter().zip(tys) {
             let d = match &p.default {
@@ -1320,27 +1425,497 @@ impl<'a> Gen<'a> {
                     ));
                 }
                 None => None,
-                Some(e) => Some(match (&e.kind, t) {
-                    (ExprKind::Int(v), Ty::Int) => Lit::Int(*v as i32),
-                    (ExprKind::Int(v), Ty::Float) => Lit::Float(*v as f32),
-                    (ExprKind::Float(v), Ty::Float) => Lit::Float(*v),
-                    (ExprKind::Char(c), Ty::Char) => Lit::Char(*c),
-                    (ExprKind::Char(c), Ty::Int) => Lit::Int(*c as i32),
-                    (ExprKind::Int(v), Ty::Byte) if (0..=255).contains(v) => Lit::Int(*v as i32),
-                    (ExprKind::Bool(b), Ty::Bool) => Lit::Bool(*b),
-                    (ExprKind::Str(s), Ty::Str) => Lit::Str(s.clone()),
-                    (ExprKind::Null, Ty::Str | Ty::Class(_) | Ty::Array(_)) => Lit::Null,
-                    _ => {
-                        return Err(Diag::new(
-                            e.pos,
-                            format!("the default of `{}` isn't a constant of its type", p.name),
-                        ));
+                Some(e) if matches!(e.kind, ExprKind::Null) && t.is_ref() => Some(Lit::Null),
+                Some(e) => {
+                    let (got, v) = self.const_expr(c, e)?;
+                    match self.const_as(got, v, t) {
+                        Some(v) => Some(v),
+                        None => {
+                            return Err(Diag::new(
+                                e.pos,
+                                format!("the default of `{}` isn't a constant of its type", p.name),
+                            ));
+                        }
                     }
-                }),
+                }
             };
             defaults.push(d);
         }
         Ok((ps.iter().map(|p| p.name.clone()).collect(), defaults))
+    }
+
+    // --- consts ---
+
+    /// Field `k` of declaration `d` (class `c`), a `const`: its type, and
+    /// that its name is new (`fields`: the class's so far).
+    fn declare_const(&mut self, d: usize, c: usize, k: usize, fields: &[FieldInfo]) -> R<()> {
+        let f = &self.decls[d].0.fields[k];
+        let m = f.mods;
+        if m.is_static || m.is_event || m.is_extern || m.is_virtual || m.is_override || m.is_abstract
+        {
+            return Err(Diag::new(
+                f.pos,
+                "a `const` takes no modifier but `private` (it is the class's, as a static's)",
+            ));
+        }
+        if fields.iter().any(|x| x.name == f.name) || self.const_owner(c, &f.name).is_some() {
+            return Err(Diag::new(
+                f.pos,
+                format!("`{}` is already declared", f.name),
+            ));
+        }
+        let ty = self.resolve(&f.ty, f.pos)?;
+        if !matches!(
+            ty,
+            Ty::Int | Ty::Float | Ty::Bool | Ty::Char | Ty::Byte | Ty::Str
+        ) {
+            return Err(Diag::new(
+                f.pos,
+                "a `const` is an int, a float, a bool, a char, a byte or a string",
+            ));
+        }
+        if f.init.is_none() {
+            return Err(Diag::new(
+                f.pos,
+                format!("const `{}` needs a value: `= ...`", f.name),
+            ));
+        }
+        let info = ConstInfo {
+            ty,
+            value: None,
+            private: m.is_private,
+            src: Some((d, k)),
+            busy: false,
+            pos: f.pos,
+        };
+        self.classes[c].consts.insert(f.name.clone(), info);
+        Ok(())
+    }
+
+    /// The class (`c` or a base class) whose const `name` is.
+    fn const_owner(&self, c: usize, name: &str) -> Option<usize> {
+        let mut k = Some(c);
+        while let Some(x) = k {
+            if self.classes[x].consts.contains_key(name) {
+                return Some(x);
+            }
+            k = self.classes[x].base;
+        }
+        None
+    }
+
+    /// May code of class `from` use const `name` of class `owner`?
+    fn const_access(&self, from: usize, owner: usize, name: &str, pos: Pos) -> R<()> {
+        if self.classes[owner].consts[name].private && from != owner {
+            return Err(Diag::new(pos, format!("const `{name}` is private")));
+        }
+        Ok(())
+    }
+
+    /// The type and value of const `name` of class `owner`, worked out
+    /// the first time it is asked for (`pos`: where).
+    fn const_value(&mut self, owner: usize, name: &str, pos: Pos) -> R<(Ty, Lit)> {
+        let k = &self.classes[owner].consts[name];
+        let ty = k.ty;
+        if let Some(v) = &k.value {
+            return Ok((ty, v.clone()));
+        }
+        if k.busy {
+            return Err(Diag::new(
+                pos,
+                format!("const `{name}` depends on itself"),
+            ));
+        }
+        let (d, i) = k.src.expect("an own const");
+        self.classes[owner].consts.get_mut(name).unwrap().busy = true;
+        let (decl, scope) = self.decls[d];
+        let init = decl.fields[i].init.as_ref().expect("checked: it has a value");
+        let outer = self.scope;
+        self.scope = scope;
+        let got = self.const_expr(owner, init);
+        self.scope = outer;
+        let (got, v) = got?;
+        let Some(v) = self.const_as(got, v, ty) else {
+            return Err(Diag::new(
+                init.pos,
+                format!(
+                    "const `{name}`: expected `{}`, found `{}`",
+                    self.ty_name(ty),
+                    self.ty_name(got)
+                ),
+            ));
+        };
+        let k = self.classes[owner].consts.get_mut(name).unwrap();
+        k.value = Some(v.clone());
+        k.busy = false;
+        Ok((ty, v))
+    }
+
+    /// A constant `v` of type `got` as a `want`, as a value is converted
+    /// where it is stored (a char or a byte is an int, an int a float; an
+    /// int that fits a byte, as C#'s constants), or None.
+    fn const_as(&self, got: Ty, v: Lit, want: Ty) -> Option<Lit> {
+        Some(match (got, want, v) {
+            (g, w, v) if g == w => v,
+            (Ty::Char, Ty::Int, Lit::Char(c)) => Lit::Int(c as i32),
+            (Ty::Byte, Ty::Int, v) => v,
+            (Ty::Int | Ty::Byte, Ty::Float, Lit::Int(i)) => Lit::Float(i as f32),
+            (Ty::Char, Ty::Float, Lit::Char(c)) => Lit::Float(c as i32 as f32),
+            (Ty::Int, Ty::Byte, Lit::Int(i)) if (0..=255).contains(&i) => Lit::Int(i),
+            _ => return None,
+        })
+    }
+
+    /// The value of a constant expression in class `class` (its names
+    /// are its consts): literals, consts and operators on them, worked
+    /// out as the VM would at run time.
+    fn const_expr(&mut self, class: usize, e: &Expr) -> R<(Ty, Lit)> {
+        let pos = e.pos;
+        let not_const = || {
+            Diag::new(
+                pos,
+                "not a constant: a `const` or a parameter's default is made of literals, consts and operators",
+            )
+        };
+        Ok(match &e.kind {
+            ExprKind::Int(v) => {
+                if *v < i32::MIN as i64 || *v > u32::MAX as i64 {
+                    return Err(Diag::new(pos, "number out of range for `int`"));
+                }
+                (Ty::Int, Lit::Int(*v as i32))
+            }
+            ExprKind::Float(v) => (Ty::Float, Lit::Float(*v)),
+            ExprKind::Char(c) => (Ty::Char, Lit::Char(*c)),
+            ExprKind::Bool(b) => (Ty::Bool, Lit::Bool(*b)),
+            ExprKind::Str(t) => (Ty::Str, Lit::Str(t.clone())),
+            ExprKind::Interp(parts) => {
+                let mut text = String::new();
+                for p in parts {
+                    let (t, v) = self.const_expr(class, p)?;
+                    text.push_str(&self.const_text(t, &v, p.pos)?);
+                }
+                (Ty::Str, Lit::Str(text))
+            }
+            ExprKind::Name(n) => {
+                let Some(o) = self.const_owner(class, n) else {
+                    return Err(not_const());
+                };
+                self.const_access(class, o, n, pos)?;
+                self.const_value(o, n, pos)?
+            }
+            ExprKind::Field(obj, n) => {
+                let Some(path) = dotted(obj) else {
+                    return Err(not_const());
+                };
+                let c = match self.lookup_class(&path) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => return Err(not_const()),
+                    Err(m) => return Err(Diag::new(obj.pos, m)),
+                };
+                let Some(o) = self.const_owner(c, n) else {
+                    return Err(Diag::new(
+                        pos,
+                        format!("`{}.{n}` isn't a const", self.classes[c].name),
+                    ));
+                };
+                self.const_access(class, o, n, pos)?;
+                self.const_value(o, n, pos)?
+            }
+            ExprKind::Unary(u, a) => {
+                let (t, v) = self.const_expr(class, a)?;
+                let i = int_of(t, &v);
+                match (u, t, v) {
+                    (UnOp::Neg, Ty::Float, Lit::Float(f)) => (Ty::Float, Lit::Float(-f)),
+                    (UnOp::Neg, _, _) if i.is_some() => {
+                        (Ty::Int, Lit::Int(i.unwrap().wrapping_neg()))
+                    }
+                    (UnOp::Inv, _, _) if i.is_some() => (Ty::Int, Lit::Int(!i.unwrap())),
+                    (UnOp::Not, Ty::Bool, Lit::Bool(b)) => (Ty::Bool, Lit::Bool(!b)),
+                    _ => {
+                        let want = if *u == UnOp::Not { Ty::Bool } else { Ty::Int };
+                        return Err(Diag::new(
+                            a.pos,
+                            format!(
+                                "expected `{}`, found `{}`",
+                                self.ty_name(want),
+                                self.ty_name(t)
+                            ),
+                        ));
+                    }
+                }
+            }
+            ExprKind::Binary(o, a, b) => {
+                let x = self.const_expr(class, a)?;
+                let y = self.const_expr(class, b)?;
+                self.const_binary(*o, x, y, pos)?
+            }
+            ExprKind::Cond(c, a, b) => {
+                let (tc, vc) = self.const_expr(class, c)?;
+                let Lit::Bool(yes) = vc else {
+                    return Err(Diag::new(
+                        c.pos,
+                        format!("expected `bool`, found `{}`", self.ty_name(tc)),
+                    ));
+                };
+                let (ta, va) = self.const_expr(class, a)?;
+                let (tb, vb) = self.const_expr(class, b)?;
+                if ta != tb {
+                    return Err(Diag::new(
+                        pos,
+                        format!(
+                            "the two sides of `?:` differ: `{}` and `{}`",
+                            self.ty_name(ta),
+                            self.ty_name(tb)
+                        ),
+                    ));
+                }
+                if yes { (ta, va) } else { (tb, vb) }
+            }
+            ExprKind::Cast(t, a) => {
+                let want = self.resolve(t, pos)?;
+                let (got, v) = self.const_expr(class, a)?;
+                let i = int_of(got, &v);
+                match (got, want, v) {
+                    (g, w, v) if g == w => (w, v),
+                    // the VM's: a float's int (saturating), the low 8 bits
+                    (Ty::Float, Ty::Byte, Lit::Float(f)) => (Ty::Byte, Lit::Int(f as i32 & 255)),
+                    (Ty::Int | Ty::Char, Ty::Byte, _) => (Ty::Byte, Lit::Int(i.unwrap() & 255)),
+                    (Ty::Float, Ty::Int, Lit::Float(f)) => (Ty::Int, Lit::Int(f as i32)),
+                    (Ty::Float, Ty::Char, Lit::Float(f)) => (Ty::Char, Lit::Char(f as i32 as u32)),
+                    (Ty::Int | Ty::Char | Ty::Byte, Ty::Float, _) => {
+                        (Ty::Float, Lit::Float(i.unwrap() as f32))
+                    }
+                    (Ty::Int | Ty::Byte, Ty::Char, _) => (Ty::Char, Lit::Char(i.unwrap() as u32)),
+                    (Ty::Char | Ty::Byte, Ty::Int, _) => (Ty::Int, Lit::Int(i.unwrap())),
+                    _ => {
+                        return Err(Diag::new(
+                            pos,
+                            format!(
+                                "can't convert `{}` to `{}` in a constant",
+                                self.ty_name(got),
+                                self.ty_name(want)
+                            ),
+                        ));
+                    }
+                }
+            }
+            _ => return Err(not_const()),
+        })
+    }
+
+    /// `x o y` for constants, as `operate` does at run time.
+    fn const_binary(&self, o: BinOp, x: (Ty, Lit), y: (Ty, Lit), pos: Pos) -> R<(Ty, Lit)> {
+        let ((ta, va), (tb, vb)) = (x, y);
+        let mismatch = || {
+            Diag::new(
+                pos,
+                format!(
+                    "can't apply `{}` to `{}` and `{}`",
+                    op_text(o),
+                    self.ty_name(ta),
+                    self.ty_name(tb)
+                ),
+            )
+        };
+        if matches!(o, BinOp::AndAnd | BinOp::OrOr) {
+            let (Lit::Bool(a), Lit::Bool(b)) = (&va, &vb) else {
+                return Err(mismatch());
+            };
+            let v = if o == BinOp::AndAnd { *a && *b } else { *a || *b };
+            return Ok((Ty::Bool, Lit::Bool(v)));
+        }
+        let strs = ta == Ty::Str || tb == Ty::Str;
+        if o == BinOp::Add && strs {
+            let text = self.const_text(ta, &va, pos)? + &self.const_text(tb, &vb, pos)?;
+            return Ok((Ty::Str, Lit::Str(text)));
+        }
+        let eq = matches!(o, BinOp::Eq | BinOp::Ne);
+        let truth = |same: bool| Ok((Ty::Bool, Lit::Bool(same == (o == BinOp::Eq))));
+        if eq && strs {
+            let (Lit::Str(a), Lit::Str(b)) = (&va, &vb) else {
+                return Err(mismatch());
+            };
+            return truth(a == b);
+        }
+        let (ia, ib) = (int_of(ta, &va), int_of(tb, &vb));
+        let float = |t: Ty, v: &Lit, i: Option<i32>| match v {
+            Lit::Float(f) if t == Ty::Float => Some(*f),
+            _ => i.map(|i| i as f32),
+        };
+        if ta == Ty::Float || tb == Ty::Float {
+            let (Some(a), Some(b)) = (float(ta, &va, ia), float(tb, &vb, ib)) else {
+                return Err(mismatch());
+            };
+            let n = |f: f32| Ok((Ty::Float, Lit::Float(f)));
+            let t = |v: bool| Ok((Ty::Bool, Lit::Bool(v)));
+            return match o {
+                BinOp::Add => n(a + b),
+                BinOp::Sub => n(a - b),
+                BinOp::Mul => n(a * b),
+                BinOp::Div => n(a / b),
+                BinOp::Rem => n(a % b),
+                BinOp::Eq => t(a == b),
+                BinOp::Ne => t(a != b),
+                BinOp::Lt => t(a < b),
+                BinOp::Le => t(a <= b),
+                BinOp::Gt => t(a > b),
+                BinOp::Ge => t(a >= b),
+                _ => Err(mismatch()),
+            };
+        }
+        if eq && let (Lit::Bool(a), Lit::Bool(b)) = (&va, &vb) {
+            return truth(a == b);
+        }
+        let (Some(a), Some(b)) = (ia, ib) else {
+            return Err(mismatch());
+        };
+        let n = |v: i32| Ok((Ty::Int, Lit::Int(v)));
+        let t = |v: bool| Ok((Ty::Bool, Lit::Bool(v)));
+        match o {
+            BinOp::Add => n(a.wrapping_add(b)),
+            BinOp::Sub => n(a.wrapping_sub(b)),
+            BinOp::Mul => n(a.wrapping_mul(b)),
+            BinOp::Div | BinOp::Rem if b == 0 => {
+                Err(Diag::new(pos, "division by zero in a constant"))
+            }
+            BinOp::Div => n(a.wrapping_div(b)),
+            BinOp::Rem => n(a.wrapping_rem(b)),
+            BinOp::And => n(a & b),
+            BinOp::Or => n(a | b),
+            BinOp::Xor => n(a ^ b),
+            BinOp::Shl => n(a.wrapping_shl(b as u32)),
+            BinOp::Shr => n(a.wrapping_shr(b as u32)),
+            BinOp::Ushr => n((a as u32).wrapping_shr(b as u32) as i32),
+            BinOp::Eq => t(a == b),
+            BinOp::Ne => t(a != b),
+            BinOp::Lt => t(a < b),
+            BinOp::Le => t(a <= b),
+            BinOp::Gt => t(a > b),
+            BinOp::Ge => t(a >= b),
+            BinOp::AndAnd | BinOp::OrOr => unreachable!(),
+        }
+    }
+
+    /// A constant's text in a string, as the VM's `concat` writes it; a
+    /// float's isn't a constant (it is the VM's formatting).
+    fn const_text(&self, t: Ty, v: &Lit, pos: Pos) -> R<String> {
+        Ok(match v {
+            Lit::Str(s) => s.clone(),
+            Lit::Char(c) => char::from_u32(*c).unwrap_or('\u{FFFD}').to_string(),
+            Lit::Int(i) => i.to_string(),
+            Lit::Bool(b) => b.to_string(),
+            Lit::Float(_) | Lit::Null => {
+                return Err(Diag::new(
+                    pos,
+                    format!(
+                        "a `{}` joined to a string isn't a constant (its text is made at run time)",
+                        self.ty_name(t)
+                    ),
+                ));
+            }
+        })
+    }
+
+    /// No method or property of class `c` (or its bases) has a const's
+    /// name.
+    fn check_const_names(&self, c: usize) -> R<()> {
+        let mut k = Some(c);
+        while let Some(x) = k {
+            for (name, info) in &self.classes[x].consts {
+                for m in [name.clone(), format!("get_{name}"), format!("set_{name}")] {
+                    let Some(mi) = self.lookup_method(c, &m) else {
+                        continue;
+                    };
+                    let own = self.methods[mi].own.is_some();
+                    if own || info.src.is_some() {
+                        let pos = if own { self.methods[mi].pos } else { info.pos };
+                        return Err(Diag::new(
+                            pos,
+                            format!("`{name}` is already declared (a const)"),
+                        ));
+                    }
+                }
+            }
+            k = self.classes[x].base;
+        }
+        Ok(())
+    }
+
+    /// A library's public const `name` of class `c` as a static property
+    /// too (`get_X`): what a module compiled when it was one calls. Not in
+    /// the class's methods: this module sees the const.
+    fn const_getter(&mut self, c: usize, name: &str, pos: Pos) -> R<()> {
+        let k = &self.classes[c].consts[name];
+        let (ty, v) = (k.ty, k.value.clone().expect("worked out"));
+        let mi = self.methods.len();
+        self.methods.push(MethodInfo {
+            class: c,
+            name: format!("get_{name}"),
+            params: vec![],
+            names: vec![],
+            defaults: vec![],
+            ret: ty,
+            is_static: true,
+            is_extern: false,
+            is_ctor: false,
+            private: false,
+            is_virtual: false,
+            is_abstract: false,
+            pos,
+            own: Some(self.own_methods.len() as u32),
+        });
+        self.own_methods.push(mi);
+        let def_base = self.method_header(mi);
+        let mut fx = Fx::new(c, true, ty);
+        let r = self.const_load(&mut fx, ty, &v, pos)?;
+        fx.emit(&[op::RET, r.reg]);
+        let def = self.finish(fx, def_base)?;
+        self.pending.insert(mi, def);
+        Ok(())
+    }
+
+    /// A constant of type `ty` into a new temporary.
+    fn const_load(&mut self, fx: &mut Fx, ty: Ty, v: &Lit, pos: Pos) -> R<Val> {
+        let word = match v {
+            Lit::Str(s) => {
+                let i = self.intern(s);
+                let i = u16::try_from(i)
+                    .map_err(|_| Diag::new(pos, "too many strings in the module"))?;
+                let r = fx.temp(true, pos)?;
+                fx.emit_rc(op::SCONST, r, i);
+                return Ok(Val::temp(Ty::Str, r));
+            }
+            Lit::Int(i) => *i as u32,
+            Lit::Float(f) => f.to_bits(),
+            Lit::Char(c) => *c,
+            Lit::Bool(b) => *b as u32,
+            Lit::Null => 0,
+        };
+        let r = fx.temp(ty.is_ref(), pos)?;
+        fx.emit_ri(op::CONST, r, word as i32);
+        Ok(Val::temp(ty, r))
+    }
+
+    /// The const `e` names in a method (`X`, `Class.X`): its class and
+    /// name; None when it names something else.
+    fn const_ref(&self, fx: &Fx, e: &Expr) -> R<Option<(usize, String)>> {
+        Ok(match &e.kind {
+            ExprKind::Name(n) if fx.find(n).is_none() => {
+                self.const_owner(fx.class, n).map(|o| (o, n.clone()))
+            }
+            ExprKind::Field(obj, n) if !matches!(obj.kind, ExprKind::Base) => self
+                .static_class(fx, obj)?
+                .and_then(|c| self.const_owner(c, n))
+                .map(|o| (o, n.clone())),
+            _ => None,
+        })
+    }
+
+    /// Const `name` of class `owner` read in a method: its value.
+    fn const_read(&mut self, fx: &mut Fx, owner: usize, name: &str, pos: Pos) -> R<Val> {
+        self.const_access(fx.class, owner, name, pos)?;
+        let (ty, v) = self.const_value(owner, name, pos)?;
+        self.const_load(fx, ty, &v, pos)
     }
 
     fn params(&self, ps: &[Param]) -> R<Vec<Ty>> {
@@ -1437,6 +2012,32 @@ impl<'a> Gen<'a> {
                 ty: self.type_ref(ty),
             })
             .collect();
+        let mut own_consts: Vec<(String, Ty, Lit, bool)> = self.classes[c]
+            .consts
+            .iter()
+            .map(|(n, k)| (n.clone(), k.ty, k.value.clone().unwrap(), k.private))
+            .collect();
+        own_consts.sort_by(|a, b| a.0.cmp(&b.0));
+        let consts = own_consts
+            .into_iter()
+            .map(|(n, ty, v, private)| {
+                let (kind, value) = match (ty, v) {
+                    (Ty::Int, Lit::Int(v)) => (Kind::Int, v as u32),
+                    (Ty::Byte, Lit::Int(v)) => (Kind::Byte, v as u32),
+                    (Ty::Bool, Lit::Bool(b)) => (Kind::Bool, b as u32),
+                    (Ty::Float, Lit::Float(f)) => (Kind::Float, f.to_bits()),
+                    (Ty::Char, Lit::Char(c)) => (Kind::Char, c),
+                    (Ty::Str, Lit::Str(s)) => (Kind::Str, self.intern(&s)),
+                    (t, v) => unreachable!("const of {t:?}: {v:?}"),
+                };
+                ConstDef {
+                    name: self.intern(&n),
+                    flags: if private { field_flags::PRIVATE } else { 0 },
+                    kind,
+                    value,
+                }
+            })
+            .collect();
         let ifaces = self.classes[c].interfaces.clone();
         let interfaces = ifaces.into_iter().map(|i| self.class_local(i)).collect();
         let info = &self.classes[c];
@@ -1459,6 +2060,7 @@ impl<'a> Gen<'a> {
             flags,
             interfaces,
             fields,
+            consts,
         }
     }
 
@@ -1574,7 +2176,7 @@ impl<'a> Gen<'a> {
             cap.declare(&p.name, p.pos);
         }
         if self.methods[mi].is_ctor {
-            for f in &decl.fields {
+            for f in decl.fields.iter().filter(|f| !f.mods.is_const) {
                 if let Some(e) = &f.init {
                     cap.expr(e);
                 }
@@ -1697,7 +2299,7 @@ impl<'a> Gen<'a> {
     }
 
     fn field_initializers(&mut self, fx: &mut Fx, class: usize, decl: &ClassDecl) -> R<()> {
-        for fd in &decl.fields {
+        for fd in decl.fields.iter().filter(|f| !f.mods.is_const) {
             if let Some(init) = &fd.init {
                 let f = self.classes[class]
                     .fields
@@ -1924,6 +2526,7 @@ impl<'a> Gen<'a> {
             interfaces: vec![],
             is_delegate: false,
             lib: None,
+            consts: HashMap::new(),
         });
         self.own_classes.push(id);
         id
@@ -2505,10 +3108,16 @@ impl<'a> Gen<'a> {
                 {
                     return Ok(Val::fixed(l.ty, l.reg));
                 }
+                if let Some((o, n)) = self.const_ref(fx, e)? {
+                    return self.const_read(fx, o, &n, pos);
+                }
                 let p = self.place(fx, e, None)?;
                 self.read(fx, p, pos)
             }
             ExprKind::Field(obj, name) => {
+                if let Some((o, n)) = self.const_ref(fx, e)? {
+                    return self.const_read(fx, o, &n, pos);
+                }
                 if matches!(obj.kind, ExprKind::Base) || self.static_class(fx, obj)?.is_some() {
                     let p = self.place(fx, e, None)?;
                     return self.read(fx, p, pos);
@@ -3481,6 +4090,12 @@ impl<'a> Gen<'a> {
                 })
             }
             ExprKind::Name(n) => {
+                if self.const_owner(fx.class, n).is_some() {
+                    return Err(Diag::new(
+                        target.pos,
+                        format!("`{n}` is a const: it can't be assigned"),
+                    ));
+                }
                 if self.has_field(fx.class, n) {
                     let (ty, slot) = self.this_field(fx, n, target.pos)?;
                     let obj = Val::fixed(Ty::Class(fx.class), fx.this_reg);
@@ -3534,6 +4149,12 @@ impl<'a> Gen<'a> {
             }
             ExprKind::Field(obj, n) => {
                 if let Some(c) = self.static_class(fx, obj)? {
+                    if self.const_owner(c, n).is_some() {
+                        return Err(Diag::new(
+                            target.pos,
+                            format!("`{n}` is a const: it can't be assigned"),
+                        ));
+                    }
                     let prop = self
                         .property(c, n)
                         .filter(|p| self.methods[p.0.or(p.1).unwrap()].is_static);
@@ -3666,6 +4287,15 @@ impl<'a> Gen<'a> {
             let r = fx.temp(false, e.pos)?;
             fx.emit_ri(op::CONST, r, k as i32);
             return Ok(Val::temp(Ty::Byte, r));
+        }
+        // so is an int const that does
+        if want == Ty::Byte
+            && let Some((o, n)) = self.const_ref(fx, e)?
+            && let (Ty::Int, Lit::Int(k)) = self.const_value(o, &n, e.pos)?
+            && (0..=255).contains(&k)
+        {
+            self.const_access(fx.class, o, &n, e.pos)?;
+            return self.const_load(fx, Ty::Byte, &Lit::Int(k), e.pos);
         }
         let v = self.expr(fx, e)?;
         self.coerce(fx, v, want, e.pos)
@@ -4410,6 +5040,24 @@ impl Place {
             Place::Local(l) => l.ty,
             Place::Field { ty, .. } | Place::Index { ty, .. } | Place::Prop { ty, .. } => ty,
         }
+    }
+}
+
+/// `A.B.C` written as a name / field chain: its text.
+fn dotted(e: &Expr) -> Option<String> {
+    match &e.kind {
+        ExprKind::Name(n) => Some(n.clone()),
+        ExprKind::Field(o, n) => Some(format!("{}.{n}", dotted(o)?)),
+        _ => None,
+    }
+}
+
+/// A constant char, byte or int as an int (as they compute).
+fn int_of(t: Ty, v: &Lit) -> Option<i32> {
+    match (t, v) {
+        (Ty::Int | Ty::Byte, Lit::Int(i)) => Some(*i),
+        (Ty::Char, Lit::Char(c)) => Some(*c as i32),
+        _ => None,
     }
 }
 

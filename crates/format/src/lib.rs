@@ -9,6 +9,6 @@ pub mod module;
 pub mod op;
 
 pub use module::{
-    ClassDef, FieldDef, Kind, MemberRef, MethodDef, Module, ReadError, Require, TypeRef,
+    ClassDef, ConstDef, FieldDef, Kind, MemberRef, MethodDef, Module, ReadError, Require, TypeRef,
     permissions, window,
 };

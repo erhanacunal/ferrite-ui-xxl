@@ -83,7 +83,9 @@ class Program {
 }
 ```
 
-Static *methods* are allowed, since they hold no state. The reason is the
+Static *methods* are allowed, since they hold no state, and so are
+`const`s, which are values the compiler knows rather than variables
+([Constants](#constants)). The reason is the
 system's design: every app is a process with its own heap, and everything
 an app knows is reachable from its `Program` object, so nothing outlives or
 escapes the object graph the GC sees.
@@ -350,7 +352,7 @@ try { ... } catch (FormatException e) { ... } finally { ... }
   once and walked by index.
 - A non-void method must return on every path.
 - Not in the language: `switch`, `do ... while`, `goto`, `lock`, `using`
-  (the statement), `const`, `enum`, `struct`, `checked`, labels.
+  (the statement), `enum`, `struct`, `checked`, labels.
 
 ---
 
@@ -492,6 +494,48 @@ class Dot : Shape {
 }
 ```
 
+### Constants
+
+A `const` is a value the compiler knows: an `int`, a `float`, a `bool`, a
+`char`, a `byte` or a `string`, given by a **constant expression**:
+literals, other consts (of any class, in any order) and the operators on
+them (arithmetic, comparisons, `&&` / `||` / `!`, `?:`, casts between the
+number types, `+` and `$"..."` of strings with ints, chars and bools in
+them). The expression is worked out as the VM would at run time (ints
+wrap, `(byte)` keeps the low 8 bits); dividing by zero, a float joined to
+a string (its text is made at run time) or a const that depends on itself
+is a compile error.
+
+```csharp
+class Limits {
+    public const int Max = 10;
+    public const int Twice = Max * 2;
+    public const string Name = "limits:" + Max;        // "limits:10"
+    public const byte Small = 200;                     // an int that fits
+    private const float Half = 0.5;
+}
+
+int n = Limits.Max;                 // the code holds 10: no call, no field
+int Grow(int by = Limits.Max + 1)   // a parameter's default too
+```
+
+- A const is the class's, as a static would be: `Class.X` from anywhere,
+  `X` in the class and its subclasses. It takes no modifier but
+  `private` (its class only). It can't be assigned.
+- Its name is new along the class chain: no field, method, property or
+  other const of the same name.
+- Where it is used, the compiler puts its **value** into the code. A
+  library's consts are in its module, so an app compiled against it puts
+  the values in too: the value an app sees is the one the library had when
+  the **app was compiled**. A library's public const should keep its
+  value from version to version (as Android keeps its `int` constants);
+  a value that may change is a static property (`static int X => ...;`),
+  which is called.
+- A library's public const is also a static property of its class
+  (`get_X`), so an app compiled when it was one still runs. The compiler
+  doesn't use it.
+- A `const` is declared in a class only, not in a method.
+
 ---
 
 ## 9. Inheritance and interfaces
@@ -583,9 +627,10 @@ and names like `AppendChar` beside `Append`.
 
 ### Optional and named arguments
 
-A parameter may have a default, a constant of its type: a number (negative
-too), a char, a string, `true`, `false`, `null`; an int for a `float`.
-Every parameter after one with a default has one too.
+A parameter may have a default, a constant of its type: a constant
+expression ([Constants](#constants)): numbers, chars, strings, `true`,
+`false`, consts and the operators on them; `null` for a reference; an int
+for a `float`. Every parameter after one with a default has one too.
 
 ```csharp
 int Pad(string s, int width = 8, char with = ' ') { ... }
@@ -885,6 +930,7 @@ What reads like C# but isn't quite:
 | | C# | This language |
 |---|---|---|
 | Global state | `static` fields | none: state lives in objects reachable from `Program` |
+| `const` | primitives, strings, enums; also in methods | primitives and strings, in classes |
 | Entry point | `static void Main()` | `void Main()` on a `Program` object |
 | Base class | everything is an `object` | no common base class |
 | `ToString()` | an override of `object`'s | a method found by name, by interpolation |

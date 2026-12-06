@@ -67,6 +67,23 @@ pub fn module(m: &Module) -> String {
             };
             writeln!(out, "  field {private}{} {}", ty(m, f.ty), m.str(f.name)).unwrap();
         }
+        for k in &c.consts {
+            let private = if k.flags & field_flags::PRIVATE != 0 {
+                "private "
+            } else {
+                ""
+            };
+            let w = k.value;
+            let value = match k.kind {
+                Kind::Float => format!("{:?}", f32::from_bits(w)),
+                Kind::Bool => (w != 0).to_string(),
+                Kind::Char => format!("{:?}", char::from_u32(w).unwrap_or('\u{FFFD}')),
+                Kind::Str => format!("{:?}", m.str(w)),
+                _ => (w as i32).to_string(),
+            };
+            let t = ty(m, TypeRef::prim(k.kind));
+            writeln!(out, "  const {private}{t} {} = {value}", m.str(k.name)).unwrap();
+        }
         for (mi, d) in m
             .methods
             .iter()

@@ -36,6 +36,7 @@ pub enum Piece {
 const KEYWORDS: &[&str] = &[
     "class",
     "static",
+    "const",
     "extern",
     "public",
     "private",

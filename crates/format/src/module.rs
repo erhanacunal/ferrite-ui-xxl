@@ -25,7 +25,11 @@
 //! field refs:     count u32, each: class u32, name u32
 //! classes:        count u32, each: full name u32, super u32, flags u8,
 //!                 interfaces: count u16 + class u32 each,
-//!                 fields: count u16, each: name u32, flags u8, type
+//!                 fields: count u16, each: name u32, flags u8, type,
+//!                 consts (version 11; a version 9 / 10 module has none):
+//!                 count u16, each: name u32, flags u8, kind u8, value u32
+//!                 (a word: an int, a byte, a char, a bool (0 / 1) or a
+//!                 float's bits; a string: its index)
 //! methods:        count u32, each: class u32, name u32, flags u16, ret type,
 //!                 params: count u8 + types,
 //!                 declared params: count u8, each: name u32, default: tag u8
@@ -42,12 +46,18 @@
 //!
 //! Names are string indices. `NONE` marks "no class" (no superclass, no entry,
 //! a primitive type).
+//!
+//! A module is written as version 10 unless a class has consts: the ones
+//! written before them read it as they did.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const MAGIC: [u8; 4] = *b"FRX\0";
-pub const VERSION: u16 = 10;
+pub const VERSION: u16 = 11;
+/// The version written for a module without consts (what a firmware before
+/// them reads).
+pub const VERSION_NO_CONSTS: u16 = 10;
 /// The oldest version read (a module without native libraries).
 pub const VERSION_MIN: u16 = 9;
 pub const NONE: u32 = u32::MAX;
@@ -256,6 +266,20 @@ pub struct ClassDef {
     pub interfaces: Vec<u32>,
     /// own fields; slots continue after the superclass's
     pub fields: Vec<FieldDef>,
+    /// its `const`s: for a compiler using the module, which puts their
+    /// values where they are used. The loader drops them.
+    pub consts: Vec<ConstDef>,
+}
+
+/// A `const`: its name, flags (`field_flags::PRIVATE`), kind (`Int`,
+/// `Bool`, `Float`, `Str`, `Char`, `Byte`) and value: the word, or for a
+/// `Str` the string's index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConstDef {
+    pub name: u32,
+    pub flags: u8,
+    pub kind: Kind,
+    pub value: u32,
 }
 
 impl ClassDef {
@@ -415,7 +439,8 @@ impl Module {
     pub fn write(&self) -> Vec<u8> {
         let mut w = Vec::new();
         w.extend_from_slice(&MAGIC);
-        put16(&mut w, VERSION);
+        let consts = self.classes.iter().any(|c| !c.consts.is_empty());
+        put16(&mut w, if consts { VERSION } else { VERSION_NO_CONSTS });
         put16(&mut w, self.window & window::MASK);
         put32(&mut w, self.name);
         put32(&mut w, self.package_version);
@@ -457,6 +482,15 @@ impl Module {
                 put32(&mut w, f.name);
                 w.push(f.flags);
                 put_type(&mut w, f.ty);
+            }
+            if consts {
+                put16(&mut w, c.consts.len() as u16);
+                for k in &c.consts {
+                    put32(&mut w, k.name);
+                    w.push(k.flags);
+                    w.push(k.kind as u8);
+                    put32(&mut w, k.value);
+                }
             }
         }
         put32(&mut w, self.methods.len() as u32);
@@ -570,12 +604,29 @@ impl Module {
                     ty: r.ty()?,
                 });
             }
+            let mut consts = Vec::new();
+            if version >= 11 {
+                for _ in 0..r.u16()? {
+                    let name = r.u32()?;
+                    let flags = r.u8()?;
+                    let kind = Kind::from_u8(r.u8()?)
+                        .filter(|k| !matches!(k, Kind::Void | Kind::Ref))
+                        .ok_or(ReadError::Kind)?;
+                    consts.push(ConstDef {
+                        name,
+                        flags,
+                        kind,
+                        value: r.u32()?,
+                    });
+                }
+            }
             m.classes.push(ClassDef {
                 name,
                 super_class,
                 flags,
                 interfaces,
                 fields,
+                consts,
             });
         }
         for _ in 0..r.u32()? {
@@ -733,6 +784,20 @@ mod tests {
                         dims: 2,
                     },
                 }],
+                consts: vec![
+                    ConstDef {
+                        name: 2,
+                        flags: 0,
+                        kind: Kind::Float,
+                        value: 1.5f32.to_bits(),
+                    },
+                    ConstDef {
+                        name: 1,
+                        flags: field_flags::PRIVATE,
+                        kind: Kind::Str,
+                        value: 3,
+                    },
+                ],
             }],
             methods: vec![MethodDef {
                 class: 0,
@@ -772,8 +837,22 @@ mod tests {
                 data: vec![0x7f, b'E', b'L', b'F'],
             }],
         };
-        assert_eq!(Module::read(&m.write()), Ok(m.clone()));
+        let bytes = m.write();
+        assert_eq!(bytes[4..6], VERSION.to_le_bytes());
+        assert_eq!(Module::read(&bytes), Ok(m.clone()));
+        // no consts: version 10, as a firmware before them reads it
+        let mut plain = m.clone();
+        plain.classes[0].consts.clear();
+        let bytes = plain.write();
+        assert_eq!(bytes[4..6], VERSION_NO_CONSTS.to_le_bytes());
+        assert_eq!(Module::read(&bytes), Ok(plain.clone()));
+        // a const of a kind that has no value
+        let mut bad = m.write();
+        let at = bad.windows(4).position(|w| w == 1.5f32.to_bits().to_le_bytes()).unwrap();
+        bad[at - 1] = Kind::Ref as u8;
+        assert_eq!(Module::read(&bad), Err(ReadError::Kind));
         // a version 9 module (as installed before native libraries): none
+        let m = plain;
         let mut old = Module { libraries: vec![], ..m.clone() }.write();
         old.truncate(old.len() - 4);
         old[4..6].copy_from_slice(&9u16.to_le_bytes());

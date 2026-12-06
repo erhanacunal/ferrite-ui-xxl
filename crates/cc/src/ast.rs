@@ -27,6 +27,8 @@ pub struct Mods {
     pub is_abstract: bool,
     /// `event`: a delegate field others only `+=` / `-=`
     pub is_event: bool,
+    /// `const`: a field that is a value the compiler knows
+    pub is_const: bool,
 }
 
 #[derive(Debug)]
@@ -59,6 +61,7 @@ pub struct Param {
     pub name: String,
     pub ty: Type,
     /// `= constant`: what the parameter is in a call that leaves it out
+    /// (a constant expression: literals, `const`s, operators)
     pub default: Option<Expr>,
     pub pos: Pos,
 }

@@ -96,7 +96,11 @@ impl Parser {
             if self.is("using") || self.is("namespace") {
                 return Err(self.unexpected("a class (`using` / `namespace` go first)"));
             }
+            let pos = self.pos();
             let mods = self.mods()?;
+            if mods.is_const {
+                return Err(Diag::new(pos, "only a field can be `const`"));
+            }
             if self.is("delegate") {
                 u.classes.push(self.delegate()?);
                 continue;
@@ -135,6 +139,8 @@ impl Parser {
                 m.is_abstract = true;
             } else if self.eat("event") {
                 m.is_event = true;
+            } else if self.eat("const") {
+                m.is_const = true;
             } else {
                 return Ok(m);
             }
@@ -173,6 +179,9 @@ impl Parser {
             if matches!(self.peek(), Tok::Ident(n) if *n == c.name)
                 && *self.peek_at(1) == Tok::Sym("(")
             {
+                if mods.is_const {
+                    return Err(Diag::new(pos, "only a field can be `const`"));
+                }
                 self.bump();
                 let params = self.params()?;
                 let base_args = if self.eat(":") {
@@ -196,6 +205,9 @@ impl Parser {
             }
             let ty = self.ty()?;
             let name = self.ident()?;
+            if mods.is_const && (self.is("{") || self.is("=>") || self.is("(")) {
+                return Err(Diag::new(pos, "only a field can be `const`"));
+            }
             if self.is("{") || self.is("=>") {
                 self.property(&mut c, ty, name, mods, pos)?;
             } else if self.is("(") {
@@ -523,7 +535,7 @@ impl Parser {
                 let ty = self.ty()?;
                 let name = self.ident()?;
                 let default = if self.eat("=") {
-                    Some(self.default_value()?)
+                    Some(self.expr()?)
                 } else {
                     None
                 };
@@ -540,28 +552,6 @@ impl Parser {
             }
         }
         Ok(ps)
-    }
-
-    /// A parameter's default: a constant.
-    fn default_value(&mut self) -> R<Expr> {
-        let pos = self.pos();
-        let negative = self.eat("-");
-        let e = self.primary()?;
-        let kind = match (e.kind, negative) {
-            (ExprKind::Int(v), n) => ExprKind::Int(if n { -v } else { v }),
-            (ExprKind::Float(v), n) => ExprKind::Float(if n { -v } else { v }),
-            (
-                k @ (ExprKind::Char(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Null),
-                false,
-            ) => k,
-            _ => {
-                return Err(Diag::new(
-                    pos,
-                    "a parameter's default must be a constant: a number, a char, a string, true, false or null",
-                ));
-            }
-        };
-        Ok(Expr { kind, pos })
     }
 
     fn block(&mut self) -> R<Block> {
@@ -625,6 +615,12 @@ impl Parser {
 
     fn stmt(&mut self) -> R<Stmt> {
         let pos = self.pos();
+        if self.is("const") {
+            return Err(Diag::new(
+                pos,
+                "a `const` is declared in a class, not in a method",
+            ));
+        }
         if self.is("{") {
             return Ok(Stmt::Block(self.block()?));
         }
