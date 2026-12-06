@@ -244,7 +244,11 @@ Working branch: `main`.
   `xxl/pstore.txt`, `GET /api/pstore`): so far the console, USERDATA (ours only: label
   `exynos5410`), the processes on CPU1-2 (in user mode as the tablet's,
   feature `user`; `user/` built for the A15: the BSP's `USER_CPU`, the
-  tablet's the A9), the screen (`screen.rs`: the
+  tablet's the A9), USERDATA formatted by the firmware when it isn't ours, where the phone
+  has it (`storage.rs`: `POST /api/storage/format?confirm=erase`, then
+  volume up on the phone within 30 s; the image's WiFi, network and ES325
+  files, `build.rs`'s `BUILT_IN` from the ignored `firmware/`, stand in
+  for `system/` until then and are written there), the screen (`screen.rs`: the
   S6E8FA0 on FIMD1, the HAL's `fimd::set_window`; `framebuffer.rs`; frames
   played by the shared GPU player, `bsp/common/gpu.rs`, on the SGX:
   `gpu_hw.rs`, the HAL's `sgx_ui`, programs compiled by `build.rs`, the
@@ -281,7 +285,7 @@ Working branch: `main`.
   HAL's `cpufreq`, `g3dfreq`), never above SBOOT's; `sampler.rs` stands in
   until the plan's step 7.
   `.\exynos5410.ps1 [build|uart|http] [-Firmware]` (`-Firmware` copies the
-  SGX's and the ES325's files from `../exynos-5410-rs/firmware` into the
+  SGX's, the ES325's and the WiFi's files (`wifi/`: the image then holds the passphrase) from `../exynos-5410-rs/firmware` into the
   ignored `bsp/exynos5410/firmware/`; never commit them).
 - `bsp/exynos4412` — the firmware (its own cargo workspace, custom target
   `armv7a-ferrite-eabihf.json`: no frame pointers, build-std, `divide.rs`): `build.rs` compiles `lib/`, the image's app
@@ -362,8 +366,8 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   standing in for `system/` (`files::STAND_IN`) so the WiFi comes up,
   until `POST /api/storage/format?confirm=erase` (`storage::format`:
   ferrite's ext4, CACHE's `FERRITE/` and `SYSTEM/` copied onto it; never
-  one of ours that failed to mount; the phone refuses); `GET
-  /api/storage`), `net.rs`
+  one of ours that failed to mount; the phone's the same after volume up
+  on it, `storage::confirm`, the HAL's rule); `GET /api/storage`), `net.rs`
   (CPU3: WiFi + the HTTP API, table in its header; `wifi_task` scans,
   joins, leaves as Settings asks: `net::scan` / `connect` / `forget`,
   the network in `system/wifi.txt`; the stack outlives the networks:

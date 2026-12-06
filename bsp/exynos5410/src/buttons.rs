@@ -13,7 +13,8 @@
 //!   more is the PMIC's own reset.)
 //! - Volume up / down: the system's volume a step (of 15) up or down, a
 //!   beep at it; at the press, then again every 100 ms while held after
-//!   400 ms ([`volume`]).
+//!   400 ms ([`volume`]). Volume up while a USERDATA format waits for the
+//!   user's key (`storage::confirm`) confirms it instead.
 //!
 //! The screen also sleeps after `screen.timeout` seconds (`settings`)
 //! without a touch or a key ([`touched`]), unless a charger is plugged in
@@ -156,6 +157,10 @@ pub async fn task() {
             for (key, held, step) in [(&mut up, plus, 1), (&mut down, minus, -1)] {
                 if key.repeats(held, now) {
                     touched();
+                    // volume up while a format waits for it: the user's yes
+                    if step == 1 && crate::storage::confirm_key() {
+                        continue;
+                    }
                     volume(step, &beep);
                 }
             }

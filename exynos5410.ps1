@@ -13,9 +13,11 @@
     the count in the ignored bsp/exynos5410/version.txt).
 
     The proprietary firmware files the image builds in (the SGX's, the
-    ES325's) are copied by -Firmware from the HAL's repository next to this
-    one (..\exynos-5410-rs\firmware) into the ignored
-    bsp/exynos5410/firmware/.
+    ES325's, the WiFi chip's and network.txt: a USERDATA not formatted yet
+    stands in with them, and a format writes them into system/) are copied
+    by -Firmware from the HAL's repository next to this one
+    (..\exynos-5410-rs\firmware) into the ignored bsp/exynos5410/firmware/.
+    The image then holds the network's passphrase: don't publish it.
 
     Upload (the HAL's tools, vendor/exynos_5410_rs/tools), run from RAM:
       uart - uartboot.py over the console UART (115200, ~11 KB/s), waiting
@@ -95,7 +97,7 @@ if ($Firmware) {
     if (-not (Test-Path $From)) { Write-Error "No $From." }
     $To = Join-Path $BspDir 'firmware'
     New-Item -ItemType Directory -Force $To | Out-Null
-    foreach ($d in 'sgx', 'audio') {
+    foreach ($d in 'sgx', 'audio', 'wifi') {
         Copy-Item -Recurse -Force (Join-Path $From $d) $To
     }
     Write-Host "[firmware] $From -> $To" -ForegroundColor Cyan

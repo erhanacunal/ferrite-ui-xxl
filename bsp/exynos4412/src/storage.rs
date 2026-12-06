@@ -310,6 +310,12 @@ pub fn report() -> String {
     }
 }
 
+/// Before [`format`]: the tablet asks nothing more than the request's
+/// `confirm=erase` (the phone waits for a key).
+pub async fn confirm() -> bool {
+    true
+}
+
 /// Makes ferrite's file system on USERDATA (everything there is lost),
 /// mounts it and copies CACHE's `FERRITE/` and `SYSTEM/` onto it. Only for
 /// a USERDATA [`init`] found blank or not ferrite's; any core, seconds. The

@@ -72,11 +72,28 @@ const SOLID_PIXEL: &str = "
     pa0 = pack(pa0: vec4);
 ";
 
+/// The WiFi chip's files, the network, the ES325's firmware, under
+/// `firmware/` (`exynos5410.ps1 -Firmware` copies them; never committed).
+const BUILT_IN: [(&str, &str); 4] = [
+    ("wifi", "bcmdhd_sta.bin"),
+    ("wifi", "nvram_net.txt"),
+    ("wifi", "network.txt"),
+    ("audio", "es325_fw.bin"),
+];
+
 fn board(out: &Path) {
     let folder = PathBuf::from("firmware/sgx");
     println!("cargo:rerun-if-changed=firmware/sgx");
     for name in SGX_FILES {
         let source = folder.join(name);
+        println!("cargo:rerun-if-changed={}", source.display());
+        let bytes = fs::read(&source).unwrap_or_default();
+        fs::write(out.join(name), bytes).expect("write into OUT_DIR");
+    }
+    // The files a USERDATA not ours yet stands in with, and a format writes
+    // into `system/` (`storage.rs`): empty when `-Firmware` didn't copy them.
+    for (dir, name) in BUILT_IN {
+        let source = PathBuf::from("firmware").join(dir).join(name);
         println!("cargo:rerun-if-changed={}", source.display());
         let bytes = fs::read(&source).unwrap_or_default();
         fs::write(out.join(name), bytes).expect("write into OUT_DIR");

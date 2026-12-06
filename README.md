@@ -137,15 +137,31 @@ From [exynos-5410-rs](https://github.com/erhanacunal/exynos-5410-rs) (see
    `heimdall flash --BOOT uart_boot.img`, or put `uart_boot.tar.md5` in
    Odin's AP slot. To go back to Android, flash the saved `BOOT.img` the same
    way.
-3. **USERDATA:** formatted with the label `exynos5410` by the HAL's
-   `ext4_test`. The firmware only uses a USERDATA that carries this label.
-4. **WiFi:** `bcmdhd_sta.bin` and `nvram_net.txt` (from the stock system) and
-   `network.txt` (the network's name and passphrase). Either build them into
-   `uart_boot` from `firmware/wifi/`, or save them on USERDATA with
-   `httpboot.py --system ...`.
-5. **Firmware files** (SGX microkernel, ES325): `.\exynos5410.ps1 build
-   -Firmware` copies them from `../exynos-5410-rs/firmware` into the ignored
-   `bsp/exynos5410/firmware/`. They are never committed.
+3. **WiFi and firmware files:** in `../exynos-5410-rs/firmware/`, which is
+   not in git: `sgx/` (the SGX microkernel), `audio/es325_fw.bin`, and
+   `wifi/` with `bcmdhd_sta.bin` and `nvram_net.txt` (from the stock
+   system) and `network.txt` (the network's name and passphrase on two
+   lines). Build them into `uart_boot` too (its `firmware/wifi/`), so it
+   joins the network. `.\exynos5410.ps1 build -Firmware` copies them into
+   the ignored `bsp/exynos5410/firmware/` and builds them into the
+   firmware. The image then holds the passphrase, so don't publish it.
+4. **Format USERDATA** (once). The firmware only mounts a USERDATA labelled
+   `exynos5410`. On a new phone it holds Android's data, which the firmware
+   leaves alone until asked. Meanwhile the image's own WiFi and ES325 files
+   stand in for `system/`, so the WiFi comes up:
+   1. Save the firmware for `uart_boot` to boot:
+      `httpboot.py --host <phone> --wait 30 --save ferrite.bin`.
+   2. `curl http://<phone>/api/storage` says what USERDATA holds.
+   3. `curl -X POST "http://<phone>/api/storage/format?confirm=erase"`,
+      then press **volume up on the phone** within 30 s (it buzzes when it
+      asks). This is the HAL's rule: nothing is erased without a key pressed
+      on the phone. Everything on USERDATA is lost. The firmware makes the
+      ext4, mounts it and writes the image's WiFi and ES325 files into
+      `system/`. A USERDATA that isn't where this phone has it (another
+      partition table) is never written, and neither is one that is already
+      ours.
+   4. Restart the phone. `fr firmware` (below) then saves the firmware on
+      USERDATA, where `uart_boot` looks first.
 
 ### Installing and updating the firmware
 

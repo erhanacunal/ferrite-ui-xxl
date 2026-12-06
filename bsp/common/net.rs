@@ -31,7 +31,7 @@
 //! | `POST /api/recents` | the recent apps (the apps as cards: a drag scrolls, a tap puts one in front); while they show, back to the app in front |
 //! | `POST /api/boot?app=<id>` | the app to run at boot (`xxl/boot.txt`); empty: the image's |
 //! | `GET /api/storage` | where the files are (`medium=USERDATA fs=ext4 size_mib=… free_mib=…`), or why there are none |
-//! | `POST /api/storage/format?confirm=erase` | the tablet's: makes ferrite's ext4 on a USERDATA that holds none (or one not ferrite's: everything on it lost) and copies CACHE's `FERRITE/` and `SYSTEM/` onto it (`storage::format`); 409 with the report if it refused or failed. Seconds; the phone refuses |
+//! | `POST /api/storage/format?confirm=erase` | the tablet: makes ferrite's ext4 on a USERDATA that holds none (or one not ferrite's: everything on it lost) and copies CACHE's `FERRITE/` and `SYSTEM/` onto it (`storage::format`); the phone's: one not ours where the phone has it, confirmed by volume up on the phone within 30 s (`storage::confirm`), the image's WiFi and ES325 files written into `system/`; 409 with the report if it refused or failed. Seconds |
 //! | `GET /api/pstore` | the last report a HAL test left in the pstore (`xxl/pstore.txt`; the phone's) |
 //! | `GET /api/log?from=<position>` | the output since then (`out`); headers `X-Next` (the position after it), `X-Running` (the running pids) |
 //! | `GET /api/setting?key=<key>`, `POST /api/setting?key=<key>&value=<v>` | a setting (`Ferrite.Settings`: `brightness`, `net.dns`, `time.zone`, ...), changed by a POST; `key=value` |
@@ -1872,6 +1872,16 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
                     socket,
                     "400 Bad Request",
                     "everything on USERDATA is lost: ask with ?confirm=erase\n",
+                )
+                .await;
+            }
+            // the phone: volume up on it first (the HAL's rule)
+            if !storage::confirm().await {
+                return text(
+                    socket,
+                    "409 Conflict",
+                    "not confirmed on the phone (volume up): USERDATA left as it was
+",
                 )
                 .await;
             }
