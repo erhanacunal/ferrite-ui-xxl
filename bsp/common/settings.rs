@@ -47,8 +47,9 @@ static BATTERY_PERCENT: AtomicBool = AtomicBool::new(true);
 pub static ISOLATED: AtomicBool = AtomicBool::new(cfg!(feature = "user"));
 
 /// The apps' loops compiled to ARM (`vm.aot`, docs/aot.md): the runtime asks at its start,
-/// so it holds for the processes started from then on. Off until it has run a while.
-pub static AOT: AtomicBool = AtomicBool::new(false);
+/// so it holds for the processes started from then on. On by default where the apps run
+/// in user mode (the runtime compiles; the kernel's VM doesn't).
+pub static AOT: AtomicBool = AtomicBool::new(cfg!(feature = "user"));
 
 fn isolated_available() -> bool {
     cfg!(feature = "user")

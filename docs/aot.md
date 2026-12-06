@@ -278,7 +278,8 @@ Because nothing moves under compiled code, these need no new GC support:
   program starts; `aot::run` in `run_to` before `tc::run`. The runtime
   (`user/rt`): `code.rs`, pages from `CODE_START` (the libraries' last
   16 MiB), mapped, written, `PROTECT`ed `EXEC`; asked by the setting
-  `vm.aot` (off by default; `POST /api/setting?key=vm.aot&value=on`,
+  `vm.aot` (on by default since 2026-12-06, both boards, after the phone
+  and the tablet ran with it; `POST /api/setting?key=vm.aot&value=off`,
   the processes started after). Tests: the lang tests' every program
   compiled too under `qemu-arm` (counting: the same instruction counts,
   in slices of 37 as well), `loops_run_compiled` (faults thrown out of
