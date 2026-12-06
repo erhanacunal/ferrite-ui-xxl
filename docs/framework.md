@@ -1,0 +1,524 @@
+# The framework
+
+What `lib/*.fr` (namespace `Ferrite`, package `ferrite.framework`) gives an
+app: the looper, processes and their messages, the system's services, the
+screen, sound, HTTP, and the views. The language itself is in
+[language.md](language.md); how the device runs it, in
+[how-it-works.md](how-it-works.md). Each part names the example that shows
+it (`examples/<name>`).
+
+The framework is a library module like any other, linked to every app at
+load. A few of its methods are `extern`: the VM or the host implements them
+(resolved by the class's full name and the method's).
+
+- [The looper](#the-looper), [Messages from outside](#messages-from-outside),
+  [Shared memory](#shared-memory), [Binder](#binder)
+- [The system's services](#the-systems-services), [Packages](#packages),
+  [Battery and device](#battery-and-device)
+- [The screen](#the-screen-before-views), [Images](#images),
+  [Drawing](#drawing-shapes-paths-clips-the-matrix), [Touches](#touches),
+  [Sound](#sound), [HTTP](#http)
+- [Views](#views), [Layout](#layout), [Scrolling and gestures](#scrolling-and-gestures),
+  [Layers](#layers), [Springs, ripples, layout changes](#springs-ripples-layout-changes),
+  [Text's lines and alignment](#texts-lines-and-alignment),
+  [Focus, keys, text input](#focus-keys-text-input), [Snackbar](#snackbar),
+  [Dialog](#dialog), [Gestures](#gestures),
+  [Controls and pictures](#controls-and-pictures), [Animation](#animation)
+
+## The looper
+
+An app's `Main()` may return with work posted, which then runs one at a
+time on the app's thread: `Looper.Post(action)`, `Looper.PostDelayed(ms,
+action)` (an `Action`: a lambda or a method group), by time then posting
+order. The app ends when nothing is left to run or wait for, or once the
+running method returns after `Looper.Quit()` (what's posted is dropped). A
+fault ends the app. The queue is the VM's (posted actions are roots);
+while it waits, the app takes no CPU (`Vm::resume` returns `Slice::Wait`).
+`PostDelayed` counts from when it is called, so a handler re-posting
+itself drifts by its own lateness (as Android's `postDelayed`).
+`examples/clock`.
+
+## Messages from outside
+
+`Looper.SetHandler(handler)` (a `MessageHandler`: `void (int what, int
+arg, string text)`) receives messages sent to the app, run on the looper
+like posted work (in arrival order, after what is already due); with a
+handler set the app waits for them instead of ending (until `Quit()` or
+`SetHandler(null)`). `Process.Send(pid, what, arg, text)` sends one to a
+process (`true`: taken), `Process.Id()` is the app's own pid. `what` /
+`arg` are the sender's; the system's: `what` -1 a key (`arg` its
+character). Sources: other processes, `fr send` (`POST /api/send`), the
+board's console keys (to the newest process), a local `fr run`'s stdin
+lines (`what` 0). `examples/echo`, `examples/ping`.
+
+## Shared memory
+
+`SharedMemory.fr`, Android's SharedMemory / ashmem.
+`SharedMemory.Create(size)` (1 byte to 64 MiB, rounded up to 4096; zeroed;
+null out of range), `Size`, `Writable`, `GetByte` / `SetByte`, `GetInt` /
+`SetInt` (at a multiple of 4, little-endian; a write seen after every
+write before it: a flag the other process waits on), `Read` / `Write` (a
+`byte[]`'s span), `ReadInts` / `WriteInts` (an `int[]`'s).
+`Process.SendShared(pid, what, arg, text, memory, writable)` sends it with
+a message (to read and write, or only to read; what a process may only
+read it gives only to read); the handler takes it by `Process.Received()`
+(null: none, or taken). Nothing is copied: on the board in user mode the
+kernel maps the same pages into both processes; elsewhere (`fr run`, the
+sim, a VM in the kernel) the bytes are in the heap, given between the
+sim's processes, to itself only otherwise. Out of range:
+`IndexOutOfRangeException`; writing one given only to read: the app stops
+(`PermissionDenied`, as a write to a page mapped read only). Its memory
+goes when no object in any process has it (`Vm::regions`, dropped after
+the collection that frees one). `examples/ping` / `echo` (a megabyte of
+ints summed by the echo where it is); the lang test `shared_memory`, the
+golden `shared_memory_between_processes`.
+
+## Binder
+
+`Binder.fr`, Android's. A service is a `Binder` subclass whose
+`OnTransact(int code, Parcel data)` returns the reply (null: an empty
+one), published by `ServiceManager.Add(name, binder)` (the name its
+package's id, or the id, a dot and more; false if taken) and reached by
+`ServiceManager.Get(name)` as an `IBinder` (another process's: a
+`BinderProxy`; its own: the `Binder` itself; null: none). `Transact(code,
+data)` waits for the reply as Android's does: nothing else of the looper's
+runs meanwhile, but transactions that come to the process do (on top of
+the waiting call: a callback from the service, even while it serves this
+call); `TransactOneway` doesn't wait. `Parcel`: `WriteInt` / `Bool` /
+`String` / `Bytes` / `Binder` and the `Read*` in the same order (`Rewind`;
+past its end a `RemoteException`); a `Binder` written reaches the other
+side as its proxy, coming back as itself. `Binder.CallingPid()` the
+process whose transaction is served. What `OnTransact` throws reaches the
+caller as a `RemoteException` (the exception's class and message); a
+service whose process has ended: `DeadObjectException`, `IsAlive` false,
+and `BinderProxy.LinkToDeath(action)` posts `action` (Android's
+DeathRecipient). A process waits while other processes hold its binders or
+it has a death link. A native's call into the VM can't wait for a
+transaction (a `RemoteException`). `examples/service` / `client`; the lang
+test `binder_local`, the golden `binder_between_processes`.
+
+## The system's services
+
+`System`, with the permission `apps` (a launcher and the status bar's
+buttons): `System.Apps()` the package ids of the apps there are to start,
+`System.Label(id)` one's label, `System.Start(id)` starts it (or puts it
+in front if it runs: its pid, -1 none), `System.Front(pid)` a window in
+front, `System.Home()` the launcher in front, `System.Recents()` the
+recent apps (again: back). Without a system (a local `fr run`) there are
+no apps. `examples/launcher`, `examples/statusbar`. `System.Apps()` and
+`Label` are the PackageManager's (below).
+
+## Packages
+
+`PackageManager`, Android's (`lib/PackageManager.fr`): `GetPackageIds()`,
+`GetPackageInfo(id)` (a `PackageInfo`: label, version, app or library,
+window, permissions, requires, system / installed (`IsUpdate`: both), its
+size, its data's size and files, the pids it runs as; null: no such
+package), `GetInstalledPackages()`, `GetLaunchableApps()`. With the
+permission `packages`: `Uninstall(id)` (null, or why not: a system
+package, one another requires; an update goes back to the image's),
+`ClearData(id)`, `ForceStop(id)` (how many processes), never on the caller
+itself. Every process hears of a package installed or removed:
+`Input.IsPackagesChanged(what)`, its id the text (the launcher lists its
+apps again).
+
+## Battery and device
+
+The battery (`Battery`, Android's BatteryManager): `Level`, `Millivolts`,
+`Status` (`Discharging`, `Charging`, `Full`, `Fault`, `Unknown`),
+`IsPlugged`, `History(charging)` (a sample every `SampleMinutes`, a day),
+`MinutesLeft()`. The device: `Device.Model`, `Cpu`, `CpuMhz`, `Gpu`,
+`Firmware`, `Uptime` (seconds), `MemoryTotal` / `MemoryHeap` /
+`MemoryUsed` (KiB). The storage's size and what is free:
+`Device.StorageTotal` / `StorageFree` / `StorageSystem` (KiB).
+
+## The screen (before views)
+
+`Screen.Clear(color)`, `Screen.FillRect(x, y, w, h, color)` (0xAARRGGBB as
+on Android: 0xFF.. opaque, a lower alpha blended; clipped) record a frame,
+`Screen.Show()` hands it to the display, which shows the foreground app's
+latest (the newest app that has shown one); `Screen.Width()` / `Height()`:
+the app's window (an app's: the screen; the status bar's: its strip).
+`Screen.Inset(edge)` (0 left, 1 top, 2 right, 3 bottom; `InsetLeft()`,
+`InsetTop()`, ...) is how much of the window's edge the system covers (the
+status bar along an app's top); a message `Input.Insets`
+(`Input.IsInsets(what)`) comes when they change, and `Window` keeps its
+content inside them. `Screen.DrawText(x, y, text, size, color)` draws text
+in the default font (Roboto, FreeType, anti-aliased) at `size` pixels per
+em, its baseline from (x, y); `Screen.TextWidth(text, size)`,
+`TextAscent(size)`, `LineHeight(size)` measure (`examples/text`).
+
+## Images
+
+`Image.Load(name)` decodes a PNG or JPEG of the package's `res/` (a
+library's too; null if missing or unreadable), once, in software;
+`image.Width` / `Height`; `Screen.DrawImage(image, x, y)` draws it,
+`Screen.DrawImageScaled(image, x, y, w, h)` stretched (nearest pixel), its
+alpha blended. The pixels go when the `Image` is unreferenced (collected);
+a frame keeps what it draws (`examples/gallery`).
+
+## Drawing: shapes, paths, clips, the matrix
+
+A frame is the whole picture. Shapes are as Android's Canvas (float pixels,
+anti-aliased): `Screen.DrawRect` / `DrawRoundRect(l, t, r, b, rx, ry)` /
+`DrawCircle` / `DrawOval` / `DrawArc(l, t, r, b, start, sweep, useCenter)`
+/ `DrawLine(x0, y0, x1, y1)`, each with a `Paint`: `Color`, `Alpha`,
+`Style` (`Paint.Fill`, `Stroke`, `FillAndStroke`), `StrokeWidth` (0 a
+hairline), `StrokeCap` (`Paint.CapButt`, `CapRound`, `CapSquare`),
+`StrokeJoin` (`Paint.JoinMiter`, the default: a corner whose miter is
+longer than 4 half widths is cut; `JoinRound`, `JoinBevel`), `Shader`
+(`new LinearGradient(x0, y0, x1, y1, colors, positions or null)`, clamped,
+times the paint's alpha). `Screen.ClipRect(l, t, r, b)` cuts what follows
+(rounded to pixels), `Save()` / `Restore()` take the clip and the matrix
+back; a `Clear` under a clip fills the clip. The matrix, as Android's
+Canvas: `Screen.Translate(dx, dy)`, `Scale(sx, sy)`, `Rotate(degrees)`
+(clockwise, about (0, 0); `ScaleAt(sx, sy, px, py)` and `RotateAt(degrees,
+px, py)` about a point) change where everything drawn after them lands, in
+its own coordinates (the last one called acts first), a `Clear` apart:
+shapes, paths and their gradients exactly (a stroke's width scales, a
+hairline stays one pixel), `FillRect`, text (at the size the matrix makes
+it; turned, its glyphs are resampled), images (off the pixel grid or
+turned: bilinear, edges anti-aliased); a `ClipRect` under a `Rotate` cuts
+to the turned rectangle (`examples/matrix`). `Screen.ClipPath(path)` /
+`Canvas.ClipPath` cut what follows (till the `Restore` of what was saved
+before) to a path's inside, edges anti-aliased (drawn as one picture, kept
+while nothing under it changes). `Screen.DrawPath(path, paint)`: a `Path`
+of `MoveTo`, `LineTo`, `QuadTo`, `CubicTo`, `Close` (and `AddRect` /
+`AddCircle(..., Path.CW | Path.CCW)`, `Reset`), filled by its `FillType`
+(`Path.Winding`, the default, or `Path.EvenOdd`), any outline, holes
+included (`examples/canvas`).
+
+## Touches
+
+Touches come to the foreground as messages: `what` -2 down, -3 moved, -4
+lifted, `arg` the position and finger (`Input.X(arg)`, `Input.Y(arg)`,
+`Input.Finger(arg)`; `Input.IsTouch(what)` and the like).
+`examples/paint`.
+
+## Sound
+
+`Sound` (Android's SoundPool, `lib/Sound.fr`): `Sound.Load(name)` reads a
+WAV of `res/` (PCM 8 to 32 bits, mono or stereo, any rate, up to a minute;
+null if it can't), `FromBytes(data)`, `Tone(hz, millis)`; `sound.Millis`;
+`sound.Play(volume = 1, loop = false)` gives a stream id (0 where there is
+no sound), `Sound.Stop(id)`, `Sound.IsPlaying(id)`. Several play at once,
+each at its volume times the system's (`Settings.Volume`; the volume keys,
+`Input.VolumeChanged` to every process); a process's stop when it ends.
+Decoded once at the output's 48 kHz (`crates/audio`: `decode_wav`, `tone`,
+the `Mixer`), kept by the object's handle as an image's pixels
+(`Vm::sounds`); played by the system (`System::sound_play` / `sound_stop`
+/ `sound_playing`: the board's `audio.rs`, the sim's mixer that nobody
+hears). Lang test `sounds`, `examples/sounds`.
+
+## HTTP
+
+`Http` (OkHttp's way, `lib/Http.fr`, the permission `internet`):
+`Http.Get(url, onResponse, onError)`, `Http.Post(url, contentType, body,
+...)`, `Http.Send(request, ...)` with an `HttpRequest` (`Method`, `Url`,
+`Body`, `TimeoutMs`, `.Header(name, value)`, `.Text(text, contentType)`)
+give an `HttpCall` (`Cancel()`, `Done`); one callback runs on the looper:
+an `HttpResponse` (`Status`, `Ok`, `Url` after the redirects, `Body`,
+`Text`, `Header(name)`) or the error's text (no network, a host not found,
+a refused certificate, `Timed out`). The app doesn't end while a request
+is on its way. The VM keeps each call (`Vm::http`: its action a root) and
+asks the system (`System::http_start` / `http_cancel`; `Vm::http_done`
+brings the outcome); `crates/net` is the client (the board's `net.rs`, the
+host's `crates/cc/src/net.rs`). Lang test `http_requests`,
+`examples/http`.
+
+## Views
+
+A retained tree of views, written in the language (`lib/View.fr`,
+`ViewGroup.fr`, `Layout.fr`, `Widgets.fr`, `Controls.fr`, `ImageView.fr`,
+`Canvas.fr`). A `View` is a box that draws itself in `OnDraw(Canvas
+canvas)` (its own coordinates; `Canvas` has `Screen`'s drawing calls) and
+is drawn again only after `Invalidate()`: what it draws is recorded as its
+display list (a render node the VM keeps) and played each frame, cut to
+its box. `Background` (a color), `Visible`, `OnClick` (an event of
+`ClickHandler`s: `void (View view)`; a view with one takes touches, is
+`Pressed` while a finger is on it and clicked when it lifts inside;
+`Clickable` makes a view take them without one, `IsClickable` is either,
+and the tap calls the virtual `PerformClick()`, where a control does its
+own), `OnTouch(action, x, y)` to handle touches oneself. `ViewGroup`:
+`Add`, `AddAll(View[])`, `Remove`, `RemoveAll`, `ChildCount`, `ChildAt`,
+`Child` (the first); children are drawn in order over the group and a
+touch goes to the topmost one under the finger that takes it, and stays
+with it until the finger lifts.
+
+## Layout
+
+Flutter's protocol on that one tree (no widget / element trees, no
+`build`: the views are made once and changed through their properties).
+Constraints go down, sizes come up, the parent sets the position: a parent
+calls `child.Layout(minWidth, maxWidth, minHeight, maxHeight)`
+(`View.Unbounded`: no limit), the child answers in its `OnLayout(minWidth,
+maxWidth, minHeight, maxHeight)` with `SetSize(w, h)` (brought within the
+constraints), the parent reads `Width` / `Height` and places it with
+`MoveTo(left, top)`. `RequestLayout()` asks for it again; a view whose
+constraints and subtree didn't change isn't laid out again. What is a
+property of the child on Android is a view around it: `Padding(child, all,
+horizontal, vertical, left, top, right, bottom)`, `Center(child)`,
+`Align(child, x, y)` (-1 .. 1 each way), `SizedBox(width, height, child)`,
+`Container(child, width, height, padding, margin, color, radius)`, `Row` /
+`Column` / `Flex(direction, ...)` `(children, spacing, mainAxis,
+crossAxis, shrink)` with `MainAxis` (`Start`, `End`, `Center`,
+`SpaceBetween`, `SpaceAround`, `SpaceEvenly`) and `CrossAxis` (`Start`,
+`End`, `Center`, the default, `Stretch`), whose `Expanded(child, flex)` /
+`Flexible(child, flex, tight)` / `Spacer(flex)` children share the room
+the others leave, `Stack(children, x, y)` with `Positioned(child, left,
+top, right, bottom)`; `Wrapper` is the base of a layout of one child. All
+parameters but a `Flex`'s direction are optional: trees are written with
+named arguments, `new Column(spacing: 8, children: new View[] { new
+TextView("a"), new Expanded(b) })`. Widgets: `TextView(text, size, color,
+centered)` (`Text`, `TextSize`, `TextColor`, `Centered`), `Button(text,
+onClick, size, padding, color, pressedColor)` (`Color`, `PressedColor`).
+`new Window(root)` shows a tree on the whole screen (the root is given
+exactly the screen): each turn of the looper in which a view asked, it
+lays the tree out, has the invalidated views draw and shows the frame;
+touches go to the views, other messages to `window.Handler` (the window is
+the looper's handler). `examples/views`.
+
+## Scrolling and gestures
+
+`ScrollView(child, horizontal)` shows a child longer than the room there
+is (as wide as the view and as tall as it likes; `horizontal`: the other
+way) from `Offset` on (0 .. `MaxOffset`; `OnScroll`, a `ScrollHandler`:
+`void (int offset)`); scrolling moves the child's box, nothing is drawn
+again. A finger that moves more than `Gesture.TouchSlop` (18 pixels) along
+the axis scrolls: the view that had the touch gets `Input.Cancel` (no
+click; `OnTouch`'s `action` may now be one, `Input.IsCancel`), and lifted
+while moving it flings the child on (`Fling(pixelsPerSecond)`,
+`Flinging`), slowing to 1/e every 330 ms; a touch stops a fling and
+scrolls at once (its speed from the touches' own times, `Input.Time()`:
+when the message being handled came, as Android's
+`MotionEvent.getEventTime`; outside one, `Looper.Millis()`). Past an end
+it stretches, as Android 12 does: a finger pulling on beyond the start or
+the end scales the child along the axis from that end (its `ScaleY` /
+`ScaleX` about its edge there; less the further it goes, at most `1 +
+MaxStretch`, 0.2), let go it springs back (critically damped, `Spring` 14
+radians a second); a fling that reaches an end stretches it by its speed,
+and back (`Overscroll`: how far, the finger's pixels). The thumb
+(`ScrollBar`, `ScrollBarColor`; a `ScrollThumb`) shows while it scrolls
+and fades 300 ms after (in 250): its length the part shown, its place the
+offset; it moves and fades as a node. A view that takes a touch for a
+gesture of its own calls `Claim()`: the groups above stop watching it
+(`ViewGroup.OnClaimed`), so a `ScrollView` inside another keeps what it
+started. The pieces, after Flutter's gestures (as ferrite-ui-xl has them):
+`Gesture` (`TouchSlop`, `MinFlingVelocity` 50, `MaxFlingVelocity` 8000
+pixels a second), `VelocityTracker` (`Add(ms, x, y)`, `Estimate(now)`,
+then `X` / `Y` in pixels a second, `OffsetX` / `OffsetY`,
+`Fling(horizontal)`: a least-squares fit of the last 100 ms).
+`Looper.Millis()` is the time of the looper's turn (milliseconds; for
+differences), `Math.Exp`, `Math.Sqrt`, `Math.Abs` (floats).
+`examples/scroll`.
+
+## Layers
+
+`examples/layers`. `View.Layer = true` (Android's hardware layer) draws
+the view and all in it as one picture: played into an image of its box
+(transparent where nothing is drawn), kept while nothing in it changes,
+drawn under its translation, scale, rotation and alpha (smoothed,
+bilinear). A group fades as one (an overlap doesn't show what is under it)
+and an animated view draws one image a frame; the cost is the image (4
+bytes a pixel, at most 2048 a side) and playing it again when something in
+it changes.
+
+## Springs, ripples, layout changes
+
+`examples/motion`. `Spring(from, to, onUpdate, stiffness, damping,
+velocity, onEnd)` (Android's SpringAnimation: `StiffnessHigh` ..
+`VeryLow`, `BouncyHigh` .. `NoBouncy`; solved in closed form each frame;
+ends within `Threshold` of `Target`; `AnimateTo(target)` keeps its speed,
+`SetValue(v, velocity)` before a throw). A `Button` spreads a ripple from
+the finger while pressed and fades it after (`Ripple`, `RippleColor`; the
+circle cut to the rounded box). `ViewGroup.AnimateChanges` (Android's
+animateLayoutChanges): a child added fades in, one removed fades out first
+(`RemoveNow`: at once), the children a layout moves slide from where they
+were (by their translation). `ViewGroup.Insert(index, child)`.
+
+## Text's lines and alignment
+
+`examples/align`. `TextView(text, size, color, centered, maxLines,
+alignX, alignY)` breaks its text at '\n' and, where the parent's width is
+less than the text's, between words (spaces between them as one; a word
+wider than a line between its characters); `MaxLines` (0: all) cuts it,
+the last line ending in "…"; it is as wide as its widest line
+(`LineCount`, `Line(i)`). `AlignX` puts each line in the box's width and
+`AlignY` the lines in its height, -1 (left / top) .. 0 (middle) .. 1
+(right / bottom): Android's gravity, Flutter's TextAlign (`Centered`:
+`AlignX` 0). A view inside a larger box: `Align(child, x, y)` / `Center` /
+a `Stack`'s.
+
+## Focus, keys, text input
+
+`examples/input`. A `Focusable` view takes the keys after
+`RequestFocus()` (`Focused`, `OnFocusChanged`, `ClearFocus()`,
+`View.Window`); a key (what -1: a character, or `Input.KeyBackspace` /
+`KeyTab` / `KeyEnter` / `KeyEscape` / `KeyLeft` / `KeyRight` / `KeyHome` /
+`KeyEnd` / `KeyDelete`; a console's CR and DEL as Enter and Backspace)
+goes to its `OnKey(key)` first; not taken, Tab moves the focus to the next
+focusable view in the tree's order (Shift+Tab back), Enter or a space
+clicks the view with it, the rest go to `Window.Handler`. More keys:
+`KeyUp` / `KeyDown` / `KeyPageUp` / `KeyPageDown`; modifiers in the bits
+above the key: `Input.Shift`, `Ctrl`, `Alt` (`Code(key)`, `HasShift`,
+`HasCtrl`, `HasAlt`; a character comes shifted already, Ctrl+C as `'c' |
+Input.Ctrl`). `TextField(text, hint, size, onChanged, onSubmit, maxLines,
+minLines)`: text to edit (a tap focuses it and puts the caret there;
+`Text`, `Caret`, `Hint`; a blinking caret; Enter submits and lets the
+focus go). The selection (`SelectionStart` / `End`, `SelectedText`,
+`Select`, `SelectAll`): Shift with the moving keys, Ctrl+A, a double tap
+or a long press on a word (the finger then moves its end); Ctrl with Left
+/ Right / Backspace / Delete: by words; Ctrl+X / C / V and the toolbar
+over a selection (`TextToolbar`, a `Window.ShowPopup`: Cut, Copy, Paste,
+Select all) through the `Clipboard` (`Clipboard.Text`, `HasText`: every
+app's, 64 KiB). Android's handles (`TextHandle`, popups too): one under
+each end of a selection made by a touch, each dragged moves its end; a tap
+puts one under the caret (gone after 4 s idle) that drags it, a tap on it
+shows Paste / Select all; a long press not on a word (past a line's end,
+under the text) puts the caret there with Paste / Select all; typing or
+the keys' moves take them away. `MaxLines` 1 (the default): one line,
+scrolled sideways; more (0: no limit): lines broken between words, Enter a
+new line, Up / Down / Page Up / Down, the box from `MinLines` to
+`MaxLines` lines, then scrolled. A view's `RequestRectangle` asks a
+ScrollView around it to scroll the rectangle in sight; the window does it
+for the focused view (`RequestVisible`: a TextField's caret line) after
+each layout, so it stays above the soft keyboard. While a view that
+`WantsKeyboard` has the focus the window shows its `Keyboard` at the
+bottom (letters with Shift (held, or tapped twice quickly: caps lock,
+"CAPS", until tapped again; `HoldKey`), a page of digits and signs, Del
+(held: it repeats, `RepeatKey`), Enter; it slides in) and lays the tree
+out above it (`Window.SoftKeyboard` false: none, `KeyboardShown`). The
+keyboard edits the focused view's text through its `InputConnection`
+(Android's; `View.OnCreateInputConnection`, a TextField's itself, null for
+a password: keys then): the word being typed (letters, digits, `'`, `_`)
+is composed (`SetComposingText`: underlined in the field, replaced as it
+grows, Del takes from it), a space, a sign or Enter finishes it
+(`FinishComposingText`) and goes as a key; anything else that edits the
+text or moves the caret (a key from elsewhere, a touch, a handle, Cut /
+Paste, `Text`, the focus going) ends the composing, the word left as it
+is, and tells the window (`Window.InputChanged`). A strip over the keys
+shows the word and up to two words that begin with it among those the
+keyboard learned (words it finished, the field's text before the caret as
+it gets the keyboard; for the window's life, the newest first, capitals
+typed capitals shown): a tap commits it (`CommitText`) with a space after.
+`Enabled` false: a view takes no taps or keys and shows at
+`View.DisabledAlpha` (0.38) of its alpha (its node's).
+
+## Snackbar
+
+Material's (`examples/errors`): `Snackbar.Make(view, text,
+duration).SetAction(text, onClick).Show()`: a dark box at the bottom of
+the window `view` is in (over the content, above the soft keyboard, at
+most `Snackbar.MaxWidth` wide, centered), a line or two of text and at
+most one action; it comes up and fades in and goes after `Duration`
+(`Snackbar.Short` 1.5 s, `Long` 2.75 s, `Indefinite`: on `Dismiss()` or
+its action); one at a time in a window (a new one takes the place of the
+one showing; `Window.ShownSnackbar`), `OnDismissed`. As Android's it isn't
+a view: it shows one (`View`, a `SnackbarView`). The system's notices come
+as `Input.Notice` (what -7, the text, arg its kind): a `Window` shows
+`NoticeText` as a snackbar and `NoticeError` (a title, a line, the reason)
+as an error dialog: when an app stops by a fault or an exception no one
+catches, the app in front then shows `Dialog.Error(<label> has stopped,
+<the reason>)`.
+
+## Dialog
+
+Android's AlertDialog (`examples/dialogs`): `new Dialog(view, title,
+message, content)` with `SetPositiveButton(text, onClick)` /
+`SetNegativeButton` / `SetNeutralButton` (each dismisses it after its
+`DialogHandler`), `Show()`, `Dismiss()`, `Cancel()`: a card in the middle
+of the window over a scrim that dims it and takes its touches (above the
+soft keyboard; dialogs over dialogs). The user cancels it by a tap on the
+scrim or Escape: `Cancelable` false stops both, `CanceledOnTouchOutside`
+false only the tap, `ShouldCancel` (a `CancelHandler` returning bool) may
+refuse each time (unsaved changes: it can ask in a second dialog and
+`Cancel()` from there); a refused cancel makes the card pulse. `OnCancel`,
+`OnDismiss`. While it shows, the keys are its (the focus leaves the
+content and comes back after; Tab among its views; the window's `Handler`
+gets none); `Window.TopDialog`. As Android's it isn't a view: it shows one
+(`View`, a `DialogView`). The standard ones have an icon over a centered
+title (`DialogIcon`: `Error` a white cross on red, `Warning` a ! on an
+amber triangle, `Info` an i on blue, `Success` a check on green,
+`Question` a ? on indigo; `icon:` / `Icon` on any dialog):
+`Dialog.Error(view, title, message)`, `Warning`, `Info`, `Success` (with
+an OK) and `Dialog.Ask(view, title, message, yes, onYes, no)`; shown by
+`Show()`.
+
+## Gestures
+
+`examples/gestures`. `GestureDetector(child, onTap, onDoubleTap,
+onLongPress, onScale)` (Flutter's GestureDetector, Android's
+GestureDetector and ScaleGestureDetector) wraps a child that gets its
+touches as ever while it watches them: a tap (lifted within the slop; with
+`OnDoubleTap` set it waits `Gesture.DoubleTapTimeout`, 300 ms, for a
+second), a double tap (a second tap 40-300 ms after the first, within 100
+px), a long press (held still `Gesture.LongPressTimeout`, 500 ms: the
+child's touch is cancelled, the touch claimed), a scale (`OnScaleStart`,
+`OnScale(scale, focalX, focalY)`: the span between two fingers over the
+first, `OnScaleEnd`). `X` / `Y` say where during a handler. A view inside
+that claims the touch keeps it. Fingers past the first: the `Window` gives
+them, while the first is down, to `View.DispatchPointer(action, finger, x,
+y)` down the first finger's path (a group asks the child the first finger
+is on, then its own `OnPointer`), as Android's pointer down / up.
+
+## Controls and pictures
+
+`examples/widgets`. `CheckBox(text, value, onChanged, size, padding,
+color)`, `Switch(...)` the same and `RadioButton(text, group, value, size,
+padding, color)` are `CompoundButton`s (a `TextView` with a mark before
+its text: `Checked`, `OnChanged`, a `CheckHandler`: `void (bool value)`,
+called whenever `Checked` changes, `Color`, `Toggle()`; a mark of one's
+own overrides `DrawMark(canvas, x, y, width, height)` and `MarkWidth()`).
+A `RadioGroup(value, onChanged)` is the choice among the buttons made with
+it (not a view): `Value` is the chosen button's value, `OnChanged` a
+`SelectHandler`: `void (int value)`. `Slider(value, min, max, onChanged,
+steps, thumb, color)`: `Value` (`OnChanged`, a `ValueHandler`: `void
+(float value)`), `SetRange(min, max)`, `Dragging`; a tap puts the thumb
+there, a finger past the touch slop sideways drags it and claims the touch
+(inside a `ScrollView` the list then stays; a scroll that starts first
+leaves the value). `ProgressBar(value, height, color, trackColor)`:
+`Value` 0 .. 1. `Divider(thickness, color, indent, vertical)`.
+`ImageView(image, fit, width, height)` (`Source`, `Fitting`) shows an
+`Image` by a `Fit` (Flutter's `BoxFit`: `Contain`, the default, `Cover`,
+`Fill`, `None`, `ScaleDown`), as large as the picture or as `width` /
+`height` say (one given: the other by the picture's shape), smaller with
+its shape kept where there is less room.
+
+## Animation
+
+`lib/Animation.fr`, `examples/animation`. A view is moved, sized, turned
+and faded without drawing it again, by properties of its render node
+(Android's view properties): `TranslationX` / `TranslationY` (pixels from
+its place in the layout; alone, to the nearest pixel), `ScaleX` /
+`ScaleY`, `Rotation` (degrees clockwise) about the pivot (`PivotX` /
+`PivotY`, -1 .. 1 across the box, 0 the middle), `Alpha` (0 .. 1: times
+the alpha of each thing it draws, no layer, so where two overlap the one
+under shows through), all with what is inside it. The layout doesn't know
+(the box stays, and a parent still cuts its children to its own box);
+touches do: a view is hit where it is drawn (`Contains`, `LocalX`,
+`LocalY`). `view.FadeTo(alpha, duration, curve, onEnd)`, `SlideTo(x, y,
+...)`, `ScaleTo(scale, ...)`, `RotateTo(degrees, ...)` animate them from
+what they are (300 ms, `Curves.FastOutSlowIn` unless given) and return the
+`Animator`; a new one of a kind takes over from the last. `Animator(from,
+to, duration, onUpdate, curve, delay, repeat, reverse, onEnd)` (Android's
+`ValueAnimator`) is any value over time: `Start()` (returns it),
+`Cancel()` (stops where it is, no `OnEnd`), `End()` (to its end at once),
+`Running`, `Value`; `OnUpdate` (a `ValueHandler`) gets each frame's value,
+the last one `To`; `Repeat` more runs (-1: until cancelled), with
+`Reverse` every other one back. A running animator keeps the looper busy,
+so the app alive. `Curve.At(t)` takes time 0 .. 1 to progress (Flutter's
+curves, the same numbers): `Curves.Linear`, `Ease`, `EaseIn`, `EaseOut`,
+`EaseInOut`, `FastOutSlowIn`, `Decelerate`, `Accelerate`, `Overshoot`,
+`Anticipate`, `BounceOut`, `BounceIn`, `ElasticOut`; `new Cubic(x1, y1,
+x2, y2)` (CSS's cubic-bezier), `Bounce`, `Elastic(period)`,
+`Flipped(curve)`, or a subclass. `Animator.MixColor(from, to, t)` is a
+color between two. Frames: `Looper.PostFrame(action)` runs with the next
+frame's work (Android's `Choreographer`): everything posted until then
+together, a frame's time (16.7 ms; on the board the display's, at its
+vsync) after the last such turn, before the window draws; none while the
+app's window isn't on the screen (what was posted runs when it is again);
+a step posts itself again from there (`ScrollView`'s fling does). In the
+widgets: a `Switch`'s thumb slides, `ProgressBar.AnimateTo(value,
+duration)`, `ProgressBar.Indeterminate`; a `CompoundButton` subclass hears
+of a change in `CheckedChanged()`. `Math.Sin` / `Cos` (radians),
+`Math.Pi`, `Math.Floor`.

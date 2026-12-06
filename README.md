@@ -24,7 +24,8 @@ underneath:
 
 The design, the mapping to Android and the progress are in
 [docs/plan.md](docs/plan.md). The language is described in
-[docs/language.md](docs/language.md), the bytecode in
+[docs/language.md](docs/language.md), the framework's APIs in
+[docs/framework.md](docs/framework.md), the bytecode in
 [docs/bytecode.md](docs/bytecode.md), and the planned ARM compiler in
 [docs/aot.md](docs/aot.md).
 How the device boots and runs, layer by layer, from the power key to a

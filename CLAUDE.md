@@ -12,6 +12,10 @@ Working branch: `main`.
 
 - `docs/plan.md` — decisions, Android mapping, phases, progress.
 - `docs/language.md` — the language: what is implemented, what is next.
+- `docs/framework.md` — the framework's APIs (`lib/*.fr`): the looper,
+  processes, services, the screen, sound, HTTP, views.
+- `docs/how-it-works.md` (Turkish: `docs/nasil-calisir.md`) — the boot
+  chain and the system at run time, layer by layer.
 - `docs/bytecode.md` — module format and instruction set.
 - `docs/aot.md` — compiling to ARM on the device: design, steps.
 - Reference implementation for the platform (BSP, HAL, display lists, GPU
@@ -549,5 +553,6 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   fault location, instruction count and heap: keep it that way.
 - Natives are resolved by the class's full name (`Ferrite.Debug` + `Print`).
 - A language change: `docs/language.md` and a test in `crates/cc/tests/lang.rs`.
+- A framework API added or changed: `docs/framework.md`.
 - Toolchain is pinned in `rust-toolchain.toml` (same nightly as ferrite-ui-xl).
 - Don't link GPL code into the firmware.
