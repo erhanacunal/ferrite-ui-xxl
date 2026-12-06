@@ -391,5 +391,15 @@ Because nothing moves under compiled code, these need no new GC support:
   cycles, an instance one 57, a virtual one 101-108. The tablet's A9
   counts, compiled: 76 / 79 / 95 cycles for 87 / 92 / 108 instructions,
   no branch mispredicted, no cache refill, no stall: there the virtual
-  call costs its 16 instructions more and nothing else. The A15's 45
-  cycles more are its own, not seen yet.
+  call costs its 16 instructions more and nothing else.
+- 2026-12-06: the A15's 45 cycles found by taking the virtual call's
+  parts away one at a time (a firmware's experiment bits, cycles each):
+  the loop that zeroed the callee's registers past its arguments (one
+  turn there) cost 40, the receiver's check 9; alignment and where the
+  cache's loads were, nothing. Now the callee zeroes its own (`called`:
+  the code's start, its way in for a compiled call: stores, it knows how
+  many), the caller only writes the arguments. That way in also loads
+  what pc 0 assumes when it is a loop's head (`while (true)` with no
+  local before it): entering there with nothing held read whatever the
+  registers had (a lang test now). On the phone a virtual call 107 -> 65
+  cycles (90 -> 53 ns), an instance one 57.

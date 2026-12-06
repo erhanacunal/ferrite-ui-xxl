@@ -189,7 +189,9 @@ Working branch: `main`.
   again for it, `ROUNDS`; other ways through a `fixup`), a resume's way
   in (`pad`) loading them; a compiled call's frame keeps where its
   return goes on (`Frame::back`: the value in r0), a `call.virt` /
-  `call.iface` its last class's target and code (`sites`); every uncommon case an exit to
+  `call.iface` its last class's target and code (`sites`); a callee's code
+  starts with its way in for a compiled call (`called`: its registers
+  past the arguments zeroed); every uncommon case an exit to
   `step`; the loops compiled as
   they first run, what compiled code calls as it first calls it, into a
   host's `CodeMem` (`user/rt`'s `code.rs`, setting `vm.aot`); feature

@@ -534,6 +534,26 @@ fn a_virtual_call_site_meeting_several_classes() {
 }
 
 #[test]
+fn a_called_method_whose_first_instruction_is_a_loop_head() {
+    // `Spin`'s loop starts at pc 0 (its back edge's way there holds `n` in a register):
+    // a compiled call enters there with nothing held; `Fill`'s registers past its
+    // arguments start zeroed (a reference null) whoever calls it
+    let out = run("
+        class Box { public int v; }
+        class Program {
+            static int Spin(int n) { while (true) { n = n + 3; if (n > 100) { return n; } } }
+            static int Fill(int a) { Box b; int k; if (a > 1000) { b = new Box(); k = 5; } else { b = null; k = 0; } return b == null ? k + a : -1; }
+            void Main() {
+                int sum = 0;
+                for (int i = 0; i < 40; i++) { sum = sum + Spin(i) + Fill(i); }
+                Debug.Print(sum);
+            }
+        }");
+    let spin: i32 = (0..40).map(|i| { let mut n = i; loop { n += 3; if n > 100 { break n; } } }).sum();
+    assert_eq!(out, vec![spin + (0..40).sum::<i32>()]);
+}
+
+#[test]
 fn static_methods_and_recursion() {
     let out = run("
         class MathX { public static int Fact(int n) { return n <= 1 ? 1 : n * Fact(n - 1); } }

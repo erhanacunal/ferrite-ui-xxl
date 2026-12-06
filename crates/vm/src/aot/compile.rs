@@ -228,7 +228,11 @@ pub fn takes_all(code: &[u8]) -> bool {
 
 /// Method code `code` compiled, or `None` when it has an opcode the compiler doesn't take.
 /// `method`: its index (a helper's argument); `callee(m)`: whether method `m` has no receiver
-/// (a call to another checks it isn't null), and its register count. `caches`: the address
+/// (a call to another checks it isn't null), its register count and its parameters'.
+///
+/// The code starts with its way in for a compiled call (`Ctx::entries`): its registers past
+/// the arguments zeroed (the caller leaves them), then what its first instruction assumes
+/// loaded; a resume enters at its pc's entry (`Code::resume`) instead. `caches`: the address
 /// of `sites(code)` sets of four words, each the class last seen at a `call.virt` /
 /// `call.iface` (in order), its target, the target's code and register count, the class
 /// `u32::MAX` at first; the code reads and writes them.
@@ -243,7 +247,7 @@ pub fn compile(
     code: &[u8],
     method: usize,
     opts: Options,
-    callee: &dyn Fn(usize) -> (bool, u32),
+    callee: &dyn Fn(usize) -> (bool, u32, u32),
     caches: u32,
 ) -> Option<Code> {
     // the instruction starts (the loader checked the code: whole, its branch targets starts)
@@ -263,6 +267,7 @@ pub fn compile(
         .collect();
     for round in 1..=ROUNDS {
         let mut c = Compiler::new(code, method, opts, callee, caches, &entry, &starts);
+        c.called();
         for &pc in &starts {
             c.start(pc, joins[pc]);
             c.instruction(pc);
@@ -413,7 +418,7 @@ struct Compiler<'a> {
     code: &'a [u8],
     method: usize,
     opts: Options,
-    callee: &'a dyn Fn(usize) -> (bool, u32),
+    callee: &'a dyn Fn(usize) -> (bool, u32, u32),
     /// the next `call.virt` / `call.iface`'s cache (`compile`'s `caches`)
     cache: u32,
     /// the method's exits that don't depend on where
@@ -450,7 +455,7 @@ impl<'a> Compiler<'a> {
         code: &'a [u8],
         method: usize,
         opts: Options,
-        callee: &'a dyn Fn(usize) -> (bool, u32),
+        callee: &'a dyn Fn(usize) -> (bool, u32, u32),
         cache: u32,
         entry: &'a [Option<State>],
         starts: &[usize],
@@ -1310,7 +1315,7 @@ impl<'a> Compiler<'a> {
         let mut regs = None;
         let mut in_r10 = false;
         if o == op::CALL {
-            let (is_static, n) = (self.callee)(method);
+            let (is_static, n, _) = (self.callee)(method);
             if !is_static && argc > 0 {
                 self.ld(R0, pc, 5);
                 self.a.cmp(R0, Op2::Imm(0));
@@ -1399,33 +1404,12 @@ impl<'a> Compiler<'a> {
         self.a.str(R3, R1, FRAME_RET_TO);
         self.a.add(R2, R2, Op2::Imm(1));
         self.a.str(R2, R4, NFRAMES);
-        // its registers: the arguments, the rest zeroed (references null)
+        // its registers: the arguments (the rest its code zeroes: `called`)
         self.a.ldr(R3, R4, REGS);
         self.a.add(R3, R3, Op2::Shifted(R0, Shift::Lsl, 2));
         for i in 0..argc {
             self.ld(R2, pc, 5 + i);
             self.a.str(R2, R3, 4 * i as i32);
-        }
-        self.a.mov(R0, Op2::Imm(0));
-        match regs {
-            Some(n) if n - argc <= 16 => {
-                for i in argc..n {
-                    self.a.str(R0, R3, 4 * i as i32);
-                }
-            }
-            _ => {
-                self.a.ldr(R2, R4, REGS);
-                self.a.add(R10, R2, Op2::Shifted(R10, Shift::Lsl, 2));
-                self.a.add(R2, R3, Op2::Imm(4 * argc as u32));
-                let (zero, zeroed) = (self.a.label(), self.a.label());
-                self.a.bind(zero);
-                self.a.cmp(R2, R10);
-                self.a.b_if(Cond::Hs, zeroed);
-                self.a.str(R0, R2, 0);
-                self.a.add(R2, R2, Op2::Imm(4));
-                self.a.b(zero);
-                self.a.bind(zeroed);
-            }
         }
         self.a.mov(R5, R3);
         // a compiled return comes back right after the jump, its value in r0 (`ret`): the
@@ -1433,6 +1417,34 @@ impl<'a> Compiler<'a> {
         self.a.add(R3, PC, Op2::Imm(4));
         self.a.str(R3, R1, FRAME_BACK);
         self.a.bx(R12);
+    }
+
+    /// The way in for a compiled call (the code's start): the registers past the arguments
+    /// zeroed (references null), as `Vm::enter` does; then the first instruction's code, what
+    /// it assumes loaded (pc 0 a loop's head: `start`'s fixup from nothing held).
+    fn called(&mut self) {
+        let (_, regs, params) = (self.callee)(self.method);
+        let (regs, params) = (regs as usize, params as usize);
+        if regs > params {
+            self.a.mov(R0, Op2::Imm(0));
+            if regs - params <= 32 {
+                for i in params..regs {
+                    self.a.str(R0, R5, 4 * i as i32);
+                }
+            } else {
+                let (zero, zeroed) = (self.a.label(), self.a.label());
+                self.a.add(R1, R5, Op2::Imm(4 * params as u32));
+                self.a.add(R2, R5, Op2::Imm(4 * regs as u32));
+                self.a.bind(zero);
+                self.a.cmp(R1, R2);
+                self.a.b_if(Cond::Hs, zeroed);
+                self.a.str(R0, R1, 0);
+                self.a.add(R1, R1, Op2::Imm(4));
+                self.a.b(zero);
+                self.a.bind(zeroed);
+            }
+        }
+        self.falls = true;
     }
 
     /// Method r11's code into r12; none yet: compiled now (none at all, a native: `slow`).
