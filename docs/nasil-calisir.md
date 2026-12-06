@@ -1,5 +1,7 @@
 # ferrite-ui-xxl nasıl çalışır
 
+> English: [how-it-works.md](how-it-works.md).
+
 Bu doküman cihaz açıldığı andan bir uygulamanın ekrana kare çizdiği ana
 kadar olan her şeyi sırayla anlatır: önce ne olur, sonra ne olur, en
 sonunda ne olur. Ayrıntılar kaynak kodda ve [plan.md](plan.md)'de, burada

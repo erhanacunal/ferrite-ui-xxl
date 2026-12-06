@@ -27,8 +27,9 @@ The design, the mapping to Android and the progress are in
 [docs/language.md](docs/language.md), the bytecode in
 [docs/bytecode.md](docs/bytecode.md), and the planned ARM compiler in
 [docs/aot.md](docs/aot.md).
-How the device boots and runs, layer by layer (in Turkish), is in
-[docs/nasil-calisir.md](docs/nasil-calisir.md).
+How the device boots and runs, layer by layer, from the power key to a
+frame, is in [docs/how-it-works.md](docs/how-it-works.md) (Turkish:
+[docs/nasil-calisir.md](docs/nasil-calisir.md)).
 
 ferrite-ui-xxl is a redesign of
 [ferrite-ui-xl](https://github.com/erhanacunal/ferrite-ui-xl). It reuses xl's
