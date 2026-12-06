@@ -1,0 +1,156 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1090" viewBox="0 0 1000 1090" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#444"/>
+    </marker>
+  </defs>
+  <rect width="1000" height="1090" fill="#ffffff"/>
+  <text x="500" y="34" text-anchor="middle" font-size="21" font-weight="700" fill="#1a1a1a">ferrite-ui-xxl: güç düğmesinden uygulamaya katmanlar</text>
+  <text x="500" y="56" text-anchor="middle" font-size="13" fill="#555">Yukarıdan aşağıya açılış sırası; her katman bir sonrakini belleğe yükleyip ona atlar</text>
+
+  <!-- 1 Boot ROM -->
+  <rect x="40" y="72" width="920" height="62" rx="8" fill="#eceff1" stroke="#90a4ae"/>
+  <text x="60" y="100" font-size="16" font-weight="700" fill="#263238">① Boot ROM (iROM)</text>
+  <text x="60" y="120" font-size="12" fill="#546e7a">çipin içinde, değişmez</text>
+  <text x="330" y="98" font-size="13" fill="#263238">Güç gelince CPU0 buradan başlar. eMMC'nin boot bölgesinden BL1'i okur,</text>
+  <text x="330" y="117" font-size="13" fill="#263238">imzasını doğrular ve çalıştırır. Diğer üç çekirdek bekler.</text>
+  <line x1="500" y1="134" x2="500" y2="150" stroke="#444" stroke-width="2" marker-end="url(#a)"/>
+
+  <!-- 2 BL1 BL2 -->
+  <rect x="40" y="152" width="920" height="62" rx="8" fill="#eceff1" stroke="#90a4ae"/>
+  <text x="60" y="180" font-size="16" font-weight="700" fill="#263238">② BL1 + BL2</text>
+  <text x="60" y="200" font-size="12" fill="#546e7a">Samsung'un, imzalı</text>
+  <text x="330" y="178" font-size="13" fill="#263238">DRAM denetleyicisini ve saatleri kurar (1 GiB / 2 GiB RAM 0x4000_0000'dan),</text>
+  <text x="330" y="197" font-size="13" fill="#263238">güvenli dünyayı (TrustZone) kurar, önyükleyiciyi DRAM'e yükler.</text>
+  <line x1="500" y1="214" x2="500" y2="230" stroke="#444" stroke-width="2" marker-end="url(#a)"/>
+
+  <!-- 3 U-Boot / SBOOT -->
+  <rect x="40" y="232" width="452" height="78" rx="8" fill="#fff3e0" stroke="#ffb74d"/>
+  <text x="60" y="258" font-size="16" font-weight="700" fill="#4e342e">③ U-Boot  (tablet, "Willow #")</text>
+  <text x="60" y="279" font-size="12.5" fill="#5d4037">İmzalı, kaynağı yok. BOOT bölümünü (≈10 MiB)</text>
+  <text x="60" y="297" font-size="12.5" fill="#5d4037">0x4000_8000'e okur, bootm: zImage gibi başlatır.</text>
+  <rect x="508" y="232" width="452" height="78" rx="8" fill="#fff3e0" stroke="#ffb74d"/>
+  <text x="528" y="258" font-size="16" font-weight="700" fill="#4e342e">③ SBOOT  (telefon, Galaxy S4)</text>
+  <text x="528" y="279" font-size="12.5" fill="#5d4037">Samsung'un önyükleyicisi; indirme modu (Odin) onun.</text>
+  <text x="528" y="297" font-size="12.5" fill="#5d4037">BOOT bölümündeki çekirdeği 0x4000_8000'de başlatır.</text>
+  <line x1="500" y1="310" x2="500" y2="326" stroke="#444" stroke-width="2" marker-end="url(#a)"/>
+
+  <!-- 4 uart_boot -->
+  <rect x="40" y="328" width="920" height="86" rx="8" fill="#e0f2f1" stroke="#4db6ac"/>
+  <text x="60" y="356" font-size="16" font-weight="700" fill="#004d40">④ uart_boot</text>
+  <text x="60" y="376" font-size="12" fill="#00695c">BOOT bölümünde (Linux'un yerinde)</text>
+  <text x="60" y="394" font-size="12" fill="#00695c">HAL deposunda, bizim</text>
+  <text x="330" y="354" font-size="13" fill="#004d40">3 s yalnız UART dinler → WiFi'ye bağlanır, HTTP'de 5 s bekler (POST /boot, /save).</text>
+  <text x="330" y="373" font-size="13" fill="#004d40">Kimse bir şey göndermezse USERDATA'dan ferrite/ferrite.bin'i okur, CRC'sini sınar,</text>
+  <text x="330" y="392" font-size="13" fill="#004d40">0x5000_0000'a koyar, WiFi'yi ve MMU'yu kapatıp oraya atlar. Bozuksa beklemeye devam eder.</text>
+  <line x1="500" y1="414" x2="500" y2="430" stroke="#444" stroke-width="2" marker-end="url(#a)"/>
+
+  <!-- 5 ferrite.bin -->
+  <rect x="40" y="432" width="920" height="560" rx="10" fill="#e8eaf6" stroke="#5c6bc0" stroke-width="2"/>
+  <text x="60" y="460" font-size="17" font-weight="700" fill="#1a237e">⑤ ferrite.bin: ferrite-ui-xxl'in kendisi (çekirdek + çalışma zamanı + framework)</text>
+  <text x="60" y="480" font-size="12.5" fill="#3949ab">Kendini 0x4000_8000'e taşır; MMU, L2, heap, depolama, ekran, ağ… sonra üç çekirdeği ve ilk süreçleri başlatır.</text>
+
+  <!-- user mode band -->
+  <rect x="52" y="492" width="896" height="160" rx="8" fill="#f3e5f5" stroke="#ab47bc"/>
+  <text x="66" y="511" font-size="13.5" font-weight="700" fill="#4a148c">Kullanıcı modu (USR): her süreç kendi adres alanında, 0x2000_0000–0x4000_0000</text>
+
+  <g font-size="12">
+    <!-- zygote -->
+    <rect x="62" y="520" width="208" height="124" rx="6" fill="#ffffff" stroke="#ce93d8"/>
+    <text x="166" y="537" text-anchor="middle" font-weight="700" fill="#4a148c">zygote (pid 0)</text>
+    <rect x="70" y="545" width="192" height="20" rx="3" fill="#f5f5f5" stroke="#e0e0e0"/>
+    <text x="166" y="559" text-anchor="middle" fill="#9e9e9e">uygulama yok: donmuş bekler</text>
+    <rect x="70" y="569" width="192" height="20" rx="3" fill="#ede7f6"/>
+    <text x="166" y="583" text-anchor="middle" fill="#311b92">framework (lib/*.fr, Base)</text>
+    <rect x="70" y="593" width="192" height="20" rx="3" fill="#d1c4e9"/>
+    <text x="166" y="607" text-anchor="middle" fill="#311b92">VM + GC (ferrite-vm)</text>
+    <rect x="70" y="617" width="192" height="20" rx="3" fill="#b39ddb"/>
+    <text x="166" y="631" text-anchor="middle" fill="#311b92">ferrite-rt (app_process)</text>
+
+    <!-- status bar -->
+    <rect x="285" y="520" width="208" height="124" rx="6" fill="#ffffff" stroke="#ce93d8"/>
+    <text x="389" y="537" text-anchor="middle" font-weight="700" fill="#4a148c">Durum çubuğu</text>
+    <rect x="293" y="545" width="192" height="20" rx="3" fill="#f8bbd0"/>
+    <text x="389" y="559" text-anchor="middle" fill="#880e4f">examples/statusbar</text>
+    <rect x="293" y="569" width="192" height="20" rx="3" fill="#ede7f6"/>
+    <text x="389" y="583" text-anchor="middle" fill="#311b92">framework</text>
+    <rect x="293" y="593" width="192" height="20" rx="3" fill="#d1c4e9"/>
+    <text x="389" y="607" text-anchor="middle" fill="#311b92">VM + GC</text>
+    <rect x="293" y="617" width="192" height="20" rx="3" fill="#b39ddb"/>
+    <text x="389" y="631" text-anchor="middle" fill="#311b92">ferrite-rt</text>
+
+    <!-- launcher -->
+    <rect x="508" y="520" width="208" height="124" rx="6" fill="#ffffff" stroke="#ce93d8"/>
+    <text x="612" y="537" text-anchor="middle" font-weight="700" fill="#4a148c">Başlatıcı (launcher)</text>
+    <rect x="516" y="545" width="192" height="20" rx="3" fill="#f8bbd0"/>
+    <text x="612" y="559" text-anchor="middle" fill="#880e4f">examples/launcher</text>
+    <rect x="516" y="569" width="192" height="20" rx="3" fill="#ede7f6"/>
+    <text x="612" y="583" text-anchor="middle" fill="#311b92">framework</text>
+    <rect x="516" y="593" width="192" height="20" rx="3" fill="#d1c4e9"/>
+    <text x="612" y="607" text-anchor="middle" fill="#311b92">VM + GC</text>
+    <rect x="516" y="617" width="192" height="20" rx="3" fill="#b39ddb"/>
+    <text x="612" y="631" text-anchor="middle" fill="#311b92">ferrite-rt</text>
+
+    <!-- app -->
+    <rect x="731" y="520" width="208" height="124" rx="6" fill="#ffffff" stroke="#ce93d8"/>
+    <text x="835" y="537" text-anchor="middle" font-weight="700" fill="#4a148c">Uygulama (Settings, …)</text>
+    <rect x="739" y="545" width="192" height="20" rx="3" fill="#f8bbd0"/>
+    <text x="835" y="559" text-anchor="middle" fill="#880e4f">.frx modülü + lib/*.so</text>
+    <rect x="739" y="569" width="192" height="20" rx="3" fill="#ede7f6"/>
+    <text x="835" y="583" text-anchor="middle" fill="#311b92">framework</text>
+    <rect x="739" y="593" width="192" height="20" rx="3" fill="#d1c4e9"/>
+    <text x="835" y="607" text-anchor="middle" fill="#311b92">VM + GC</text>
+    <rect x="739" y="617" width="192" height="20" rx="3" fill="#b39ddb"/>
+    <text x="835" y="631" text-anchor="middle" fill="#311b92">ferrite-rt</text>
+  </g>
+
+  <!-- svc boundary -->
+  <line x1="52" y1="668" x2="948" y2="668" stroke="#5c6bc0" stroke-width="2" stroke-dasharray="8 5"/>
+  <rect x="270" y="657" width="460" height="22" rx="11" fill="#e8eaf6"/>
+  <text x="500" y="673" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1a237e">svc #0 çağrıları: BOOT · MAIL · SHOW · SLEEP · CALL · ZYGOTE …</text>
+
+  <!-- kernel band -->
+  <rect x="52" y="686" width="896" height="210" rx="8" fill="#e3f2fd" stroke="#42a5f5"/>
+  <text x="66" y="705" font-size="13.5" font-weight="700" fill="#0d47a1">Çekirdek (SVC, ayrıcalıklı): embassy yürütücüleri, her çekirdekte bir tane</text>
+  <g font-size="12.3" fill="#0d47a1">
+    <rect x="62" y="714" width="300" height="172" rx="6" fill="#ffffff" stroke="#90caf9"/>
+    <text x="212" y="733" text-anchor="middle" font-weight="700" font-size="13.5">CPU0: sistem</text>
+    <text x="74" y="755">• Ekran: pencere yöneticisi (ferrite_wm)</text>
+    <text x="74" y="774">• GPU oynatıcı (Mali-400 / SGX544)</text>
+    <text x="74" y="793">• FIMD pencereleri, vsync = kare saati</text>
+    <text x="74" y="812">• Dokunma, düğmeler, konsol tuşları</text>
+    <text x="74" y="831">• Ses karıştırıcı, pil, saat</text>
+    <text x="74" y="850">• Ayarlar, bekleme (standby)</text>
+    <text x="74" y="869">• Yeniden başlatma isteği</text>
+
+    <rect x="377" y="714" width="280" height="172" rx="6" fill="#ffffff" stroke="#90caf9"/>
+    <text x="517" y="733" text-anchor="middle" font-weight="700" font-size="13.5">CPU1 – CPU2: süreçler</text>
+    <text x="389" y="755">• Süreç tablosu, posta kutuları</text>
+    <text x="389" y="774">• Sayfa tabloları, ASID, W^X</text>
+    <text x="389" y="793">• 5 ms dilim, 2 ms tik, ANR (5 s)</text>
+    <text x="389" y="812">• Zygote kopyası (yazınca kopyala)</text>
+    <text x="389" y="831">• Binder, paylaşılan bellek</text>
+    <text x="389" y="850">• Çağrılar: izinler, dosyalar</text>
+    <text x="389" y="869">• Kareleri çözme (gfx::wire)</text>
+
+    <rect x="672" y="714" width="266" height="172" rx="6" fill="#ffffff" stroke="#90caf9"/>
+    <text x="805" y="733" text-anchor="middle" font-weight="700" font-size="13.5">CPU3: ağ</text>
+    <text x="684" y="755">• WiFi (BCM4334 / BCM4335)</text>
+    <text x="684" y="774">• embassy-net: TCP/IP, DHCP</text>
+    <text x="684" y="793">• DNS, SNTP (saat)</text>
+    <text x="684" y="812">• HTTP API (fr run, ps, …)</text>
+    <text x="684" y="831">• PUT /api/firmware</text>
+    <text x="684" y="850">• Süreçlerin TCP bağlantıları</text>
+  </g>
+
+  <!-- shared + HAL -->
+  <rect x="52" y="904" width="896" height="34" rx="6" fill="#ffffff" stroke="#7986cb"/>
+  <text x="500" y="926" text-anchor="middle" font-size="12.5" fill="#1a237e">Ortak: USERDATA ext4 (xxl/, ferrite/, system/) · paketler (apps) · framework imajı · heap · log halkası · SpinLock / atomikler</text>
+  <rect x="52" y="946" width="896" height="34" rx="6" fill="#c5cae9" stroke="#7986cb"/>
+  <text x="500" y="968" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1a237e">HAL: exynos_4412_rs / exynos_5410_rs: başlangıç (startup.s), MMU, GIC, MCT, SMP, sürücüler, user</text>
+
+  <!-- hardware -->
+  <rect x="40" y="1004" width="920" height="66" rx="8" fill="#37474f"/>
+  <text x="500" y="1030" text-anchor="middle" font-size="15" font-weight="700" fill="#ffffff">Donanım</text>
+  <text x="500" y="1052" text-anchor="middle" font-size="12.5" fill="#eceff1">Exynos 4412 (4 × Cortex-A9, Mali-400) · Exynos 5410 (4 × Cortex-A15, SGX544) · DRAM · eMMC · panel · dokunma · WiFi · ses · PMIC</text>
+</svg>
