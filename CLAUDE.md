@@ -182,7 +182,8 @@ Working branch: `main`.
   helper's (`aot::helper`: allocations, strings, as `tc`'s handlers) or
   `step`'s; calls and returns in the code, frames in `Vm::frames` in
   place; frame registers' values and checked objects' blocks kept in
-  registers (`POOL`, `Fact`; written back only where the frame is read:
+  registers (`POOL`, `Fact`; floats in s2-s15, `Fact::Float`; written
+  back only where the frame is read:
   an exit, a helper, a call, `State::dirty`), across branches too (a
   target assumes what its furthest-down way holds, the method compiled
   again for it, `ROUNDS`; other ways through a `fixup`), a resume's way

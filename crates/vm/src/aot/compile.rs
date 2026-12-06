@@ -15,12 +15,15 @@
 //! has none, or (`DONE`) at `Vm::depth`. So the frames stay the truth for everything else.
 //!
 //! Registers: r4 `Ctx`, r5 the frame's registers, r9 the budget left (a counting build);
-//! r6-r8, r10, r11, lr what the code knows at that point (`POOL`, `Fact`: frame registers'
-//! values, written through, and objects' blocks, checked: an operand used again isn't
-//! loaded again, an array's handle isn't checked again), from a branch's target on (it holds
-//! nothing there) until a call, a helper's or `step`'s; r0-r3, r12, s0, s1 scratch. Where
-//! the code is entered again (a resume) it has a way in that loads what it holds there
-//! (`pad`): the frame stays the truth, so nothing is written back where it leaves.
+//! r6-r8, r10, r11, lr (r9 too where it isn't the budget) and s2-s15 (floats) what the code
+//! knows at that point (`POOL`, `Fact`): frame registers' values, and objects' blocks once
+//! checked, so an operand used again isn't loaded again and an array's handle isn't checked
+//! again; r0-r3, r12, s0, s1 scratch. A value made stays in its register (`State::dirty`)
+//! until it is given up, the code leaves for `step` (each exit writes back what is behind
+//! there), or it calls out (a helper, a call: `flush`, then nothing is held). Across a
+//! branch the target assumes what its furthest-down way holds (`compile`'s rounds), other
+//! ways going through a `fixup`; where the code is entered again (a resume) a way in loads
+//! what it holds there (`pad`).
 
 use super::asm::*;
 use alloc::vec;
@@ -315,6 +318,16 @@ fn roles(code: &[u8], pc: usize) -> ([Option<u8>; 3], Option<u8>, Option<u8>) {
 const POOL: [Reg; 7] = [R6, R7, R8, R10, R11, LR, R9];
 const COUNTING_POOL: usize = 6;
 
+/// After `POOL`'s, the slots of s2-s15 (caller-saved: the stub keeps none of them, and
+/// nothing is held across what calls out): floats made and read as floats.
+const FLOATS: usize = 14;
+const HELD: usize = POOL.len() + FLOATS;
+
+/// Slot `i`'s VFP register (`i` past `POOL`).
+fn sreg(i: usize) -> SReg {
+    SReg((2 + i - POOL.len()) as u8)
+}
+
 /// What a register of `POOL` holds, as of the instruction being compiled.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Fact {
@@ -325,15 +338,18 @@ enum Fact {
     /// `true`: a word array's (`ARRAY_PRIM` / `ARRAY_REF`). Until `v` is written or the
     /// heap may move: a helper's call, `step`'s, a call.
     Block(u8, bool),
+    /// the frame's register `v` as a float, in a VFP register (as `Value`)
+    Float(u8),
 }
 
 #[derive(Clone, Default, Debug)]
 struct State {
-    facts: [Option<Fact>; POOL.len()],
-    /// (bits) a `Value` the frame doesn't have yet
-    dirty: u8,
+    facts: [Option<Fact>; HELD],
+    /// (bits) a `Value` or `Float` the frame doesn't have yet (one place at most: the
+    /// others a copy)
+    dirty: u32,
     /// when each was last used (the one to give up: the oldest)
-    used: [u32; POOL.len()],
+    used: [u32; HELD],
 }
 
 impl State {
@@ -358,14 +374,14 @@ impl State {
         self.facts == other.facts && self.dirty == other.dirty
     }
 
-    /// The registers whose values the frame doesn't have yet, and where they go.
-    fn behind(&self) -> Vec<(Reg, u8)> {
+    /// The slots whose values the frame doesn't have yet, and where they go.
+    fn behind(&self) -> Vec<(usize, u8)> {
         let mut v = Vec::new();
         for (i, f) in self.facts.iter().enumerate() {
             if self.dirty & 1 << i != 0
-                && let Some(Fact::Value(r)) = *f
+                && let Some(Fact::Value(r) | Fact::Float(r)) = *f
             {
-                v.push((POOL[i], r));
+                v.push((i, r));
             }
         }
         v
@@ -373,7 +389,7 @@ impl State {
 }
 
 /// An exit: the instruction, why, the values it writes back first, its label.
-type Exit = (usize, u32, Vec<(Reg, u8)>, Label);
+type Exit = (usize, u32, Vec<(usize, u8)>, Label);
 
 struct Compiler<'a> {
     a: Asm,
@@ -391,7 +407,7 @@ struct Compiler<'a> {
     /// what `POOL` holds now; the registers of it the instruction uses (bits)
     held: State,
     tick: u32,
-    locked: u8,
+    locked: u32,
     /// how many of `POOL` (r9 the budget's when counting)
     pool: usize,
     /// what it holds at each start
@@ -475,7 +491,7 @@ impl<'a> Compiler<'a> {
         };
         let to = self.entry[t].as_ref().expect("a branch's target");
         let held = &self.held;
-        (0..POOL.len()).all(|i| {
+        (0..HELD).all(|i| {
             let same = to.facts[i] == held.facts[i];
             // what it assumes is there; what is behind, it knows is
             (to.facts[i].is_none() || same) && (held.dirty & 1 << i == 0 || same && to.dirty & 1 << i != 0)
@@ -492,12 +508,12 @@ impl<'a> Compiler<'a> {
         let mut back = Vec::new();
         for (i, f) in from.facts.iter().enumerate() {
             if from.dirty & 1 << i != 0
-                && let Some(Fact::Value(v)) = *f
+                && let Some(f @ (Fact::Value(v) | Fact::Float(v))) = *f
             {
-                if to.facts[i] == Some(Fact::Value(v)) && to.dirty & 1 << i != 0 {
-                    back.push((POOL[i], v));
+                if to.facts[i] == Some(f) && to.dirty & 1 << i != 0 {
+                    back.push((i, v));
                 } else {
-                    self.a.str(POOL[i], R5, 4 * v as i32);
+                    self.store(i, v);
                 }
             }
         }
@@ -519,7 +535,7 @@ impl<'a> Compiler<'a> {
                 continue;
             }
             match f {
-                Fact::Value(v) => self.a.ldr(POOL[i], R5, 4 * v as i32),
+                Fact::Value(v) | Fact::Float(v) => self.load(i, v),
                 Fact::Block(v, words) => match kept.iter().find(|(g, _)| *g == f) {
                     Some(&(_, r)) => self.a.mov(POOL[i], r),
                     None => {
@@ -597,7 +613,7 @@ impl<'a> Compiler<'a> {
         self.exit(pc, SLOW, back)
     }
 
-    fn exit(&mut self, pc: usize, why: u32, back: Vec<(Reg, u8)>) -> Label {
+    fn exit(&mut self, pc: usize, why: u32, back: Vec<(usize, u8)>) -> Label {
         if let Some(e) = self.exits.iter().find(|e| e.0 == pc && e.1 == why && e.2 == back) {
             return e.3;
         }
@@ -609,15 +625,33 @@ impl<'a> Compiler<'a> {
     /// Every value the frame doesn't have written to it (before what reads the frame: a
     /// helper, a call).
     fn flush(&mut self) {
-        for (r, v) in self.held.behind() {
-            self.a.str(r, R5, 4 * v as i32);
+        for (i, v) in self.held.behind() {
+            self.store(i, v);
         }
         self.held.dirty = 0;
     }
 
+    /// Slot `i`'s value written to frame register `v`.
+    fn store(&mut self, i: usize, v: u8) {
+        if i < POOL.len() {
+            self.a.str(POOL[i], R5, 4 * v as i32);
+        } else {
+            self.a.vstr(sreg(i), R5, 4 * v as i32);
+        }
+    }
+
+    /// Frame register `v` into slot `i`.
+    fn load(&mut self, i: usize, v: u8) {
+        if i < POOL.len() {
+            self.a.ldr(POOL[i], R5, 4 * v as i32);
+        } else {
+            self.a.vldr(sreg(i), R5, 4 * v as i32);
+        }
+    }
+
     /// The exit to `step` at `pc` from its way in or a fixup (what it holds can't be had:
     /// `step` does the instruction, as a slow one, if the budget has it), writing `back`.
-    fn fail(&mut self, pc: usize, back: Vec<(Reg, u8)>) -> Label {
+    fn fail(&mut self, pc: usize, back: Vec<(usize, u8)>) -> Label {
         self.exit(pc, FAIL, back)
     }
 
@@ -631,14 +665,14 @@ impl<'a> Compiler<'a> {
 
     /// Nothing held (the frame has every value: `flush`, or an exit wrote them).
     fn forget_all(&mut self) {
-        self.held.facts = [None; POOL.len()];
+        self.held.facts = [None; HELD];
         self.held.dirty = 0;
     }
 
     /// Register `v` written: what was known of it is no longer (nor written back).
     fn forget(&mut self, v: u8) {
         for (i, f) in self.held.facts.iter_mut().enumerate() {
-            if matches!(*f, Some(Fact::Value(w) | Fact::Block(w, _)) if w == v) {
+            if matches!(*f, Some(Fact::Value(w) | Fact::Block(w, _) | Fact::Float(w)) if w == v) {
                 *f = None;
                 self.held.dirty &= !(1 << i);
             }
@@ -650,18 +684,31 @@ impl<'a> Compiler<'a> {
     }
 
     fn use_(&mut self, i: usize) -> Reg {
+        self.lock(i);
+        POOL[i]
+    }
+
+    fn lock(&mut self, i: usize) {
         self.tick += 1;
         self.held.used[i] = self.tick;
         self.locked |= 1 << i;
-        POOL[i]
     }
 
     /// A register of the pool for this instruction: a free one (`home` if it is: what two
     /// ways hold is in the same register more often), else the one whose fact the code
     /// needs again the furthest on (none of it: dead), the oldest of those.
     fn take(&mut self, home: usize) -> usize {
-        let home = home % self.pool;
-        let i = (0..self.pool)
+        self.take_in(0, self.pool, home)
+    }
+
+    /// As `take`, a VFP register's slot.
+    fn ftake(&mut self, home: usize) -> usize {
+        self.take_in(POOL.len(), FLOATS, home)
+    }
+
+    fn take_in(&mut self, first: usize, n: usize, home: usize) -> usize {
+        let home = first + home % n;
+        let i = (first..first + n)
             .filter(|&i| self.locked & 1 << i == 0)
             .min_by_key(|&i| match self.held.facts[i] {
                 None => (false, 0, 0, i != home),
@@ -669,9 +716,9 @@ impl<'a> Compiler<'a> {
             })
             .expect("an instruction uses at most five");
         if self.held.dirty & 1 << i != 0
-            && let Some(Fact::Value(v)) = self.held.facts[i]
+            && let Some(Fact::Value(v) | Fact::Float(v)) = self.held.facts[i]
         {
-            self.a.str(POOL[i], R5, 4 * v as i32);
+            self.store(i, v);
         }
         self.held.facts[i] = None;
         self.held.dirty &= !(1 << i);
@@ -684,7 +731,7 @@ impl<'a> Compiler<'a> {
         match (f, self.next_use(f)) {
             (_, FAR) => FAR,
             (Fact::Block(..), d) => d / 8,
-            (Fact::Value(_), d) => d,
+            (Fact::Value(_) | Fact::Float(_), d) => d,
         }
     }
 
@@ -709,9 +756,11 @@ impl<'a> Compiler<'a> {
             }
             let (reads, block, write) = roles(code, pc);
             match f {
-                Fact::Value(v) if reads.contains(&Some(v)) => return dist,
+                Fact::Value(v) | Fact::Float(v) if reads.contains(&Some(v)) => return dist,
                 Fact::Block(v, _) if block == Some(v) => return dist,
-                Fact::Value(v) | Fact::Block(v, _) if write == Some(v) => return FAR,
+                Fact::Value(v) | Fact::Block(v, _) | Fact::Float(v) if write == Some(v) => {
+                    return FAR;
+                }
                 _ => {}
             }
             if let Some(i) = branch_at(o) {
@@ -737,9 +786,49 @@ impl<'a> Compiler<'a> {
             return self.use_(i);
         }
         let i = self.take(v as usize);
-        self.a.ldr(POOL[i], R5, 4 * v as i32);
+        match self.find(|f| f == Fact::Float(v)) {
+            // (a copy: the frame's, if behind, written back from there)
+            Some(j) => self.a.vmov_from(POOL[i], sreg(j)),
+            None => self.a.ldr(POOL[i], R5, 4 * v as i32),
+        }
         self.held.facts[i] = Some(Fact::Value(v));
         self.use_(i)
+    }
+
+    /// Frame register `v`'s value in a VFP register.
+    fn fget(&mut self, v: u8) -> SReg {
+        if let Some(i) = self.find(|f| f == Fact::Float(v)) {
+            self.lock(i);
+            return sreg(i);
+        }
+        let i = self.ftake(v as usize);
+        match self.find(|f| f == Fact::Value(v)) {
+            Some(j) => self.a.vmov_to(sreg(i), POOL[j]),
+            None => self.a.vldr(sreg(i), R5, 4 * v as i32),
+        }
+        self.held.facts[i] = Some(Fact::Float(v));
+        self.lock(i);
+        sreg(i)
+    }
+
+    /// Float operand `i` of the instruction at `pc`.
+    fn fop(&mut self, pc: usize, i: usize) -> SReg {
+        let v = self.byte(pc, i);
+        self.fget(v)
+    }
+
+    /// As `def`, a float made in a VFP register.
+    fn fdef(&mut self, pc: usize, make: impl FnOnce(&mut Self, SReg)) {
+        let v = self.byte(pc, 1);
+        let i = match self.find(|f| f == Fact::Float(v)) {
+            Some(i) => i,
+            None => self.ftake(v as usize),
+        };
+        self.lock(i);
+        make(self, sreg(i));
+        self.forget(v);
+        self.held.facts[i] = Some(Fact::Float(v));
+        self.held.dirty |= 1 << i;
     }
 
     /// Register operand `i` of the instruction at `pc`'s value.
@@ -821,7 +910,7 @@ impl<'a> Compiler<'a> {
         for (i, f) in state.facts.iter().enumerate() {
             match *f {
                 None => {}
-                Some(Fact::Value(v)) => self.a.ldr(POOL[i], R5, 4 * v as i32),
+                Some(Fact::Value(v) | Fact::Float(v)) => self.load(i, v),
                 Some(Fact::Block(v, words)) => {
                     // (the frame has every value: they are loaded from it)
                     let fail = self.fail(pc, Vec::new());
@@ -879,16 +968,6 @@ impl<'a> Compiler<'a> {
         self.a.cmp(ri, R12);
         self.a.b_if(Cond::Hs, slow);
         self.a.add(R12, b, Op2::Shifted(ri, Shift::Lsl, 2));
-    }
-
-    /// s0 (and s1) from float operands `i` (and `j`).
-    fn floats(&mut self, pc: usize, i: usize, j: Option<usize>) {
-        let r = self.op(pc, i);
-        self.a.vmov_to(S0, r);
-        if let Some(j) = j {
-            let r = self.op(pc, j);
-            self.a.vmov_to(S1, r);
-        }
     }
 
     fn instruction(&mut self, pc: usize) {
@@ -975,18 +1054,17 @@ impl<'a> Compiler<'a> {
                 self.branch(pc, 4, int_cond(o - op::JEQI));
             }
             op::FADD | op::FSUB | op::FMUL | op::FDIV => {
-                self.floats(pc, 2, Some(3));
-                match o {
-                    op::FADD => self.a.vadd(S0, S0, S1),
-                    op::FSUB => self.a.vsub(S0, S0, S1),
-                    op::FMUL => self.a.vmul(S0, S0, S1),
-                    _ => self.a.vdiv(S0, S0, S1),
-                }
-                self.def(pc, |c, d| c.a.vmov_from(d, S0));
+                let (b, c) = (self.fop(pc, 2), self.fop(pc, 3));
+                self.fdef(pc, |s, d| match o {
+                    op::FADD => s.a.vadd(d, b, c),
+                    op::FSUB => s.a.vsub(d, b, c),
+                    op::FMUL => s.a.vmul(d, b, c),
+                    _ => s.a.vdiv(d, b, c),
+                });
             }
             op::FEQ..=op::FGE => {
-                self.floats(pc, 2, Some(3));
-                self.a.vcmp(S0, S1);
+                let (b, c) = (self.fop(pc, 2), self.fop(pc, 3));
+                self.a.vcmp(b, c);
                 self.a.vmrs();
                 // after `vmrs`: unordered (a NaN) is N=0 Z=0 C=1 V=1, so each of these is
                 // false with a NaN but `ne`, as Rust's comparisons
@@ -1004,18 +1082,21 @@ impl<'a> Compiler<'a> {
                 });
             }
             op::FNEG => {
-                // the sign bit, as Rust's `-x`
-                let b = self.op(pc, 2);
-                self.def(pc, |c, d| c.a.eor(d, b, Op2::Imm(0x8000_0000)));
+                // the sign bit, as Rust's `-x` (`vneg` touches nothing else, a NaN's either)
+                let b = self.fop(pc, 2);
+                self.fdef(pc, |c, d| c.a.vneg(d, b));
             }
-            op::I2F | op::F2I => {
-                self.floats(pc, 2, None);
-                if o == op::I2F {
-                    self.a.vcvt_f32_s32(S0, S0);
-                } else {
-                    // toward zero, saturating, NaN 0: Rust's `as`
-                    self.a.vcvt_s32_f32(S0, S0);
-                }
+            op::I2F => {
+                let b = self.op(pc, 2);
+                self.fdef(pc, |c, d| {
+                    c.a.vmov_to(d, b);
+                    c.a.vcvt_f32_s32(d, d);
+                });
+            }
+            op::F2I => {
+                // toward zero, saturating, NaN 0: Rust's `as`
+                let b = self.fop(pc, 2);
+                self.a.vcvt_s32_f32(S0, b);
                 self.def(pc, |c, d| c.a.vmov_from(d, S0));
             }
             op::GETF | op::PUTF => {
@@ -1354,8 +1435,8 @@ impl<'a> Compiler<'a> {
                     self.a.cmp(R9, Op2::Imm(0));
                     self.a.b_if(Cond::Eq, b);
                 }
-                for (r, v) in back {
-                    self.a.str(r, R5, 4 * v as i32);
+                for (i, v) in back {
+                    self.store(i, v);
                 }
                 if why == SLOW && self.opts.count {
                     // `step` counts it (as `tc::out_slow`)

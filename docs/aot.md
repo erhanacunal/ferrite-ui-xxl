@@ -363,3 +363,10 @@ Because nothing moves under compiled code, these need no new GC support:
   for `step` without writing back what it kept. On the phone plasma's
   fill 4.27 -> 3.56 ms a frame (measured with the screen awake: asleep,
   the CPU runs at 200-600 MHz).
+- 2026-12-06: floats held in VFP registers (`Fact::Float`, slots after
+  `POOL`: s2-s15, caller-saved, nothing held across what calls out): a
+  float op reads and makes them there, `fdef` dirty as a core value; an
+  int read of one moves it (`get`), a float read of a core value too
+  (`fget`); `fneg` a `vneg`. The core pool keeps the ints and blocks.
+  On the phone plasma's fill 3.56 -> 2.31 ms a frame (the native's
+  1 ms).
