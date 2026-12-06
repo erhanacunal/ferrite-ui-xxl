@@ -847,6 +847,9 @@ pub struct Vm {
     /// entry goes when the collector frees its object (a frame that draws
     /// it keeps its own reference)
     pub(crate) images: alloc::collections::BTreeMap<u32, alloc::sync::Arc<ferrite_gfx::Image>>,
+    /// an animated GIF's frames (and the one shown) of the `Ferrite.Image`
+    /// objects that hold one, by handle; gone with the image
+    pub(crate) gifs: alloc::collections::BTreeMap<u32, (ferrite_image::Gif, u32)>,
     /// `Ferrite.SharedMemory` objects' regions, by handle (dropped after the collection that
     /// frees one: the host's let go)
     pub(crate) regions: alloc::collections::BTreeMap<u32, memory::Region>,
@@ -1035,6 +1038,7 @@ impl Vm {
             drawing: ferrite_gfx::List::new(),
             shown: None,
             images: alloc::collections::BTreeMap::new(),
+            gifs: alloc::collections::BTreeMap::new(),
             regions: alloc::collections::BTreeMap::new(),
             sql: sql::Sql::default(),
             received: None,
@@ -2249,6 +2253,7 @@ impl Vm {
             handler,
             http,
             images,
+            gifs,
             regions,
             sql,
             sounds,
@@ -2287,6 +2292,7 @@ impl Vm {
         );
         // freed handles are reused only by later allocations
         images.retain(|&h, _| heap.is_live(h));
+        gifs.retain(|&h, _| heap.is_live(h));
         regions.retain(|&h, _| heap.is_live(h));
         sql.swept(|h| heap.is_live(h));
         let system = *system;

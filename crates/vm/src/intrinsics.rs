@@ -138,6 +138,11 @@ pub(crate) enum Op {
     ResourceRead,
     ImageWidth,
     ImageHeight,
+    ImageFrames,
+    ImageDelay,
+    ImageLoops,
+    ImageFrame,
+    ImageShowFrame,
     SoundDecode,
     SoundDecodeBytes,
     SoundTone,
@@ -443,6 +448,11 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     ("Ferrite.Resource", "Read", Op::ResourceRead, &[S], BS),
     (IMAGE, "WidthOf", Op::ImageWidth, &[R], I),
     (IMAGE, "HeightOf", Op::ImageHeight, &[R], I),
+    (IMAGE, "FramesOf", Op::ImageFrames, &[R], I),
+    (IMAGE, "DelayOf", Op::ImageDelay, &[R, I], I),
+    (IMAGE, "LoopsOf", Op::ImageLoops, &[R], I),
+    (IMAGE, "FrameOf", Op::ImageFrame, &[R], I),
+    (IMAGE, "ShowFrameOf", Op::ImageShowFrame, &[R, I], B),
     (SOUND, "Decode", Op::SoundDecode, &[R, S], B),
     (SOUND, "DecodeBytes", Op::SoundDecodeBytes, &[R, BS], B),
     (SOUND, "MakeTone", Op::SoundTone, &[R, I, I], V),
@@ -949,7 +959,18 @@ impl Vm {
                     alloc::sync::Arc::from(self.bytes_of(a(1))?)
                 };
                 let t = self.clock.map(|c| c());
-                let r = ferrite_image::decode(&data);
+                // a GIF: its first frame, the rest kept to be asked for
+                // (one frame only: nothing kept)
+                let mut gif = None;
+                let r = if ferrite_image::is_gif(&data) {
+                    ferrite_image::Gif::new(data.clone()).map(|mut g| {
+                        let img = g.frame(0);
+                        gif = (g.frames() > 1).then_some(g);
+                        img
+                    })
+                } else {
+                    ferrite_image::decode(&data)
+                };
                 if let (Some(c), Some(t), Ok(img)) = (self.clock, t, &r) {
                     let ticks = c().wrapping_sub(t) as u64;
                     self.decoded += 1;
@@ -959,6 +980,9 @@ impl Vm {
                 match r {
                     Ok(img) => {
                         self.images.insert(a(0), alloc::sync::Arc::new(img));
+                        if let Some(g) = gif {
+                            self.gifs.insert(a(0), (g, 0));
+                        }
                         1
                     }
                     Err(_) => 0,
@@ -1075,8 +1099,44 @@ impl Vm {
                 }
                 let px = self.heap.words(a(1)).ok_or(Fault::BadAccess)?.to_vec();
                 let img = ferrite_gfx::Image::new(w as u32, h as u32, px);
-                // (a new picture: a frame drawing it sends its pixels again)
+                // (a new picture: a frame drawing it sends its pixels again;
+                // an animation's frames no longer)
                 self.images.insert(a(0), alloc::sync::Arc::new(img));
+                self.gifs.remove(&a(0));
+                1
+            }
+            Op::ImageFrames | Op::ImageDelay | Op::ImageLoops | Op::ImageFrame | Op::ImageShowFrame
+                if a(0) == 0 =>
+            {
+                return Err(Fault::NullReference);
+            }
+            Op::ImageFrames => match self.gifs.get(&a(0)) {
+                Some((g, _)) => g.frames() as u32,
+                None => self.images.contains_key(&a(0)) as u32,
+            },
+            Op::ImageDelay => {
+                let i = a(1) as i32;
+                match self.gifs.get(&a(0)) {
+                    Some((g, _)) if i >= 0 => g.delay(i as usize),
+                    _ => 0,
+                }
+            }
+            Op::ImageLoops => self.gifs.get(&a(0)).map_or(0, |(g, _)| g.loops()),
+            Op::ImageFrame => self.gifs.get(&a(0)).map_or(0, |&(_, at)| at),
+            Op::ImageShowFrame => {
+                let i = a(1) as i32;
+                let Some((g, at)) = self.gifs.get_mut(&a(0)) else {
+                    return Ok((i == 0 && self.images.contains_key(&a(0))) as u32);
+                };
+                if i < 0 || i as usize >= g.frames() {
+                    return Ok(0);
+                }
+                if *at != i as u32 {
+                    // (a new picture: a frame drawing it sends its pixels)
+                    let img = g.frame(i as usize);
+                    *at = i as u32;
+                    self.images.insert(a(0), alloc::sync::Arc::new(img));
+                }
                 1
             }
             Op::ImageWidth | Op::ImageHeight => {

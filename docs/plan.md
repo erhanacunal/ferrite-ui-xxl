@@ -2755,6 +2755,18 @@ phone follows once the tablet runs it (step 9).
   image's modules as the kernel's VM did when an installed framework
   lacks what they import (`apps::modules_to_run`, checked by name): the
   phone's older installed framework had no `Storage`.
+- 2026-12-06: GIF. `crates/image/src/gif.rs` reads GIF 87a / 89a (no
+  `no_std` GIF crate exists: `gif` needs std; its LZW, `weezl`, doesn't,
+  and is ours to use): the file read through once for its frames (place,
+  delay, disposal, transparent colour, NETSCAPE2.0's loop count), a frame
+  composed when asked for from the last one (going back: from the first),
+  a row of LZW at a time (a frame's box larger than the screen is never
+  kept), interlaced rows, a frame or a file cut short showing what it has
+  as browsers do. `Image.Load` / `FromBytes` take GIFs; an animated one
+  keeps its `Gif` by the image's handle (`Vm::gifs`, swept with the
+  images): `Image.Frame` / `FrameCount` / `FrameDelay` / `LoopCount` /
+  `Duration`; `ImageView` plays it while drawn (`Animating`). Files shows
+  `.gif`; `examples/gif`; lang test `images_animated`.
 
 ## Next steps
 

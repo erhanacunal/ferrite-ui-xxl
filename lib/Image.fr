@@ -1,13 +1,16 @@
 namespace Ferrite;
 
-// A picture: a PNG or JPEG of the app's package (its `res/` directory; a
-// library's too), decoded once, in software, or pixels the app made
-// (`FromPixels`). Draw it with Screen.DrawImage.
+// A picture: a PNG, JPEG or GIF of the app's package (its `res/`
+// directory; a library's too), decoded once, in software, or pixels the
+// app made (`FromPixels`). Draw it with Screen.DrawImage.
+// An animated GIF shows one frame at a time (Android's
+// AnimatedImageDrawable): `Frame` picks it, `FrameCount`, `FrameDelay` and
+// `LoopCount` say how it plays; an ImageView plays it by itself.
 // Its pixels go when it is no longer referenced (a frame on the screen keeps
 // its own).
 public class Image {
     // `res/NAME` decoded (`photo.jpg`, `icons/home.png`); null if there is
-    // no such file or it isn't a PNG or JPEG it can read
+    // no such file or it isn't a PNG, JPEG or GIF it can read
     public static Image Load(string name) {
         Image image = new Image();
         if (!Decode(image, name)) {
@@ -16,7 +19,7 @@ public class Image {
         return image;
     }
 
-    // a PNG or JPEG in `data` (from the network, a file) decoded; null
+    // a PNG, JPEG or GIF in `data` (from the network, a file) decoded; null
     // if it can't be read
     public static Image FromBytes(byte[] data) {
         Image image = new Image();
@@ -47,6 +50,33 @@ public class Image {
     public int Width { get { return WidthOf(this); } }
     public int Height { get { return HeightOf(this); } }
 
+    // an animated GIF's frames (any other picture: 1)
+    public int FrameCount { get { return FramesOf(this); } }
+    // how long frame `i` shows, in milliseconds (browsers' 100 for a GIF's
+    // under 20; 0 for a still picture's, or past the last)
+    public int FrameDelay(int i) { return DelayOf(this, i); }
+    // how many times an animated GIF plays again after the first (0: for
+    // ever)
+    public int LoopCount { get { return LoopsOf(this); } }
+    // the frame it shows (0 .. FrameCount - 1; others are ignored): what
+    // is drawn from then on. The frames are composed one after another as
+    // asked for (going back starts from the first), only the screen kept.
+    public int Frame {
+        get { return FrameOf(this); }
+        set { ShowFrameOf(this, value); }
+    }
+
+    // one play of an animated GIF, in milliseconds (its delays' sum; 0
+    // for a still picture)
+    public int Duration {
+        get {
+            int total = 0;
+            int n = FramesOf(this);
+            for (int i = 0; i < n && n > 1; i++) { total += DelayOf(this, i); }
+            return total;
+        }
+    }
+
     private Image() { }
 
     private static extern bool Decode(Image image, string name);
@@ -54,4 +84,9 @@ public class Image {
     private static extern bool SetPixelsOf(Image image, int[] pixels, int width, int height);
     private static extern int WidthOf(Image image);
     private static extern int HeightOf(Image image);
+    private static extern int FramesOf(Image image);
+    private static extern int DelayOf(Image image, int i);
+    private static extern int LoopsOf(Image image);
+    private static extern int FrameOf(Image image);
+    private static extern bool ShowFrameOf(Image image, int i);
 }

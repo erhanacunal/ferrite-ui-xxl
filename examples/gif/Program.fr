@@ -1,0 +1,40 @@
+namespace Gif;
+
+using Ferrite;
+
+// An animated GIF of the package's res/ in an ImageView: it plays by
+// itself while it is drawn. A tap pauses it (or plays it on); the frame it
+// is at shows under it; key q quits.
+class Program {
+    Window window;
+    ImageView view;
+    TextView label;
+    Image spinner;
+
+    void Tell() {
+        string state = view.Animating ? "playing" : "paused";
+        label.Text = $"{spinner.Width} × {spinner.Height}, {spinner.FrameCount} frames, {spinner.Duration} ms: {state} (tap)";
+    }
+
+    void On(int what, int arg, string text) {
+        if (Input.IsKey(what) && arg == 'q') { Looper.Quit(); }
+    }
+
+    void Main() {
+        spinner = Image.Load("spinner.gif");
+        view = new ImageView(spinner, width: 240);
+        label = new TextView("", size: 18, color: 0xffb0bec5, centered: true);
+        Tell();
+        GestureDetector tap = new GestureDetector(view, onTap: () => {
+            view.Animating = !view.Animating;
+            Tell();
+        });
+        window = new Window(new Container(
+            color: 0xff11171a,
+            padding: 24,
+            child: new Center(new Column(
+                spacing: 16,
+                children: new View[] { new TextView("GIF", size: 48), tap, label }))));
+        window.Handler = On;
+    }
+}

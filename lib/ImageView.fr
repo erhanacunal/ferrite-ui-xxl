@@ -20,21 +20,89 @@ public class Fit {
 // by the picture's shape), made smaller with its shape kept where the
 // parent leaves less room. Without a picture it is `width` x `height`,
 // empty.
+// An animated GIF plays while the view is drawn (`Animating`, on unless
+// said), by the looper's clock from when it was first drawn: its frames'
+// delays, LoopCount times again (0: for ever), then its last frame. Not
+// drawn (gone, scrolled away), it asks for nothing; shown again, it goes on
+// where the time says.
 public class ImageView : View {
     private Image image;
     private int fit;
     private int width;
     private int height;
+    private bool animating = true;
+    // Looper.Millis() at the animation's start (`started`), whether a
+    // step is posted
+    private int start;
+    private bool started;
+    private bool posted;
 
     public Image Source {
         get { return image; }
         set {
             if (image != value) {
                 image = value;
+                started = false;
                 Invalidate();
                 RequestLayout();
             }
         }
+    }
+
+    // whether an animated picture plays (off: it stays at the frame it
+    // shows; on again: it goes on from there)
+    public bool Animating {
+        get { return animating; }
+        set {
+            if (animating != value) {
+                animating = value;
+                started = false;
+                Invalidate();
+            }
+        }
+    }
+
+    // milliseconds from an animation's start to its frame `frame`
+    private int Before(int frame) {
+        int t = 0;
+        for (int i = 0; i < frame; i++) { t += image.FrameDelay(i); }
+        return t;
+    }
+
+    // the frame the clock says shown, the next step posted
+    private void PlayFrames() {
+        int n = image.FrameCount;
+        if (n <= 1 || !animating) { return; }
+        int now = Looper.Millis();
+        if (!started) {
+            started = true;
+            start = now - Before(image.Frame);
+        }
+        int total = image.Duration;
+        int loops = image.LoopCount;
+        int ms = int.Max(0, now - start);
+        if (total <= 0 || (loops > 0 && ms / total > loops)) {
+            image.Frame = n - 1;
+            return;
+        }
+        int t = ms % total;
+        int i = 0;
+        while (i < n - 1 && t >= image.FrameDelay(i)) {
+            t -= image.FrameDelay(i);
+            i++;
+        }
+        image.Frame = i;
+        // (the last loop's last frame stays)
+        if (loops > 0 && ms / total == loops && i == n - 1) { return; }
+        if (!posted) {
+            posted = true;
+            Looper.PostDelayed(int.Max(1, image.FrameDelay(i) - t), Step);
+        }
+    }
+
+    private void Step() {
+        posted = false;
+        Invalidate();
     }
 
     // a Fit
@@ -96,6 +164,7 @@ public class ImageView : View {
 
     public override void OnDraw(Canvas canvas) {
         if (image == null) { return; }
+        PlayFrames();
         int iw = image.Width;
         int ih = image.Height;
         if (iw <= 0 || ih <= 0 || Width <= 0 || Height <= 0) { return; }

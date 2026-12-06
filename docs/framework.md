@@ -151,12 +151,26 @@ em, its baseline from (x, y); `Screen.TextWidth(text, size)`,
 
 ## Images
 
-`Image.Load(name)` decodes a PNG or JPEG of the package's `res/` (a
-library's too; null if missing or unreadable), once, in software;
+`Image.Load(name)` decodes a PNG, JPEG or GIF of the package's `res/` (a
+library's too; null if missing or unreadable), once, in software
+(`Image.FromBytes(data)` one from bytes);
 `image.Width` / `Height`; `Screen.DrawImage(image, x, y)` draws it,
 `Screen.DrawImageScaled(image, x, y, w, h)` stretched (nearest pixel), its
 alpha blended. The pixels go when the `Image` is unreferenced (collected);
 a frame keeps what it draws (`examples/gallery`).
+
+An animated GIF (Android's AnimatedImageDrawable) shows one frame at a
+time: `image.Frame` (get / set, 0 .. `FrameCount - 1`; any other picture
+has one frame), `FrameDelay(i)` in milliseconds (browsers' 100 for a delay
+under 20), `LoopCount` (how many times it plays again; 0: for ever),
+`Duration` (one play). The frames are composed as browsers do (each
+frame's box, its transparent colour, what is left of it: kept, cleared,
+the one before put back) one after another as they are asked for, from
+the last one composed (going back: from the first); only the GIF's bytes
+and its screen are kept, not every frame (`crates/image`'s `Gif`, the VM's
+`Vm::gifs`). An `ImageView` plays one by itself while it is drawn
+(`Animating`, on unless said), by the looper's clock from when it was
+first drawn; not drawn, it asks for nothing (`examples/gif`).
 
 ## Drawing: shapes, paths, clips, the matrix
 
@@ -654,7 +668,8 @@ leaves the value). `ProgressBar(value, height, color, trackColor)`:
 `Image` by a `Fit` (Flutter's `BoxFit`: `Contain`, the default, `Cover`,
 `Fill`, `None`, `ScaleDown`), as large as the picture or as `width` /
 `height` say (one given: the other by the picture's shape), smaller with
-its shape kept where there is less room.
+its shape kept where there is less room; an animated GIF plays while it is
+drawn (`Animating`).
 
 ## Animation
 

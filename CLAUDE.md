@@ -96,10 +96,13 @@ Working branch: `main`.
   swept as images): `AppFiles`, the app's files by `Files::read_at` /
   `write_at` / `set_len` / `sync` (a database's names only: `db_file_ok`),
   up to 2 GiB.
-- `crates/image` — PNG / JPEG decoding in software (`zune-png` /
-  `zune-jpeg`, no_std, MIT / Apache-2.0 / Zlib) into `ferrite_gfx::Image`
+- `crates/image` — PNG / JPEG / GIF decoding in software (`zune-png` /
+  `zune-jpeg`, no_std, MIT / Apache-2.0 / Zlib; `gif.rs` ours, its LZW
+  `weezl`'s, no_std, MIT / Apache-2.0) into `ferrite_gfx::Image`
   (ARGB, straight alpha). The VM keeps an `Image` object's pixels by its
-  handle (`Vm::images`), dropped after the collection that frees it; a
+  handle (`Vm::images`), dropped after the collection that frees it; an
+  animated GIF's `Gif` beside them (`Vm::gifs`: the frame shown, the next
+  composed from it as `Image.Frame` asks; `ImageView` plays it); a
   package's `res/` files are module resources (`Program::resource`).
 - `crates/audio` — sounds (`no_std`): a WAV decoded or a tone made at
   the output's 48 kHz (`Pcm`: frames packed as I2S0 takes them), the

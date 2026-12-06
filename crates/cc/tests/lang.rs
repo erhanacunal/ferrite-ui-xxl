@@ -4097,6 +4097,63 @@ fn images_from_resources() {
 }
 
 #[test]
+fn images_animated() {
+    let fw = framework();
+    let mut app = build_app(
+        r#"
+        class Program {
+            void Main() {
+                // 4x2: red; green but the last column; blue (50, 100, 200 ms)
+                Image g = Image.Load("a.gif");
+                Debug.Print(g.Width * 10 + g.Height);
+                Debug.Print(g.FrameCount);
+                Debug.Print(g.FrameDelay(0) + g.FrameDelay(1) * 1000 + g.FrameDelay(2) * 1000000);
+                Debug.Print(g.FrameDelay(3) + g.FrameDelay(-1) + g.LoopCount);
+                Debug.Print(g.Duration);
+                g.Frame = 1;
+                g.Frame = 7;
+                g.Frame = -1;
+                Debug.Print(g.Frame);
+                if (Image.Load("bad.gif") == null) { Debug.Print(-1); }
+                Image p = Image.Load("dot.png");
+                p.Frame = 1;
+                Debug.Print(p.FrameCount * 10 + p.Frame);
+                Debug.Print(p.Duration + p.FrameDelay(0));
+                Screen.Clear(0xffffffff);
+                Screen.DrawImage(g, 0, 0);
+                Screen.Show();
+            }
+        }
+        "#,
+        std::slice::from_ref(&fw),
+    )
+    .unwrap();
+    let res = |name: &str, data: &[u8]| ferrite_format::module::Resource {
+        name: name.into(),
+        data: data.to_vec(),
+    };
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../image/testdata/");
+    app.resources = vec![
+        res("a.gif", &std::fs::read(format!("{dir}4x2.gif")).unwrap()),
+        res("bad.gif", b"GIF89a "),
+        res("dot.png", &std::fs::read(format!("{dir}2x2.png")).unwrap()),
+    ];
+    let mut vm = Vm::new(load(vec![fw, app]).unwrap(), Limits::default());
+    vm.screen = (4, 2);
+    let mut h = Rec::default();
+    vm.start().unwrap();
+    assert_eq!(vm.resume(&mut h, u64::MAX).unwrap(), Slice::Done);
+    assert_eq!(h.out, [42, 3, 200_100_050, 0, 350, 1, -1, 10, 0]);
+    let f = vm.take_frame().unwrap();
+    let mut px = vec![0u32; 4 * 2];
+    f.play(&mut ferrite_gfx::Surface::new(&mut px, 4, 2, 4).unwrap());
+    // frame 1: green but the last column
+    assert_eq!(px, [0x00ff00, 0x00ff00, 0x00ff00, 0xff0000].repeat(2));
+    vm.collect();
+    assert_eq!(vm.images_live(), 0);
+}
+
+#[test]
 fn images_from_pixels() {
     let fw = framework();
     let app = build_app(

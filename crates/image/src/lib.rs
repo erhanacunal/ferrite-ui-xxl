@@ -1,13 +1,19 @@
-//! Images: PNG and JPEG decoded in software into a [`ferrite_gfx::Image`]
-//! (`0xAARRGGBB` pixels, straight alpha), by `zune-png` / `zune-jpeg`
-//! (`no_std`, MIT / Apache-2.0 / Zlib; their SIMD paths are x86 / aarch64
-//! only, so the board's Cortex-A9 runs the scalar code).
+//! Images: PNG, JPEG and GIF decoded in software into a
+//! [`ferrite_gfx::Image`] (`0xAARRGGBB` pixels, straight alpha), by
+//! `zune-png` / `zune-jpeg` (`no_std`, MIT / Apache-2.0 / Zlib; their SIMD
+//! paths are x86 / aarch64 only, so the board's Cortex-A9 runs the scalar
+//! code) and our own GIF reader ([`Gif`]: an animated one's frames as they
+//! are asked for; the LZW `weezl`'s).
 //!
 //! The format is recognized by its signature, not a file name.
 
 #![no_std]
 
 extern crate alloc;
+
+mod gif;
+
+pub use gif::Gif;
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -22,7 +28,7 @@ pub const MAX_SIDE: usize = 8192;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// neither PNG nor JPEG
+    /// neither PNG, JPEG nor GIF
     Format,
     /// broken or unsupported data
     Decode,
@@ -32,12 +38,20 @@ pub enum Error {
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 
-/// `data` decoded: a PNG or a JPEG.
+/// Whether `data` is a GIF (by its signature): [`Gif::new`] opens it with
+/// its frames.
+pub fn is_gif(data: &[u8]) -> bool {
+    gif::SIGNATURES.iter().any(|s| data.starts_with(s))
+}
+
+/// `data` decoded: a PNG, a JPEG or a GIF (its first frame).
 pub fn decode(data: &[u8]) -> Result<Image, Error> {
     if data.starts_with(PNG) {
         png(data)
     } else if data.starts_with(&[0xff, 0xd8, 0xff]) {
         jpeg(data)
+    } else if is_gif(data) {
+        Ok(Gif::new(data.into())?.frame(0))
     } else {
         Err(Error::Format)
     }
@@ -140,7 +154,8 @@ mod tests {
 
     #[test]
     fn refuses() {
-        assert_eq!(decode(b"GIF89a").unwrap_err(), Error::Format);
+        assert_eq!(decode(b"BM").unwrap_err(), Error::Format);
+        assert_eq!(decode(b"GIF89a").unwrap_err(), Error::Decode);
         assert_eq!(decode(&PNG_2X2[..40]).unwrap_err(), Error::Decode);
         assert_eq!(decode(&JPEG_16X8[..30]).unwrap_err(), Error::Decode);
     }

@@ -12,7 +12,7 @@ using Ferrite;
 //
 // A folder lists its folders, then its files, by name; a tap opens one: a
 // folder, a text (its lines; a file that isn't text as hex), a picture
-// (PNG, JPEG: pinch or double tap to zoom), a sound (WAV: play, stop). A
+// (PNG, JPEG, GIF: pinch or double tap to zoom), a sound (WAV: play, stop). A
 // long press selects (then taps add and take away): Copy and Move (then
 // Paste in the folder they go to), Rename, Info (a folder's size counted),
 // Delete (asked first). New folder in the bar. Back: the viewer, the
@@ -70,7 +70,7 @@ class Kind {
 
     public static int OfName(string name) {
         string x = Ferrite.Storage.ExtensionOf(name);
-        if (x == "png" || x == "jpg" || x == "jpeg") { return Picture; }
+        if (x == "png" || x == "jpg" || x == "jpeg" || x == "gif") { return Picture; }
         if (x == "wav") { return Sound; }
         string[] texts = new string[] { "txt", "md", "json", "xml", "csv", "log", "fr", "toml", "ini", "cfg",
             "html", "htm", "css", "js", "rs", "c", "h", "py", "sh", "prefs", "yml", "yaml", "svg" };
