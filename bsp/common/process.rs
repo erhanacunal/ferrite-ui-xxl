@@ -56,7 +56,7 @@ pub fn sound_load(pid: u32, pcm: ferrite_audio::Pcm) -> u32 {
     // (the kernel's memory a process may hold in sounds: refused past it, id 0)
     let held: usize = sounds.values().filter(|v| v.0 == pid).map(|v| v.1.frames.len()).sum();
     if held + pcm.frames.len() > SOUND_FRAMES_MAX {
-        say!("[{pid}] a sound refused: its sounds past {} MiB", SOUND_FRAMES_MAX * 4 >> 20);
+        say!("[{pid}] a sound refused: its sounds past {} MiB", (SOUND_FRAMES_MAX * 4) >> 20);
         return 0;
     }
     let id = LAST_SOUND.fetch_add(1, Ordering::Relaxed) + 1;

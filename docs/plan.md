@@ -2749,7 +2749,12 @@ phone follows once the tablet runs it (step 9).
   long press selects: Copy / Move then Paste, Rename, Info (a folder's
   size counted), Delete asked; New folder; a text's lines or a file's
   bytes as hex, a picture (zoom), a sound (play, how far). Lang test
-  `shared_storage`, golden `files`.
+  `shared_storage`, golden `files`. On the boards: the tablet's ext4
+  (folders, case, a 3 MB file in parts, moves across volumes), the
+  phone's narrow layout. A process in user mode now falls back to the
+  image's modules as the kernel's VM did when an installed framework
+  lacks what they import (`apps::modules_to_run`, checked by name): the
+  phone's older installed framework had no `Storage`.
 
 ## Next steps
 

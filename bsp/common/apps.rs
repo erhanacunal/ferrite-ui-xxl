@@ -216,6 +216,68 @@ pub fn modules(id: &str, extra: Option<(&str, &[u8])>) -> Result<Vec<Module>, St
     modules_from(id, extra, false)
 }
 
+/// `id`'s modules for a process in user mode (it links them itself): `modules`, unless
+/// their imports aren't all there (an installed framework older than the image's system
+/// apps), then the image's ones where it has them, as `program` does.
+pub fn modules_to_run(id: &str) -> Result<Vec<Module>, String> {
+    let mods = modules(id, None)?;
+    if imports_found(&mods) {
+        return Ok(mods);
+    }
+    match modules_from(id, None, true) {
+        Ok(theirs) if imports_found(&theirs) => {
+            crate::out::say!("{id}: what it imports isn't installed: the image's modules instead");
+            Ok(theirs)
+        }
+        _ => Ok(mods),
+    }
+}
+
+/// Whether each module's imported classes and methods are defined by those before it, by
+/// name (the link in the process is the one that counts).
+fn imports_found(mods: &[Module]) -> bool {
+    use alloc::collections::BTreeMap;
+    use ferrite_format::module::NONE;
+    // a class's name: its module and its index there
+    let mut classes: BTreeMap<&str, (usize, u32)> = BTreeMap::new();
+    // module `m`'s local class `c` (its own, then its imports) where it is defined
+    let resolve = |classes: &BTreeMap<&str, (usize, u32)>, m: usize, c: u32| {
+        let own = mods[m].classes.len() as u32;
+        if c < own {
+            return Some((m, c));
+        }
+        let name = *mods[m].import_classes.get((c - own) as usize)?;
+        classes.get(mods[m].str(name)).copied()
+    };
+    for (i, m) in mods.iter().enumerate() {
+        if m.import_classes.iter().any(|&n| !classes.contains_key(m.str(n))) {
+            return false;
+        }
+        for r in &m.import_methods {
+            let name = m.str(r.name);
+            let mut at = resolve(&classes, i, r.class);
+            let mut found = false;
+            for _ in 0..64 {
+                let Some((mi, ci)) = at else { break };
+                let d = &mods[mi];
+                if d.methods.iter().any(|x| x.class == ci && d.str(x.name) == name) {
+                    found = true;
+                    break;
+                }
+                let sup = d.classes.get(ci as usize).map_or(NONE, |c| c.super_class);
+                at = if sup == NONE { None } else { resolve(&classes, mi, sup) };
+            }
+            if !found {
+                return false;
+            }
+        }
+        for (c, d) in m.classes.iter().enumerate() {
+            classes.insert(m.str(d.name), (i, c as u32));
+        }
+    }
+    true
+}
+
 /// Whether `id` or what it requires has native libraries (it runs in user mode, whatever
 /// `process.isolated` says).
 pub fn has_natives(id: &str) -> bool {

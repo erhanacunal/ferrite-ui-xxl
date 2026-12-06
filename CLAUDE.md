@@ -415,7 +415,8 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   joins, leaves as Settings asks: `net::scan` / `connect` / `forget`,
   the network in `system/wifi.txt`; the stack outlives the networks:
   the HAL's `wifi::port`), `apps.rs` (package
-  resolution: installed, else the image's; the framework's base and its
+  resolution: installed, else the image's; the image's when an installed
+  framework lacks what they import, `modules_to_run` / `program`; the framework's base and its
   image, `BaseImage`, `prepare_base` after an install), `out.rs` (console + log ring),
   `sampler.rs` (CPU0 sampled by its MCT local timer: PC and SVC's LR,
   `POST /api/sample?us=N`, `GET /api/samples`; `python tools/samples.py

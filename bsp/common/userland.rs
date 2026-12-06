@@ -571,7 +571,7 @@ enum Start {
 /// core, its task spawned: a copy of the zygote (made first if this framework has none),
 /// else the runtime loaded and the framework linked in it (step 5's way). Or why not.
 pub fn spawn_vm(spawner: Spawner, pid: u32, app: &str, at: usize) -> Result<(), String> {
-    let mods = crate::apps::modules(app, None)?;
+    let mods = crate::apps::modules_to_run(app)?;
     // (the window and the permissions its manifest asks: the link in the process checks them
     // too, but it is the process's)
     let app_mod = mods.last().ok_or("no modules")?;
