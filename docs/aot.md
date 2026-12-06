@@ -336,5 +336,20 @@ Because nothing moves under compiled code, these need no new GC support:
   instruction). On the phone: plasma's VM fill 13 ms -> 4.85 ms a frame
   (the native's 1 ms); the bench's `arith` 13.8 -> 2.5 ns, `field`
   14.4 -> 9.8, `array` 20.5 -> 12.0, `branch` 4.8 -> 0.3. The code
-  grows by the ways in: plasma's 100 KB -> 183 KB. Next: what a loop
-  holds kept across its back edge (each iteration loads it again now).
+  grows by the ways in: plasma's 100 KB -> 183 KB.
+- 2026-12-06: what the code holds kept across branches: at a branch's
+  target it assumes what the way there from furthest down held (a
+  loop's back edge, or the body's end falling into its test), the
+  method compiled again (at most `ROUNDS`) with what each round saw; a
+  way that holds it otherwise goes through a `fixup` (blocks moved,
+  values loaded, a block not held checked). A register to give up is
+  the one needed the furthest on (`next_use`, following branches: dead
+  ones first), a block's worth a dozen loads; each frame register has a
+  home register (two ways agree more often); r9 joins the pool where it
+  isn't the budget. On the phone the bench's `loop` 7.4 -> 2.3 ns,
+  `arith` 2.5 -> 2.3, `field` 9.8 -> 5.3, `array` 12.0 -> 4.1; plasma's
+  inner loop checks no array (its three in registers round the loop),
+  its fill 4.27 ms a frame (~115 cycles a pixel, ~106 instructions):
+  what is left is every value written through (~30 stores an iteration)
+  and floats moved between VFP and core registers. Next: values written
+  back only where the frame is read (an exit, a helper, a call).

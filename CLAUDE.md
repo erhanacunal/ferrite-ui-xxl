@@ -182,8 +182,10 @@ Working branch: `main`.
   helper's (`aot::helper`: allocations, strings, as `tc`'s handlers) or
   `step`'s; calls and returns in the code, frames in `Vm::frames` in
   place; frame registers' values and checked objects' blocks kept in
-  registers within a block (`POOL`, `Fact`; written through), a
-  resume's way in (`pad`) loading them; every uncommon case an exit to
+  registers (`POOL`, `Fact`; written through), across branches too (a
+  target assumes what its furthest-down way holds, the method compiled
+  again for it, `ROUNDS`; other ways through a `fixup`), a resume's way
+  in (`pad`) loading them; every uncommon case an exit to
   `step`; the loops compiled as
   they first run, what compiled code calls as it first calls it, into a
   host's `CodeMem` (`user/rt`'s `code.rs`, setting `vm.aot`); feature

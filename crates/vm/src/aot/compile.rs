@@ -119,6 +119,9 @@ pub struct Code {
     pub bytes: Vec<u8>,
     /// per byte of the bytecode: at an instruction's start, its code's offset; else `NONE`
     pub resume: Vec<u32>,
+    /// how many times it was compiled (`ROUNDS` at most): what its branches' targets hold
+    /// settled
+    pub rounds: usize,
 }
 
 pub const NONE: u32 = u32::MAX;
@@ -208,6 +211,13 @@ pub fn takes_all(code: &[u8]) -> bool {
 /// Method code `code` compiled, or `None` when it has an opcode the compiler doesn't take.
 /// `method`: its index (a helper's argument); `is_static(m)`: method `m` has no receiver (a
 /// call to another checks it isn't null).
+///
+/// At a branch's target the code assumes what the way there from furthest down holds (a
+/// loop's back edge, the end of its body where its test is first: the way taken each
+/// iteration; two from there, what both hold in the same register: `State::meet`); a way
+/// that holds it otherwise goes through a few instructions that make it so (`fixup`).
+/// Known only once the code below is compiled: compiled again with what the last round saw
+/// until it stays, at most `ROUNDS` times (any round's code is right).
 pub fn compile(
     code: &[u8],
     method: usize,
@@ -226,60 +236,39 @@ pub fn compile(
         }
         pc += op::len(code, pc)?;
     }
-    let mut a = Asm::new();
-    let (done, again) = (a.label(), a.label());
-    let mut c = Compiler {
-        a,
-        code,
-        method,
-        opts,
-        is_static,
-        done,
-        again,
-        at: vec![None; code.len()],
-        slow: vec![None; code.len()],
-        budget: vec![None; code.len()],
-        fail: vec![None; code.len()],
-        held: State::default(),
-        tick: 0,
-        locked: 0,
-        states: vec![None; code.len()],
-    };
-    for &pc in &starts {
-        c.at[pc] = Some(c.a.label());
-    }
-    for &pc in &starts {
-        if joins[pc] {
-            // a branch's target: the code that branches here holds nothing for it
-            c.forget_all();
+    let mut entry: Vec<Option<State>> = (0..code.len())
+        .map(|t| joins[t].then(State::default))
+        .collect();
+    for round in 1..=ROUNDS {
+        let mut c = Compiler::new(code, method, opts, is_static, &entry, &starts);
+        for &pc in &starts {
+            c.start(pc, joins[pc]);
+            c.instruction(pc);
         }
-        c.states[pc] = Some(c.held.clone());
-        c.locked = 0;
-        c.instruction(pc);
-    }
-    // the way in at each start: what the code there holds, loaded, then the code
-    let mut resume = vec![NONE; code.len()];
-    let mut pads = vec![None; code.len()];
-    for &pc in &starts {
-        let state = c.states[pc].take().unwrap_or_default();
-        if state.is_empty() {
-            continue;
+        let next: Vec<Option<State>> = (0..code.len())
+            .map(|t| {
+                joins[t].then(|| {
+                    c.last[t].clone().map(|(_, s)| s).unwrap_or_default()
+                })
+            })
+            .collect();
+        let same = (0..code.len()).all(|t| {
+            entry[t].as_ref().map(|s| s.facts) == next[t].as_ref().map(|s| s.facts)
+        });
+        if same || round == ROUNDS {
+            return c.finish(&starts).map(|code| Code {
+                rounds: round,
+                ..code
+            });
         }
-        let pad = c.a.label();
-        c.a.bind(pad);
-        c.pad(pc, &state);
-        pads[pc] = Some(pad);
+        drop(c);
+        entry = next;
     }
-    c.exits();
-    for &pc in &starts {
-        let l = pads[pc].or(c.at[pc]).unwrap();
-        resume[pc] = c.a.offset(l).unwrap();
-    }
-    Some(Code {
-        bytes: c.a.finish().ok()?,
-        resume,
-    })
+    None
 }
+
+/// How many times a method is compiled at most for what its branches' targets hold.
+const ROUNDS: usize = 4;
 
 /// Where a branch the code makes has its target (`JMP`, `J*`).
 fn branch_at(o: u8) -> Option<usize> {
@@ -292,9 +281,36 @@ fn branch_at(o: u8) -> Option<usize> {
     }
 }
 
+/// How far `next_use` looks.
+const FAR: u32 = 200;
+
+/// The frame registers an instruction (`Kind::Code`, not a call or a return) reads, the one
+/// whose object it uses (a field's, an array's), the one it writes.
+fn roles(code: &[u8], pc: usize) -> ([Option<u8>; 3], Option<u8>, Option<u8>) {
+    let r = |i: usize| Some(code[pc + i]);
+    match code[pc] {
+        op::MOV | op::NEG | op::NOT | op::INV | op::FNEG | op::I2F | op::F2I => {
+            ([r(2), None, None], None, r(1))
+        }
+        op::ADDI..=op::USHRI => ([r(2), None, None], None, r(1)),
+        op::CONST => ([None; 3], None, r(1)),
+        op::ADD..=op::USHR | op::EQ..=op::GE | op::FADD..=op::FDIV | op::FEQ..=op::FGE => {
+            ([r(2), r(3), None], None, r(1))
+        }
+        op::JZ | op::JNZ | op::JEQI..=op::JGEI => ([r(1), None, None], None, None),
+        op::JEQ..=op::JGE => ([r(1), r(2), None], None, None),
+        op::GETF | op::ALEN => ([None; 3], r(2), r(1)),
+        op::PUTF => ([r(1), None, None], r(2), None),
+        op::AGET => ([r(3), None, None], r(2), r(1)),
+        op::APUT => ([r(1), r(3), None], r(2), None),
+        _ => ([None; 3], None, None),
+    }
+}
+
 /// The registers that hold what the code knows (callee-saved but lr: a helper's call ends
-/// what they hold).
-const POOL: [Reg; 6] = [R6, R7, R8, R10, R11, LR];
+/// what they hold); r9 too where it isn't the budget.
+const POOL: [Reg; 7] = [R6, R7, R8, R10, R11, LR, R9];
+const COUNTING_POOL: usize = 6;
 
 /// What a register of `POOL` holds, as of the instruction being compiled.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -318,6 +334,17 @@ impl State {
     fn is_empty(&self) -> bool {
         self.facts.iter().all(Option::is_none)
     }
+
+    /// What both hold, in the same register.
+    fn meet(&self, other: &State) -> State {
+        let mut s = self.clone();
+        for (f, g) in s.facts.iter_mut().zip(&other.facts) {
+            if f != g {
+                *f = None;
+            }
+        }
+        s
+    }
 }
 
 struct Compiler<'a> {
@@ -340,11 +367,179 @@ struct Compiler<'a> {
     held: State,
     tick: u32,
     locked: u8,
+    /// how many of `POOL` (r9 the budget's when counting)
+    pool: usize,
     /// what it holds at each start
     states: Vec<Option<State>>,
+    /// the instruction being compiled
+    pc: usize,
+    /// at a branch's target: what this round assumes there; what the way there from the
+    /// furthest down held, and from where
+    entry: &'a [Option<State>],
+    last: Vec<Option<(usize, State)>>,
+    /// the ways in (`pad`), made when first asked for
+    pads: Vec<Option<Label>>,
+    /// the branches that go through a `fixup`: its label, what the code held, the target
+    edges: Vec<(Label, State, usize)>,
+    /// the instruction compiled may go on to the next
+    falls: bool,
 }
 
-impl Compiler<'_> {
+impl<'a> Compiler<'a> {
+    fn new(
+        code: &'a [u8],
+        method: usize,
+        opts: Options,
+        is_static: &'a dyn Fn(usize) -> bool,
+        entry: &'a [Option<State>],
+        starts: &[usize],
+    ) -> Self {
+        let mut a = Asm::new();
+        let (done, again) = (a.label(), a.label());
+        let mut at = vec![None; code.len()];
+        for &pc in starts {
+            at[pc] = Some(a.label());
+        }
+        Compiler {
+            a,
+            code,
+            method,
+            opts,
+            is_static,
+            done,
+            again,
+            at,
+            slow: vec![None; code.len()],
+            budget: vec![None; code.len()],
+            fail: vec![None; code.len()],
+            held: State::default(),
+            tick: 0,
+            locked: 0,
+            pool: if opts.count { COUNTING_POOL } else { POOL.len() },
+            states: vec![None; code.len()],
+            pc: 0,
+            entry,
+            last: vec![None; code.len()],
+            pads: vec![None; code.len()],
+            edges: Vec::new(),
+            falls: false,
+        }
+    }
+
+    /// Before the instruction at `pc`: what it holds there (at a branch's target, what this
+    /// round assumes), kept.
+    fn start(&mut self, pc: usize, join: bool) {
+        if join {
+            if self.falls && !self.reach(pc, pc) {
+                let held = self.held.clone();
+                self.fixup(&held, pc);
+            }
+            self.held = self.entry[pc].clone().unwrap_or_default();
+        }
+        self.states[pc] = Some(self.held.clone());
+        self.locked = 0;
+        self.pc = pc;
+        self.falls = true;
+    }
+
+    /// The code goes to `t` from `pc` (a fall from the instruction before: `t`): seen;
+    /// whether it holds what the code there assumes, where it does.
+    fn reach(&mut self, t: usize, pc: usize) -> bool {
+        self.last[t] = match self.last[t].take() {
+            Some((from, s)) if from == pc => Some((pc, s.meet(&self.held))),
+            Some((from, s)) if from > pc => Some((from, s)),
+            _ => Some((pc, self.held.clone())),
+        };
+        let assumed = self.entry[t].as_ref().expect("a branch's target");
+        assumed
+            .facts
+            .iter()
+            .zip(&self.held.facts)
+            .all(|(a, h)| a.is_none() || a == h)
+    }
+
+    /// What `from` holds made what the code at `t` assumes: a block held elsewhere moved
+    /// (through r1-r3, so none is overwritten before it is read), a value loaded, a block
+    /// not held checked (no longer one: `step` does the instruction at `t`).
+    fn fixup(&mut self, from: &State, t: usize) {
+        let to = self.entry[t].clone().unwrap_or_default();
+        let mut kept: Vec<(Fact, Reg)> = Vec::new();
+        for (i, f) in to.facts.iter().enumerate() {
+            if let Some(f @ Fact::Block(..)) = *f
+                && from.facts[i] != Some(f)
+                && kept.len() < 3
+                && let Some(j) = from.facts.iter().position(|g| *g == Some(f))
+            {
+                let r = [R1, R2, R3][kept.len()];
+                self.a.mov(r, POOL[j]);
+                kept.push((f, r));
+            }
+        }
+        for (i, f) in to.facts.iter().enumerate() {
+            let Some(f) = *f else { continue };
+            if from.facts[i] == Some(f) {
+                continue;
+            }
+            match f {
+                Fact::Value(v) => self.a.ldr(POOL[i], R5, 4 * v as i32),
+                Fact::Block(v, words) => match kept.iter().find(|(g, _)| *g == f) {
+                    Some(&(_, r)) => self.a.mov(POOL[i], r),
+                    None => {
+                        let fail = self.fail(t);
+                        self.a.ldr(R0, R5, 4 * v as i32);
+                        self.check(fail, R0, POOL[i], words);
+                    }
+                },
+            }
+        }
+    }
+
+    /// A branch to operand `i`'s target if `cond`.
+    fn branch(&mut self, pc: usize, i: usize, cond: Cond) {
+        let t = self.u16(pc, i);
+        let l = if self.reach(t, pc) {
+            self.at[t].expect("a branch target is an instruction start")
+        } else {
+            let l = self.a.label();
+            self.edges.push((l, self.held.clone(), t));
+            l
+        };
+        self.a.b_if(cond, l);
+    }
+
+    /// The code compiled: the ways in, the exits.
+    fn finish(mut self, starts: &[usize]) -> Option<Code> {
+        for (l, from, t) in core::mem::take(&mut self.edges) {
+            self.a.bind(l);
+            self.fixup(&from, t);
+            let at = self.at[t].unwrap();
+            self.a.b(at);
+        }
+        // the way in at each start: what the code there holds, loaded, then the code
+        let mut pads = vec![None; self.code.len()];
+        for &pc in starts {
+            let state = self.states[pc].take().unwrap_or_default();
+            if state.is_empty() {
+                continue;
+            }
+            let pad = *self.pads[pc].get_or_insert_with(|| self.a.label());
+            self.a.bind(pad);
+            self.pad(pc, &state);
+            pads[pc] = Some(pad);
+        }
+        self.exits();
+        let mut resume = vec![NONE; self.code.len()];
+        for &pc in starts {
+            let l = pads[pc].or(self.at[pc]).unwrap();
+            resume[pc] = self.a.offset(l).unwrap();
+        }
+        Some(Code {
+            bytes: self.a.finish().ok()?,
+            resume,
+            rounds: 0,
+        })
+    }
+
     fn byte(&self, pc: usize, i: usize) -> u8 {
         self.code[pc + i]
     }
@@ -355,10 +550,6 @@ impl Compiler<'_> {
 
     fn i16(&self, pc: usize, i: usize) -> i32 {
         self.u16(pc, i) as u16 as i16 as i32
-    }
-
-    fn target(&self, pc: usize, i: usize) -> Label {
-        self.at[self.u16(pc, i)].expect("a branch target is an instruction start")
     }
 
     fn slow(&mut self, pc: usize) -> Label {
@@ -401,14 +592,73 @@ impl Compiler<'_> {
         POOL[i]
     }
 
-    /// A register of the pool for this instruction: a free one, else the oldest not in use.
-    fn take(&mut self) -> usize {
-        let i = (0..POOL.len())
+    /// A register of the pool for this instruction: a free one (`home` if it is: what two
+    /// ways hold is in the same register more often), else the one whose fact the code
+    /// needs again the furthest on (none of it: dead), the oldest of those.
+    fn take(&mut self, home: usize) -> usize {
+        let home = home % self.pool;
+        let i = (0..self.pool)
             .filter(|&i| self.locked & 1 << i == 0)
-            .min_by_key(|&i| (self.held.facts[i].is_some(), self.held.used[i]))
+            .min_by_key(|&i| match self.held.facts[i] {
+                None => (false, 0, 0, i != home),
+                Some(f) => (true, u32::MAX - self.worth(f), self.held.used[i], false),
+            })
             .expect("an instruction uses at most five");
         self.held.facts[i] = None;
         i
+    }
+
+    /// How soon `f` is needed again, against what it costs to have again: a block a
+    /// check's dozen instructions, a value a load (the larger, the sooner given up).
+    fn worth(&self, f: Fact) -> u32 {
+        match (f, self.next_use(f)) {
+            (_, FAR) => FAR,
+            (Fact::Block(..), d) => d / 8,
+            (Fact::Value(_), d) => d,
+        }
+    }
+
+    /// How many instructions on from the one being compiled the code next needs `f` (as
+    /// far as it looks: `FAR`), following a branch to either way a few deep; `FAR`: never
+    /// before it is written or forgotten (a call, a helper's, `step`'s, a return).
+    fn next_use(&self, f: Fact) -> u32 {
+        let pc = self.pc + op::len(self.code, self.pc).unwrap_or(1);
+        self.scan(pc, f, 1, 3)
+    }
+
+    fn scan(&self, mut pc: usize, f: Fact, mut dist: u32, deep: u32) -> u32 {
+        let code = self.code;
+        while pc < code.len() && dist < FAR {
+            let o = code[pc];
+            let Some(len) = op::len(code, pc) else {
+                return FAR;
+            };
+            if kind(o) != Kind::Code || matches!(o, op::CALL..=op::CALL_IFACE | op::RET | op::RET_VOID)
+            {
+                return FAR;
+            }
+            let (reads, block, write) = roles(code, pc);
+            match f {
+                Fact::Value(v) if reads.contains(&Some(v)) => return dist,
+                Fact::Block(v, _) if block == Some(v) => return dist,
+                Fact::Value(v) | Fact::Block(v, _) if write == Some(v) => return FAR,
+                _ => {}
+            }
+            if let Some(i) = branch_at(o) {
+                let t = u16::from_le_bytes([code[pc + i], code[pc + i + 1]]) as usize;
+                if deep == 0 {
+                    return FAR;
+                }
+                let there = self.scan(t, f, dist + 1, deep - 1);
+                if o == op::JMP {
+                    return there;
+                }
+                return there.min(self.scan(pc + len, f, dist + 1, deep - 1));
+            }
+            pc += len;
+            dist += 1;
+        }
+        FAR
     }
 
     /// Frame register `v`'s value in a register.
@@ -416,7 +666,7 @@ impl Compiler<'_> {
         if let Some(i) = self.find(|f| f == Fact::Value(v)) {
             return self.use_(i);
         }
-        let i = self.take();
+        let i = self.take(v as usize);
         self.a.ldr(POOL[i], R5, 4 * v as i32);
         self.held.facts[i] = Some(Fact::Value(v));
         self.use_(i)
@@ -433,7 +683,7 @@ impl Compiler<'_> {
     fn dst(&mut self, v: u8) -> usize {
         let i = match self.find(|f| f == Fact::Value(v)) {
             Some(i) => i,
-            None => self.take(),
+            None => self.take(v as usize),
         };
         self.use_(i);
         i
@@ -460,8 +710,15 @@ impl Compiler<'_> {
         if let Some(i) = self.find(|f| matches!(f, Fact::Block(w, a) if w == v && (a || !words))) {
             return self.use_(i);
         }
-        let h = self.get(v);
-        let i = self.take();
+        // the handle: where it is held, else in r0
+        let h = match self.find(|f| f == Fact::Value(v)) {
+            Some(i) => self.use_(i),
+            None => {
+                self.a.ldr(R0, R5, 4 * v as i32);
+                R0
+            }
+        };
+        let i = self.take(v as usize + POOL.len() / 2);
         let slow = self.slow(pc);
         self.check(slow, h, POOL[i], words);
         self.held.facts[i] = Some(Fact::Block(v, words));
@@ -587,6 +844,7 @@ impl Compiler<'_> {
                 let slow = self.slow(pc);
                 self.a.b(slow);
                 self.forget_all();
+                self.falls = false;
                 return;
             }
         }
@@ -610,14 +868,13 @@ impl Compiler<'_> {
                 self.def(pc, |c, d| c.a.mov32(d, v));
             }
             op::JMP => {
-                let t = self.target(pc, 1);
-                self.a.b(t);
+                self.branch(pc, 1, Cond::Al);
+                self.falls = false;
             }
             op::JZ | op::JNZ => {
-                let t = self.target(pc, 2);
                 let r = self.op(pc, 1);
                 self.a.cmp(r, Op2::Imm(0));
-                self.a.b_if(if o == op::JZ { Cond::Eq } else { Cond::Ne }, t);
+                self.branch(pc, 2, if o == op::JZ { Cond::Eq } else { Cond::Ne });
             }
             op::ADD..=op::USHR | op::EQ..=op::GE => self.binary(pc, o),
             op::NEG | op::NOT | op::INV => {
@@ -633,19 +890,17 @@ impl Compiler<'_> {
                 });
             }
             op::JEQ..=op::JGE => {
-                let t = self.target(pc, 3);
                 let a = self.op(pc, 1);
                 let b = self.op(pc, 2);
                 self.a.cmp(a, b);
-                self.a.b_if(int_cond(o - op::JEQ), t);
+                self.branch(pc, 3, int_cond(o - op::JEQ));
             }
             op::ADDI..=op::USHRI => self.immediate(pc, o),
             op::JEQI..=op::JGEI => {
-                let t = self.target(pc, 4);
                 let k = self.i16(pc, 2);
                 let r = self.op(pc, 1);
                 self.cmp_imm(r, k);
-                self.a.b_if(int_cond(o - op::JEQI), t);
+                self.branch(pc, 4, int_cond(o - op::JEQI));
             }
             op::FADD | op::FSUB | op::FMUL | op::FDIV => {
                 self.floats(pc, 2, Some(3));
@@ -722,7 +977,10 @@ impl Compiler<'_> {
                     self.a.str(r, R12, HDR as i32);
                 }
             }
-            op::RET | op::RET_VOID => self.ret(pc, o == op::RET),
+            op::RET | op::RET_VOID => {
+                self.ret(pc, o == op::RET);
+                self.falls = false;
+            }
             op::CALL..=op::CALL_IFACE => {
                 self.call(pc, o);
                 // what follows is entered by the return (its way in)

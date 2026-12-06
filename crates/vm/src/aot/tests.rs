@@ -74,3 +74,31 @@ fn every_opcode_has_a_way() {
     assert_eq!(kind(op::FREM), Kind::Step);
     assert_eq!(kind(op::THROW), Kind::Step);
 }
+
+#[test]
+fn a_loop_keeps_what_its_back_edge_holds() {
+    // the counter is held around the loop: its head's way in loads it (a pad, after the
+    // whole code; held nothing there, it would be the code itself, after the `const`'s
+    // few words), where the start, holding nothing, is the code itself
+    let c = compile(&counting(), 0, COUNT, &|_| false).unwrap();
+    assert_eq!(c.resume[0], 0);
+    assert!(c.resume[6] > 64, "{:?}", c.resume);
+    assert!(c.resume[6] < c.resume[11] && c.resume[11] < c.resume[17]);
+}
+
+#[test]
+fn a_loop_entered_at_its_test_keeps_it_too() {
+    // as the compiler makes them: `jmp` to the test, the body before it (its head compiled
+    // before the back edge to it is)
+    let mut code = vec![op::CONST, 0, 0, 0, 0, 0]; // 0
+    code.extend([op::CONST, 1, 10, 0, 0, 0]); // 6
+    code.extend([op::JMP, 20, 0]); // 12
+    code.extend([op::ADDI, 0, 0, 1, 0]); // 15
+    code.extend([op::JLT, 0, 1, 15, 0]); // 20
+    code.extend([op::RET, 0]); // 25
+    let c = compile(&code, 0, COUNT, &|_| false).unwrap();
+    let pads = c.resume[25];
+    assert!(c.resume[15] > c.resume[12] && c.resume[15] < pads, "{:?}", c.resume);
+}
+
+
