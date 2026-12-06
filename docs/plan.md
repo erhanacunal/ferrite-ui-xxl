@@ -2715,6 +2715,19 @@ phone follows once the tablet runs it (step 9).
   20.3 -> 17.4 ms, 80k -> 57k vertices, GP 1.92 -> 1.55 ms, PP 3.81 ->
   3.29 ms; phone strips 25 -> ~21 ms, meshes 16.7 -> 12.4 ms, 40k -> 31k
   (and ~20k now) vertices.
+- 2026-12-06: where the instructions go. Raising the inline limit (10
+  instructions) measured on the golden tests' run: 16, 24, 32 take 4%,
+  26%, 35% of the calls away but 0.2% of the instructions, the
+  framework's code 7-30% bigger: kept at 10. `aput` inlined now
+  (`array_stores_inlined`), `Path.Verb` / `Point` short with their
+  growing apart (were 15% of the calls left). By method: a `Button`'s
+  ripple was 55% of the run's 84 M instructions (its 48-gon cut by the
+  24 edges of the rounded box, every frame of the press): the circle's
+  points from a table, an edge that cuts nothing skipped, the whole
+  outline when the circle holds it, the arrays in locals, swapped not
+  copied: 46 M to 9 M, the run 84 M to 48 M, the pixels the same. Most
+  of what is left is the tests' own work (`examples/echo` summing a
+  megabyte).
 
 ## Next steps
 

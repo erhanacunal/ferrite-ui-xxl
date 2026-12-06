@@ -5,7 +5,7 @@
 //! is replaced in the caller by that body, its registers the caller's.
 //!
 //! A body qualifies when it is `mov`, `const`, `sconst`, `getf`, `putf`,
-//! `new`, `alen`, `aget`, arithmetic, comparisons, conversions, calls (a
+//! `new`, `alen`, `aget`, `aput`, arithmetic, comparisons, conversions, calls (a
 //! direct call to a body that qualifies is inlined in it, others are
 //! kept), branches forward only (no loop; what follows a jump or a return
 //! is a branch's target) and returns, the last instruction one; no
@@ -141,6 +141,8 @@ fn operands(c: &[u8]) -> (Option<usize>, core::ops::Range<usize>) {
     match c[0] {
         op::CONST | op::SCONST | op::NEW => (Some(1), 2..2),
         op::PUTF => (None, 1..3),
+        // the value, the array, the index
+        op::APUT => (None, 1..4),
         op::CALL | op::CALL_VIRT | op::CALL_IFACE => {
             ((c[3] != op::NO_REG).then_some(3), 5..c.len())
         }
@@ -336,6 +338,7 @@ fn make_body(p: &Program, bodies: &mut [State], mi: u32, depth: u32) -> Option<B
             | op::NEW
             | op::ALEN
             | op::AGET
+            | op::APUT
             | op::CALL
             | op::CALL_VIRT
             | op::CALL_IFACE => {}

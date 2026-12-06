@@ -220,6 +220,11 @@ public class Button : TextView {
     private int outlineW;
     private int outlineH;
     private Path shape;
+    // the circle's points around a unit one (cos, sin), the side of each point to the
+    // edge being cut, each edge's 1 / length
+    private float[] unit;
+    private float[] side;
+    private float[] edgeInv;
 
     // a press spreads a ripple from the finger (Material's ink)
     public bool Ripple { get; set; }
@@ -293,51 +298,101 @@ public class Button : TextView {
             tx = new float[160];
             ty = new float[160];
             outline = new float[2 * 24];
+            edgeInv = new float[24];
+            side = new float[160];
             shape = new Path();
+            unit = new float[2 * 48];
+            for (int i = 0; i < 48; i++) {
+                float t = 2 * Math.Pi * i / 48;
+                unit[2 * i] = Math.Cos(t);
+                unit[2 * i + 1] = Math.Sin(t);
+            }
         }
         if (outlineW != Width || outlineH != Height) { Outline(); }
+        // the circle (its polygon's inner radius, a pixel to spare) holds the whole outline:
+        // the shape is the outline
+        float inner = radius * 0.997 - 1;
+        if (inner > 0 && Covers(inner * inner)) {
+            shape.Reset();
+            shape.MoveTo(outline[0], outline[1]);
+            for (int i = 1; i < outline.Length / 2; i++) { shape.LineTo(outline[2 * i], outline[2 * i + 1]); }
+            shape.Close();
+            canvas.DrawPath(shape, box);
+            return;
+        }
+        // (the arrays in locals: a field is read again at each use)
+        float[] px = xs;
+        float[] py = ys;
+        float[] qx = tx;
+        float[] qy = ty;
+        float[] sd = side;
+        float[] u = unit;
+        float[] o = outline;
+        float cx = rippleX;
+        float cy = rippleY;
         int n = 48;
         for (int i = 0; i < n; i++) {
-            float t = 2 * Math.Pi * i / n;
-            xs[i] = rippleX + radius * Math.Cos(t);
-            ys[i] = rippleY + radius * Math.Sin(t);
+            px[i] = cx + radius * u[2 * i];
+            py[i] = cy + radius * u[2 * i + 1];
         }
         // each edge of the outline (clockwise on the screen: inside on its right)
-        int m = outline.Length / 2;
+        int m = o.Length / 2;
         for (int e = 0; e < m && n > 0; e++) {
-            float ax = outline[2 * e];
-            float ay = outline[2 * e + 1];
-            float bx = outline[(2 * e + 2) % outline.Length];
-            float by = outline[(2 * e + 3) % outline.Length];
+            float ax = o[2 * e];
+            float ay = o[2 * e + 1];
+            float ex = (e + 1 == m ? o[0] : o[2 * e + 2]) - ax;
+            float ey = (e + 1 == m ? o[1] : o[2 * e + 3]) - ay;
+            // the whole circle inside this edge (a pixel to spare): it cuts nothing
+            if ((ex * (cy - ay) - ey * (cx - ax)) * edgeInv[e] >= radius + 1) { continue; }
+            int outside = 0;
+            for (int i = 0; i < n; i++) {
+                float d = ex * (py[i] - ay) - ey * (px[i] - ax);
+                sd[i] = d;
+                if (d < 0) { outside++; }
+            }
+            if (outside == 0) { continue; }
             int k = 0;
             for (int i = 0; i < n; i++) {
-                int j = (i + 1) % n;
-                float si = (bx - ax) * (ys[i] - ay) - (by - ay) * (xs[i] - ax);
-                float sj = (bx - ax) * (ys[j] - ay) - (by - ay) * (xs[j] - ax);
+                int j = i + 1 == n ? 0 : i + 1;
+                float si = sd[i];
+                float sj = sd[j];
                 if (si >= 0) {
-                    tx[k] = xs[i];
-                    ty[k] = ys[i];
+                    qx[k] = px[i];
+                    qy[k] = py[i];
                     k++;
                 }
                 if ((si >= 0) != (sj >= 0)) {
                     float f = si / (si - sj);
-                    tx[k] = xs[i] + (xs[j] - xs[i]) * f;
-                    ty[k] = ys[i] + (ys[j] - ys[i]) * f;
+                    qx[k] = px[i] + (px[j] - px[i]) * f;
+                    qy[k] = py[i] + (py[j] - py[i]) * f;
                     k++;
                 }
             }
-            for (int i = 0; i < k; i++) {
-                xs[i] = tx[i];
-                ys[i] = ty[i];
-            }
+            // what was cut, the polygon now (the arrays swapped, not copied)
+            float[] t = px;
+            px = qx;
+            qx = t;
+            t = py;
+            py = qy;
+            qy = t;
             n = k;
         }
         if (n < 3) { return; }
         shape.Reset();
-        shape.MoveTo(xs[0], ys[0]);
-        for (int i = 1; i < n; i++) { shape.LineTo(xs[i], ys[i]); }
+        shape.MoveTo(px[0], py[0]);
+        for (int i = 1; i < n; i++) { shape.LineTo(px[i], py[i]); }
         shape.Close();
         canvas.DrawPath(shape, box);
+    }
+
+    // each of the outline's points within `r2` (a distance squared) of the ripple's middle
+    private bool Covers(float r2) {
+        for (int i = 0; i < outline.Length; i += 2) {
+            float dx = outline[i] - rippleX;
+            float dy = outline[i + 1] - rippleY;
+            if (dx * dx + dy * dy > r2) { return false; }
+        }
+        return true;
     }
 
     // the box's outline: its rounded corners, 6 points each, clockwise
@@ -356,6 +411,12 @@ public class Button : TextView {
                 outline[k + 1] = cy + r * Math.Sin(t);
                 k += 2;
             }
+        }
+        int m = outline.Length / 2;
+        for (int e = 0; e < m; e++) {
+            float ex = outline[(2 * e + 2) % outline.Length] - outline[2 * e];
+            float ey = outline[(2 * e + 3) % outline.Length] - outline[2 * e + 1];
+            edgeInv[e] = 1 / Math.Sqrt(ex * ex + ey * ey);
         }
     }
 

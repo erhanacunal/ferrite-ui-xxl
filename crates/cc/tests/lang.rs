@@ -5918,6 +5918,79 @@ fn branching_bodies_inlined() {
     assert_eq!(left, [".ctor", "Loop"], "{left:?}");
 }
 
+/// A body with array stores is inlined too: what it stores lands (a
+/// primitive, a reference), a fault (an index, a null array) is the call's,
+/// and the growing kept apart stays a call inside the inlined body.
+#[test]
+fn array_stores_inlined() {
+    let src = "
+        class Node { public int V; public Node(int v) { V = v; } }
+        class Buf {
+            public int[] Items = new int[2];
+            public Node[] Nodes = new Node[4];
+            public int Count;
+            public void Add(int v) { int n = Count; if (n == Items.Length) { More(); } Items[n] = v; Count = n + 1; }
+            public void More() { int[] m = new int[Items.Length * 2]; for (int i = 0; i < Count; i++) { m[i] = Items[i]; } Items = m; }
+            public void Put(int i, Node x) { Nodes[i] = x; }
+        }
+        class Program {
+            void Main() {
+                Buf b = new Buf();
+                for (int i = 0; i < 9; i++) { b.Add(i * i); }
+                int s = 0;
+                for (int i = 0; i < b.Count; i++) { s = s + b.Items[i]; }
+                Debug.Print(s);
+                Debug.Print(b.Items.Length);
+                b.Put(3, new Node(7));
+                Debug.Print(b.Nodes[3].V);
+                try { b.Put(4, null); } catch (IndexOutOfRangeException e) { Debug.Print(-1); }
+                b.Nodes = null;
+                b.Put(0, null);
+            }
+        }";
+    let fw = framework();
+    let app = build_app(src, std::slice::from_ref(&fw)).unwrap();
+    // the module's offset of Main's last call: `b.Put(0, null)`'s
+    let d = (app.methods.iter())
+        .find(|d| app.str(d.name) == "Main")
+        .unwrap();
+    let mut calls = Vec::new();
+    let mut pc = 0;
+    while pc < d.code.len() {
+        if d.code[pc] == op::CALL {
+            calls.push(pc as u32);
+        }
+        pc += op::len(&d.code, pc).unwrap();
+    }
+    let last = *calls.last().unwrap();
+
+    let (host, r, vm) = run_both(vec![fw, app], Limits::default());
+    assert_eq!(host.out, [204, 16, 7, -1]);
+    let f = r.unwrap_err();
+    assert_eq!(f.fault, Fault::NullReference);
+    assert_eq!(vm.prog().methods[f.method as usize].name, "Main");
+    assert_eq!(f.pc, last);
+
+    // Main's calls left: the natives, the constructors and `More` (Add's
+    // growing, a loop)
+    let mi = (0..vm.prog().methods.len())
+        .rfind(|&i| vm.prog().methods[i].name == "Main")
+        .unwrap();
+    let m = &vm.prog().methods[mi];
+    let mut left = Vec::new();
+    let mut pc = 0;
+    while pc < m.code.len() {
+        if m.code[pc] == op::CALL {
+            let callee = u16::from_le_bytes([m.code[pc + 1], m.code[pc + 2]]);
+            left.push(vm.prog().methods[callee as usize].name.clone());
+        }
+        pc += op::len(&m.code, pc).unwrap();
+    }
+    left.retain(|n| n != "Print");
+    assert!(!left.iter().any(|n| n == "Add" || n == "Put"), "{left:?}");
+    assert!(left.iter().any(|n| n == "More"), "{left:?}");
+}
+
 /// A base's image is taken back only whole, of its module and by its VM;
 /// anything else is made again.
 #[test]

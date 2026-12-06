@@ -98,28 +98,36 @@ public class Path {
     public float[] Points => points;
     public int PointCount => pointCount;
 
+    // (short: inlined where they are called, the growing apart)
     private void Verb(int v) {
-        if (verbCount == verbs.Length) {
-            int[] more = new int[verbs.Length * 2];
-            for (int i = 0; i < verbCount; i++) {
-                more[i] = verbs[i];
-            }
-            verbs = more;
+        int n = verbCount;
+        if (n == verbs.Length) { MoreVerbs(); }
+        verbs[n] = v;
+        verbCount = n + 1;
+    }
+
+    private void MoreVerbs() {
+        int[] more = new int[verbs.Length * 2];
+        for (int i = 0; i < verbCount; i++) {
+            more[i] = verbs[i];
         }
-        verbs[verbCount] = v;
-        verbCount++;
+        verbs = more;
     }
 
     private void Point(float x, float y) {
-        if (pointCount + 2 > points.Length) {
-            float[] more = new float[points.Length * 2];
-            for (int i = 0; i < pointCount; i++) {
-                more[i] = points[i];
-            }
-            points = more;
+        int n = pointCount;
+        if (n + 2 > points.Length) { MorePoints(); }
+        float[] p = points;
+        p[n] = x;
+        p[n + 1] = y;
+        pointCount = n + 2;
+    }
+
+    private void MorePoints() {
+        float[] more = new float[points.Length * 2];
+        for (int i = 0; i < pointCount; i++) {
+            more[i] = points[i];
         }
-        points[pointCount] = x;
-        points[pointCount + 1] = y;
-        pointCount += 2;
+        points = more;
     }
 }
