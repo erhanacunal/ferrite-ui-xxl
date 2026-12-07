@@ -25,6 +25,7 @@ pub mod storage;
 pub mod sys;
 pub mod link;
 mod tc;
+mod threads;
 pub mod types;
 
 use alloc::string::String;
@@ -248,8 +249,11 @@ pub enum Fault {
     /// an exception no handler took (its handle; `Vm::exception_text`)
     Thrown(u32),
     /// a two-way Binder transaction waits for its reply: the call runs again when it comes
-    /// (`binder.rs`; never past `resume`)
+    /// (`binder.rs`; never past `resume`); a thread's wait (`threads.rs`)
     Blocked,
+    /// a thread's wait where it can't wait: in a native's call into the VM (thrown as an
+    /// `InvalidOperationException`)
+    CantWait,
 }
 
 /// The framework's delegate posted to the looper.
@@ -614,6 +618,12 @@ pub(crate) struct HttpCall {
 pub const HTTP_MAX: usize = 32;
 
 /// What `resume` runs next when the frames are empty.
+/// When the looper has something to run (`Vm::main_next`).
+enum Next {
+    At(u64),
+    Done,
+}
+
 enum Entry {
     /// method `mi` with its only argument (`this`)
     Call(u32, u32),
@@ -869,6 +879,9 @@ pub struct Vm {
     binder: binder::State,
     /// running for `resume`: it may yield, and wait in a transaction
     can_block: bool,
+    /// the language's threads (`threads.rs`): the running one's registers and frames are
+    /// `regs` and `frames`
+    threads: threads::Threads,
     /// each loaded `Ferrite.Sound` object, by its handle: its length and
     /// the system's id for its frames (`System::sound_load`; 0: none),
     /// unloaded when the collector frees the object
@@ -987,6 +1000,7 @@ impl Vm {
             })
             .collect();
         let slots = prog.classes.iter().map(|c| c.slots as u32).collect();
+        let threads = threads::Threads::new(&prog);
         Vm {
             prog,
             rt,
@@ -1050,6 +1064,7 @@ impl Vm {
             shares: None,
             binder: binder::State::default(),
             can_block: false,
+            threads,
             sounds: alloc::collections::BTreeMap::new(),
             nodes: alloc::collections::BTreeMap::new(),
             recording: Vec::new(),
@@ -1445,26 +1460,12 @@ impl Vm {
         if let (Some(mi), Some(&obj)) = (self.queued.pop(), self.pinned.first()) {
             return Ok(Entry::Call(mi, obj));
         }
-        let next = self
-            .messages
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, m)| (m.due, m.seq))
-            .map(|(i, m)| (i, m.due));
-        if self.quit {
-            return Err(Slice::Done);
+        match self.main_next() {
+            Next::Done => return Err(Slice::Done),
+            Next::At(due) if due > self.now || due == u64::MAX => return Err(Slice::Wait(due)),
+            Next::At(_) => {}
         }
-        let Some((i, due)) = next else {
-            // (Binder: nodes other processes hold, a death to be told of)
-            return Err(if self.handler != 0 || self.http_waiting() || self.binder.keeps_alive() {
-                Slice::Wait(u64::MAX)
-            } else {
-                Slice::Done
-            });
-        };
-        if due > self.now {
-            return Err(Slice::Wait(due));
-        }
+        let i = self.next_message().map_or(0, |(i, _)| i);
         Ok(match self.messages.remove(i).work {
             Work::Action(action) => {
                 // checked at `post`: an Action, so its class has the slot
@@ -1473,6 +1474,33 @@ impl Vm {
             Work::External { what, arg, text, at, region } => Entry::External { what, arg, text, at, region },
             Work::Transaction(t) => Entry::Transaction(t),
         })
+    }
+
+    /// The looper's next message: its index and when it is due.
+    fn next_message(&self) -> Option<(usize, u64)> {
+        self.messages
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, m)| (m.due, m.seq))
+            .map(|(i, m)| (i, m.due))
+    }
+
+    /// When the looper has something to run (frames empty): the constructor and `Main`
+    /// at once, then its messages by time; `At(u64::MAX)` while it waits for what may come
+    /// (a message handler, an HTTP call, Binder's nodes other processes hold, a death to be
+    /// told of); `Done` once nothing can, or after `Looper.Quit()`.
+    fn main_next(&self) -> Next {
+        if !self.queued.is_empty() && !self.pinned.is_empty() {
+            return Next::At(0);
+        }
+        if self.quit {
+            return Next::Done;
+        }
+        match self.next_message() {
+            Some((_, due)) => Next::At(due),
+            None if self.handler != 0 || self.http_waiting() || self.binder.keeps_alive() => Next::At(u64::MAX),
+            None => Next::Done,
+        }
     }
 
     /// The method in vtable slot `slot` of `obj`'s class.
@@ -1539,8 +1567,31 @@ impl Vm {
     /// one is delivered), `Done` once none is left; a fault ends the program
     /// (frames and messages gone).
     pub fn resume<H: Host>(&mut self, host: &mut H, budget: u64) -> Result<Slice, FaultAt> {
-        self.slice_end = self.steps.saturating_add(budget);
+        let host_end = self.steps.saturating_add(budget);
         loop {
+            // several threads, or the one blocked: who runs now (`threads.rs`)
+            if self.threads.busy()
+                && let Err(s) = self.schedule()
+            {
+                if s == Slice::Done {
+                    self.end_threads();
+                }
+                return Ok(self.idle(s));
+            }
+            self.slice_end = host_end.min(self.threads.switch_at);
+            if self.threads.cur != 0 {
+                match self.run_worker(host) {
+                    Ok(true) => continue,
+                    // blocked, its slice over: another's turn
+                    Ok(false) if self.threads.busy() && self.steps < host_end => continue,
+                    Ok(false) => return Ok(Slice::Yield),
+                    Err(fault) => {
+                        let (method, pc) = self.fault_place(fault);
+                        self.end();
+                        return Err(FaultAt { fault, method, pc });
+                    }
+                }
+            }
             if self.frames.is_empty() {
                 let entry = match self.next_entry() {
                     Ok(e) => e,
@@ -1592,6 +1643,8 @@ impl Vm {
                 Ok(true) if cfg!(feature = "preempted") => return Ok(Slice::Yield),
                 Ok(true) => continue,
                 Ok(false) if self.binder_waiting() => continue,
+                // blocked (a thread's wait), its slice over: another's turn
+                Ok(false) if self.threads.busy() && self.steps < host_end => continue,
                 Ok(false) => return Ok(Slice::Yield),
                 // a transaction served threw: its caller gets the exception, the looper goes on
                 Err(Fault::Thrown(h)) if self.serves_at(floor) => {
@@ -1658,6 +1711,7 @@ impl Vm {
 
     /// A fault: the program ends (nothing left to run, nothing taken).
     fn end(&mut self) {
+        self.end_threads();
         self.frames.clear();
         self.queued.clear();
         self.quit();
@@ -1742,6 +1796,7 @@ impl Vm {
             Fault::IndexOutOfRange => "Ferrite.IndexOutOfRangeException",
             Fault::NegativeSize => "Ferrite.OverflowException",
             Fault::Format => "Ferrite.FormatException",
+            Fault::CantWait => "Ferrite.InvalidOperationException",
             _ => return None,
         };
         self.prog.class(name)
@@ -2333,6 +2388,7 @@ impl Vm {
             system,
             pid,
             binder,
+            threads,
             ..
         } = self;
         let methods = &prog.methods;
@@ -2359,6 +2415,7 @@ impl Vm {
                 .chain(posted)
                 .chain(http.iter().map(|c| c.action))
                 .chain(binder.roots())
+                .chain(threads.roots(methods))
                 .chain(frame_refs),
             &*prog,
         );

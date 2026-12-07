@@ -159,8 +159,18 @@ impl Vm {
 
     /// Waiting for a reply that hasn't come, at the frame that waits.
     pub(crate) fn binder_waiting(&self) -> bool {
+        self.binder_waiting_at(self.frames.len())
+    }
+
+    /// The same for the main thread with `frames` frames (`threads.rs`: while another runs).
+    pub(crate) fn binder_waiting_at(&self, frames: usize) -> bool {
         let b = &self.binder;
-        b.blocked.last().is_some_and(|&(d, t)| d == self.frames.len() && !b.replies.contains_key(&t))
+        b.blocked.last().is_some_and(|&(d, t)| d == frames && !b.replies.contains_key(&t))
+    }
+
+    /// Whether a transaction has come in, to be served.
+    pub(crate) fn has_incoming(&self) -> bool {
+        self.messages.iter().any(|m| matches!(m.work, Work::Transaction(_)))
     }
 
     /// The transaction to serve while it waits (the first come), if any.
@@ -359,7 +369,8 @@ impl Vm {
         }
         bytes.truncate(size as usize);
         let refs = self.array_refs(refs, n)?;
-        if !oneway && !self.can_block {
+        // (a thread but the main one can't wait in one: its frames would be under others')
+        if !oneway && (!self.can_block || self.threads.cur != 0) {
             return Ok(CANT_WAIT);
         }
         if self.binder.proxies.get(&(target >> 1)).is_some_and(|p| p.dead) {

@@ -19,6 +19,7 @@ Working branch: `main`.
 - `docs/bytecode.md` — module format and instruction set.
 - `docs/aot.md` — compiling to ARM on the device: design, steps.
 - `docs/generics.md` — generics: design, steps.
+- `docs/threads.md` — the language's threads: design, steps.
 - Reference implementation for the platform (BSP, HAL, display lists, GPU
   player, fonts, storage, net): `../ferrite-ui-xl` and its `docs/notes/`.
 
@@ -198,7 +199,12 @@ Working branch: `main`.
   `generic.rs`: generics at load (docs/generics.md: templates, a
   module's `Syms`, a class / method made per shape of its arguments as
   modules name them, the placeholders written; kept in the base and its
-  image), `types.rs`: types at run time (`x is Bag<View>`, `o is T`: a
+  image), `threads.rs`: the language's threads (docs/threads.md: green,
+  the VM's contexts taking turns, `SLICE` counted instructions or a
+  wait; `schedule` in `resume`, the running one's `regs` / `frames` the
+  VM's, the others' swapped out, `switch_to`; a wait an intrinsic's
+  `Fault::Blocked`; `Ferrite.Lock`'s holder in its fields),
+  `types.rs`: types at run time (`x is Bag<View>`, `o is T`: a
   generic class's objects' hidden `<type>` field set by `newt`, generic
   code's context as hidden parameters; `type` / `view` / `ist` / ...,
   `step`'s only),
@@ -478,7 +484,8 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   it; `Input.PackagesChanged` to every process), `Clock.fr`
   (`Clock`: the wall clock, `System::wall_offset_us`, the zone, 24-hour;
   `DateTime`: dates in the language),
-  `Delegate.fr` (every delegate type's base: the invocation list of a
+  `Thread.fr` (`Thread`, `Lock`: `threads.rs`; `lock (x)` the
+  parser's), `Delegate.fr` (every delegate type's base: the invocation list of a
   multicast one, `+=` / `-=`; `event` fields), `Exception.fr`
   (exceptions: a method's `handlers` and `throw`; `Vm::catch` unwinds, the
   VM's faults thrown as these classes; the compiler's `try_stmt`, `leave`

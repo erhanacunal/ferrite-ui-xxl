@@ -48,6 +48,7 @@ global variables, no low-end targets.
 - References are handles (index into a per-heap table), so compaction moves
   objects without touching anything but the table.
 - One thread per process at first; parallelism is between processes.
+  Then the language's threads as green threads (docs/threads.md).
 - A fault kills its process (a crash dialog), exceptions come later.
 
 ## Phases
@@ -2819,3 +2820,8 @@ phone follows once the tablet runs it (step 9).
    a `List<T>` costs what the same class by hand does; docs/generics.md,
    Progress), which found compiled code running a method with a loop
    inside an `if` in `step` (docs/aot.md, 2026-12-07).
+5. Threads in the language: designed (docs/threads.md, 2026-12-07):
+   green threads the VM schedules on the process's core (M:1), then
+   blocking calls off it (Phase 1.5), several cores only if needed
+   (Phase 2). Built: the VM's threads, `Ferrite.Thread` / `Lock`, the
+   `lock` statement (steps 1-6); next the board's preemption (step 7).

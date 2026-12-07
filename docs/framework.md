@@ -18,7 +18,8 @@ load. A few of its methods are `extern`: the VM or the host implements them
 - [The screen](#the-screen-before-views), [Images](#images),
   [Drawing](#drawing-shapes-paths-clips-the-matrix), [Touches](#touches),
   [Sound](#sound), [HTTP](#http), [JSON and XML](#json-and-xml), [Files](#files),
-  [Storage](#storage), [SQLite](#sqlite), [Collections](#collections)
+  [Storage](#storage), [SQLite](#sqlite), [Collections](#collections),
+  [Threads](#threads)
 - [Views](#views), [Layout](#layout), [Scrolling and gestures](#scrolling-and-gestures),
   [Layers](#layers), [Springs, ripples, layout changes](#springs-ripples-layout-changes),
   [Text's lines and alignment](#texts-lines-and-alignment),
@@ -38,6 +39,35 @@ while it waits, the app takes no CPU (`Vm::resume` returns `Slice::Wait`).
 `PostDelayed` counts from when it is called, so a handler re-posting
 itself drifts by its own lateness (as Android's `postDelayed`).
 `examples/clock`.
+
+## Threads
+
+`Thread.fr` (docs/threads.md): `new Thread(action, name)` (or a subclass
+overriding `Run()`), `Start()` (once; 64 threads at most in a process:
+`InvalidOperationException`), `Join(ms = -1)` (whether it ended; a thread
+not started: true), `IsAlive`, `Id` (the main thread's 1), `IsDaemon`
+(set before `Start`: it doesn't keep the app alive), `Name`;
+`Thread.Sleep(ms)` (by the looper's clock: the sim's its own),
+`Thread.Yield()`, `Thread.CurrentId()`. The threads take turns on the
+process's one core with the looper's (green threads: a thread gives the
+core up when it waits, or after 10 000 instructions), so a long piece of
+work on one keeps the looper answering, but isn't done sooner. On the board
+a thread is switched so far only when it waits or ends (docs/threads.md,
+step 7): a worker in a long loop should `Thread.Yield()` now and then. The
+app lives while a thread that isn't a daemon runs, until `Looper.Quit()`;
+an exception a thread doesn't catch ends it. `Looper.Post` from a thread
+runs the action on the looper's (Android's `runOnUiThread`); views, the
+screen and windows are the looper's alone. A two-way Binder transaction
+only on the looper's thread (another's: refused, as a native's call).
+
+`Lock` (C# 13's `System.Threading.Lock` with `Monitor`'s `Wait` and
+`Pulse`, Java's `ReentrantLock`): `Enter()` (waits while another thread
+holds it), `TryEnter()`, `Exit()` (`InvalidOperationException` if the
+thread doesn't hold it), `IsHeldByCurrentThread`; taken again by its
+holder, counted. `Wait(ms = -1)` lets go of it till another thread
+`Pulse()`s (the one waiting longest) or `PulseAll()`s, or `ms` pass,
+then takes it again: whether it was pulsed. `lock (l) { ... }` takes it
+for a block (docs/language.md §6). Lang tests `threads_*`.
 
 ## Messages from outside
 

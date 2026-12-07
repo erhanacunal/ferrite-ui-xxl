@@ -8616,3 +8616,176 @@ fn compiled_calls_stay_compiled() {
     vm.run_main(&mut Rec::default()).unwrap();
     assert!(vm.steps < 5000, "{} instructions in step; compiled {:?}", vm.steps, vm.compiled());
 }
+
+/// Threads (docs/threads.md): four counting under a `lock`, while they allocate (their
+/// frames' references kept through the collections while others run); joins; ids.
+#[test]
+fn threads_count_under_a_lock() {
+    let log = logs(
+        r#"
+        class Counter { public int n; }
+        class Program {
+            void Main() {
+                var c = new Counter();
+                var l = new Lock();
+                var ts = new Thread[4];
+                for (int i = 0; i < 4; i++) {
+                    int me = i;
+                    ts[i] = new Thread(() => {
+                        string kept = "thread " + me;
+                        string junk = "";
+                        for (int k = 0; k < 3000; k++) {
+                            lock (l) { c.n++; }
+                            junk = "x" + k;
+                        }
+                        Debug.Log(kept + " " + junk);
+                    });
+                    ts[i].Start();
+                }
+                Debug.Log($"started, ids {ts[0].Id} {ts[3].Id}, main {Thread.CurrentId()}");
+                foreach (var t in ts) { t.Join(); }
+                Debug.Log($"count {c.n}, alive {ts[0].IsAlive}, held {l.IsHeldByCurrentThread}");
+            }
+        }
+        "#,
+    );
+    let mut ends: Vec<&String> = log[1..5].iter().collect();
+    ends.sort();
+    assert_eq!(log[0], "started, ids 2 5, main 1");
+    assert_eq!(ends, ["thread 0 x2999", "thread 1 x2999", "thread 2 x2999", "thread 3 x2999"]);
+    assert_eq!(log[5], "count 12000, alive false, held false");
+}
+
+/// Threads beside the looper: sleeps by the looper's clock, work a thread posts to the
+/// looper, the app alive while a thread that isn't a daemon is; a daemon doesn't keep it.
+#[test]
+fn threads_sleep_beside_the_looper() {
+    let log = main_logs(
+        r#"
+        var t = new Thread(() => {
+            Thread.Sleep(30);
+            Debug.Log("worker 30");
+            Looper.Post(() => Debug.Log("posted by the worker on " + Thread.CurrentId()));
+            Thread.Sleep(50);
+            Debug.Log("worker 80");
+        });
+        t.Start();
+        var d = new Thread(() => { Thread.Sleep(100000); Debug.Log("never"); });
+        d.IsDaemon = true;
+        d.Start();
+        Looper.PostDelayed(10, () => Debug.Log("looper 10"));
+        Looper.PostDelayed(50, () => Debug.Log("looper 50, joined " + t.Join(0)));
+        Debug.Log("main");
+        "#,
+    );
+    assert_eq!(
+        log,
+        ["main", "looper 10", "worker 30", "posted by the worker on 1", "looper 50, joined false", "worker 80"]
+    );
+}
+
+/// `Lock.Wait` / `PulseAll`: a bounded queue between a producer thread and the main one,
+/// `return` out of a `lock` (its `finally` lets go).
+#[test]
+fn threads_wait_and_pulse() {
+    let log = logs(
+        r#"
+        class Bounded {
+            int[] items;
+            int head;
+            int count;
+            Lock l;
+            public Bounded() { items = new int[4]; l = new Lock(); }
+            public void Put(int x) {
+                lock (l) {
+                    while (count == 4) { l.Wait(); }
+                    items[(head + count) % 4] = x;
+                    count++;
+                    l.PulseAll();
+                }
+            }
+            public int Take() {
+                lock (l) {
+                    while (count == 0) { l.Wait(); }
+                    int x = items[head];
+                    head = (head + 1) % 4;
+                    count--;
+                    l.PulseAll();
+                    return x;
+                }
+            }
+        }
+        class Program {
+            void Main() {
+                var q = new Bounded();
+                var p = new Thread(() => { for (int i = 1; i <= 100; i++) { q.Put(i); } });
+                p.Start();
+                int sum = 0;
+                for (int i = 0; i < 100; i++) { sum += q.Take(); }
+                Debug.Log("sum " + sum);
+                Debug.Log("joined " + p.Join());
+            }
+        }
+        "#,
+    );
+    assert_eq!(log, ["sum 5050", "joined true"]);
+}
+
+/// What threads refuse: a lock let go by one that doesn't hold it, a thread started twice;
+/// timeouts (`Join`, `Wait`, `TryEnter` while another holds it); a lock taken twice; an
+/// exception a thread doesn't catch ends the app.
+#[test]
+fn threads_refusals_and_timeouts() {
+    let log = main_logs(
+        r#"
+        var l = new Lock();
+        try { l.Exit(); } catch (InvalidOperationException e) { Debug.Log("exit: " + e.Message); }
+        try { l.Pulse(); } catch (InvalidOperationException) { Debug.Log("pulse refused"); }
+        l.Enter();
+        l.Enter();
+        Debug.Log("held " + l.IsHeldByCurrentThread);
+        l.Exit();
+        Debug.Log("still held " + l.IsHeldByCurrentThread);
+        Debug.Log("waited, pulsed " + l.Wait(20));
+        l.Exit();
+        var t = new Thread(() => { lock (l) { Thread.Sleep(100); } });
+        t.Start();
+        Thread.Sleep(10);
+        Debug.Log("try " + l.TryEnter());
+        Debug.Log("join 20: " + t.Join(20) + ", alive " + t.IsAlive);
+        try { t.Start(); } catch (InvalidOperationException e) { Debug.Log("start: " + e.Message); }
+        lock (l) { Debug.Log("got it after the sleeper, alive " + t.IsAlive); }
+        Debug.Log("join " + t.Join());
+        "#,
+    );
+    assert_eq!(
+        log,
+        [
+            "exit: The lock is not held by this thread.",
+            "pulse refused",
+            "held true",
+            "still held true",
+            "waited, pulsed false",
+            "try false",
+            "join 20: false, alive true",
+            "start: The thread has been started already.",
+            "got it after the sleeper, alive false",
+            "join true",
+        ]
+    );
+    let (h, r, vm) = run_src(
+        r#"
+        class Program {
+            void Main() {
+                var t = new Thread(() => { Debug.Log("throwing"); throw new FormatException("on a thread"); });
+                t.Start();
+                Looper.PostDelayed(10, () => Debug.Log("never"));
+            }
+        }
+        "#,
+    );
+    assert_eq!(h.log, ["throwing"]);
+    // (`run_both` gives the VM's faults back plain)
+    let text = vm.fault_text(r.unwrap_err());
+    assert!(text.starts_with("fault: Format in Program<lambda0>.Invoke"), "{text}");
+}

@@ -1,0 +1,177 @@
+# Threads in the language — design
+
+docs/language.md §17, docs/framework.md "Threads". Steps 1 to 6 built
+(green threads in the VM, `Thread`, `Lock`, `lock`); this page is the
+design and the steps; progress goes at its end.
+
+## Where it starts
+
+One thread of the language per process: the looper's. Parallel work is
+another process (`Process.Send`, Binder, shared memory) or a native
+library's threads. The kernel has threads (`THREAD`, futexes, joins:
+docs/plan.md, step 11), but a process's take turns on its one core.
+
+What the VM has for it:
+
+- Little of the VM's state is a thread's: `regs`, `frames`, `at`,
+  `thrown_at` (and `ret`, `depth`, `code`: a run's, nothing between
+  runs). The program (`prog`, the base), the heap, the inline caches, the
+  compiled code are everyone's.
+- A call that waits: Binder's `Fault::Blocked` leaves the call where it is
+  and runs it again when it can go on.
+- Handles don't move when the heap is compacted: a lock or a thread is
+  named by its handle.
+
+## The model: green threads (M:1)
+
+The language's threads are contexts of one VM, taking turns on the
+process's one thread, scheduled by the VM. Not kernel threads with a lock
+around the VM (CPython's), not threads on several cores sharing the heap
+(Phase 2, below), because:
+
+- The sim, `fr run` and the tests stay deterministic: a switch happens at
+  a count of instructions, the same in `tc`, `step` and counted compiled
+  code, whatever the host's slices; golden tests and the lang tests'
+  comparisons hold.
+- Memory safety comes free: one thread runs at a time; the heap and the
+  collector need no locks.
+- The kernel's threads give concurrency, not parallelism, today anyway.
+- Nothing on the hot paths changes: a switch swaps the VM's `regs` and
+  `frames` vectors with the next thread's (`Vm::switch_to`); `tc` and
+  compiled code keep reading `self.regs` / `self.frames`.
+
+What it doesn't give (Go's goroutines are M:N, several kernel threads
+under them; Java 1.1's green threads and Ruby 1.8's were M:1 and were left
+for the first two):
+
+1. **No parallelism.** Work on two threads isn't done sooner; it only
+   keeps the looper answering. Parallel work stays another process's or a
+   native's.
+2. **A call that blocks stops every thread.** A long SQLite query, a big
+   file read, a long native call: the looper waits too. (Phase 1.5.)
+3. **The VM preempts by itself.** The kernel doesn't see these threads:
+   a thread in a loop must be stopped by the VM, at a check compiled into
+   loops (step 7).
+4. **The collector runs on the thread that needed it**, not beside it.
+5. **The kernel sees one thread**: priorities are the VM's scheduler's.
+
+## How it works (`crates/vm/src/threads.rs`)
+
+- `Threads`: the list (the main thread first, id 1; others from 2, 64 at
+  most), the running one's index, where its slice ends (`switch_at`).
+  A `Thread` keeps its registers and frames while another runs (its own
+  `frames` vector with `max_frames`' capacity: `tc` writes frames in
+  place), its `Ferrite.Thread` object (a root), what it waits for
+  (`Block`), and, before it has run, the method its frame 0 runs (its
+  class's `Run`).
+- `Vm::resume`: while there are threads besides the main one, or the one
+  running waits, `schedule` picks who runs: the running one while its
+  slice lasts (`SLICE`, 10 000 instructions) and it can, else the next
+  that can after it, round the list (the running one last). None can:
+  `Slice::Wait` till the earliest (a sleep's end, a timeout, the looper's
+  next message). The main thread can run when its frames aren't empty
+  (and it isn't waiting in a Binder transaction with none come in), or
+  the looper has something due. A worker runs in `run_worker` (frame 0
+  entered first); ended, it is gone, and its joiners go on.
+- Waiting: an intrinsic sets the running thread's `Block` and faults
+  `Fault::Blocked`; the call stays where it was and runs again when
+  `schedule` finds the thread can go on (the time came, the lock is free,
+  the joined thread gone, a pulse), and takes it from there. Inside a
+  native's call into the VM (`invoke`) nothing can wait:
+  `Fault::CantWait`, an `InvalidOperationException`.
+- `Ferrite.Lock` keeps its holder's id and count in its own fields; the
+  intrinsics read and write them (one instruction of one thread: atomic).
+  `Wait` lets go of it (its count kept) and takes it again once pulsed or
+  timed out and free; `Pulse` tells the one waiting longest (`seq`).
+- The program ends when the looper is done (`Main` returned, nothing
+  posted, no handler, ...) and no thread but daemons is left, or once the
+  running method returns after `Looper.Quit()` (the threads dropped). A
+  fault or an exception no one catches on any thread ends it.
+- The collector's roots: every thread's frames, their objects, the locks
+  they wait for.
+- Binder: a two-way transaction only on the main thread (its waiting is
+  kept by frame depth, transactions served on top of it); a worker's gets
+  `CANT_WAIT`.
+
+## Decided (2026-12-07)
+
+- A thread that isn't a daemon keeps the app alive (Java's rule);
+  `Looper.Quit()` ends it whatever runs.
+- Round-robin, equal slices: the main thread gets its turn at least every
+  `SLICE` times the threads that can run. Not strict priority (a busy
+  worker would wait forever behind an animation).
+- No `object`: a lock is a `Ferrite.Lock` (C# 13's `System.Threading.Lock`
+  with Monitor's `Wait` / `Pulse`), and `lock (x)` takes anything with
+  `Enter()` / `Exit()`, as `foreach` takes what has `GetEnumerator()`.
+- Phase 2 (parallel threads sharing the heap) only if a need is measured.
+
+## Steps
+
+Phase 1, green threads:
+
+1. This page. Done.
+2. The VM's threads: `Threads`, `switch_to`, `schedule`, `run_worker`,
+   the collector's roots. Done.
+3. Waiting: `Block`, `Fault::Blocked` for threads, `Fault::CantWait`.
+   Done.
+4. `Ferrite.Thread` (`Start`, `Join(ms)`, `IsAlive`, `Id`, `IsDaemon`,
+   `Name`, `Sleep`, `Yield`, `CurrentId`) and `Ferrite.Lock` (`Enter`,
+   `TryEnter`, `Exit`, `IsHeldByCurrentThread`, `Wait(ms)`, `Pulse`,
+   `PulseAll`): `lib/Thread.fr`, the intrinsics. Done.
+5. `lock (x) { }` (the parser: `{ var l = x; l.Enter(); try { ... }
+   finally { l.Exit(); } }`). Done.
+6. Lang tests `threads_*`: counting under a lock while allocating, sleeps
+   beside the looper, daemons, `Wait` / `PulseAll` (a bounded queue),
+   refusals and timeouts, an exception on a thread; under qemu compiled
+   too. Done.
+7. **Preemption on the board.** A `preempted` build counts no
+   instructions, so a thread is switched only when it waits or ends: a
+   loop on a worker keeps the looper waiting (an ANR after 5 s). A
+   `switch_wanted` word the host sets (the runtime from the shared page's
+   clock, each ~10 ms while there are threads), read where `tc` and
+   compiled code branch back and enter a method (ART's suspend check): a
+   load and a branch; `examples/bench` before and after. The same check is
+   Phase 2's safepoint.
+8. **The looper's only**: views, `Screen`, `Window`, `Canvas`, `View.*`
+   intrinsics refuse another thread (`InvalidOperationException`,
+   Android's `CalledFromWrongThreadException`).
+9. **Above**: `Handler` / `HandlerThread` (a looper per thread: the
+   messages a thread's), an executor (a pool of threads, `Future`),
+   `CountDownLatch`, `Semaphore`, `BlockingQueue`; `Task<T>` (`Task.Run`,
+   `ContinueWith` on the looper) after lambdas in generic code
+   (docs/generics.md). `async` / `await` are another matter: C#'s state
+   machine in the compiler, no threads needed.
+10. An example (`examples/threads`: a worker computing while the UI
+    animates) and a golden test; `fr ps` the threads; a fault's report
+    naming its thread.
+
+Phase 1.5, calls that block off the VM's thread: a file read, a SQLite
+query (a statement's step), ... run on a kernel thread of the runtime's
+(`user/rt`, as its HTTP already does), the green thread that called
+waiting (`Block`) till it is done; the others, the looper too, go on.
+libuv's thread pool, Go's hand-off at a system call. Point 2 above solved
+without sharing the heap.
+
+Phase 2, threads on several cores sharing the heap (big; only if needed):
+
+- The kernel: a process's threads on several cores (a TLB shot down
+  across cores, the zygote's fork with it).
+- The VM split: what is shared (`prog` and the base are read only
+  already, the heap) and what is a thread's; `nodes`, `images`, `http`,
+  `messages`, ... the looper's or under a lock.
+- The heap: an allocation buffer per thread, the handle table given out
+  in pieces, the collector stopping every thread at step 7's checks
+  (compaction only then, so a checked handle stays good).
+- Races: `Dispatch`'s inline caches and compiled code's `sites` written
+  as one word or per thread; compiling into `CodeMem` under a lock, the
+  other cores' instruction caches cleaned.
+- The memory model: a word's store is whole; `volatile` / `Interlocked`
+  become `dmb` / `ldrex` / `strex`; a `Lock` a futex.
+
+## Progress
+
+- 2026-12-07: steps 1-6. `threads.rs`, `resume` scheduling (nothing
+  changes while there is one thread that doesn't wait), `lib/Thread.fr`,
+  the `lock` statement; `cargo test --workspace` and `qemu-lang.sh` pass
+  (144 lang tests, compiled counted and not). The golden `apps`: the
+  framework's size (Thread.fr).

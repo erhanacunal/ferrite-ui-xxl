@@ -50,6 +50,17 @@ pub(crate) enum Op {
     IsLower,
     CharToUpper,
     CharToLower,
+    ThreadStart,
+    ThreadSleep,
+    ThreadYield,
+    ThreadJoin,
+    ThreadAlive,
+    ThreadCurrent,
+    LockEnter,
+    LockExit,
+    LockHeld,
+    LockWait,
+    LockPulse,
     Post,
     PostDelayed,
     PostFrame,
@@ -236,6 +247,8 @@ const RS: T = (Kind::Ref, 1);
 const STR: &str = "Ferrite.String";
 const CHR: &str = "Ferrite.Char";
 const LOOPER: &str = "Ferrite.Looper";
+const THREAD: &str = "Ferrite.Thread";
+const LOCK: &str = "Ferrite.Lock";
 const PROCESS: &str = "Ferrite.Process";
 const SYSTEM: &str = "Ferrite.System";
 const SCREEN: &str = "Ferrite.Screen";
@@ -311,6 +324,17 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (CHR, "IsLower", Op::IsLower, &[C], B),
     (CHR, "ToUpper", Op::CharToUpper, &[C], C),
     (CHR, "ToLower", Op::CharToLower, &[C], C),
+    (THREAD, "StartOf", Op::ThreadStart, &[R, B], I),
+    (THREAD, "Sleep", Op::ThreadSleep, &[I], V),
+    (THREAD, "Yield", Op::ThreadYield, &[], V),
+    (THREAD, "JoinOf", Op::ThreadJoin, &[I, I], B),
+    (THREAD, "AliveOf", Op::ThreadAlive, &[I], B),
+    (THREAD, "CurrentId", Op::ThreadCurrent, &[], I),
+    (LOCK, "EnterOf", Op::LockEnter, &[R, B], B),
+    (LOCK, "ExitOf", Op::LockExit, &[R], B),
+    (LOCK, "HeldOf", Op::LockHeld, &[R], B),
+    (LOCK, "WaitOf", Op::LockWait, &[R, I], I),
+    (LOCK, "PulseOf", Op::LockPulse, &[R, B], B),
     (LOOPER, "Post", Op::Post, &[R], V),
     (LOOPER, "PostDelayed", Op::PostDelayed, &[I, R], V),
     (LOOPER, "PostFrame", Op::PostFrame, &[R], V),
@@ -717,6 +741,17 @@ impl Vm {
                     a(0)
                 }
             }
+            Op::ThreadStart => self.thread_start(a(0), a(1) != 0)?,
+            Op::ThreadSleep => self.thread_sleep(a(0) as i32)?,
+            Op::ThreadYield => self.thread_sleep(0)?,
+            Op::ThreadJoin => self.thread_join(a(0), a(1) as i32)?,
+            Op::ThreadAlive => self.thread_alive(a(0)),
+            Op::ThreadCurrent => self.threads.current_id(),
+            Op::LockEnter => self.lock_enter(a(0), a(1) != 0)?,
+            Op::LockExit => self.lock_exit(a(0))?,
+            Op::LockHeld => self.lock_held(a(0))?,
+            Op::LockWait => self.lock_wait(a(0), a(1) as i32)?,
+            Op::LockPulse => self.lock_pulse(a(0), a(1) != 0)?,
             Op::Post => {
                 self.post(a(0), 0)?;
                 0

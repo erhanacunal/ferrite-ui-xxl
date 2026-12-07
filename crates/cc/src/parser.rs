@@ -7,13 +7,15 @@ use crate::{Diag, Pos};
 pub struct Parser {
     toks: Vec<Token>,
     at: usize,
+    /// `lock` statements so far: each one's hidden local is its own
+    locks: u32,
 }
 
 type R<T> = Result<T, Diag>;
 
 impl Parser {
     pub fn new(toks: Vec<Token>) -> Parser {
-        Parser { toks, at: 0 }
+        Parser { toks, at: 0, locks: 0 }
     }
 
     fn peek(&self) -> &Tok {
@@ -954,6 +956,26 @@ impl Parser {
                 sections,
                 pos,
             });
+        }
+        // `lock (e) body`: C#'s, on a `Ferrite.Lock` (or anything with `Enter()` and
+        // `Exit()`): `{ var l = e; l.Enter(); try { body } finally { l.Exit(); } }`
+        if self.eat("lock") {
+            self.expect("(")?;
+            let value = self.expr()?;
+            self.expect(")")?;
+            let body = self.body()?;
+            self.locks += 1;
+            let name = format!("lock#{}", self.locks);
+            let call = |method: &str| {
+                let target = Expr { kind: ExprKind::Name(name.clone()), pos };
+                let callee = Expr { kind: ExprKind::Field(Box::new(target), method.into()), pos };
+                Stmt::Expr(Expr { kind: ExprKind::Call(Box::new(callee), Vec::new()), pos })
+            };
+            return Ok(Stmt::Block(vec![
+                Stmt::Local { name: name.clone(), ty: None, init: Some(value), pos },
+                call("Enter"),
+                Stmt::Try { body, catches: Vec::new(), finally: Some(vec![call("Exit")]), pos },
+            ]));
         }
         if self.eat("foreach") {
             self.expect("(")?;

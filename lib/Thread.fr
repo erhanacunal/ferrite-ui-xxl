@@ -1,0 +1,126 @@
+namespace Ferrite;
+
+// A thread of the app (Java's Thread, C#'s): it runs its action, or its
+// subclass's Run(), beside the looper's thread and the app's other threads.
+// They take turns on the process's one core (green threads, scheduled by the
+// VM: docs/threads.md): a thread gives the core up when it waits (Sleep,
+// Join, a Lock held by another, Lock.Wait) or after its slice, so a long
+// piece of work on a thread keeps the looper's thread answering, but doesn't
+// finish sooner. Views, the screen and windows are the looper thread's.
+//
+// The app lives on while a thread that isn't a daemon runs (Java's rule),
+// till Looper.Quit(). An exception a thread doesn't catch ends the app.
+public class Thread {
+    private Action action;
+    private int id;
+    // doesn't keep the app alive (set before Start)
+    public bool IsDaemon;
+    public string Name;
+
+    public Thread(Action action = null, string name = null) {
+        this.action = action;
+        Name = name;
+    }
+
+    // what the thread runs: its action; a subclass may run its own
+    public virtual void Run() {
+        if (action != null) {
+            action();
+        }
+    }
+
+    // the thread runs from now on, once (InvalidOperationException again,
+    // or with too many threads: 64 in a process)
+    public void Start() {
+        if (id != 0) {
+            throw new InvalidOperationException("The thread has been started already.");
+        }
+        id = StartOf(this, IsDaemon);
+        if (id == 0) {
+            throw new InvalidOperationException("Too many threads.");
+        }
+    }
+
+    // its id (the main thread's 1; 0 before Start)
+    public int Id => id;
+
+    public bool IsAlive => id != 0 && AliveOf(id);
+
+    // waits for the thread to end, `ms` milliseconds at most (below 0: as
+    // long as it takes): whether it has (a thread not started: true)
+    public bool Join(int ms = -1) {
+        return id == 0 || JoinOf(id, ms);
+    }
+
+    // the running thread waits `ms` milliseconds (0: gives the core to the
+    // others that can run first, as Yield)
+    public static extern void Sleep(int ms);
+    public static extern void Yield();
+    // the running thread's id
+    public static extern int CurrentId();
+
+    private static extern int StartOf(Thread thread, bool daemon);
+    private static extern bool JoinOf(int id, int ms);
+    private static extern bool AliveOf(int id);
+}
+
+// A lock (C#'s System.Threading.Lock with Monitor's Wait and Pulse, Java's
+// ReentrantLock): one thread holds it at a time; the one that holds it may
+// take it again (each Enter its Exit). `lock (l) { ... }` takes it for the
+// block, let go however the block is left.
+public class Lock {
+    // the VM's: the holder's thread id (0: none), how many times it took it
+    private int owner;
+    private int count;
+
+    // takes it, waiting while another thread holds it
+    public void Enter() {
+        EnterOf(this, true);
+    }
+
+    // takes it if no other thread holds it
+    public bool TryEnter() {
+        return EnterOf(this, false);
+    }
+
+    // lets go once (SynchronizationLockException's case, an
+    // InvalidOperationException, if the running thread doesn't hold it)
+    public void Exit() {
+        if (!ExitOf(this)) {
+            throw new InvalidOperationException("The lock is not held by this thread.");
+        }
+    }
+
+    public bool IsHeldByCurrentThread => HeldOf(this);
+
+    // lets go of it (however many times it was taken) till another thread
+    // pulses it, or `ms` milliseconds pass (below 0: as long as it takes),
+    // then takes it again: whether it was pulsed. The holder's alone.
+    public bool Wait(int ms = -1) {
+        int r = WaitOf(this, ms);
+        if (r == 2) {
+            throw new InvalidOperationException("The lock is not held by this thread.");
+        }
+        return r == 1;
+    }
+
+    // the thread waiting on it longest goes on (once it can take it again)
+    public void Pulse() {
+        if (!PulseOf(this, false)) {
+            throw new InvalidOperationException("The lock is not held by this thread.");
+        }
+    }
+
+    // every thread waiting on it goes on, one at a time
+    public void PulseAll() {
+        if (!PulseOf(this, true)) {
+            throw new InvalidOperationException("The lock is not held by this thread.");
+        }
+    }
+
+    private static extern bool EnterOf(Lock l, bool wait);
+    private static extern bool ExitOf(Lock l);
+    private static extern bool HeldOf(Lock l);
+    private static extern int WaitOf(Lock l, int ms);
+    private static extern bool PulseOf(Lock l, bool all);
+}

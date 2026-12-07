@@ -348,14 +348,20 @@ foreach (var kv in dict) { ... }         // an object: its GetEnumerator()
 return x;
 throw new InvalidOperationException("no");
 try { ... } catch (FormatException e) { ... } finally { ... }
+lock (l) { ... }                         // a Ferrite.Lock, for the block
 ```
 
 - `foreach` goes over an array or a string (evaluated once, walked by
   index), or an object, C#'s pattern: its `GetEnumerator()`, then that
   one's `bool MoveNext()` and `Current` until `MoveNext` says no (no
   interface needed; the framework's collections have them).
+- `lock (x) { ... }` takes `x` (evaluated once) for the block, C#'s:
+  `x.Enter()`, then the block in a `try` whose `finally` calls `x.Exit()`,
+  however it is left (`return`, `break`, an exception). `x` is a
+  `Ferrite.Lock` (no `object` to lock on: §18), or anything with
+  `Enter()` and `Exit()`, as `foreach` takes what has `GetEnumerator()`.
 - A non-void method must return on every path.
-- Not in the language: `do ... while`, `goto`, `lock`, `using`
+- Not in the language: `do ... while`, `goto`, `using`
   (the statement), `enum`, `struct`, `checked`, labels.
 
 ### `switch`
@@ -1076,8 +1082,12 @@ class Program {
 }
 ```
 
-There is one thread of the language per process: no locks are needed, and
-everything an app does with its views happens on its looper. Work in
+The looper runs on the app's main thread. An app may start more
+(`Ferrite.Thread`, [framework.md](framework.md#threads)): they take turns
+with it on the process's one core (green threads the VM schedules,
+[threads.md](threads.md)), so a long piece of work on one keeps the looper
+answering; it doesn't finish sooner. What threads share is guarded by a
+`Ferrite.Lock` (`lock (l) { ... }`); views stay the looper's. Work in
 parallel is a second process (`Process.Send`, Binder, shared memory) or a
 native library's threads. The looper and the rest are described in
 [framework.md](framework.md).
@@ -1107,10 +1117,11 @@ What reads like C# but isn't quite:
 | Lambdas in `var` | an error before C# 10 | an error |
 | `-=` of a lambda | removes nothing | removes nothing (two lambdas are never the same) |
 | Value types | structs, enums, `int?` | none |
-| Statements | `do`, `using`, `lock`, ... | `if`, `while`, `for`, `foreach`, `switch`, `try` |
+| Statements | `do`, `using`, `lock`, ... | `if`, `while`, `for`, `foreach`, `switch`, `try`, `lock` |
+| `lock` | on any object (`Monitor`), or a `Lock` | on a `Ferrite.Lock` (or what has `Enter()` / `Exit()`) |
 | `switch` | patterns, a whole switch one scope | constants only, a section a scope; an expression needs `_` |
 | Generics | classes, interfaces, methods, delegates; `is List<string>`; variance | the same without run-time tests of them, variance, generic virtual methods; `==` on a `T` allowed |
-| Threads | `Thread`, `Task`, `async` | one looper; parallel work in another process |
+| Threads | `Thread`, `Task`, `async`; on several cores | `Thread` and `Lock`, taking turns on one core (green threads); no `Task`, `async` yet; parallel work in another process |
 | Out of memory, stack overflow | exceptions (some) | faults: the process ends |
 
 ---

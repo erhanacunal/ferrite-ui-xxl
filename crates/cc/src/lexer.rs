@@ -81,6 +81,7 @@ const KEYWORDS: &[&str] = &[
     "catch",
     "finally",
     "throw",
+    "lock",
 ];
 
 // Longest first.
