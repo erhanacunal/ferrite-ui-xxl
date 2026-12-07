@@ -126,7 +126,15 @@ pub(crate) struct Sql {
     /// a database or statement out with a job on the host's thread
     /// (`sql_off`): the other calls wait till it is back
     pub(crate) busy: bool,
+    /// the wall clock's offset and the zone (seconds) the system gave, and
+    /// when (`Vm::now`): asked again after [`CLOCK_KEPT_US`], not each step
+    /// (two calls to the system each)
+    clock: Option<(u64, i64, i32)>,
 }
+
+/// How long [`Sql::clock`] is kept (a change of the clock or the zone is
+/// seen this late).
+const CLOCK_KEPT_US: u64 = 1_000_000;
 
 /// What a job off the VM's thread has of the app's SQLite: a database or a
 /// statement, by its object's handle, out of its table meanwhile.
@@ -148,14 +156,25 @@ const LIMIT: u64 = crate::FILE_SIZE_MAX - 65536;
 
 impl Vm {
     /// Unix ms and the zone for SQLite's 'now' / 'localtime'.
-    fn sql_clock(&self) {
-        let unix_ms = self.wall_us_for_sql() / 1000 + 946_684_800_000;
-        let zone = self
-            .system
-            .and_then(|s| s.setting("time.zone"))
-            .and_then(|z| z.trim().parse::<i32>().ok())
-            .unwrap_or(0);
-        ferrite_sqlite::set_clock(unix_ms, zone.clamp(-24 * 60, 24 * 60) * 60);
+    fn sql_clock(&mut self) {
+        let now = self.now;
+        let (offset, zone) = match self.sql.clock {
+            Some((at, offset, zone)) if now.wrapping_sub(at) < CLOCK_KEPT_US => (offset, zone),
+            _ => {
+                let offset = self.system.map_or(0, |s| s.wall_offset_us());
+                let zone = self
+                    .system
+                    .and_then(|s| s.setting("time.zone"))
+                    .and_then(|z| z.trim().parse::<i32>().ok())
+                    .unwrap_or(0)
+                    .clamp(-24 * 60, 24 * 60)
+                    * 60;
+                self.sql.clock = Some((now, offset, zone));
+                (offset, zone)
+            }
+        };
+        let unix_ms = (now as i64 + offset) / 1000 + 946_684_800_000;
+        ferrite_sqlite::set_clock(unix_ms, zone);
     }
 
     fn sql_db(&mut self, h: u32) -> Result<&mut Db, Fault> {
@@ -439,9 +458,5 @@ impl Vm {
             },
             _ => return Err(Fault::BadAccess),
         })
-    }
-
-    fn wall_us_for_sql(&self) -> i64 {
-        self.now as i64 + self.system.map_or(0, |s| s.wall_offset_us())
     }
 }

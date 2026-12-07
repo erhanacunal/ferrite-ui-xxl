@@ -258,5 +258,10 @@ Phase 2, threads on several cores sharing the heap (big; only if needed):
   the call), 63 with the calls off it (`files_off`) but the runtime's
   `ask` under one lock (the looper's `MAIL` waited for it), 26 with the
   answers kept per thread and no lock. `examples/threads`: 18 ms; its
-  5000 SQLite inserts 652 ms (454-466 before: each page written is a
-  job of the storage's now, a round trip to CPU0).
+  5000 SQLite inserts 652 ms there, beside `fib` and `primes` on the
+  same VM thread; alone (part A's program) 462 ms, as before: the
+  inserts' file calls are few (about 60, at the commit), but each step
+  asked the system for the wall clock's offset and the zone, two `CALL`s
+  (10112 for the run, 136 ms in the kernel alone). Kept a second
+  (`Sql::clock`): 102 calls, the inserts 237-245 ms (the tablet: 301 ->
+  199-208 ms).
