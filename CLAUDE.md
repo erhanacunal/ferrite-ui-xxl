@@ -203,7 +203,10 @@ Working branch: `main`.
   the VM's contexts taking turns, `SLICE` counted instructions or a
   wait; `schedule` in `resume`, the running one's `regs` / `frames` the
   VM's, the others' swapped out, `switch_to`; a wait an intrinsic's
-  `Fault::Blocked`; `Ferrite.Lock`'s holder in its fields),
+  `Fault::Blocked`; `Ferrite.Lock`'s holder in its fields; a
+  `preempted` build's slices by the host's word, `SWITCH` /
+  `request_switch`: `tc`'s `branch!` and calls, compiled code's loop
+  heads and method starts read it; `user/rt`'s `ticker.rs` sets it),
   `types.rs`: types at run time (`x is Bag<View>`, `o is T`: a
   generic class's objects' hidden `<type>` field set by `newt`, generic
   code's context as hidden parameters; `type` / `view` / `ist` / ...,

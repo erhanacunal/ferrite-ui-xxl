@@ -51,10 +51,8 @@ not started: true), `IsAlive`, `Id` (the main thread's 1), `IsDaemon`
 `Thread.Yield()`, `Thread.CurrentId()`. The threads take turns on the
 process's one core with the looper's (green threads: a thread gives the
 core up when it waits, or after 10 000 instructions), so a long piece of
-work on one keeps the looper answering, but isn't done sooner. On the board
-a thread is switched so far only when it waits or ends (docs/threads.md,
-step 7): a worker in a long loop should `Thread.Yield()` now and then. The
-app lives while a thread that isn't a daemon runs, until `Looper.Quit()`;
+work on one keeps the looper answering, but isn't done sooner (on the
+board each gets ~10 ms at a time: the runtime's clock). The app lives while a thread that isn't a daemon runs, until `Looper.Quit()`;
 an exception a thread doesn't catch ends it. `Looper.Post` from a thread
 runs the action on the looper's (Android's `runOnUiThread`); views, the
 screen and windows are the looper's alone. A two-way Binder transaction

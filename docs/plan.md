@@ -2824,4 +2824,6 @@ phone follows once the tablet runs it (step 9).
    green threads the VM schedules on the process's core (M:1), then
    blocking calls off it (Phase 1.5), several cores only if needed
    (Phase 2). Built: the VM's threads, `Ferrite.Thread` / `Lock`, the
-   `lock` statement (steps 1-6); next the board's preemption (step 7).
+   `lock` statement (steps 1-6), the board's preemption (step 7:
+   the runtime's ticker, a check where loops turn; `examples/threads`);
+   next the looper's views only on its thread (step 8).

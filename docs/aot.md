@@ -430,3 +430,9 @@ Because nothing moves under compiled code, these need no new GC support:
   177 -> 54 ns, a `Dictionary<int, int>` lookup 1143 -> 205 ns. Lang test
   `every_method_compiles`: the framework's methods, as linked, all
   compile.
+- 2026-12-07: the language's threads (docs/threads.md, step 7). Code
+  that doesn't count reads `Ctx::switch` at a loop's head and a method's
+  start (`ldr`, `cmp`, `bne` to a `BUDGET` exit): the host's word that
+  another thread's turn has come (`threads::request_switch` writes it
+  there as well as `SWITCH`, `tc`'s). The tablet's bench: the empty loop
+  2.0 -> 3.7 ns, the rest within noise.

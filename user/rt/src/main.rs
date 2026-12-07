@@ -16,6 +16,7 @@ mod heap;
 mod http;
 mod native;
 mod shares;
+mod ticker;
 
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -259,6 +260,7 @@ fn main() -> i32 {
     (vm.screen, vm.density) = (boot.screen, boot.density);
     vm.now = ferrite_sys::time_us();
     vm.time_us = Some(ferrite_sys::time_us);
+    vm.on_threads = Some(ticker::threads);
     // its loops compiled (`vm.aot`, docs/aot.md): `sdiv` on the A15 (whose virtualization
     // extensions bring it), not on the A9
     if CLIENT.setting("vm.aot").as_deref() == Some("on") {

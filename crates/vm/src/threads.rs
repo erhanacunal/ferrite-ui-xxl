@@ -15,8 +15,52 @@
 //! the intrinsics themselves, which are: one instruction of one thread.
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 use crate::{Fault, Frame, NO_RET, Slice, Vm};
+
+/// A build without a budget (feature `preempted`): the host says when a slice is over
+/// ([`SWITCH`]).
+const PREEMPTED: bool = cfg!(feature = "preempted");
+
+/// Set (non-zero) by the host when the running thread's slice is over: a `preempted`
+/// build counts no instructions, so its runtime's ticker sets it every ~10 ms while there
+/// are threads (`Vm::on_threads`). Read where `tc` branches back or calls and where
+/// compiled code enters a loop's head or a method (ART's suspend check): they leave as at
+/// a budget's end. Cleared when a thread gets its slice. One VM per process reads it (the
+/// runtime's); a counting build never does.
+pub static SWITCH: AtomicU32 = AtomicU32::new(0);
+
+/// The word compiled code reads instead (`aot::compile::Ctx::switch`, the running VM's;
+/// null: none), so a loop's head reads it with one load.
+static IN_CODE: AtomicPtr<AtomicU32> = AtomicPtr::new(core::ptr::null_mut());
+
+/// The host asks for a switch: the running thread's slice is over (the runtime's ticker,
+/// from its own thread). Seen where the running thread branches back or calls.
+pub fn request_switch() {
+    SWITCH.store(1, Ordering::Relaxed);
+    let word = IN_CODE.load(Ordering::Relaxed);
+    if !word.is_null() {
+        // SAFETY: a VM's compiled code's word (`code_reads`), the VM alive while it runs
+        // (one VM a process reads it: the runtime's, alive till the process ends)
+        unsafe { (*word).store(1, Ordering::Relaxed) };
+    }
+}
+
+/// Compiled code is entered with `word` its copy of [`SWITCH`].
+#[cfg_attr(not(all(feature = "aot", target_arch = "arm")), allow(dead_code))]
+pub(crate) fn code_reads(word: &AtomicU32) {
+    word.store(SWITCH.load(Ordering::Relaxed), Ordering::Relaxed);
+    if PREEMPTED {
+        IN_CODE.store(word as *const AtomicU32 as *mut AtomicU32, Ordering::Relaxed);
+    }
+}
+
+/// Whether the host asked for a switch (a `preempted` build's).
+#[inline(always)]
+pub(crate) fn switch_wanted() -> bool {
+    PREEMPTED && SWITCH.load(Ordering::Relaxed) != 0
+}
 
 /// The main thread's id (`Thread.CurrentId()` on the looper).
 pub(crate) const MAIN: u32 = 1;
@@ -243,6 +287,9 @@ impl Vm {
     /// earliest one can), or the program is done (the looper done, `Looper.Quit()`, and no
     /// thread but daemons left).
     pub(crate) fn schedule(&mut self) -> Result<(), Slice> {
+        // (the host's clock as it runs, where it has one: a message, a sleep's end come due
+        // while the threads run; the sim's stays the turn's)
+        self.now = self.time_now();
         if self.main_frames() == 0
             && (self.quit || matches!(self.main_next(), crate::Next::Done) && !self.threads.keeps_alive())
         {
@@ -251,6 +298,7 @@ impl Vm {
         let (n, cur) = (self.threads.list.len(), self.threads.cur);
         if self.threads.list[cur].block == Block::None
             && self.steps < self.threads.switch_at
+            && !switch_wanted()
             && self.ready_at(cur) <= self.now
         {
             return Ok(());
@@ -262,6 +310,7 @@ impl Vm {
                 // (a yield's block is the intrinsic's to clear: it runs again)
                 self.switch_to(i);
                 self.threads.switch_at = if n > 1 { self.steps.saturating_add(SLICE) } else { u64::MAX };
+                SWITCH.store(0, Ordering::Relaxed);
                 return Ok(());
             }
         }
@@ -285,16 +334,47 @@ impl Vm {
         if let Ok(true) = r {
             self.switch_to(0);
             self.threads.list.remove(cur);
+            self.threads_changed();
         }
         r
+    }
+
+    /// The host told how many threads there are now (`on_threads`).
+    fn threads_changed(&self) {
+        if let Some(f) = self.on_threads {
+            f(self.threads.list.len());
+        }
+    }
+
+    /// How many threads the program has (the main one too).
+    pub fn threads(&self) -> usize {
+        self.threads.list.len()
+    }
+
+    /// `tc` or compiled code left at a [`SWITCH`] (`run_to`'s): whether the running one
+    /// gives up the core now. Not where it can't (a native's call into the VM), nor with no
+    /// other thread: the word cleared, it goes on.
+    pub(crate) fn switch_now(&self, yields: bool) -> bool {
+        if !switch_wanted() {
+            return false;
+        }
+        if yields && self.threads.list.len() > 1 {
+            return true;
+        }
+        SWITCH.store(0, Ordering::Relaxed);
+        false
     }
 
     /// The threads but the main one gone, the main one running (the program ends).
     pub(crate) fn end_threads(&mut self) {
         self.switch_to(0);
+        let had = self.threads.list.len();
         self.threads.list.truncate(1);
         self.threads.list[0].block = Block::None;
         self.threads.switch_at = u64::MAX;
+        if had > 1 {
+            self.threads_changed();
+        }
     }
 
     // --- Intrinsics ---
@@ -328,6 +408,7 @@ impl Vm {
         self.threads.list.push(thread);
         // the running thread's slice ends now that another can run
         self.threads.switch_at = self.threads.switch_at.min(self.steps.saturating_add(SLICE));
+        self.threads_changed();
         Ok(id)
     }
 

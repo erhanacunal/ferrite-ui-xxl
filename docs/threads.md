@@ -1,8 +1,9 @@
 # Threads in the language — design
 
-docs/language.md §17, docs/framework.md "Threads". Steps 1 to 6 built
-(green threads in the VM, `Thread`, `Lock`, `lock`); this page is the
-design and the steps; progress goes at its end.
+docs/language.md §17, docs/framework.md "Threads". Steps 1 to 7 built
+(green threads in the VM, `Thread`, `Lock`, `lock`, the board's
+preemption); this page is the design and the steps; progress goes at its
+end.
 
 ## Where it starts
 
@@ -51,7 +52,7 @@ for the first two):
    file read, a long native call: the looper waits too. (Phase 1.5.)
 3. **The VM preempts by itself.** The kernel doesn't see these threads:
    a thread in a loop must be stopped by the VM, at a check compiled into
-   loops (step 7).
+   loops (step 7): a load, a compare and a branch at each loop's turn.
 4. **The collector runs on the thread that needed it**, not beside it.
 5. **The kernel sees one thread**: priorities are the VM's scheduler's.
 
@@ -124,14 +125,19 @@ Phase 1, green threads:
    beside the looper, daemons, `Wait` / `PulseAll` (a bounded queue),
    refusals and timeouts, an exception on a thread; under qemu compiled
    too. Done.
-7. **Preemption on the board.** A `preempted` build counts no
-   instructions, so a thread is switched only when it waits or ends: a
-   loop on a worker keeps the looper waiting (an ANR after 5 s). A
-   `switch_wanted` word the host sets (the runtime from the shared page's
-   clock, each ~10 ms while there are threads), read where `tc` and
-   compiled code branch back and enter a method (ART's suspend check): a
-   load and a branch; `examples/bench` before and after. The same check is
-   Phase 2's safepoint.
+7. **Preemption on the board.** Done. A `preempted` build counts no
+   instructions; the host says when a slice is over: `threads::SWITCH`,
+   set by `request_switch` (the runtime's `ticker.rs`: a kernel thread
+   sleeping 10 ms at a time while the program has several threads, else
+   waiting on a futex; made at the first `Thread.Start`, as the zygote
+   can't have threads; `Vm::on_threads` tells it). `tc` reads it where it
+   branches back (`branch!`) and calls; compiled code at a loop's head and
+   a method's start, from its own copy in `Ctx` (one load:
+   `request_switch` writes both). They leave as at a budget's end; the
+   running thread gives up the core (`switch_now`; inside a native's call
+   into the VM, or with one thread, the word is cleared instead). The same
+   check is Phase 2's safepoint. `schedule` reads the host's clock live
+   (`time_now`): a message comes due while the threads run.
 8. **The looper's only**: views, `Screen`, `Window`, `Canvas`, `View.*`
    intrinsics refuse another thread (`InvalidOperationException`,
    Android's `CalledFromWrongThreadException`).
@@ -141,9 +147,10 @@ Phase 1, green threads:
    `ContinueWith` on the looper) after lambdas in generic code
    (docs/generics.md). `async` / `await` are another matter: C#'s state
    machine in the compiler, no threads needed.
-10. An example (`examples/threads`: a worker computing while the UI
-    animates) and a golden test; `fr ps` the threads; a fault's report
-    naming its thread.
+10. An example (`examples/threads`: workers computing beside the
+    looper's ticks; done) and a golden test (a worker computing while the
+    UI animates); `fr ps` the threads; a fault's report naming its
+    thread.
 
 Phase 1.5, calls that block off the VM's thread: a file read, a SQLite
 query (a statement's step), ... run on a kernel thread of the runtime's
@@ -175,3 +182,13 @@ Phase 2, threads on several cores sharing the heap (big; only if needed):
   the `lock` statement; `cargo test --workspace` and `qemu-lang.sh` pass
   (144 lang tests, compiled counted and not). The golden `apps`: the
   framework's size (Thread.fr).
+- 2026-12-07: step 7. `examples/threads` on the tablet (1000 MHz): two
+  workers that never wait (primes in a compiled loop, `Fib(27)` by
+  recursion in `tc`) beside the looper ticking every 100 ms: the latest
+  tick 9 ms late (without step 7 it waits for the work, 4.5 s). Its cost,
+  `examples/bench` on the tablet (ns a pass; the empty loop's, then the
+  rest less it), the check compiled out / reading the word through its
+  address / from `Ctx`: loop 2.0 / 5.7 / 3.7, frame 50.8 / 55.7 / 50.7,
+  virtual 61.9 / 69.5 / 65.5, array 7.5 / 13.4 / 11 (noisy); the rest
+  the same within noise. What is left is the loop's load, compare and
+  branch (ART's suspend check costs the same).

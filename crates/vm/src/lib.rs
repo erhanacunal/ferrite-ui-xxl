@@ -25,7 +25,7 @@ pub mod storage;
 pub mod sys;
 pub mod link;
 mod tc;
-mod threads;
+pub mod threads;
 pub mod types;
 
 use alloc::string::String;
@@ -879,6 +879,9 @@ pub struct Vm {
     binder: binder::State,
     /// running for `resume`: it may yield, and wait in a transaction
     can_block: bool,
+    /// told how many threads the program has each time it changes (the runtime's ticker
+    /// sets [`threads::SWITCH`] while there are several)
+    pub on_threads: Option<fn(usize)>,
     /// the language's threads (`threads.rs`): the running one's registers and frames are
     /// `regs` and `frames`
     threads: threads::Threads,
@@ -1064,6 +1067,7 @@ impl Vm {
             shares: None,
             binder: binder::State::default(),
             can_block: false,
+            on_threads: None,
             threads,
             sounds: alloc::collections::BTreeMap::new(),
             nodes: alloc::collections::BTreeMap::new(),
@@ -2478,6 +2482,8 @@ impl Vm {
                     tc::Exit::Budget if self.stop.is_some_and(|f| f()) => {
                         return Err(Fault::Stopped);
                     }
+                    // (a `preempted` build's: the host's word, `threads::SWITCH`)
+                    tc::Exit::Budget if self.switch_now(yields) => return Ok(false),
                     tc::Exit::Budget | tc::Exit::Again => continue,
                     tc::Exit::Slow => {}
                 }

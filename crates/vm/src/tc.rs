@@ -99,6 +99,19 @@ macro_rules! next {
     }};
 }
 
+/// Go on at the branch target `$to` of the instruction at `$pc`: a `preempted` build
+/// leaves there, as at a budget's end, when it branches back and the host asked for a
+/// switch (`threads::SWITCH`: another thread's turn).
+macro_rules! branch {
+    ($vm:ident, $pc:ident, $to:expr, $r:expr, $n:ident) => {{
+        let to: *const u8 = $to;
+        if PREEMPTED && to <= $pc && crate::threads::switch_wanted() {
+            become out_budget($vm, to, $r, $n)
+        }
+        next!($vm, to, $r, $n)
+    }};
+}
+
 /// Operand byte `$i` of the instruction at `$pc`.
 macro_rules! byte {
     ($pc:ident, $i:expr) => {
@@ -194,7 +207,7 @@ macro_rules! jcmp {
             } else {
                 unsafe { pc.add(5) }
             };
-            next!(vm, to, r, n)
+            branch!(vm, pc, to, r, n)
         }
     };
 }
@@ -209,7 +222,7 @@ macro_rules! jcmpi {
             } else {
                 unsafe { pc.add(6) }
             };
-            next!(vm, to, r, n)
+            branch!(vm, pc, to, r, n)
         }
     };
 }
@@ -312,7 +325,7 @@ fn ret_void(vm: &mut Vm, _pc: *const u8, _r: *mut u32, n: u32) {
 }
 
 fn jmp(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
-    next!(vm, target(vm, u16_at!(pc, 1)), r, n)
+    branch!(vm, pc, target(vm, u16_at!(pc, 1)), r, n)
 }
 
 fn jz(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
@@ -321,7 +334,7 @@ fn jz(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
     } else {
         unsafe { pc.add(4) }
     };
-    next!(vm, to, r, n)
+    branch!(vm, pc, to, r, n)
 }
 
 fn jnz(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
@@ -330,7 +343,7 @@ fn jnz(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
     } else {
         unsafe { pc.add(4) }
     };
-    next!(vm, to, r, n)
+    branch!(vm, pc, to, r, n)
 }
 
 bin!(add, i32::wrapping_add);
@@ -766,6 +779,11 @@ fn call<const KIND: u8>(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
     }
     for i in argc..callee_regs {
         unsafe { to.add(i).write_volatile(0) };
+    }
+    // (a `preempted` build: another thread's turn, if the host asked, from the callee's
+    // start; recursion has no loop to branch back in)
+    if PREEMPTED && crate::threads::switch_wanted() {
+        become out_budget(vm, code, to, n)
     }
     next!(vm, code, to, n)
 }

@@ -1,0 +1,63 @@
+// Threads beside the looper (docs/threads.md): two workers compute without ever
+// waiting (primes in loops, Fibonacci by recursion), while the looper ticks
+// every 100 ms and notes how late each tick came. On the board the VM gives
+// each thread its turn by the runtime's 10 ms clock (step 7): the ticks stay
+// within a slice or two of their time instead of waiting for the work.
+class Program {
+    Thread primes;
+    Thread fib;
+    int last;
+    int ticks;
+    int worst;
+
+    int Fib(int n) {
+        return n < 2 ? n : Fib(n - 1) + Fib(n - 2);
+    }
+
+    void Main() {
+        primes = new Thread(() => {
+            int t0 = Looper.Millis();
+            int count = 0;
+            for (int n = 2; n < 300000; n++) {
+                bool prime = true;
+                for (int d = 2; d * d <= n; d++) {
+                    if (n % d == 0) {
+                        prime = false;
+                        break;
+                    }
+                }
+                if (prime) {
+                    count++;
+                }
+            }
+            Debug.Log($"primes: {count} below 300000 in {Looper.Millis() - t0} ms");
+        }, "primes");
+        fib = new Thread(() => {
+            int t0 = Looper.Millis();
+            int f = Fib(27);
+            Debug.Log($"fib: Fib(27) = {f} in {Looper.Millis() - t0} ms");
+        }, "fib");
+        last = Looper.Millis();
+        primes.Start();
+        fib.Start();
+        Looper.PostDelayed(100, Tick);
+    }
+
+    void Tick() {
+        int now = Looper.Millis();
+        int late = now - last - 100;
+        if (late > worst) {
+            worst = late;
+        }
+        last = now;
+        ticks++;
+        if (ticks % 10 == 0) {
+            Debug.Log($"looper: {ticks} ticks, the latest {worst} ms late");
+        }
+        if (primes.IsAlive || fib.IsAlive) {
+            Looper.PostDelayed(100, Tick);
+        } else {
+            Debug.Log($"done: {ticks} ticks, the latest {worst} ms late");
+        }
+    }
+}

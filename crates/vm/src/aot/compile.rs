@@ -66,6 +66,10 @@ pub struct Ctx {
     /// `compile(vm, method) -> its code's address, 0 for none` (a native's, ...): a callee
     /// compiled when compiled code first calls it
     pub compile: usize,
+    /// `threads::SWITCH` while the code runs (`threads::request_switch` writes it here too:
+    /// one load where a build that doesn't count reads it, at a loop's head and a method's
+    /// start: another thread's turn)
+    pub switch: core::sync::atomic::AtomicU32,
 }
 
 const TABLE: i32 = 0;
@@ -87,10 +91,11 @@ const DISPATCH: i32 = 60;
 const RET: i32 = 64;
 const OP: i32 = 68;
 const COMPILE: i32 = 72;
+const SWITCH: i32 = 76;
 
 /// The offsets above are `Ctx`'s where the code runs.
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::offset_of!(Ctx, compile) == COMPILE as usize);
+const _: () = assert!(core::mem::offset_of!(Ctx, switch) == SWITCH as usize);
 
 /// A `Frame`'s words (`#[repr(C)]`): method, pc, base, end, ret_to.
 const FRAME_METHOD: i32 = 0;
@@ -257,12 +262,17 @@ pub fn compile(
     // the instruction starts (the loader checked the code: whole, its branch targets starts)
     let mut starts = Vec::new();
     let mut joins = vec![false; code.len()];
+    // (a loop's heads: a branch back's targets)
+    let mut heads = vec![false; code.len()];
     let mut pc = 0;
     while pc < code.len() {
         starts.push(pc);
         if let Some(i) = branch_at(code[pc]) {
             let t = u16::from_le_bytes([*code.get(pc + i)?, *code.get(pc + i + 1)?]) as usize;
             *joins.get_mut(t)? = true;
+            if t <= pc {
+                heads[t] = true;
+            }
         }
         pc += op::len(code, pc)?;
     }
@@ -271,6 +281,7 @@ pub fn compile(
         .collect();
     for round in 1..=ROUNDS {
         let mut c = Compiler::new(code, method, opts, callee, caches, &entry, &starts);
+        c.heads = &heads;
         c.called();
         for &pc in &starts {
             c.start(pc, joins[pc]);
@@ -431,6 +442,8 @@ type Exit = (usize, u32, Vec<(usize, u8)>, Label);
 struct Compiler<'a> {
     a: Asm,
     code: &'a [u8],
+    /// per byte: a loop's head (a branch back's target)
+    heads: &'a [bool],
     method: usize,
     opts: Options,
     callee: &'a dyn Fn(usize) -> (bool, u32, u32, u32),
@@ -484,6 +497,7 @@ impl<'a> Compiler<'a> {
         Compiler {
             a,
             code,
+            heads: &[],
             method,
             opts,
             callee,
@@ -1031,6 +1045,15 @@ impl<'a> Compiler<'a> {
             self.a.cmp(R9, Op2::Imm(0));
             self.a.b_if(Cond::Eq, out);
             self.a.sub(R9, R9, Op2::Imm(1));
+        } else if self.heads[pc] || pc == 0 {
+            // (no budget: the host's word says when another thread's turn is, read at a
+            // loop's head and a method's start, as `tc` reads it at a branch back and a
+            // call)
+            let back = self.held.behind();
+            let out = self.exit(pc, BUDGET, back);
+            self.a.ldr(R12, R4, SWITCH);
+            self.a.cmp(R12, Op2::Imm(0));
+            self.a.b_if(Cond::Ne, out);
         }
         let o = self.code[pc];
         match kind(o) {
