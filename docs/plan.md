@@ -2812,4 +2812,6 @@ phone follows once the tablet runs it (step 9).
    primitive shape made by the loader; then `Ferrite.Collections`.
    Built so far: the format and the loader (step 1), generic classes and
    interfaces (step 2), generic methods and delegates with inference
-   (step 3); next `Ferrite.Collections` (step 4).
+   (step 3), `Ferrite.Collections` with indexers and `foreach` over
+   enumerators (step 4); next run-time types of instantiations (`x is
+   Bag<View>`, `o is T`), then the measurements (step 5).

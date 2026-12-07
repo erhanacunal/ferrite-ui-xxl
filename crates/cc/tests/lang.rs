@@ -1401,7 +1401,7 @@ fn value_type_errors() {
         ),
         (
             "foreach (int x in 5) {}",
-            "`foreach` goes over an array or a string",
+            "`foreach` goes over an array, a string or an object",
         ),
         (
             "int[] a = new int[1]; foreach (bool x in a) {}",
@@ -5061,8 +5061,9 @@ fn consts() {
     // an app is used by no one: no getters
     let plain = build("class Program { const int K = 1; void Main() { } }").unwrap();
     assert!(plain.methods.iter().all(|m| !plain.str(m.name).starts_with("get_")));
-    // a module without consts is still written as version 10
-    assert_eq!(fw.write()[4..6], 10u16.to_le_bytes());
+    // a module without consts (or generics) is still written as version 10
+    let bare = build("class Program { void Main() { } }").unwrap();
+    assert_eq!(bare.write()[4..6], 10u16.to_le_bytes());
 
     let lib_err = |src: &str| {
         build_app(src, &[fw.clone(), geo.clone()]).expect_err("expected a compile error")
@@ -8222,5 +8223,182 @@ mod generics {
         assert!(error("interface I { T F<T>(T x); } class Program { void Main() { } }").contains("not virtual"));
         assert!(error("class G { int x; T F<T>(T a) { Fn<int, int> f = y => y; return a; } } delegate R Fn<A, R>(A a); class Program { void Main() { } }").contains("not yet"));
         assert!(error("class G { void F<Program>() { } } class Program { void Main() { } }").contains("name of a type"));
+    }
+
+    // --- step 4: indexers, foreach over enumerators, the collections ---
+
+    #[test]
+    fn indexers_and_enumerators() {
+        let out = run("
+            class Grid {
+                int[] cells = new int[9];
+                public int this[int i] {
+                    get { return cells[i]; }
+                    set { cells[i] = value; }
+                }
+            }
+            class Names {
+                public int this[string k] { get { return k.Length; } }
+            }
+            class Countdown {
+                int from;
+                public Countdown(int from) { this.from = from; }
+                public Down GetEnumerator() { return new Down(from); }
+            }
+            class Down {
+                int n;
+                public Down(int n) { this.n = n + 1; }
+                public bool MoveNext() { n--; return n > 0; }
+                public int Current => n;
+            }
+            class Program {
+                int calls;
+                Grid Make() { calls++; return new Grid(); }
+                void Main() {
+                    Grid g = new Grid();
+                    g[4] = 7;
+                    g[4] += 3;
+                    g[4]++;
+                    Debug.Print(g[4]);
+                    Grid h = Make();
+                    h[calls] = 5;
+                    Debug.Print(h[1] + calls);
+                    Debug.Print(new Names()[\"four\"]);
+                    int s = 0;
+                    foreach (int x in new Countdown(4)) {
+                        if (x == 2) { continue; }
+                        s = s * 10 + x;
+                    }
+                    Debug.Print(s);
+                    foreach (var x in new Countdown(9)) {
+                        if (x < 8) { break; }
+                        Debug.Print(x);
+                    }
+                }
+            }
+        ");
+        assert_eq!(out, vec![11, 6, 4, 431, 9, 8]);
+    }
+
+    #[test]
+    fn indexers_and_enumerators_written_wrongly() {
+        let e = |decls: &str, body: &str| {
+            error(&format!("{decls} class Program {{ void Main() {{ {body} }} }}"))
+        };
+        let ro = "class R { public int this[int i] => i; }";
+        assert!(e(ro, "R r = new R(); r[0] = 1;").contains("read-only"));
+        assert!(e(ro, "R r = new R(); int x = r[\"a\"];").contains("expected"));
+        assert!(e("class N { }", "N n = new N(); int x = n[0];").contains("can't be indexed"));
+        assert!(e("class N { }", "foreach (int x in new N()) { }").contains("GetEnumerator"));
+        assert!(e(
+            "class E { public int Current => 1; } class N { public E GetEnumerator() { return new E(); } }",
+            "foreach (int x in new N()) { }"
+        )
+        .contains("MoveNext"));
+        assert!(error("class R { int this[int a, int b] => a; } class Program { void Main() { } }")
+            .contains("one parameter"));
+        assert!(error("class R { int this[int a] { get; set; } } class Program { void Main() { } }")
+            .contains("bodies"));
+        assert!(error("class R { int this[int a] => a; string this[string k] => k; } class Program { void Main() { } }")
+            .contains("already declared"));
+    }
+
+    #[test]
+    fn collections() {
+        let out = run("
+            using Ferrite.Collections;
+            class P2 { public int X; public P2(int x) { X = x; } }
+            class Program {
+                void Main() {
+                    List<int> l = new List<int>();
+                    for (int i = 0; i < 10; i++) { l.Add((i * 7) % 10); }
+                    l.Sort((a, b) => a - b);
+                    int s = 0;
+                    foreach (int x in l) { s = s * 10 + x; }
+                    Debug.Print(s);                         // 123456789 (0 first)
+                    l[0] = 42;
+                    l[1] += 5;
+                    Debug.Print(l[0] + l[1]);               // 48
+                    Debug.Print(l.RemoveAll(x => x % 2 == 0)); // 42,6? evens: 42,6,2,4,8 -> wait
+                    Debug.Print(l.Count);
+                    List<string> names = new List<string>();
+                    names.Add(\"bob\"); names.Add(\"al\"); names.Add(\"christine\");
+                    names.Sort((a, b) => a.Length - b.Length);
+                    Debug.Print(names[0].Length);           // 2
+                    Debug.Print(names.IndexOf(\"christine\")); // 2
+                    Debug.Print(names.Find(n => n.Length == 3).Length); // 3
+                    Dictionary<string, int> d = new Dictionary<string, int>();
+                    for (int i = 0; i < 100; i++) { d[$\"k{i}\"] = i * i; }
+                    Debug.Print(d[\"k12\"]);                  // 144
+                    Debug.Print(d.Count);                   // 100
+                    for (int i = 0; i < 100; i += 2) { d.Remove($\"k{i}\"); }
+                    Debug.Print(d.Count);                   // 50
+                    Debug.Print(d.ContainsKey(\"k12\") ? 1 : 0); // 0
+                    Debug.Print(d.GetValueOrDefault(\"k13\", -1)); // 169
+                    int sum = 0;
+                    foreach (var kv in d) { sum += kv.Value; }
+                    Debug.Print(sum);
+                    try { int z = d[\"nope\"]; } catch (KeyNotFoundException e) { Debug.Print(7); }
+                    Dictionary<int, P2> byId = new Dictionary<int, P2>();
+                    byId.Add(5, new P2(50));
+                    Debug.Print(byId[5].X);
+                    HashSet<int> hs = new HashSet<int>();
+                    for (int i = 0; i < 50; i++) { hs.Add(i % 17); }
+                    Debug.Print(hs.Count);                  // 17
+                    hs.Remove(3);
+                    Debug.Print(hs.Contains(3) ? 1 : 0);
+                    Queue<string> q = new Queue<string>(2);
+                    q.Enqueue(\"a\"); q.Enqueue(\"bb\"); q.Dequeue(); q.Enqueue(\"ccc\"); q.Enqueue(\"dddd\");
+                    int ql = 0;
+                    foreach (string x in q) { ql = ql * 10 + x.Length; }
+                    Debug.Print(ql);                        // 234
+                    Stack<float> st = new Stack<float>();
+                    st.Push(1.5); st.Push(2.5);
+                    Debug.Print((int)(st.Pop() * 10));
+                    Debug.Print(st.Count);
+                    Func<int, int, int> add = (a, b) => a + b;
+                    Debug.Print(add(2, 3));
+                    Action<string> say = t => Debug.Print(t.Length);
+                    say(\"four\");
+                }
+            }");
+        assert_eq!(
+            out,
+            vec![
+                123456789, 48, 6, 4, 2, 2, 3, 144, 100, 50, 0, 169, 166650, 7, 50, 17, 0, 234, 25,
+                1, 5, 4
+            ]
+        );
+    }
+
+    #[test]
+    fn collections_used_wrongly() {
+        let (out, r, _) = exec(
+            "using Ferrite.Collections;
+            class Program {
+                void Main() {
+                    List<int> l = new List<int>();
+                    l.Add(1);
+                    try { int x = l[1]; } catch (ArgumentOutOfRangeException e) { Debug.Print(1); }
+                    Stack<int> s = new Stack<int>();
+                    try { s.Pop(); } catch (InvalidOperationException e) { Debug.Print(2); }
+                    Dictionary<int, int> d = new Dictionary<int, int>();
+                    d.Add(1, 1);
+                    try { d.Add(1, 2); } catch (ArgumentException e) { Debug.Print(3); }
+                    Queue<int> q = new Queue<int>();
+                    q.Dequeue();
+                }
+            }",
+            Limits::default(),
+        );
+        assert_eq!(out, vec![1, 2, 3]);
+        assert!(matches!(r, Err(Fault::Thrown(_))));
+        // a generic class by its arity: `Action` beside `Action<T>`
+        assert!(error("class Program { void Main() { Func<int> f = 3; } }").contains("expected"));
+        assert!(error("class Program { void Main() { Func<int, int, int, int> f = null; } }").contains("Func"));
+        assert_eq!(
+            main("Action a = () => Debug.Print(1); Action<int> b = x => Debug.Print(x); a(); b(2);"),
+            vec![1, 2]
+        );
     }
 }

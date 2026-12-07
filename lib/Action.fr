@@ -2,3 +2,19 @@ namespace Ferrite;
 
 // A callback without parameters or result (event handlers, posted work).
 public delegate void Action();
+
+// Callbacks of one or two values (C#'s System.Action<T>, ...).
+public delegate void Action<T>(T x);
+public delegate void Action<A, B>(A a, B b);
+
+// Functions (C#'s System.Func<...>): of nothing, one or two values.
+public delegate R Func<R>();
+public delegate R Func<A, R>(A a);
+public delegate R Func<A, B, R>(A a, B b);
+
+// A test of a value (`List.Find`, `RemoveAll`, ...).
+public delegate bool Predicate<T>(T x);
+
+// An order (`List.Sort`): below 0 when `a` goes before `b`, 0 when either
+// may, above 0 when after.
+public delegate int Comparison<T>(T a, T b);

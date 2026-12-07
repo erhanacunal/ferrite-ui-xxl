@@ -71,7 +71,7 @@ pub struct FieldDecl {
     pub pos: Pos,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Param {
     pub name: String,
     pub ty: Type,

@@ -1,0 +1,841 @@
+namespace Ferrite.Collections;
+
+// Collections (C#'s System.Collections.Generic): List, Dictionary,
+// HashSet, Queue, Stack. Values are compared with `==` (numbers by value,
+// strings by content, objects by identity) and hashed by `GetHashCode()`
+// (the same: an object by its identity). `foreach` goes over each through
+// its `GetEnumerator()`: over the items as they are when it reaches them;
+// adding or removing while it goes is not detected.
+
+// An ordered list that grows (C#'s List<T>).
+public class List<T> {
+    private T[] items;
+    private int count;
+
+    public List(int capacity = 4) {
+        if (capacity < 0) {
+            throw new ArgumentOutOfRangeException("capacity");
+        }
+        items = new T[capacity];
+    }
+
+    public int Count => count;
+    public int Capacity => items.Length;
+
+    public T this[int index] {
+        get {
+            if (index < 0 || index >= count) {
+                throw new ArgumentOutOfRangeException("index");
+            }
+            return items[index];
+        }
+        set {
+            if (index < 0 || index >= count) {
+                throw new ArgumentOutOfRangeException("index");
+            }
+            items[index] = value;
+        }
+    }
+
+    private void Grow(int need) {
+        if (need <= items.Length) {
+            return;
+        }
+        int n = items.Length < 4 ? 4 : items.Length * 2;
+        if (n < need) {
+            n = need;
+        }
+        T[] more = new T[n];
+        for (int i = 0; i < count; i++) {
+            more[i] = items[i];
+        }
+        items = more;
+    }
+
+    public void Add(T item) {
+        if (count == items.Length) {
+            Grow(count + 1);
+        }
+        items[count] = item;
+        count++;
+    }
+
+    public void AddRange(T[] more) {
+        Grow(count + more.Length);
+        for (int i = 0; i < more.Length; i++) {
+            items[count + i] = more[i];
+        }
+        count += more.Length;
+    }
+
+    public void Insert(int index, T item) {
+        if (index < 0 || index > count) {
+            throw new ArgumentOutOfRangeException("index");
+        }
+        Grow(count + 1);
+        for (int i = count; i > index; i--) {
+            items[i] = items[i - 1];
+        }
+        items[index] = item;
+        count++;
+    }
+
+    public void RemoveAt(int index) {
+        if (index < 0 || index >= count) {
+            throw new ArgumentOutOfRangeException("index");
+        }
+        count--;
+        for (int i = index; i < count; i++) {
+            items[i] = items[i + 1];
+        }
+        items[count] = default(T);
+    }
+
+    // Removes the first `item`: whether there was one.
+    public bool Remove(T item) {
+        int i = IndexOf(item);
+        if (i < 0) {
+            return false;
+        }
+        RemoveAt(i);
+        return true;
+    }
+
+    // Removes every item `match` says: how many.
+    public int RemoveAll(Predicate<T> match) {
+        int kept = 0;
+        for (int i = 0; i < count; i++) {
+            T x = items[i];
+            if (!match(x)) {
+                items[kept] = x;
+                kept++;
+            }
+        }
+        int removed = count - kept;
+        for (int i = kept; i < count; i++) {
+            items[i] = default(T);
+        }
+        count = kept;
+        return removed;
+    }
+
+    public void Clear() {
+        for (int i = 0; i < count; i++) {
+            items[i] = default(T);
+        }
+        count = 0;
+    }
+
+    public int IndexOf(T item) {
+        for (int i = 0; i < count; i++) {
+            if (items[i] == item) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    public int LastIndexOf(T item) {
+        for (int i = count - 1; i >= 0; i--) {
+            if (items[i] == item) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    public bool Contains(T item) {
+        return IndexOf(item) >= 0;
+    }
+
+    public int FindIndex(Predicate<T> match) {
+        for (int i = 0; i < count; i++) {
+            if (match(items[i])) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    // The first item `match` says, else `default(T)`.
+    public T Find(Predicate<T> match) {
+        int i = FindIndex(match);
+        return i < 0 ? default(T) : items[i];
+    }
+
+    public bool Exists(Predicate<T> match) {
+        return FindIndex(match) >= 0;
+    }
+
+    public void ForEach(Action<T> action) {
+        for (int i = 0; i < count; i++) {
+            action(items[i]);
+        }
+    }
+
+    public void Reverse() {
+        int i = 0;
+        int j = count - 1;
+        while (i < j) {
+            T t = items[i];
+            items[i] = items[j];
+            items[j] = t;
+            i++;
+            j--;
+        }
+    }
+
+    // Sorts by `compare`; stable (equal items keep their order): a merge
+    // sort, n log n.
+    public void Sort(Comparison<T> compare) {
+        if (count < 2) {
+            return;
+        }
+        T[] spare = new T[count];
+        T[] from = items;
+        T[] to = spare;
+        for (int width = 1; width < count; width *= 2) {
+            for (int lo = 0; lo < count; lo += 2 * width) {
+                int mid = lo + width < count ? lo + width : count;
+                int hi = lo + 2 * width < count ? lo + 2 * width : count;
+                int a = lo;
+                int b = mid;
+                int k = lo;
+                while (a < mid && b < hi) {
+                    if (compare(from[b], from[a]) < 0) {
+                        to[k] = from[b];
+                        b++;
+                    } else {
+                        to[k] = from[a];
+                        a++;
+                    }
+                    k++;
+                }
+                while (a < mid) {
+                    to[k] = from[a];
+                    a++;
+                    k++;
+                }
+                while (b < hi) {
+                    to[k] = from[b];
+                    b++;
+                    k++;
+                }
+            }
+            T[] t = from;
+            from = to;
+            to = t;
+        }
+        if (from != items) {
+            for (int i = 0; i < count; i++) {
+                items[i] = from[i];
+            }
+        }
+    }
+
+    public T[] ToArray() {
+        T[] a = new T[count];
+        for (int i = 0; i < count; i++) {
+            a[i] = items[i];
+        }
+        return a;
+    }
+
+    public ListEnumerator<T> GetEnumerator() {
+        return new ListEnumerator<T>(this);
+    }
+}
+
+// What `foreach` over a List goes with.
+public class ListEnumerator<T> {
+    private List<T> list;
+    private int index = -1;
+
+    public ListEnumerator(List<T> list) {
+        this.list = list;
+    }
+
+    public bool MoveNext() {
+        index++;
+        return index < list.Count;
+    }
+
+    public T Current => list[index];
+}
+
+// A key and its value (C#'s KeyValuePair<K, V>): what `foreach` over a
+// Dictionary gives.
+public class KeyValuePair<K, V> {
+    private K key;
+    private V value;
+
+    public KeyValuePair(K key, V value) {
+        this.key = key;
+        this.value = value;
+    }
+
+    public K Key => key;
+    public V Value => value;
+}
+
+// Values by key (C#'s Dictionary<K, V>): a hash table, its entries kept
+// in the order added (a removed one's place taken by the last).
+public class Dictionary<K, V> {
+    // the entries, the first `count` in use, each one's hash and the next
+    // in its bucket's chain (-1: none); a bucket's first entry, plus one
+    private KeyValuePair<K, V>[] entries;
+    private int[] hashes;
+    private int[] next;
+    private int[] buckets;
+    private int count;
+
+    public Dictionary(int capacity = 4) {
+        int n = 4;
+        while (n < capacity) {
+            n *= 2;
+        }
+        entries = new KeyValuePair<K, V>[n];
+        hashes = new int[n];
+        next = new int[n];
+        buckets = new int[n];
+    }
+
+    public int Count => count;
+
+    private int Find(K key, int h) {
+        int i = buckets[h & (buckets.Length - 1)] - 1;
+        while (i >= 0) {
+            if (hashes[i] == h && entries[i].Key == key) {
+                return i;
+            }
+            i = next[i];
+        }
+        return -1;
+    }
+
+    public V this[K key] {
+        get {
+            int i = Find(key, key.GetHashCode());
+            if (i < 0) {
+                throw new KeyNotFoundException();
+            }
+            return entries[i].Value;
+        }
+        set {
+            int h = key.GetHashCode();
+            int i = Find(key, h);
+            if (i >= 0) {
+                entries[i] = new KeyValuePair<K, V>(key, value);
+            } else {
+                Append(key, value, h);
+            }
+        }
+    }
+
+    // Adds a key not there yet (ArgumentException if it is).
+    public void Add(K key, V value) {
+        int h = key.GetHashCode();
+        if (Find(key, h) >= 0) {
+            throw new ArgumentException("An item with the same key has already been added.");
+        }
+        Append(key, value, h);
+    }
+
+    private void Append(K key, V value, int h) {
+        if (count == entries.Length) {
+            Resize(entries.Length * 2);
+        }
+        int b = h & (buckets.Length - 1);
+        entries[count] = new KeyValuePair<K, V>(key, value);
+        hashes[count] = h;
+        next[count] = buckets[b] - 1;
+        buckets[b] = count + 1;
+        count++;
+    }
+
+    private void Resize(int n) {
+        KeyValuePair<K, V>[] e = new KeyValuePair<K, V>[n];
+        int[] hs = new int[n];
+        next = new int[n];
+        buckets = new int[n];
+        for (int i = 0; i < count; i++) {
+            e[i] = entries[i];
+            int h = hashes[i];
+            hs[i] = h;
+            int b = h & (n - 1);
+            next[i] = buckets[b] - 1;
+            buckets[b] = i + 1;
+        }
+        entries = e;
+        hashes = hs;
+    }
+
+    public bool ContainsKey(K key) {
+        return Find(key, key.GetHashCode()) >= 0;
+    }
+
+    public bool ContainsValue(V value) {
+        for (int i = 0; i < count; i++) {
+            if (entries[i].Value == value) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // `key`'s value, else `fallback` (C#'s TryGetValue without `out`).
+    public V GetValueOrDefault(K key, V fallback) {
+        int i = Find(key, key.GetHashCode());
+        return i < 0 ? fallback : entries[i].Value;
+    }
+
+    // Removes `key`: whether it was there.
+    public bool Remove(K key) {
+        int h = key.GetHashCode();
+        int i = Find(key, h);
+        if (i < 0) {
+            return false;
+        }
+        Unlink(i);
+        count--;
+        if (i != count) {
+            // the last entry into its place
+            Unlink(count);
+            entries[i] = entries[count];
+            int lh = hashes[count];
+            hashes[i] = lh;
+            int b = lh & (buckets.Length - 1);
+            next[i] = buckets[b] - 1;
+            buckets[b] = i + 1;
+        }
+        entries[count] = null;
+        return true;
+    }
+
+    // Takes entry `i` out of its bucket's chain.
+    private void Unlink(int i) {
+        int b = hashes[i] & (buckets.Length - 1);
+        int j = buckets[b] - 1;
+        if (j == i) {
+            buckets[b] = next[i] + 1;
+            return;
+        }
+        while (next[j] != i) {
+            j = next[j];
+        }
+        next[j] = next[i];
+    }
+
+    public void Clear() {
+        for (int i = 0; i < count; i++) {
+            entries[i] = null;
+        }
+        for (int i = 0; i < buckets.Length; i++) {
+            buckets[i] = 0;
+        }
+        count = 0;
+    }
+
+    // The keys, in order (a copy).
+    public K[] Keys {
+        get {
+            K[] a = new K[count];
+            for (int i = 0; i < count; i++) {
+                a[i] = entries[i].Key;
+            }
+            return a;
+        }
+    }
+
+    // The values, in order (a copy).
+    public V[] Values {
+        get {
+            V[] a = new V[count];
+            for (int i = 0; i < count; i++) {
+                a[i] = entries[i].Value;
+            }
+            return a;
+        }
+    }
+
+    // Entry `i` (0 to Count - 1), in the order kept.
+    public KeyValuePair<K, V> EntryAt(int i) {
+        if (i < 0 || i >= count) {
+            throw new ArgumentOutOfRangeException("i");
+        }
+        return entries[i];
+    }
+
+    public DictionaryEnumerator<K, V> GetEnumerator() {
+        return new DictionaryEnumerator<K, V>(this);
+    }
+}
+
+public class DictionaryEnumerator<K, V> {
+    private Dictionary<K, V> map;
+    private int index = -1;
+
+    public DictionaryEnumerator(Dictionary<K, V> map) {
+        this.map = map;
+    }
+
+    public bool MoveNext() {
+        index++;
+        return index < map.Count;
+    }
+
+    public KeyValuePair<K, V> Current => map.EntryAt(index);
+}
+
+// A key a Dictionary doesn't have.
+public class KeyNotFoundException : Exception {
+    public KeyNotFoundException(string message = null) : base(message) { }
+    protected override string DefaultMessage() {
+        return "The given key was not present in the dictionary.";
+    }
+}
+
+// A set of values (C#'s HashSet<T>): a hash table, kept in the order
+// added (a removed one's place taken by the last).
+public class HashSet<T> {
+    private T[] items;
+    private int[] hashes;
+    private int[] next;
+    private int[] buckets;
+    private int count;
+
+    public HashSet(int capacity = 4) {
+        int n = 4;
+        while (n < capacity) {
+            n *= 2;
+        }
+        items = new T[n];
+        hashes = new int[n];
+        next = new int[n];
+        buckets = new int[n];
+    }
+
+    public int Count => count;
+
+    private int Find(T x, int h) {
+        int i = buckets[h & (buckets.Length - 1)] - 1;
+        while (i >= 0) {
+            if (hashes[i] == h && items[i] == x) {
+                return i;
+            }
+            i = next[i];
+        }
+        return -1;
+    }
+
+    public bool Contains(T x) {
+        return Find(x, x.GetHashCode()) >= 0;
+    }
+
+    // Adds `x`: whether it wasn't there.
+    public bool Add(T x) {
+        int h = x.GetHashCode();
+        if (Find(x, h) >= 0) {
+            return false;
+        }
+        if (count == items.Length) {
+            Resize(items.Length * 2);
+        }
+        int b = h & (buckets.Length - 1);
+        items[count] = x;
+        hashes[count] = h;
+        next[count] = buckets[b] - 1;
+        buckets[b] = count + 1;
+        count++;
+        return true;
+    }
+
+    private void Resize(int n) {
+        T[] it = new T[n];
+        int[] hs = new int[n];
+        next = new int[n];
+        buckets = new int[n];
+        for (int i = 0; i < count; i++) {
+            it[i] = items[i];
+            int h = hashes[i];
+            hs[i] = h;
+            int b = h & (n - 1);
+            next[i] = buckets[b] - 1;
+            buckets[b] = i + 1;
+        }
+        items = it;
+        hashes = hs;
+    }
+
+    // Removes `x`: whether it was there.
+    public bool Remove(T x) {
+        int h = x.GetHashCode();
+        int i = Find(x, h);
+        if (i < 0) {
+            return false;
+        }
+        Unlink(i);
+        count--;
+        if (i != count) {
+            Unlink(count);
+            items[i] = items[count];
+            int lh = hashes[count];
+            hashes[i] = lh;
+            int b = lh & (buckets.Length - 1);
+            next[i] = buckets[b] - 1;
+            buckets[b] = i + 1;
+        }
+        items[count] = default(T);
+        return true;
+    }
+
+    private void Unlink(int i) {
+        int b = hashes[i] & (buckets.Length - 1);
+        int j = buckets[b] - 1;
+        if (j == i) {
+            buckets[b] = next[i] + 1;
+            return;
+        }
+        while (next[j] != i) {
+            j = next[j];
+        }
+        next[j] = next[i];
+    }
+
+    public void Clear() {
+        for (int i = 0; i < count; i++) {
+            items[i] = default(T);
+        }
+        for (int i = 0; i < buckets.Length; i++) {
+            buckets[i] = 0;
+        }
+        count = 0;
+    }
+
+    // Item `i` (0 to Count - 1), in the order kept.
+    public T ItemAt(int i) {
+        if (i < 0 || i >= count) {
+            throw new ArgumentOutOfRangeException("i");
+        }
+        return items[i];
+    }
+
+    public T[] ToArray() {
+        T[] a = new T[count];
+        for (int i = 0; i < count; i++) {
+            a[i] = items[i];
+        }
+        return a;
+    }
+
+    public HashSetEnumerator<T> GetEnumerator() {
+        return new HashSetEnumerator<T>(this);
+    }
+}
+
+public class HashSetEnumerator<T> {
+    private HashSet<T> set;
+    private int index = -1;
+
+    public HashSetEnumerator(HashSet<T> set) {
+        this.set = set;
+    }
+
+    public bool MoveNext() {
+        index++;
+        return index < set.Count;
+    }
+
+    public T Current => set.ItemAt(index);
+}
+
+// First in, first out (C#'s Queue<T>): a ring.
+public class Queue<T> {
+    private T[] items;
+    private int head;
+    private int count;
+
+    public Queue(int capacity = 4) {
+        items = new T[capacity < 1 ? 1 : capacity];
+    }
+
+    public int Count => count;
+
+    public void Enqueue(T x) {
+        if (count == items.Length) {
+            T[] more = new T[items.Length * 2];
+            for (int i = 0; i < count; i++) {
+                more[i] = items[(head + i) % items.Length];
+            }
+            items = more;
+            head = 0;
+        }
+        items[(head + count) % items.Length] = x;
+        count++;
+    }
+
+    public T Dequeue() {
+        if (count == 0) {
+            throw new InvalidOperationException("Queue empty.");
+        }
+        T x = items[head];
+        items[head] = default(T);
+        head = (head + 1) % items.Length;
+        count--;
+        return x;
+    }
+
+    public T Peek() {
+        if (count == 0) {
+            throw new InvalidOperationException("Queue empty.");
+        }
+        return items[head];
+    }
+
+    // Item `i` from the front (0 to Count - 1).
+    public T ItemAt(int i) {
+        if (i < 0 || i >= count) {
+            throw new ArgumentOutOfRangeException("i");
+        }
+        return items[(head + i) % items.Length];
+    }
+
+    public bool Contains(T x) {
+        for (int i = 0; i < count; i++) {
+            if (items[(head + i) % items.Length] == x) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public void Clear() {
+        for (int i = 0; i < count; i++) {
+            items[(head + i) % items.Length] = default(T);
+        }
+        head = 0;
+        count = 0;
+    }
+
+    public T[] ToArray() {
+        T[] a = new T[count];
+        for (int i = 0; i < count; i++) {
+            a[i] = items[(head + i) % items.Length];
+        }
+        return a;
+    }
+
+    public QueueEnumerator<T> GetEnumerator() {
+        return new QueueEnumerator<T>(this);
+    }
+}
+
+public class QueueEnumerator<T> {
+    private Queue<T> queue;
+    private int index = -1;
+
+    public QueueEnumerator(Queue<T> queue) {
+        this.queue = queue;
+    }
+
+    public bool MoveNext() {
+        index++;
+        return index < queue.Count;
+    }
+
+    public T Current => queue.ItemAt(index);
+}
+
+// Last in, first out (C#'s Stack<T>); `foreach` goes from the top.
+public class Stack<T> {
+    private T[] items;
+    private int count;
+
+    public Stack(int capacity = 4) {
+        items = new T[capacity < 1 ? 1 : capacity];
+    }
+
+    public int Count => count;
+
+    public void Push(T x) {
+        if (count == items.Length) {
+            T[] more = new T[items.Length * 2];
+            for (int i = 0; i < count; i++) {
+                more[i] = items[i];
+            }
+            items = more;
+        }
+        items[count] = x;
+        count++;
+    }
+
+    public T Pop() {
+        if (count == 0) {
+            throw new InvalidOperationException("Stack empty.");
+        }
+        count--;
+        T x = items[count];
+        items[count] = default(T);
+        return x;
+    }
+
+    public T Peek() {
+        if (count == 0) {
+            throw new InvalidOperationException("Stack empty.");
+        }
+        return items[count - 1];
+    }
+
+    // Item `i` from the top (0 to Count - 1).
+    public T ItemAt(int i) {
+        if (i < 0 || i >= count) {
+            throw new ArgumentOutOfRangeException("i");
+        }
+        return items[count - 1 - i];
+    }
+
+    public bool Contains(T x) {
+        for (int i = 0; i < count; i++) {
+            if (items[i] == x) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public void Clear() {
+        for (int i = 0; i < count; i++) {
+            items[i] = default(T);
+        }
+        count = 0;
+    }
+
+    // From the top.
+    public T[] ToArray() {
+        T[] a = new T[count];
+        for (int i = 0; i < count; i++) {
+            a[i] = items[count - 1 - i];
+        }
+        return a;
+    }
+
+    public StackEnumerator<T> GetEnumerator() {
+        return new StackEnumerator<T>(this);
+    }
+}
+
+public class StackEnumerator<T> {
+    private Stack<T> stack;
+    private int index = -1;
+
+    public StackEnumerator(Stack<T> stack) {
+        this.stack = stack;
+    }
+
+    public bool MoveNext() {
+        index++;
+        return index < stack.Count;
+    }
+
+    public T Current => stack.ItemAt(index);
+}

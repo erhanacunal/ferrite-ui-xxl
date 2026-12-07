@@ -1061,6 +1061,54 @@ impl<'a> Gen<'a> {
 
     /// Property `name` of a `recv`: getter, setter, type (through its
     /// instantiation).
+    /// The indexer of a `recv` (through its instantiation): its accessors,
+    /// its index's type and its value's.
+    fn indexer_in(&mut self, recv: Ty) -> Option<(Option<usize>, Option<usize>, Ty, Ty)> {
+        let get = self.method_in(recv, "get_Item").filter(|&m| self.methods[m].params.len() == 1);
+        let set = self.method_in(recv, "set_Item").filter(|&m| self.methods[m].params.len() == 2);
+        let (it, ty) = match (get, set) {
+            (Some(g), _) => (self.methods[g].params[0], self.methods[g].ret),
+            (None, Some(s)) => (self.methods[s].params[0], self.methods[s].params[1]),
+            (None, None) => return None,
+        };
+        Some((get, set, it, ty))
+    }
+
+    /// `o[i]` on an object with an indexer, as a place (`next`: what is
+    /// evaluated after, which may write locals).
+    fn indexer_place(
+        &mut self,
+        fx: &mut Fx,
+        o: Val,
+        i: &Expr,
+        next: Option<&Expr>,
+        pos: Pos,
+    ) -> R<Place> {
+        let Some((get, set, it, ty)) = self.indexer_in(o.ty) else {
+            return Err(Diag::new(pos, format!("`{}` can't be indexed", self.ty_name(o.ty))));
+        };
+        let o = fx.stabilize(o, i, pos)?;
+        let o = match next {
+            Some(n) => fx.stabilize(o, n, pos)?,
+            None => o,
+        };
+        let x = self.expr_as(fx, i, it)?;
+        let x = self.coerce(fx, x, it, i.pos)?;
+        let x = self.in_kind(fx, x, it, i.pos)?;
+        let x = match next {
+            Some(n) => fx.stabilize(x, n, pos)?,
+            None => x,
+        };
+        Ok(Place::Prop {
+            recv: Some(o),
+            idx: Some(x),
+            get,
+            set,
+            ty,
+            direct: false,
+        })
+    }
+
     fn prop_in(&mut self, recv: Ty, name: &str) -> Option<(Option<usize>, Option<usize>, Ty)> {
         let (get, set, _) = self
             .classes_of(recv)
@@ -1144,12 +1192,16 @@ impl<'a> Gen<'a> {
     /// `lookup_class`, of the classes that are generic (`Some(true)`: as a
     /// name with type arguments finds them, C#'s arity in the name) or not
     /// (`Some(false)`) only.
-    fn lookup_class_of(&self, name: &str, generic: Option<bool>) -> Result<Option<usize>, String> {
-        let get = |n: &str| {
-            self.by_name
+    fn lookup_class_of(&self, name: &str, arity: Option<usize>) -> Result<Option<usize>, String> {
+        // a generic class's name carries its arity (C#'s `List`1`)
+        let get = |n: &str| match arity {
+            Some(0) => self.by_name.get(n).copied(),
+            Some(k) => self.by_name.get(&format!("{n}`{k}")).copied(),
+            None => self
+                .by_name
                 .get(n)
                 .copied()
-                .filter(|&c| generic.is_none_or(|g| g != self.classes[c].tparams.is_empty()))
+                .or_else(|| (1..=8).find_map(|k| self.by_name.get(&format!("{n}`{k}")).copied())),
         };
         if let Some(c) = prim_class_name(name) {
             return Ok(get(c));
@@ -1194,8 +1246,8 @@ impl<'a> Gen<'a> {
 
     /// The class a name with (`generic`) or without type arguments names:
     /// one of its kind first, else any (for the error).
-    fn resolve_class_of(&self, name: &str, generic: bool, pos: Pos) -> R<usize> {
-        match self.lookup_class_of(name, Some(generic)) {
+    fn resolve_class_of(&self, name: &str, arity: usize, pos: Pos) -> R<usize> {
+        match self.lookup_class_of(name, Some(arity)) {
             Ok(Some(c)) => Ok(c),
             Ok(None) => self.resolve_class(name, pos),
             Err(m) => Err(Diag::new(pos, m)),
@@ -1228,7 +1280,7 @@ impl<'a> Gen<'a> {
                 {
                     return Ok(self.param_of(c, k));
                 }
-                let c = self.resolve_class_of(n, false, pos)?;
+                let c = self.resolve_class_of(n, 0, pos)?;
                 let want = self.classes[c].tparams.len();
                 if want > 0 {
                     return Err(Diag::new(
@@ -1239,7 +1291,7 @@ impl<'a> Gen<'a> {
                 Ty::Class(c)
             }
             Type::Inst(n, args) => {
-                let c = self.resolve_class_of(n, true, pos)?;
+                let c = self.resolve_class_of(n, args.len(), pos)?;
                 let want = self.classes[c].tparams.len();
                 if want == 0 {
                     return Err(Diag::new(pos, format!("`{n}` isn't generic")));
@@ -1338,7 +1390,7 @@ impl<'a> Gen<'a> {
             Ty::Char => "char".into(),
             Ty::Byte => "byte".into(),
             Ty::Null => "null".into(),
-            Ty::Class(c) => self.classes[c].name.clone(),
+            Ty::Class(c) => shown(&self.classes[c].name).to_string(),
             Ty::Param(p, _) => match self.cur {
                 Some(c) if p & PARAM_METHOD == 0 => self.classes[c]
                     .tparams
@@ -1352,7 +1404,7 @@ impl<'a> Gen<'a> {
             Ty::Inst(i) => {
                 let (g, args) = self.insts.borrow()[i].clone();
                 let args: Vec<String> = args.iter().map(|&a| self.ty_name(a)).collect();
-                format!("{}<{}>", self.classes[g].name, args.join(", "))
+                format!("{}<{}>", shown(&self.classes[g].name), args.join(", "))
             }
         }
     }
@@ -1744,11 +1796,14 @@ impl<'a> Gen<'a> {
         for d in 0..self.decls.len() {
             let (decl, scope) = self.decls[d];
             let ns = &self.scopes[scope].namespace;
-            let name = if ns.is_empty() {
+            let mut name = if ns.is_empty() {
                 decl.name.clone()
             } else {
                 format!("{ns}.{}", decl.name)
             };
+            if !decl.type_params.is_empty() {
+                name = format!("{name}`{}", decl.type_params.len());
+            }
             if self.by_name.contains_key(&name) {
                 return Err(Diag::new(
                     decl.pos,
@@ -3997,6 +4052,9 @@ impl<'a> Gen<'a> {
             return Err(Diag::new(pos, format!("`{name}` is already declared here")));
         }
         let v = self.expr(fx, iter)?;
+        if !self.classes_of(v.ty).is_empty() {
+            return self.foreach_enumerator(fx, ty, name, v, iter, body, pos);
+        }
         let (elem, len_op, get_op) = match v.ty {
             Ty::Array(_) => {
                 let elem = self.elem_of(v.ty).unwrap();
@@ -4007,7 +4065,7 @@ impl<'a> Gen<'a> {
                 return Err(Diag::new(
                     iter.pos,
                     format!(
-                        "`foreach` goes over an array or a string, not `{}`",
+                        "`foreach` goes over an array, a string or an object with `GetEnumerator()`, not `{}`",
                         self.ty_name(t)
                     ),
                 ));
@@ -4060,6 +4118,89 @@ impl<'a> Gen<'a> {
         for r in [seq, len, i] {
             fx.free(r);
         }
+        Ok(())
+    }
+
+    /// `foreach` over an object (C#'s pattern): its `GetEnumerator()`, then
+    /// that one's `MoveNext()` and `Current` until it says no more.
+    #[allow(clippy::too_many_arguments)]
+    fn foreach_enumerator(
+        &mut self,
+        fx: &mut Fx,
+        ty: Option<&Type>,
+        name: &str,
+        v: Val,
+        iter: &Expr,
+        body: &Block,
+        pos: Pos,
+    ) -> R<()> {
+        let no = |g: &Self, what: &str, t: Ty| {
+            Err(Diag::new(
+                iter.pos,
+                format!("`foreach` over a `{}`: it needs {what}", g.ty_name(t)),
+            ))
+        };
+        let Some(ge) = self
+            .method_in(v.ty, "GetEnumerator")
+            .filter(|&m| self.methods[m].params.is_empty() && !self.methods[m].is_static)
+        else {
+            return no(self, "a `GetEnumerator()`", v.ty);
+        };
+        let e = self.invoke(fx, ge, Some(v.reg), &[], false, iter.pos)?;
+        fx.release(v);
+        let et = e.ty;
+        let Some(mn) = self.method_in(et, "MoveNext").filter(|&m| {
+            self.methods[m].params.is_empty()
+                && !self.methods[m].is_static
+                && self.methods[m].ret == Ty::Bool
+        }) else {
+            return no(self, "an enumerator with `bool MoveNext()`", v.ty);
+        };
+        let Some((Some(cur), _, elem)) = self.prop_in(et, "Current") else {
+            return no(self, "an enumerator with a `Current`", v.ty);
+        };
+        let var_ty = match ty {
+            Some(t) => self.resolve(t, pos)?,
+            None => elem,
+        };
+        if !elem.fits(var_ty.rk()) {
+            return Err(Diag::new(
+                pos,
+                format!(
+                    "expected `{}`, found `{}`",
+                    self.ty_name(var_ty),
+                    self.ty_name(elem)
+                ),
+            ));
+        }
+        // hidden: the enumerator
+        let en = fx.alloc(true, pos)?;
+        fx.mov(en, e.reg);
+        fx.release(e);
+        let (top, test, end) = (fx.label(), fx.label(), fx.label());
+        fx.jump(op::JMP, None, test);
+        fx.bind(top);
+        let x = fx.alloc(var_ty.rk(), pos)?;
+        let c = self.invoke(fx, cur, Some(en), &[], false, pos)?;
+        fx.mov(x, c.reg);
+        fx.release(c);
+        self.coerce_in(fx, x, elem, var_ty, pos)?;
+        fx.push_scope();
+        self.bind_local(fx, name, var_ty, x, pos)?;
+        fx.loops.push(Loop {
+            brk: end,
+            cont: Some(test),
+            trys: fx.trys.len(),
+        });
+        self.block(fx, body)?;
+        fx.loops.pop();
+        fx.pop_scope();
+        fx.bind(test);
+        let more = self.invoke(fx, mn, Some(en), &[], false, pos)?;
+        fx.jump(op::JNZ, Some(more.reg), top);
+        fx.release(more);
+        fx.bind(end);
+        fx.free(en);
         Ok(())
     }
 
@@ -4226,6 +4367,10 @@ impl<'a> Gen<'a> {
             }
             ExprKind::Index(a, i) => {
                 let v = self.expr(fx, a)?;
+                if !self.classes_of(v.ty).is_empty() {
+                    let p = self.indexer_place(fx, v, i, None, pos)?;
+                    return self.read(fx, p, pos);
+                }
                 let v = fx.stabilize(v, i, pos)?;
                 let (code, ty) = match v.ty {
                     Ty::Str => (op::SAT, Ty::Char),
@@ -5565,6 +5710,7 @@ impl<'a> Gen<'a> {
                 let recv = (!is_static).then_some(Val::fixed(self.this_ty(fx.class), fx.this_reg));
                 Ok(Place::Prop {
                     recv,
+                    idx: None,
                     get,
                     set,
                     ty,
@@ -5601,6 +5747,7 @@ impl<'a> Gen<'a> {
                 let recv = Some(Val::fixed(self.this_ty(fx.class), fx.this_reg));
                 Ok(Place::Prop {
                     recv,
+                    idx: None,
                     get,
                     set,
                     ty,
@@ -5634,6 +5781,7 @@ impl<'a> Gen<'a> {
                         set,
                         ty,
                         direct: false,
+                        idx: None,
                     });
                 }
                 let o = self.expr(fx, obj)?;
@@ -5645,6 +5793,9 @@ impl<'a> Gen<'a> {
             }
             ExprKind::Index(a, i) => {
                 let arr = self.expr(fx, a)?;
+                if !self.classes_of(arr.ty).is_empty() {
+                    return self.indexer_place(fx, arr, i, next, target.pos);
+                }
                 let Some(ty) = self.elem_of(arr.ty) else {
                     let what = if arr.ty == Ty::Str {
                         "strings are immutable".to_string()
@@ -6189,6 +6340,7 @@ impl<'a> Gen<'a> {
                     set,
                     ty,
                     direct: false,
+                    idx: None,
                 })
             }
             Some(_) => Err(Diag::new(
@@ -6205,8 +6357,12 @@ impl<'a> Gen<'a> {
     /// Property `name` of class `c`: getter, setter (methods `get_X` /
     /// `set_X`), type.
     fn property(&self, c: usize, name: &str) -> Option<(Option<usize>, Option<usize>, Ty)> {
-        let get = self.lookup_method(c, &format!("get_{name}"));
-        let set = self.lookup_method(c, &format!("set_{name}"));
+        let get = self
+            .lookup_method(c, &format!("get_{name}"))
+            .filter(|&m| self.methods[m].params.is_empty());
+        let set = self
+            .lookup_method(c, &format!("set_{name}"))
+            .filter(|&m| self.methods[m].params.len() == 1);
         let ty = match (get, set) {
             (Some(g), _) => self.methods[g].ret,
             (None, Some(s)) => *self.methods[s].params.first()?,
@@ -6230,7 +6386,10 @@ impl<'a> Gen<'a> {
                 fx.release(idx);
                 fx.release(arr);
             }
-            Place::Prop { recv, .. } => {
+            Place::Prop { recv, idx, .. } => {
+                if let Some(i) = idx {
+                    fx.release(i);
+                }
                 if let Some(r) = recv {
                     fx.release(r);
                 }
@@ -6363,6 +6522,7 @@ impl<'a> Gen<'a> {
             }
             Place::Prop {
                 recv,
+                idx,
                 get,
                 set,
                 direct,
@@ -6370,9 +6530,11 @@ impl<'a> Gen<'a> {
             } => {
                 let Some(g) = get else {
                     let n = &self.methods[set.unwrap()].name[4..];
-                    return Err(Diag::new(pos, format!("property `{n}` has no getter")));
+                    let what = if idx.is_some() { "an indexer" } else { "property" };
+                    return Err(Diag::new(pos, format!("{what} `{n}` has no getter")));
                 };
-                self.invoke(fx, g, recv.map(|r| r.reg), &[], direct, pos)?
+                let args: Vec<u8> = idx.iter().map(|i| i.reg).collect();
+                self.invoke(fx, g, recv.map(|r| r.reg), &args, direct, pos)?
             }
         })
     }
@@ -6382,16 +6544,24 @@ impl<'a> Gen<'a> {
         match p {
             Place::Prop {
                 recv,
+                idx,
                 get,
                 set,
                 direct,
-                ..
+                ty,
             } => {
                 let Some(st) = set else {
                     let n = &self.methods[get.unwrap()].name[4..];
-                    return Err(Diag::new(pos, format!("property `{n}` is read-only")));
+                    let what = if idx.is_some() { "the indexer" } else { "property" };
+                    return Err(Diag::new(pos, format!("{what} `{n}` is read-only")));
                 };
-                self.invoke(fx, st, recv.map(|r| r.reg), &[reg], direct, pos)?;
+                let v = self.in_kind(fx, Val::fixed(ty, reg), self.methods[st].params.last().copied().unwrap_or(ty), pos)?;
+                let args: Vec<u8> = idx.iter().map(|i| i.reg).chain([v.reg]).collect();
+                self.invoke(fx, st, recv.map(|r| r.reg), &args, direct, pos)?;
+                fx.release(v);
+                if let Some(i) = idx {
+                    fx.release(i);
+                }
                 if let Some(r) = recv {
                     fx.release(r);
                 }
@@ -6556,9 +6726,10 @@ enum Place {
         ty: Ty,
     },
     /// a property: its receiver (None = static), accessors
-    /// (`direct`: `base.X`, no dispatch)
+    /// (`direct`: `base.X`, no dispatch); an indexer's: its index
     Prop {
         recv: Option<Val>,
+        idx: Option<Val>,
         get: Option<usize>,
         set: Option<usize>,
         ty: Ty,
@@ -6572,6 +6743,15 @@ impl Place {
             Place::Local(l) => l.ty,
             Place::Field { ty, .. } | Place::Index { ty, .. } | Place::Prop { ty, .. } => ty,
         }
+    }
+}
+
+/// A class's name as written: a generic one's without its arity
+/// (`List`1` is `List`).
+fn shown(name: &str) -> &str {
+    match name.rfind('`') {
+        Some(i) if name[i + 1..].bytes().all(|b| b.is_ascii_digit()) => &name[..i],
+        _ => name,
     }
 }
 

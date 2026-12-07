@@ -1,8 +1,8 @@
 # Generics — design
 
-docs/language.md, §9. Steps 1 to 3 built (the loader; generic classes,
-interfaces, methods and delegates in the compiler); this page is the
-design and the steps; progress goes at its end.
+docs/language.md, §9. Steps 1 to 4 built (the loader; generic classes,
+interfaces, methods and delegates in the compiler; `Ferrite.Collections`);
+this page is the design and the steps; progress goes at its end.
 
 ## What it is for
 
@@ -256,8 +256,6 @@ A design of its own once generics are in.
 
 ## Open
 
-- Indexers (`list[i]`) and `foreach` over a `List<T>` (an enumerator
-  pattern, or the compiler's for known collections): with step 4.
 - Generic virtual methods; variance (`IEnumerable<out T>`).
 - `$"{t}"` on a `T`: a `ToString` by shape (as `hash`), or a constraint.
 
@@ -311,3 +309,15 @@ A design of its own once generics are in.
   `generic_methods_written_wrongly`. Not yet: lambdas and method groups
   in generic code (their classes would be generic), generic virtual
   methods, a generic method as a method group.
+- 2026-12-07, step 4: indexers (`T this[int i] { get ... set ... }`:
+  `get_Item` / `set_Item`, `Place::Prop`'s `idx`), `foreach` over an
+  object by C#'s enumerator pattern (`foreach_enumerator`), a generic
+  class's name with its arity (`Func`2`: `Action`, `Action<T>` and
+  `Func<A, R>` side by side; the loader's names without it);
+  `lib/Collections.fr` (`List`, `Dictionary`, `HashSet`, `Queue`,
+  `Stack`, their enumerators, `KeyValuePair`, `KeyNotFoundException`) and
+  `Action<T>` / `Func<...>` / `Predicate<T>` / `Comparison<T>` in
+  `lib/Action.fr`; docs/framework.md, "Collections". Lang tests
+  `indexers_and_enumerators`, `collections`, ... Next: run-time types of
+  instantiations (level B: `x is Bag<View>`, `o is T`) before the
+  measurements.

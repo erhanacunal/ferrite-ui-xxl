@@ -521,6 +521,10 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   (lang tests `json_...`, `xml_...`); `Sqlite.fr`: SQLite
   (Android's SQLiteDatabase: `SqliteDatabase`, `SqliteStatement`,
   `SqliteException`; `crates/sqlite`; lang test `sqlite_databases`);
+  `Collections.fr`: C#'s generic collections (`Ferrite.Collections`:
+  `List`, `Dictionary`, `HashSet`, `Queue`, `Stack`; `foreach` by their
+  `GetEnumerator()`; lang test `collections`; `Action<T>` / `Func<...>`
+  in `Action.fr`);
   `Snackbar.fr`: Material's snackbar; `Sound.fr`: sounds (SoundPool's); `Http.fr`: HTTP / HTTPS (OkHttp's way: `Http.Get` / `Post` / `Send`, the callbacks on the looper, `HttpCall.Cancel`; permission `internet`; the VM keeps the calls, `Vm::http`, their actions roots; `examples/http`); `Vibrator.fr`: the motor (`System::vibrate`, a long press's buzz);
   `Dialog.fr`: modal dialogs over a scrim (`Cancelable`,
   `CanceledOnTouchOutside`, `ShouldCancel`), the standard ones with an

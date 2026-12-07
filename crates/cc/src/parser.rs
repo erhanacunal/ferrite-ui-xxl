@@ -208,6 +208,20 @@ impl Parser {
                 continue;
             }
             let ty = self.ty()?;
+            // an indexer: `T this[int i] { get ... set ... }`, its accessors
+            // `get_Item(i)` / `set_Item(i, value)`
+            if self.is("this") && *self.peek_at(1) == Tok::Sym("[") {
+                if mods.is_const || mods.is_static {
+                    return Err(Diag::new(pos, "an indexer is neither const nor static"));
+                }
+                self.bump();
+                let params = self.params_in("[", "]")?;
+                if params.len() != 1 || params[0].default.is_some() {
+                    return Err(Diag::new(pos, "an indexer takes one parameter (no default)"));
+                }
+                self.property_with(&mut c, ty, "Item".into(), params, mods, pos)?;
+                continue;
+            }
             let name = self.ident()?;
             let mut type_params = if self.is("<") {
                 self.type_params()?
@@ -457,6 +471,20 @@ impl Parser {
         mods: Mods,
         pos: Pos,
     ) -> R<()> {
+        self.property_with(c, ty, name, vec![], mods, pos)
+    }
+
+    /// A property, or an indexer (`index`: its parameter, before the
+    /// setter's `value`).
+    fn property_with(
+        &mut self,
+        c: &mut ClassDecl,
+        ty: Type,
+        name: String,
+        index: Vec<Param>,
+        mods: Mods,
+        pos: Pos,
+    ) -> R<()> {
         let no_body = mods.is_abstract || mods.is_extern || c.is_interface;
         // (present, body, private)
         let mut get: Option<(Option<Block>, bool)> = None;
@@ -515,6 +543,9 @@ impl Parser {
         let any_empty = get.as_ref().is_some_and(|g| g.0.is_none())
             || set.as_ref().is_some_and(|s| s.0.is_none());
         let auto = !no_body && !has_body;
+        if auto && !index.is_empty() {
+            return Err(Diag::new(pos, "an indexer's accessors have bodies"));
+        }
         if no_body && has_body {
             return Err(Diag::new(
                 pos,
@@ -573,7 +604,7 @@ impl Parser {
             c.methods.push(MethodDecl {
                 name: format!("get_{name}"),
                 ret: ty.clone(),
-                params: vec![],
+                params: index.clone(),
                 body,
                 mods: Mods {
                     is_private: mods.is_private || private,
@@ -599,12 +630,15 @@ impl Parser {
             c.methods.push(MethodDecl {
                 name: format!("set_{name}"),
                 ret: Type::Void,
-                params: vec![Param {
-                    name: "value".into(),
-                    ty,
-                    default: None,
-                    pos,
-                }],
+                params: index
+                    .into_iter()
+                    .chain([Param {
+                        name: "value".into(),
+                        ty,
+                        default: None,
+                        pos,
+                    }])
+                    .collect(),
                 body,
                 mods: Mods {
                     is_private: mods.is_private || private,
@@ -677,9 +711,14 @@ impl Parser {
     }
 
     fn params(&mut self) -> R<Vec<Param>> {
-        self.expect("(")?;
+        self.params_in("(", ")")
+    }
+
+    /// Parameters between `open` and `close` (an indexer's: `[` `]`).
+    fn params_in(&mut self, open: &str, close: &'static str) -> R<Vec<Param>> {
+        self.expect(open)?;
         let mut ps = Vec::new();
-        if !self.eat(")") {
+        if !self.eat(close) {
             loop {
                 let pos = self.pos();
                 let ty = self.ty()?;
@@ -695,7 +734,7 @@ impl Parser {
                     default,
                     pos,
                 });
-                if self.eat(")") {
+                if self.eat(close) {
                     break;
                 }
                 self.expect(",")?;

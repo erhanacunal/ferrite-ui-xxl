@@ -229,8 +229,13 @@ impl Generics {
     }
 }
 
-/// `List<int>`'s name.
+/// `List<int>`'s name (a generic class's name, `List`1`, without its
+/// arity).
 fn inst_name(name: &str, shapes: &[Shape]) -> String {
+    let name = match name.rfind('`') {
+        Some(i) if name[i + 1..].bytes().all(|b| b.is_ascii_digit()) => &name[..i],
+        _ => name,
+    };
     let mut s = String::from(name);
     s.push('<');
     for (i, sh) in shapes.iter().enumerate() {

@@ -344,13 +344,16 @@ while (x > 0) { x--; }
 for (int i = 0; i < 10; i++) { if (i == 3) continue; if (i == 8) break; }
 foreach (var item in items) { ... }      // an array
 foreach (char c in "héllo") { ... }      // a string's chars
+foreach (var kv in dict) { ... }         // an object: its GetEnumerator()
 return x;
 throw new InvalidOperationException("no");
 try { ... } catch (FormatException e) { ... } finally { ... }
 ```
 
-- `foreach` goes over an array or a string; the collection is evaluated
-  once and walked by index.
+- `foreach` goes over an array or a string (evaluated once, walked by
+  index), or an object, C#'s pattern: its `GetEnumerator()`, then that
+  one's `bool MoveNext()` and `Current` until `MoveNext` says no (no
+  interface needed; the framework's collections have them).
 - A non-void method must return on every path.
 - Not in the language: `do ... while`, `goto`, `lock`, `using`
   (the statement), `enum`, `struct`, `checked`, labels.
@@ -707,9 +710,10 @@ Func<int, int> sq = x => x * x;
   `null`, a block lambda's result) needs them written.
 - **Generic delegates:** `delegate R Func<A, R>(A a);`. Lambdas, method
   groups, `+=` / `-=` and events as for any delegate type.
-- A name with type arguments finds a generic class, without them a plain
-  one (C#'s arity in the name): `Action<T>` beside the framework's
-  `Action`.
+- A generic class's name carries its arity, as C#'s (`Func`2` in the
+  module, `Func` when written or shown): `Action`, `Action<T>` and
+  `Action<A, B>` are three classes, and a name with type arguments finds
+  the one with as many.
 - **Not yet:** a lambda or method group in a generic class or method (its
   class would be generic too), a generic method as a method group.
 
@@ -738,6 +742,24 @@ Accessors are the methods `get_X` and `set_X(value)`. So properties may be
 `override`, `abstract`, declared in interfaces, and `base.X` reads the base
 class's version. Reads, assignments, compound assignments (`box.Width +=
 2`) and `++` / `--` call the accessors.
+
+### Indexers
+
+```csharp
+class Grid {
+    int[] cells = new int[9];
+    public int this[int i] {
+        get { return cells[i]; }
+        set { cells[i] = value; }
+    }
+}
+g[4] = 7; g[4] += 3; g[4]++;
+```
+
+An indexer is a property with one parameter, of any type (`this[K key]`
+in a `Dictionary<K, V>`): its accessors `get_Item(i)` and `set_Item(i,
+value)`, bodies required (no auto-indexers), not static. One a class (no
+overloading), one parameter.
 
 ---
 

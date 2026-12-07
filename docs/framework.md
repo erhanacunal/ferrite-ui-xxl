@@ -18,7 +18,7 @@ load. A few of its methods are `extern`: the VM or the host implements them
 - [The screen](#the-screen-before-views), [Images](#images),
   [Drawing](#drawing-shapes-paths-clips-the-matrix), [Touches](#touches),
   [Sound](#sound), [HTTP](#http), [JSON and XML](#json-and-xml), [Files](#files),
-  [Storage](#storage), [SQLite](#sqlite)
+  [Storage](#storage), [SQLite](#sqlite), [Collections](#collections)
 - [Views](#views), [Layout](#layout), [Scrolling and gestures](#scrolling-and-gestures),
   [Layers](#layers), [Springs, ripples, layout changes](#springs-ripples-layout-changes),
   [Text's lines and alignment](#texts-lines-and-alignment),
@@ -410,6 +410,50 @@ SQLite refuses: a `SqliteException`, `Code` SQLite's extended result code
 (`Code & 255` the primary one: 19 a constraint, 1 the SQL, 26 not a
 database) and its message. 'now' and 'localtime' are the system's clock
 and zone. Lang test `sqlite_databases`, `cargo test -p ferrite-sqlite`.
+
+## Collections
+
+`lib/Collections.fr`, namespace `Ferrite.Collections` (`using
+Ferrite.Collections;`), in the language: C#'s generic collections
+(docs/generics.md). Values are compared with `==` (numbers by value,
+strings by content, objects by identity) and hashed by `GetHashCode()`
+(the same way). `foreach` goes over each by its `GetEnumerator()`, over
+the items as they are when it reaches them (a change while it goes isn't
+detected). A misuse throws as C#'s: `ArgumentOutOfRangeException`,
+`InvalidOperationException` (an empty queue or stack),
+`KeyNotFoundException`, `ArgumentException` (a key added twice).
+
+| Class | What |
+|---|---|
+| `List<T>` | `Count`, `Capacity`, `list[i]`, `Add`, `AddRange(T[])`, `Insert`, `RemoveAt`, `Remove`, `RemoveAll(Predicate<T>)`, `Clear`, `IndexOf`, `LastIndexOf`, `Contains`, `Find`, `FindIndex`, `Exists`, `ForEach(Action<T>)`, `Reverse`, `Sort(Comparison<T>)` (stable, a merge sort), `ToArray` |
+| `Dictionary<K, V>` | `Count`, `d[key]` (get: `KeyNotFoundException`; set: adds or replaces), `Add`, `ContainsKey`, `ContainsValue`, `GetValueOrDefault(key, fallback)` (there are no `out` parameters for `TryGetValue`), `Remove`, `Clear`, `Keys` / `Values` (copies, in order), `EntryAt(i)`; `foreach` gives `KeyValuePair<K, V>` (`Key`, `Value`) |
+| `HashSet<T>` | `Count`, `Add` (whether it was new), `Remove`, `Contains`, `Clear`, `ItemAt(i)`, `ToArray` |
+| `Queue<T>` | `Count`, `Enqueue`, `Dequeue`, `Peek`, `ItemAt(i)` from the front, `Contains`, `Clear`, `ToArray` |
+| `Stack<T>` | `Count`, `Push`, `Pop`, `Peek`, `ItemAt(i)` from the top, `Contains`, `Clear`, `ToArray` (top first); `foreach` from the top |
+
+`Dictionary` and `HashSet` are hash tables over arrays (power-of-two
+buckets, chains by index), their entries kept in the order added; a
+removed one's place is taken by the last, so the order is the order added
+until a removal. A `Dictionary`'s entry is a `KeyValuePair` object
+(made when added or replaced: `foreach` makes nothing).
+
+The delegates beside them, in `Ferrite` (`lib/Action.fr`): `Action`,
+`Action<T>`, `Action<A, B>`, `Func<R>`, `Func<A, R>`, `Func<A, B, R>`,
+`Predicate<T>`, `Comparison<T>`.
+
+```csharp
+using Ferrite.Collections;
+
+var counts = new Dictionary<string, int>();
+foreach (string w in words) {
+    counts[w] = counts.GetValueOrDefault(w, 0) + 1;
+}
+var top = new List<string>();
+top.AddRange(counts.Keys);
+top.Sort((a, b) => counts[b] - counts[a]);
+```
+
+Lang tests `collections`, `collections_used_wrongly`.
 
 ## Views
 
