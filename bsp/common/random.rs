@@ -46,7 +46,7 @@ pub fn seed(extra: &[u8]) {
     let mct = Mct::new();
     let mut h = Sha256::new();
     h.update(b"ferrite random v1");
-    let old = storage::read(storage::DIR, SEED_FILE, 64).unwrap_or_default();
+    let old = storage::read(storage::DIR, SEED_FILE, 64).wait().unwrap_or_default();
     h.update(&old);
     h.update(extra);
     h.update(mct.count().to_le_bytes());
@@ -71,7 +71,7 @@ pub fn seed(extra: &[u8]) {
     // the next boot's seed: never this boot's pool itself
     let mut next = [0u8; 32];
     if fill(&mut next) {
-        let _ = storage::write(storage::DIR, SEED_FILE, &next);
+        let _ = storage::write(storage::DIR, SEED_FILE, &next).wait();
     }
 }
 

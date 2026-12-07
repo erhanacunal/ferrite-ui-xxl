@@ -169,7 +169,7 @@ pub fn init() -> bool {
         }
     };
     let mut block = alloc::vec![0u8; ext4_rs::BLOCK_SIZE];
-    if device.read(0, &mut block).is_err() {
+    if block_on(device.read(0, &mut block)).is_err() {
         println!("storage: USERDATA unreadable");
         return false;
     }
@@ -191,7 +191,7 @@ pub fn init() -> bool {
         return false;
     }
     let blocks = device.blocks();
-    match Ext4::mount(device, OPTIONS) {
+    match block_on(Ext4::mount(device, OPTIONS)) {
         Ok(fs) => {
             let s = fs.stats();
             if fs.mount_state().1 {
@@ -202,7 +202,7 @@ pub fn init() -> bool {
                 blocks / 256,
                 s.free_blocks / 256
             );
-            *FS.lock() = Some(Box::new(fs));
+            set_mounted(Box::new(fs));
             set_found(Found::Ours);
             true
         }
@@ -287,7 +287,7 @@ fn cache_files(dirs: &[&str]) -> Result<Vec<(String, String, Vec<u8>)>, String> 
 /// `GET /api/storage`: where the files are, or why there are none.
 pub fn report() -> String {
     match found() {
-        Found::Ours => match usage() {
+        Found::Ours => match usage().wait() {
             Some((size, free)) => format!(
                 "medium=USERDATA fs=ext4 size_mib={} free_mib={}\n",
                 size >> 20,
@@ -318,9 +318,14 @@ pub async fn confirm() -> bool {
 
 /// Makes ferrite's file system on USERDATA (everything there is lost),
 /// mounts it and copies CACHE's `FERRITE/` and `SYSTEM/` onto it. Only for
-/// a USERDATA [`init`] found blank or not ferrite's; any core, seconds. The
+/// a USERDATA [`init`] found blank or not ferrite's; a job of the storage's
+/// (CACHE read by polling meanwhile: no other transfer runs), seconds. The
 /// report, one line per step.
-pub fn format() -> Result<String, String> {
+pub fn format() -> Op<Result<String, String>> {
+    op(|fs| work(format_in(fs)))
+}
+
+async fn format_in(slot: &mut Slot) -> Result<String, String> {
     match found() {
         Found::Blank | Found::Foreign => {}
         Found::Ours => return Err("USERDATA holds ferrite's file system already\n".into()),
@@ -364,7 +369,7 @@ pub fn format() -> Result<String, String> {
     let mct = Mct::new();
     let start = mct.count();
     println!("storage: formatting USERDATA");
-    if let Err(e) = ext4_rs::format(&mut device, &options) {
+    if let Err(e) = ext4_rs::format(&mut device, &options).await {
         println!("storage: USERDATA format ERROR {e}");
         set_found(Found::Blank);
         *SPARE.lock() = Some(device);
@@ -374,9 +379,9 @@ pub fn format() -> Result<String, String> {
     println!("storage: USERDATA formatted in {ms} ms");
     let _ = writeln!(report, "USERDATA formatted in {ms} ms");
     let blocks = device.blocks();
-    match Ext4::mount(device, OPTIONS) {
+    match Ext4::mount(device, OPTIONS).await {
         Ok(fs) => {
-            *FS.lock() = Some(Box::new(fs));
+            *slot = Some(Box::new(fs));
             set_found(Found::Ours);
         }
         Err(e) => {
@@ -388,7 +393,7 @@ pub fn format() -> Result<String, String> {
     let _ = writeln!(report, "mounted: {} MiB", blocks / 256);
     let mut failed = 0;
     for (dir, name, data) in &files {
-        match write(dir, name, data) {
+        match write_in(slot, dir, name, data).await {
             Ok(()) => {
                 let _ = writeln!(report, "copied {}/{} ({} bytes)", dir, name, data.len());
             }

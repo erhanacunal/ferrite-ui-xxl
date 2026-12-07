@@ -103,7 +103,11 @@ extern "C" fn handle_irq(frame: &mut ExceptionFrame) {
     let user_tick = userland::on_interrupt(irq.id());
     #[cfg(not(feature = "user"))]
     let user_tick = false;
-    if !user_tick && !screen::on_interrupt(irq.id()) && !sampler::on_interrupt(irq.id(), frame) {
+    if !user_tick
+        && !screen::on_interrupt(irq.id())
+        && !sampler::on_interrupt(irq.id(), frame)
+        && !exynos_4412_rs::drivers::mmc::on_interrupt(irq.id())
+    {
         embassy::on_interrupt(irq.id());
     }
     gic.end_of_interrupt(irq);
@@ -142,6 +146,8 @@ fn main(_args: BootArgs) -> ! {
     Gic::new().init();
     sampler::init();
     embassy::init();
+    // the eMMC's transfers awaited on its interrupt (`files::storage_task`)
+    exynos_4412_rs::drivers::mmc::init_interrupt();
     cpu::enable_irq();
     // the screen and touch: CPU0's tasks, apps' frames and input
     let panel = screen::init(mct, Max77686::new(pmic_bus))
@@ -155,7 +161,7 @@ fn main(_args: BootArgs) -> ! {
     // the settings from USERDATA, else CACHE's while it isn't formatted (`storage`)
     net::start(Max77686::new(pmic_bus), mct);
 
-    let boot = storage::read(storage::DIR, storage::BOOT_FILE, 256)
+    let boot = storage::read(storage::DIR, storage::BOOT_FILE, 256).wait()
         .map(|b| String::from_utf8_lossy(&b).trim().to_string())
         .filter(|id| apps::valid_id(id))
         .unwrap_or_else(apps::default_app);
@@ -173,6 +179,7 @@ fn main(_args: BootArgs) -> ! {
     }
     procs::run(&boot);
     embassy::run(|spawner| {
+        spawner.spawn(files::storage_task().unwrap());
         spawner.spawn(keys_task().unwrap());
         spawner.spawn(buttons::task().unwrap());
         if sound {
@@ -249,10 +256,10 @@ impl ferrite_vm::System for BoardSystem {
             "memory.used" => Some((heap::stats().used / 1024).to_string()),
             // KiB: USERDATA's size, free, the system's files (WiFi's,
             // the saved firmware)
-            "storage.total" => storage::usage().map(|u| (u.0 / 1024).to_string()),
-            "storage.free" => storage::usage().map(|u| (u.1 / 1024).to_string()),
+            "storage.total" => storage::usage().wait().map(|u| (u.0 / 1024).to_string()),
+            "storage.free" => storage::usage().wait().map(|u| (u.1 / 1024).to_string()),
             "storage.system" => {
-                let bytes = storage::tree_size(storage::SYSTEM_DIR) + storage::tree_size("ferrite");
+                let bytes = storage::tree_size(storage::SYSTEM_DIR).wait() + storage::tree_size("ferrite").wait();
                 Some((bytes / 1024).to_string())
             }
             _ => net::info(key),

@@ -340,7 +340,7 @@ impl BoardFiles {
 
     /// The volume's folder made when `rel` would be made at its top.
     fn ready(vol: &str, rel: &str) -> bool {
-        rel.contains('/') || storage::make_dirs(&Self::top(vol))
+        rel.contains('/') || storage::make_dirs(&Self::top(vol)).wait()
     }
 }
 
@@ -351,39 +351,39 @@ fn file_entry(name: String, dir: bool, size: u64, mtime: u32) -> ferrite_vm::Fil
 
 impl ferrite_vm::Files for BoardFiles {
     fn read(&self, app: &str, name: &str) -> Option<alloc::vec::Vec<u8>> {
-        storage::read(&Self::dir(app), name, ferrite_vm::FILE_MAX)
+        storage::read(&Self::dir(app), name, ferrite_vm::FILE_MAX).wait()
     }
 
     fn write(&self, app: &str, name: &str, data: &[u8]) -> bool {
-        storage::write(&Self::dir(app), name, data).is_ok()
+        storage::write(&Self::dir(app), name, data).wait().is_ok()
     }
 
     fn delete(&self, app: &str, name: &str) -> bool {
-        storage::remove(&Self::dir(app), name).unwrap_or(false)
+        storage::remove(&Self::dir(app), name).wait().unwrap_or(false)
     }
 
     fn size(&self, app: &str, name: &str) -> Option<u64> {
-        storage::size(&Self::dir(app), name)
+        storage::size(&Self::dir(app), name).wait()
     }
 
     fn read_at(&self, app: &str, name: &str, offset: u64, len: usize) -> Option<alloc::vec::Vec<u8>> {
-        storage::read_at(&Self::dir(app), name, offset, len.min(ferrite_vm::FILE_MAX))
+        storage::read_at(&Self::dir(app), name, offset, len.min(ferrite_vm::FILE_MAX)).wait()
     }
 
     fn write_at(&self, app: &str, name: &str, offset: u64, data: &[u8]) -> bool {
-        storage::write_at(&Self::dir(app), name, offset, data).is_ok()
+        storage::write_at(&Self::dir(app), name, offset, data).wait().is_ok()
     }
 
     fn set_len(&self, app: &str, name: &str, len: u64) -> bool {
-        storage::set_len(&Self::dir(app), name, len).is_ok()
+        storage::set_len(&Self::dir(app), name, len).wait().is_ok()
     }
 
     fn sync(&self, _app: &str, _name: &str) -> bool {
-        storage::sync().is_ok()
+        storage::sync().wait().is_ok()
     }
 
     fn entries(&self, vol: &str, rel: &str) -> Option<alloc::vec::Vec<ferrite_vm::FileEntry>> {
-        match storage::entries_path(&Self::at(vol, rel)) {
+        match storage::entries_path(&Self::at(vol, rel)).wait() {
             Some(v) => Some(v.into_iter().map(|(n, d, s, t)| file_entry(n, d, s, t)).collect()),
             // a volume's top, before anything is in it
             None if rel.is_empty() => Some(alloc::vec::Vec::new()),
@@ -393,7 +393,7 @@ impl ferrite_vm::Files for BoardFiles {
 
     fn entry(&self, vol: &str, rel: &str) -> Option<ferrite_vm::FileEntry> {
         let name = String::from(rel.rsplit('/').next().unwrap_or(""));
-        match storage::stat_path(&Self::at(vol, rel)) {
+        match storage::stat_path(&Self::at(vol, rel)).wait() {
             Some((d, s, t)) => Some(file_entry(name, d, s, t)),
             None if rel.is_empty() => Some(file_entry(name, true, 0, 0)),
             None => None,
@@ -401,41 +401,41 @@ impl ferrite_vm::Files for BoardFiles {
     }
 
     fn read_in(&self, vol: &str, rel: &str, offset: u64, len: usize) -> Option<alloc::vec::Vec<u8>> {
-        storage::read_path(&Self::at(vol, rel), offset, len.min(ferrite_vm::FILE_MAX))
+        storage::read_path(&Self::at(vol, rel), offset, len.min(ferrite_vm::FILE_MAX)).wait()
     }
 
     fn write_in(&self, vol: &str, rel: &str, offset: u64, data: &[u8]) -> bool {
-        Self::ready(vol, rel) && storage::write_path(&Self::at(vol, rel), offset, data)
+        Self::ready(vol, rel) && storage::write_path(&Self::at(vol, rel), offset, data).wait()
     }
 
     fn set_len_in(&self, vol: &str, rel: &str, len: u64) -> bool {
-        Self::ready(vol, rel) && storage::set_len_path(&Self::at(vol, rel), len)
+        Self::ready(vol, rel) && storage::set_len_path(&Self::at(vol, rel), len).wait()
     }
 
     fn sync_in(&self, _vol: &str, _rel: &str) -> bool {
-        storage::sync().is_ok()
+        storage::sync().wait().is_ok()
     }
 
     fn make_dir(&self, vol: &str, rel: &str) -> bool {
-        Self::ready(vol, rel) && storage::mkdir_path(&Self::at(vol, rel))
+        Self::ready(vol, rel) && storage::mkdir_path(&Self::at(vol, rel)).wait()
     }
 
     fn remove(&self, vol: &str, rel: &str) -> bool {
-        storage::remove_path(&Self::at(vol, rel))
+        storage::remove_path(&Self::at(vol, rel)).wait()
     }
 
     fn rename(&self, vol: &str, rel: &str, to_vol: &str, to: &str) -> bool {
-        Self::ready(to_vol, to) && storage::rename_path(&Self::at(vol, rel), &Self::at(to_vol, to))
+        Self::ready(to_vol, to) && storage::rename_path(&Self::at(vol, rel), &Self::at(to_vol, to)).wait()
     }
 
     fn apps(&self) -> alloc::vec::Vec<String> {
-        let mut ids = storage::folders(storage::DATA);
+        let mut ids = storage::folders(storage::DATA).wait();
         ids.sort();
         ids
     }
 
     fn list(&self, app: &str) -> alloc::vec::Vec<String> {
-        let files = storage::list(&Self::dir(app)).unwrap_or_default();
+        let files = storage::list(&Self::dir(app)).wait().unwrap_or_default();
         // (a write cut short leaves `NAME.new`)
         files
             .into_iter()
@@ -446,6 +446,109 @@ impl ferrite_vm::Files for BoardFiles {
 }
 
 pub(crate) static FILES: BoardFiles = BoardFiles;
+
+/// Whether `call` is one of the files' (a job of the storage's: [`file_op`]).
+pub(crate) fn is_file(call: &ferrite_abi::msg::Call) -> bool {
+    use ferrite_abi::msg::Call as C;
+    matches!(
+        call,
+        C::FileRead(..)
+            | C::FileWrite(..)
+            | C::FileDelete(..)
+            | C::FileList(..)
+            | C::FileSize(..)
+            | C::FileReadAt(..)
+            | C::FileWriteAt(..)
+            | C::FileSetLen(..)
+            | C::FileSync(..)
+            | C::StorageList(..)
+            | C::StorageEntry(..)
+            | C::StorageRead(..)
+            | C::StorageWrite(..)
+            | C::StorageSetLen(..)
+            | C::StorageSync(..)
+            | C::StorageMakeDir(..)
+            | C::StorageRemove(..)
+            | C::StorageRename(..)
+            | C::StorageApps
+    )
+}
+
+/// A process's file call (permitted: `sys::permit`) as a job of the storage's, its answer's
+/// bytes; process `pid` poked when it is done (its thread parked on it: `userland`'s
+/// `State::File`). What `serve_call` does with [`BoardFiles`], awaited.
+pub(crate) fn file_op(pid: u32, call: ferrite_abi::msg::Call) -> storage::Op<Vec<u8>> {
+    storage::op_for(Some(pid), move |fs| storage::work(async move { serve_file(fs, call).await.encode() }))
+}
+
+async fn ready_in(fs: &mut storage::Slot, vol: &str, rel: &str) -> bool {
+    rel.contains('/') || storage::make_dirs_in(fs, &BoardFiles::top(vol)).await
+}
+
+async fn serve_file(fs: &mut storage::Slot, call: ferrite_abi::msg::Call) -> ferrite_abi::msg::Answer {
+    use ferrite_abi::msg::{Answer as A, Call as C};
+    use ferrite_vm::FILE_MAX;
+    let dir = BoardFiles::dir;
+    let at = BoardFiles::at;
+    match call {
+        C::FileRead(app, name) => A::OptBytes(storage::read_in(fs, storage::path(&dir(&app), &name), FILE_MAX).await),
+        C::FileWrite(app, name, data) => A::Bool(storage::write_in(fs, &dir(&app), &name, &data).await.is_ok()),
+        C::FileDelete(app, name) => {
+            A::Bool(storage::remove_in(fs, storage::path(&dir(&app), &name)).await.unwrap_or(false))
+        }
+        C::FileList(app) => {
+            let at = alloc::format!("/{}", dir(&app)).to_ascii_lowercase();
+            let files = storage::list_in(fs, at).await.unwrap_or_default();
+            // (a write cut short leaves `NAME.new`)
+            A::Strs(files.into_iter().map(|f| f.0).filter(|n| !n.ends_with(".new")).collect())
+        }
+        C::FileSize(app, name) => A::OptU64(storage::size_in(fs, storage::path(&dir(&app), &name)).await),
+        C::FileReadAt(app, name, offset, len) => A::OptBytes(
+            storage::read_path_in(fs, storage::path(&dir(&app), &name), offset, (len as usize).min(FILE_MAX)).await,
+        ),
+        C::FileWriteAt(app, name, offset, data) => {
+            A::Bool(storage::write_at_in(fs, &dir(&app), &name, offset, &data).await.is_ok())
+        }
+        C::FileSetLen(app, name, len) => A::Bool(storage::set_len_in(fs, &dir(&app), &name, len).await.is_ok()),
+        C::FileSync(..) | C::StorageSync(..) => A::Bool(storage::sync_in(fs).await.is_ok()),
+        C::StorageList(vol, rel) => A::Entries(match storage::entries_path_in(fs, at(&vol, &rel)).await {
+            Some(v) => Some(v.into_iter().map(|(n, d, s, t)| file_entry(n, d, s, t)).collect()),
+            // a volume's top, before anything is in it
+            None if rel.is_empty() => Some(Vec::new()),
+            None => None,
+        }),
+        C::StorageEntry(vol, rel) => {
+            let name = String::from(rel.rsplit('/').next().unwrap_or(""));
+            A::Entry(match storage::stat_path_in(fs, at(&vol, &rel)).await {
+                Some((d, s, t)) => Some(file_entry(name, d, s, t)),
+                None if rel.is_empty() => Some(file_entry(name, true, 0, 0)),
+                None => None,
+            })
+        }
+        C::StorageRead(vol, rel, offset, len) => {
+            A::OptBytes(storage::read_path_in(fs, at(&vol, &rel), offset, (len as usize).min(FILE_MAX)).await)
+        }
+        C::StorageWrite(vol, rel, offset, data) => A::Bool(
+            ready_in(fs, &vol, &rel).await && storage::write_path_in(fs, &at(&vol, &rel), offset, &data).await,
+        ),
+        C::StorageSetLen(vol, rel, len) => {
+            A::Bool(ready_in(fs, &vol, &rel).await && storage::set_len_path_in(fs, &at(&vol, &rel), len).await)
+        }
+        C::StorageMakeDir(vol, rel) => {
+            A::Bool(ready_in(fs, &vol, &rel).await && storage::mkdir_path_in(fs, &at(&vol, &rel)).await)
+        }
+        C::StorageRemove(vol, rel) => A::Bool(storage::remove_path_in(fs, &at(&vol, &rel)).await),
+        C::StorageRename(vol, rel, to_vol, to) => A::Bool(
+            ready_in(fs, &to_vol, &to).await && storage::rename_path_in(fs, &at(&vol, &rel), &at(&to_vol, &to)).await,
+        ),
+        C::StorageApps => {
+            let mut ids = storage::folders_in(fs, alloc::format!("/{}", storage::DATA).to_ascii_lowercase()).await;
+            ids.sort();
+            A::Strs(ids)
+        }
+        _ => A::Unit,
+    }
+}
 
 /// Wakes itself once: the task goes to the end of the run queue.
 pub(crate) async fn yield_now() {

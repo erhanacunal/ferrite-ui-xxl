@@ -73,7 +73,7 @@ fn find(id: &str, extra: Option<(&str, &[u8])>, image: bool) -> Result<Module, S
     }
     let bundled = bundled().into_iter().find(|(x, _)| x == id);
     if let Some(b) = (!image || bundled.is_none())
-        .then(|| storage::read(storage::PACKAGES, &file_name(id), MODULE_MAX))
+        .then(|| storage::read(storage::PACKAGES, &file_name(id), MODULE_MAX).wait())
         .flatten()
     {
         match (read(&b), &bundled) {
@@ -111,9 +111,9 @@ pub fn apps() -> Vec<(String, String)> {
     for (_, b) in bundled() {
         add(b);
     }
-    for (name, _) in storage::list(storage::PACKAGES).unwrap_or_default() {
+    for (name, _) in storage::list(storage::PACKAGES).wait().unwrap_or_default() {
         if name.ends_with(".frx")
-            && let Some(b) = storage::read(storage::PACKAGES, &name, MODULE_MAX)
+            && let Some(b) = storage::read(storage::PACKAGES, &name, MODULE_MAX).wait()
         {
             add(&b);
         }
@@ -123,7 +123,7 @@ pub fn apps() -> Vec<(String, String)> {
 
 /// The installed packages' ids (`storage::PACKAGES`).
 fn installed_ids() -> Vec<String> {
-    let files = storage::list(storage::PACKAGES).unwrap_or_default();
+    let files = storage::list(storage::PACKAGES).wait().unwrap_or_default();
     (files.into_iter())
         .filter_map(|(name, _)| name.strip_suffix(".frx").map(String::from))
         .filter(|id| valid_id(id))
@@ -149,7 +149,7 @@ pub fn info(id: &str) -> Option<PackageInfo> {
         return None;
     }
     let image = bundled().into_iter().find(|(x, _)| x == id).map(|(_, b)| b);
-    let installed = storage::read(storage::PACKAGES, &file_name(id), MODULE_MAX);
+    let installed = storage::read(storage::PACKAGES, &file_name(id), MODULE_MAX).wait();
     let (m, size) = match (&installed, image) {
         (Some(b), _) if Module::read(b).is_ok() => (Module::read(b).ok()?, b.len()),
         (_, Some(b)) => (Module::read(b).ok()?, b.len()),
@@ -199,11 +199,11 @@ pub fn uninstall(id: &str) -> Result<(), String> {
         return Err(format!("{user} requires it"));
     }
     stop(id);
-    storage::remove(storage::PACKAGES, &file_name(id))?;
+    storage::remove(storage::PACKAGES, &file_name(id)).wait()?;
     if !in_image {
         let dir = format!("{}/{id}", storage::DATA);
-        for (name, _) in storage::list(&dir).unwrap_or_default() {
-            let _ = storage::remove(&dir, &name);
+        for (name, _) in storage::list(&dir).wait().unwrap_or_default() {
+            let _ = storage::remove(&dir, &name).wait();
         }
     }
     crate::out::say!("{id}: uninstalled");
@@ -345,11 +345,11 @@ impl Images for BaseImage {
     }
 
     fn read(&mut self) -> Option<Vec<u8>> {
-        storage::read(storage::DIR, IMAGE_FILE, MODULE_MAX)
+        storage::read(storage::DIR, IMAGE_FILE, MODULE_MAX).wait()
     }
 
     fn write(&mut self, image: &[u8]) {
-        match storage::write(storage::DIR, IMAGE_FILE, image) {
+        match storage::write(storage::DIR, IMAGE_FILE, image).wait() {
             Ok(()) => crate::out::say!("apps: the framework's image written ({} bytes)", image.len()),
             Err(e) => crate::out::say!("apps: the framework's image: {e}"),
         }

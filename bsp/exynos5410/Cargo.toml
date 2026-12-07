@@ -31,7 +31,7 @@ ferrite-abi = { path = "../../crates/abi", features = ["msg"] }
 # the TLSF heap, embassy's executors and time driver.
 exynos_5410_rs = { path = "../../vendor/exynos_5410_rs/exynos_5410_rs", features = ["heap", "embassy", "wifi-net"] }
 # USERDATA's journaled ext4 (`storage.rs`).
-exynos_5410_ext4 = { path = "../../vendor/exynos_5410_rs/exynos_5410_ext4" }
+exynos_5410_ext4 = { path = "../../vendor/exynos_5410_rs/exynos_5410_ext4", features = ["embassy"] }
 embassy-executor = "0.10"
 embassy-futures = "0.1"
 embassy-time = "0.5"

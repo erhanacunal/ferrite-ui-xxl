@@ -179,7 +179,7 @@ fn on_tick(_id: u16) {
 /// The codec, the ES325, I2S0 and its IDMA, the speaker on: what took
 /// how long, or `None` (and why said).
 async fn bring_up() -> Option<String> {
-    let Some(firmware) = storage::read(storage::SYSTEM_DIR, ES325_FILE, ES325_MAX) else {
+    let Some(firmware) = storage::read(storage::SYSTEM_DIR, ES325_FILE, ES325_MAX).wait() else {
         say!("audio: no {}/{ES325_FILE} on USERDATA (Android's es325_fw.bin): no sound", storage::SYSTEM_DIR);
         return None;
     };

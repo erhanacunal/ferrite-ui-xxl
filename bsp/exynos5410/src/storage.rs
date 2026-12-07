@@ -175,7 +175,7 @@ pub fn init() -> bool {
         stand_in();
         return false;
     }
-    match Ext4::mount(device, OPTIONS) {
+    match block_on(Ext4::mount(device, OPTIONS)) {
         Ok(fs) => {
             let s = fs.stats();
             if fs.mount_state().1 {
@@ -186,7 +186,7 @@ pub fn init() -> bool {
                 s.blocks / 256,
                 s.free_blocks / 256
             );
-            *FS.lock() = Some(Box::new(fs));
+            set_mounted(Box::new(fs));
             true
         }
         Err(e) => {
@@ -239,7 +239,7 @@ fn stand_in() {
 /// `GET /api/storage`: where the files are, or why there are none.
 pub fn report() -> String {
     match found() {
-        Found::Ours => match usage() {
+        Found::Ours => match usage().wait() {
             Some((size, free)) => format!(
                 "medium=USERDATA fs=ext4 size_mib={} free_mib={}\n",
                 size >> 20,
@@ -310,9 +310,13 @@ pub fn confirm_key() -> bool {
 
 /// Makes our file system on USERDATA (everything there is lost), mounts it
 /// and writes the image's own files into `system/`. Only for a USERDATA
-/// [`init`] found not ours where this phone has it, after [`confirm`]; any
-/// core, seconds. The report, one line per step.
-pub fn format() -> Result<String, String> {
+/// [`init`] found not ours where this phone has it, after [`confirm`]; a
+/// job of the storage's, seconds. The report, one line per step.
+pub fn format() -> Op<Result<String, String>> {
+    op(|fs| work(format_in(fs)))
+}
+
+async fn format_in(slot: &mut Slot) -> Result<String, String> {
     match found() {
         Found::Foreign => {}
         Found::Ours => return Err("USERDATA is ours already\n".into()),
@@ -341,7 +345,7 @@ pub fn format() -> Result<String, String> {
     let options = userdata::format_options(uuid);
     let start = Instant::now();
     say!("storage: formatting USERDATA");
-    if let Err(e) = ext4_rs::format(&mut device, &options) {
+    if let Err(e) = ext4_rs::format(&mut device, &options).await {
         say!("storage: USERDATA format ERROR {e}");
         *SPARE.lock() = Some(device);
         return Err(format!("format ERROR {e}\n"));
@@ -349,11 +353,11 @@ pub fn format() -> Result<String, String> {
     let ms = start.elapsed().as_millis();
     say!("storage: USERDATA formatted in {ms} ms");
     let _ = writeln!(report, "USERDATA formatted in {ms} ms");
-    match Ext4::mount(device, OPTIONS) {
+    match Ext4::mount(device, OPTIONS).await {
         Ok(fs) => {
             let s = fs.stats();
             let _ = writeln!(report, "mounted: {} MiB", s.blocks / 256);
-            *FS.lock() = Some(Box::new(fs));
+            *slot = Some(Box::new(fs));
             set_found(Found::Ours);
         }
         Err(e) => {
@@ -364,7 +368,7 @@ pub fn format() -> Result<String, String> {
     }
     let mut failed = 0;
     for (name, data) in built_in() {
-        match write(SYSTEM_DIR, name, &data) {
+        match write_in(slot, SYSTEM_DIR, name, &data).await {
             Ok(()) => {
                 let _ = writeln!(report, "wrote {SYSTEM_DIR}/{name} ({} bytes)", data.len());
             }

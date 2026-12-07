@@ -39,19 +39,10 @@ const CHUNK: u64 = u64::MAX;
 /// `Ferrite.Input.Insets`: a window's insets changed.
 const INSETS: i32 = -6;
 
-/// One thread's `ask` at a time: an answer too long is kept by the kernel for the process,
-/// not the thread (the VM's work off its thread asks too: `offload`).
-static ASKING: ferrite_sys::thread::Lock = ferrite_sys::thread::Lock::new();
-
-/// A call that answers in bytes: `n` with `a0`, `a1`; its answer, whole.
+/// A call that answers in bytes: `n` with `a0`, `a1`; its answer, whole (an answer too long
+/// for the buffer is kept by the kernel for the thread, `TAKE`: threads ask at once, the
+/// VM's and its work's off it, `offload`).
 fn ask(n: u32, a0: u32, a1: u32) -> Vec<u8> {
-    ASKING.lock();
-    let answer = ask_alone(n, a0, a1);
-    ASKING.unlock();
-    answer
-}
-
-fn ask_alone(n: u32, a0: u32, a1: u32) -> Vec<u8> {
     let mut buf = vec![0u8; 256];
     let len = match result(syscall4(n, [a0, a1, buf.as_mut_ptr() as u32, buf.len() as u32]).0) {
         Ok(len) => len as usize,

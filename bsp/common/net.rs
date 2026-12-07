@@ -237,7 +237,7 @@ fn parse(text: &[u8]) -> Settings {
 /// (band, hostname, comments) kept, the network's replaced. The file is
 /// uart_boot's and ferrite-ui-xl's too.
 fn save_network(network: Option<(&str, &str)>) -> Result<(), String> {
-    let old = storage::read(storage::SYSTEM_DIR, WIFI_FILE, 4096).unwrap_or_default();
+    let old = storage::read(storage::SYSTEM_DIR, WIFI_FILE, 4096).wait().unwrap_or_default();
     let mut text = String::new();
     for line in String::from_utf8_lossy(&old).lines() {
         let key = line.split('=').next().unwrap_or("").trim();
@@ -257,7 +257,7 @@ fn save_network(network: Option<(&str, &str)>) -> Result<(), String> {
     if let Some((ssid, password)) = network {
         text.push_str(&format!("ssid={ssid}\npassword={password}\n"));
     }
-    storage::write(storage::SYSTEM_DIR, WIFI_FILE, text.as_bytes())
+    storage::write_owned(storage::SYSTEM_DIR, WIFI_FILE, text.into_bytes()).wait()
 }
 
 // --- state shared with the other cores ---------------------------------------------------------
@@ -474,10 +474,10 @@ pub fn active() -> bool {
 /// settings, powers the chip, starts CPU3 (with the chip's files, a
 /// network or not: one can be joined later). Not fatal on any error.
 pub fn start(power: wifi::Power, mct: Mct) {
-    let text = storage::read(storage::SYSTEM_DIR, WIFI_FILE, 4096).unwrap_or_default();
+    let text = storage::read(storage::SYSTEM_DIR, WIFI_FILE, 4096).wait().unwrap_or_default();
     let mut s = parse(&text);
-    let fw = storage::read(storage::SYSTEM_DIR, FW_FILE, 2 << 20);
-    let nv = storage::read(storage::SYSTEM_DIR, NVRAM_FILE, 64 << 10);
+    let fw = storage::read(storage::SYSTEM_DIR, FW_FILE, 2 << 20).wait();
+    let nv = storage::read(storage::SYSTEM_DIR, NVRAM_FILE, 64 << 10).wait();
     let (Some(fw), Some(nv)) = (fw, nv) else {
         say!(
             "net: off (no {0}/{FW_FILE} + {0}/{NVRAM_FILE})",
@@ -1664,7 +1664,7 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
     match (method, path) {
         ("GET", "/") => text(socket, "200 OK", &usage()).await,
         ("GET", "/api/status") => json(socket, &status_json()).await,
-        ("GET", "/api/packages") => json(socket, &packages_json()).await,
+        ("GET", "/api/packages") => json(socket, &packages_json().await).await,
         ("GET", "/api/screen") => {
             let scale = query(q, "scale").and_then(|v| v.parse().ok()).unwrap_or(1);
             match crate::display::screenshot(scale) {
@@ -1672,7 +1672,7 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
                 None => text(socket, "404 Not Found", "no display\n").await,
             }
         }
-        ("GET", "/api/pstore") => match storage::read(storage::DIR, storage::PSTORE_FILE, 1 << 20) {
+        ("GET", "/api/pstore") => match storage::read(storage::DIR, storage::PSTORE_FILE, 1 << 20).await {
             Some(t) => answer(socket, "200 OK", "text/plain; charset=utf-8", "", &t).await,
             None => text(socket, "404 Not Found", "no report\n").await,
         },
@@ -1867,9 +1867,9 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
         ("POST", "/api/boot") => {
             let id = query(q, "app").unwrap_or("");
             let r = if id.is_empty() {
-                storage::remove(storage::DIR, storage::BOOT_FILE).map(|_| ())
+                storage::remove(storage::DIR, storage::BOOT_FILE).await.map(|_| ())
             } else if apps::valid_id(id) {
-                storage::write(storage::DIR, storage::BOOT_FILE, id.as_bytes())
+                storage::write(storage::DIR, storage::BOOT_FILE, id.as_bytes()).await
             } else {
                 return text(socket, "400 Bad Request", "bad package id\n").await;
             };
@@ -1898,7 +1898,7 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
                 )
                 .await;
             }
-            match storage::format() {
+            match storage::format().await {
                 Ok(report) => text(socket, "200 OK", &report).await,
                 Err(report) => text(socket, "409 Conflict", &report).await,
             }
@@ -1970,7 +1970,7 @@ async fn install(
     if let Err(e) = checked {
         return text(socket, "400 Bad Request", &format!("{e}\n")).await;
     }
-    match storage::write(storage::PACKAGES, &apps::file_name(id), &body) {
+    match storage::write(storage::PACKAGES, &apps::file_name(id), &body).await {
         Ok(()) => {
             say!("net: installed {id} ({length} bytes)");
             if let Err(e) = apps::prepare_base() {
@@ -2060,8 +2060,8 @@ async fn firmware(
     file[..8].copy_from_slice(b"EXYNBOOT");
     file[8..12].copy_from_slice(&(length as u32).to_le_bytes());
     file[12..16].copy_from_slice(&crc.to_le_bytes());
-    if let Some(old) = storage::read(FIRMWARE_DIR, FIRMWARE_FILE, FIRMWARE_MAX + 16)
-        && let Err(e) = storage::write(FIRMWARE_DIR, FIRMWARE_OLD, &old)
+    if let Some(old) = storage::read(FIRMWARE_DIR, FIRMWARE_FILE, FIRMWARE_MAX + 16).await
+        && let Err(e) = storage::write_owned(FIRMWARE_DIR, FIRMWARE_OLD, old).await
     {
         return text(
             socket,
@@ -2070,7 +2070,7 @@ async fn firmware(
         )
         .await;
     }
-    match storage::write(FIRMWARE_DIR, FIRMWARE_FILE, &file) {
+    match storage::write_owned(FIRMWARE_DIR, FIRMWARE_FILE, file).await {
         Ok(()) => {
             say!(
                 "net: firmware saved ({length} bytes, CRC {crc:08x}); the old one is {FIRMWARE_DIR}/{FIRMWARE_OLD}"
@@ -2120,8 +2120,8 @@ fn status_json() -> String {
     )
 }
 
-fn packages_json() -> String {
-    let installed = storage::list(storage::PACKAGES).unwrap_or_default();
+async fn packages_json() -> String {
+    let installed = storage::list(storage::PACKAGES).await.unwrap_or_default();
     let mut s = String::from("{\"installed\": [");
     let mut first = true;
     for (name, size) in installed {
@@ -2141,6 +2141,7 @@ fn packages_json() -> String {
         .collect();
     s.push_str(&ids.join(", "));
     let boot = storage::read(storage::DIR, storage::BOOT_FILE, 256)
+        .await
         .map(|b| String::from_utf8_lossy(&b).trim().to_string())
         .unwrap_or_default();
     s.push_str(&format!("], \"boot\": {}}}", json_str(&boot)));

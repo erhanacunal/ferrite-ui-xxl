@@ -60,7 +60,36 @@ impl Pending {
     }
 }
 
+/// The host's `Files`, for a job (`Vm::offload`'s contract: callable from
+/// its threads).
+struct HostFiles(&'static dyn crate::Files);
+
+// SAFETY: a host that gives `Vm::offload` lets its `files` be called from
+// the threads it runs jobs on (`user/rt`: its calls to the kernel one
+// thread's at a time); without one the job runs here.
+unsafe impl Send for HostFiles {}
+
 impl Vm {
+    /// `work` on the host's files, on its thread as [`run_off`](Self::run_off)
+    /// runs it (a file call waits for the storage: the other threads go on
+    /// meanwhile); None without files. The intrinsic runs again when it is
+    /// done, and this gives its outcome then.
+    pub(crate) fn files_off<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce(&dyn crate::Files) -> T + Send + 'static,
+    ) -> Result<Option<T>, Fault> {
+        if let Some(r) = self.job_result::<T>() {
+            return r.map(Some);
+        }
+        let Some(f) = self.files else { return Ok(None) };
+        let f = HostFiles(f);
+        self.run_off(true, move || {
+            let f = f;
+            work(f.0)
+        })
+        .map(Some)
+    }
+
     /// The running thread's job's outcome, if it has one: the intrinsic run
     /// again, its job done (still running: it waits again).
     pub(crate) fn job_result<T: 'static>(&mut self) -> Option<Result<T, Fault>> {

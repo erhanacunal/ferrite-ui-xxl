@@ -1406,8 +1406,10 @@ impl Vm {
             }
             Op::FileRead => {
                 let name = self.text(a(0))?;
-                let data = match (self.files, self.app_id()) {
-                    (Some(f), Some(app)) if crate::file_name_ok(&name) => f.read(&app, &name),
+                let data = match self.app_id() {
+                    Some(app) if crate::file_name_ok(&name) => {
+                        self.files_off(move |f| f.read(&app, &name))?.flatten()
+                    }
                     _ => None,
                 };
                 match data {
@@ -1418,20 +1420,18 @@ impl Vm {
             Op::FileWrite => {
                 let name = self.text(a(0))?;
                 let data = self.bytes_of(a(1))?;
-                match (self.files, self.app_id()) {
-                    (Some(f), Some(app))
-                        if crate::file_name_ok(&name) && data.len() <= crate::FILE_MAX =>
-                    {
-                        f.write(&app, &name, &data) as u32
+                match self.app_id() {
+                    Some(app) if crate::file_name_ok(&name) && data.len() <= crate::FILE_MAX => {
+                        self.files_off(move |f| f.write(&app, &name, &data))?.unwrap_or(false) as u32
                     }
                     _ => 0,
                 }
             }
             Op::FileDelete => {
                 let name = self.text(a(0))?;
-                match (self.files, self.app_id()) {
-                    (Some(f), Some(app)) if crate::file_name_ok(&name) => {
-                        f.delete(&app, &name) as u32
+                match self.app_id() {
+                    Some(app) if crate::file_name_ok(&name) => {
+                        self.files_off(move |f| f.delete(&app, &name))?.unwrap_or(false) as u32
                     }
                     _ => 0,
                 }
@@ -1452,8 +1452,10 @@ impl Vm {
                     return Err(Fault::IndexOutOfRange);
                 }
                 let len = (len as usize).min(crate::FILE_MAX);
-                let data = match (self.files, self.app_id()) {
-                    (Some(f), Some(app)) if crate::file_name_ok(&name) => f.read_at(&app, &name, at as u64, len),
+                let data = match self.app_id() {
+                    Some(app) if crate::file_name_ok(&name) => {
+                        self.files_off(move |f| f.read_at(&app, &name, at as u64, len))?.flatten()
+                    }
                     _ => None,
                 };
                 match data {
@@ -1470,13 +1472,14 @@ impl Vm {
                 if at < 0 || start < 0 || count < 0 || start as i64 + count as i64 > data.len() as i64 {
                     return Err(Fault::IndexOutOfRange);
                 }
-                let part = &data[start as usize..(start + count) as usize];
+                let part = data[start as usize..(start + count) as usize].to_vec();
                 let end = at as u64 + part.len() as u64;
-                match (self.files, self.app_id()) {
-                    (Some(f), Some(app))
+                match self.app_id() {
+                    Some(app)
                         if crate::file_name_ok(&name) && part.len() <= crate::FILE_MAX && end <= crate::FILE_SIZE_MAX =>
                     {
-                        (f.write_at(&app, &name, at as u64, part) && f.sync(&app, &name)) as u32
+                        let work = move |f: &dyn crate::Files| f.write_at(&app, &name, at as u64, &part) && f.sync(&app, &name);
+                        self.files_off(work)?.unwrap_or(false) as u32
                     }
                     _ => 0,
                 }
@@ -1487,9 +1490,10 @@ impl Vm {
                 if len < 0 {
                     return Err(Fault::IndexOutOfRange);
                 }
-                match (self.files, self.app_id()) {
-                    (Some(f), Some(app)) if crate::file_name_ok(&name) => {
-                        (f.set_len(&app, &name, len as u64) && f.sync(&app, &name)) as u32
+                match self.app_id() {
+                    Some(app) if crate::file_name_ok(&name) => {
+                        let work = move |f: &dyn crate::Files| f.set_len(&app, &name, len as u64) && f.sync(&app, &name);
+                        self.files_off(work)?.unwrap_or(false) as u32
                     }
                     _ => 0,
                 }
@@ -1581,8 +1585,8 @@ impl Vm {
                     return Err(Fault::IndexOutOfRange);
                 }
                 let len = (len as usize).min(crate::FILE_MAX);
-                let data = match (self.storage_file(&path), self.files) {
-                    (Some((v, r)), Some(f)) => f.read_in(&v, &r, at as u64, len),
+                let data = match self.storage_file(&path) {
+                    Some((v, r)) => self.files_off(move |f| f.read_in(&v, &r, at as u64, len))?.flatten(),
                     _ => None,
                 };
                 match data {
@@ -1599,11 +1603,12 @@ impl Vm {
                 if at < 0 || start < 0 || count < 0 || start as i64 + count as i64 > data.len() as i64 {
                     return Err(Fault::IndexOutOfRange);
                 }
-                let part = &data[start as usize..(start + count) as usize];
+                let part = data[start as usize..(start + count) as usize].to_vec();
                 let end = at as u64 + part.len() as u64;
-                match (self.storage_file(&path), self.files) {
-                    (Some((v, r)), Some(f)) if part.len() <= crate::FILE_MAX && end <= crate::FILE_SIZE_MAX => {
-                        (f.write_in(&v, &r, at as u64, part) && f.sync_in(&v, &r)) as u32
+                match self.storage_file(&path) {
+                    Some((v, r)) if part.len() <= crate::FILE_MAX && end <= crate::FILE_SIZE_MAX => {
+                        let work = move |f: &dyn crate::Files| f.write_in(&v, &r, at as u64, &part) && f.sync_in(&v, &r);
+                        self.files_off(work)?.unwrap_or(false) as u32
                     }
                     _ => 0,
                 }
@@ -1614,31 +1619,38 @@ impl Vm {
                 if len < 0 {
                     return Err(Fault::IndexOutOfRange);
                 }
-                match (self.storage_file(&path), self.files) {
-                    (Some((v, r)), Some(f)) => (f.set_len_in(&v, &r, len as u64) && f.sync_in(&v, &r)) as u32,
+                match self.storage_file(&path) {
+                    Some((v, r)) => {
+                        let work = move |f: &dyn crate::Files| f.set_len_in(&v, &r, len as u64) && f.sync_in(&v, &r);
+                        self.files_off(work)?.unwrap_or(false) as u32
+                    }
                     _ => 0,
                 }
             }
             Op::StorageMakeDir => {
                 let path = self.text(a(0))?;
-                match (self.storage_file(&path), self.files) {
-                    (Some((v, r)), Some(f)) => f.make_dir(&v, &r) as u32,
+                match self.storage_file(&path) {
+                    Some((v, r)) => self.files_off(move |f| f.make_dir(&v, &r))?.unwrap_or(false) as u32,
                     _ => 0,
                 }
             }
             Op::StorageDelete => {
                 let path = self.text(a(0))?;
-                match (self.storage_file(&path), self.files) {
-                    (Some((v, r)), Some(f)) => f.remove(&v, &r) as u32,
+                match self.storage_file(&path) {
+                    Some((v, r)) => self.files_off(move |f| f.remove(&v, &r))?.unwrap_or(false) as u32,
                     _ => 0,
                 }
             }
             Op::StorageMove => {
                 let (from, to) = (self.text(a(0))?, self.text(a(1))?);
-                match (self.storage_file(&from), self.storage_file(&to), self.files) {
-                    (Some((v, r)), Some((v2, r2)), Some(f)) => {
+                match (self.storage_file(&from), self.storage_file(&to)) {
+                    (Some((v, r)), Some((v2, r2))) => {
                         let into = v == v2 && (r2 == r || r2.strip_prefix(r.as_str()).is_some_and(|t| t.starts_with('/')));
-                        (!into && f.rename(&v, &r, &v2, &r2)) as u32
+                        if into {
+                            0
+                        } else {
+                            self.files_off(move |f| f.rename(&v, &r, &v2, &r2))?.unwrap_or(false) as u32
+                        }
                     }
                     _ => 0,
                 }

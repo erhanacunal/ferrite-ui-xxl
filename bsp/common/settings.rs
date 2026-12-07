@@ -83,7 +83,7 @@ const SAVE_AFTER_US: u64 = 1_000_000;
 /// CPU0 at boot, after `storage::init`, before `display::init`: the saved
 /// settings (none: the defaults).
 pub fn load() {
-    let Some(text) = storage::read(storage::DIR, FILE, 4096) else {
+    let Some(text) = storage::read(storage::DIR, FILE, 4096).wait() else {
         return;
     };
     for line in String::from_utf8_lossy(&text).lines() {
@@ -439,7 +439,7 @@ pub fn service() {
             on_off(ISOLATED.load(Ordering::Relaxed)),
             on_off(AOT.load(Ordering::Relaxed)),
         );
-        if let Err(e) = storage::write(storage::DIR, FILE, text.as_bytes()) {
+        if let Err(e) = storage::write(storage::DIR, FILE, text.as_bytes()).wait() {
             say!("settings: not saved: {e}");
         }
     }

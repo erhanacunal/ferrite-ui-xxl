@@ -731,6 +731,8 @@ struct Proc {
     calls: [(u32, u64); CALLS],
     /// a VM's process (the runtime): what the kernel keeps of it
     vm: Option<Box<VmProc>>,
+    /// its threads' file calls in flight (`State::File`): by thread, the storage's job
+    files: Vec<(u32, crate::storage::Op<Vec<u8>>)>,
 }
 
 /// Calls counted by number.
@@ -761,6 +763,9 @@ enum State {
     /// an op on connection `conn` (`net`): its result's; a `RECV`'s bytes to `buf`; a
     /// `CONNECT`'s (a failed one lets the connection go); since when
     Net { conn: usize, buf: usize, connect: bool, since: u64 },
+    /// a VM's file call (its job in `Proc::files`): the answer to `at` (`cap` bytes, else
+    /// kept for `TAKE`); since when
+    File { at: usize, cap: usize, since: u64 },
 }
 
 impl Proc {
@@ -779,6 +784,7 @@ impl Proc {
             busy_us: 0,
             calls: [(0, 0); CALLS],
             vm: vm.map(Box::new),
+            files: Vec::new(),
         }
     }
 
@@ -817,6 +823,16 @@ impl Proc {
                             crate::net::Done::Failed(e) => e as i32 as u32,
                         };
                     }
+                }
+                State::File { at, cap, .. } => {
+                    let Some(i) = self.files.iter().position(|f| f.0 == t.tid) else { continue };
+                    let Some(bytes) = self.files[i].1.take() else { continue };
+                    self.files.swap_remove(i);
+                    t.state = State::Run;
+                    t.context.r[0] = match self.vm.as_deref_mut() {
+                        Some(vm) => reply(&mut self.space, vm, t.tid, bytes, at, cap),
+                        None => Error::Invalid as i32 as u32,
+                    };
                 }
                 _ => {}
             }
@@ -860,7 +876,7 @@ impl Proc {
                 }
                 State::Join { since, .. } if t.tid == 0 => until = until.min(since.saturating_add(ANR_US)),
                 // (woken by `procs::poke` when it is done)
-                State::Net { since, .. } => {
+                State::Net { since, .. } | State::File { since, .. } => {
                     mail = true;
                     if t.tid == 0 {
                         until = until.min(since.saturating_add(ANR_US));
@@ -877,7 +893,10 @@ impl Proc {
     fn stuck(&self, now: u64) -> Option<String> {
         let t = self.others.iter().find(|t| t.tid == 0 && self.vm.as_ref().is_some_and(|v| v.zygote.is_none()))?;
         let since = match t.state {
-            State::Wait { since, .. } | State::Join { since, .. } | State::Net { since, .. } => since,
+            State::Wait { since, .. }
+            | State::Join { since, .. }
+            | State::Net { since, .. }
+            | State::File { since, .. } => since,
             _ => return None,
         };
         (now.saturating_sub(since) >= ANR_US).then(|| {
@@ -906,8 +925,9 @@ struct VmProc {
     boot: Option<Vec<u8>>,
     /// what it has of its frames' lists and images
     decoder: ferrite_gfx::wire::Decoder,
-    /// an answer that didn't fit where it asked, for `TAKE`
-    kept: Option<Vec<u8>>,
+    /// answers that didn't fit where they were asked, for `TAKE`: by thread (its threads
+    /// ask at once: the VM's, its work's off it)
+    kept: Vec<(u32, Vec<u8>)>,
     /// its mail's count seen (`procs::take`)
     seen: u32,
     /// the instructions it has run, as it says (`MAIL`)
@@ -931,7 +951,7 @@ impl VmProc {
         VmProc {
             boot: Some(boot.encode()),
             decoder: Default::default(),
-            kept: None,
+            kept: Vec::new(),
             seen: u32::MAX,
             steps: 0,
             permissions,
@@ -1192,14 +1212,15 @@ async fn task(start: Start, at: usize) {
 
 /// An answer of bytes: copied to `at` if it fits in `cap` bytes, else kept for `TAKE`; its
 /// length (or why not).
-fn reply(space: &mut Space, vm: &mut VmProc, bytes: Vec<u8>, at: usize, cap: usize) -> u32 {
+fn reply(space: &mut Space, vm: &mut VmProc, tid: u32, bytes: Vec<u8>, at: usize, cap: usize) -> u32 {
     let len = bytes.len();
+    vm.kept.retain(|k| k.0 != tid);
     if len <= cap {
         if let Err(e) = space.copy_out(at, &bytes) {
             return e as i32 as u32;
         }
     } else {
-        vm.kept = Some(bytes);
+        vm.kept.push((tid, bytes));
     }
     len as u32
 }
@@ -1214,7 +1235,7 @@ const SHOW_MAX: usize = 96 << 20;
 fn answer_vm(p: &mut Proc, n: u32) -> Option<(u32, Then)> {
     let r = p.context.r;
     let (a0, a1, a2, a3) = (r[0] as usize, r[1] as usize, r[2] as usize, r[3] as usize);
-    let pid = p.pid;
+    let (pid, tid) = (p.pid, p.tid);
     let name = p.name.clone();
     let space = &mut p.space;
     let regions = &mut p.regions;
@@ -1223,7 +1244,7 @@ fn answer_vm(p: &mut Proc, n: u32) -> Option<(u32, Then)> {
     Some(match n {
         call::BOOT => {
             let boot = vm.boot.take().unwrap_or_default();
-            (reply(space, vm, boot, a2, a3), Then::Go)
+            (reply(space, vm, tid, boot, a2, a3), Then::Go)
         }
         call::ZYGOTE if vm.zygote.is_some() => (0, Then::Zygote),
         call::CALL => {
@@ -1258,15 +1279,22 @@ fn answer_vm(p: &mut Proc, n: u32) -> Option<(u32, Then)> {
                     Answer::Unit
                 }
                 Some(c) => match ferrite_vm::sys::permit(c, &name, vm.permissions) {
+                    // a job of the storage's: the thread parked till it is done (`ripen`)
+                    Ok(c) if crate::process::is_file(&c) => {
+                        let op = crate::process::file_op(pid, c);
+                        p.files.push((p.tid, op));
+                        p.park(State::File { at: a2, cap: a3, since: Instant::now().as_micros() });
+                        return Some((0, Then::Block));
+                    }
                     Ok(c) => ferrite_vm::sys::serve_call(&crate::SYSTEM, Some(&crate::process::FILES), pid, c),
                     Err(a) => a,
                 },
                 None => Answer::Unit,
             }
             .encode();
-            (reply(space, vm, answer, a2, a3), Then::Go)
+            (reply(space, vm, tid, answer, a2, a3), Then::Go)
         }
-        call::TAKE => match vm.kept.take() {
+        call::TAKE => match vm.kept.iter().position(|k| k.0 == tid).map(|i| vm.kept.swap_remove(i).1) {
             Some(b) if b.len() == a1 => match space.copy_out(a0, &b) {
                 Ok(()) => (0, Then::Go),
                 Err(e) => (err(e), Then::Go),
@@ -1294,7 +1322,7 @@ fn answer_vm(p: &mut Proc, n: u32) -> Option<(u32, Then)> {
                 }))
                 .collect();
             let bytes = if events.is_empty() { Vec::new() } else { Event::encode_all(&events) };
-            (reply(space, vm, bytes, a2, a3), Then::Go)
+            (reply(space, vm, tid, bytes, a2, a3), Then::Go)
         }
         call::SHOW => {
             let Some(len) = a1.checked_mul(4).filter(|&l| l <= SHOW_MAX) else {

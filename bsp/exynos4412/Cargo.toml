@@ -31,7 +31,7 @@ ferrite-abi = { path = "../../crates/abi", features = ["msg"] }
 # CACHE's files while USERDATA isn't formatted (`storage.rs`).
 exynos_4412_rs = { path = "../../vendor/exynos_4412_rs/exynos_4412_rs", features = ["heap", "wifi-net", "fat"] }
 # USERDATA's journaled ext4 (`storage.rs`).
-exynos_4412_ext4 = { path = "../../vendor/exynos_4412_rs/exynos_4412_ext4" }
+exynos_4412_ext4 = { path = "../../vendor/exynos_4412_rs/exynos_4412_ext4", features = ["embassy"] }
 # The network on CPU3 (`net.rs`); the HAL provides the executor and time driver.
 embassy-executor = "0.10"
 embassy-futures = "0.1"

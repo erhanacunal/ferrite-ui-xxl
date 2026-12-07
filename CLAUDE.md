@@ -271,7 +271,10 @@ Working branch: `main`.
   `fr sim` shows it in a window (`minifb`; mouse = finger, keys to the
   app in front (`ferrite_wm::keys`), F1 home, F2 the recent apps, F3 back; `--release` for the real pace).
 - `bsp/common` — what the boards' firmware share, each BSP including it
-  by `#[path]` (`out`, `version`, `build.rs`, `files`: USERDATA's files,
+  by `#[path]` (`out`, `version`, `build.rs`, `files`: USERDATA's files (async `ext4_rs`: each call a
+  job, an `Op` awaited, `wait`ed or taken; the jobs driven by
+  `storage_task` on CPU0, the eMMC's DMA awaited on its interrupt;
+  a process's file call parks only its thread, `State::File`),
   `userland` (feature `user`, both boards': processes in user
   mode, the HAL's `user`: a page pool (16 MiB pieces, given back when
   empty), `Space`, the ELF loader, the calls, the clocks' shared page,

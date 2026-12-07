@@ -192,14 +192,23 @@ without sharing the heap. In two parts:
   `offload.rs`: one kernel thread made at the first job, the jobs in
   order, the core given to it as each comes (`yield_now`: a short one is
   done when the VM's thread has the core back, and its green thread goes
-  on, `schedule`), each done poking the looper; the runtime's calls to
-  the kernel one thread's at a time (`ask`: an answer too long for its
-  buffer is kept by the kernel per process). The tests' host runs a job
+  on, `schedule`), each done poking the looper; the runtime's threads
+  call the kernel at once (an answer too long for its buffer is kept by
+  the kernel per thread, `TAKE`). The file calls go there too
+  (`files_off`): the worker waits in the kernel, the looper goes on. The tests' host runs a job
   at once (`AtOnce`, lang test `threads_work_off_the_vm`).
-- **B, the kernel's files**: a process's file call (`CALL`) is served on
-  its own task, and every thread of the process waits for the storage;
-  next, the file calls handed to a task of the storage's, only the
-  calling thread parked till its answer (as `CONNECT` / `RECV` are).
+- **B, the kernel's files** (done): `ext4_rs` is async (3.0), the eMMC's
+  transfers DMA awaited on its interrupt (the HAL's `mmc` `asynch`:
+  the phone's `IRQ_HSMMC0` gated by the controller's masks, the IDMAC's
+  `IDINTEN` too; the tablet's at the GIC). `bsp/common/files.rs`: every
+  file call a job (`Op`), the jobs one at a time, in order, driven by
+  `storage_task` on CPU0 (where the interrupt is taken) or by a caller
+  that can't await (`Op::wait`, any core: it drives them itself; at boot,
+  before the task, the transfers polled); CPU3's HTTP awaits. A process's
+  file call (`CALL`: `process::is_file`) is a job (`file_op`), only the
+  calling thread parked (`State::File`) till it is done (`procs::poke`,
+  `ripen` writes the answer), as `CONNECT` / `RECV` are: its other
+  threads, the looper too, go on.
 
 Phase 2, threads on several cores sharing the heap (big; only if needed):
 
@@ -242,3 +251,12 @@ Phase 2, threads on several cores sharing the heap (big; only if needed):
   with every step a job (a sleep, a wake, a poke and a turn each), 593
   ms quick statements kept on the VM's thread but timed each step (two
   `TIME` calls), 454-466 ms timed one step in 16.
+- 2026-12-07: Phase 1.5, part B, on the phone: a thread writing and
+  reading 1 MiB files three times (`Files.Write` / `Read`: 62-88 ms and
+  36-54 ms each) beside a 10 ms looper tick: the latest tick 80 ms late
+  before, 69 with the kernel's files async (the VM's thread still made
+  the call), 63 with the calls off it (`files_off`) but the runtime's
+  `ask` under one lock (the looper's `MAIL` waited for it), 26 with the
+  answers kept per thread and no lock. `examples/threads`: 18 ms; its
+  5000 SQLite inserts 652 ms (454-466 before: each page written is a
+  job of the storage's now, a round trip to CPU0).

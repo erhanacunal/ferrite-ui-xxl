@@ -845,7 +845,8 @@ pub struct Vm {
     /// and nothing is written)
     pub files: Option<&'static dyn Files>,
     /// the host's threads for an intrinsic's slow work while other threads
-    /// run (`offload`; None: done on the VM's)
+    /// run (`offload`; None: done on the VM's). A host that gives one lets
+    /// its `files` be called from them too (`files_off`)
     pub offload: Option<&'static dyn Offload>,
     /// the clipboard when the system has none (`System::set_clipboard`
     /// false): this process's alone
