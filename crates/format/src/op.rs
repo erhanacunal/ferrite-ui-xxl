@@ -50,6 +50,9 @@ pub enum Fmt {
     /// `a n kind0 r0 kind1 r1 ...` (`concat`'s parts: a `cat` kind and a
     /// register each)
     Cat,
+    /// `a b index16`: `b` a type context's register or `NO_REG`, the index
+    /// a module's type (`types`) or generic class, the loader's
+    RRT,
 }
 
 impl Fmt {
@@ -65,7 +68,7 @@ impl Fmt {
             Fmt::L => 3,
             Fmt::RL => 4,
             Fmt::RC | Fmt::RS | Fmt::RRB => 4,
-            Fmt::RRF | Fmt::RRC => 5,
+            Fmt::RRF | Fmt::RRC | Fmt::RRT => 5,
             Fmt::Call => 5,
             Fmt::RRK | Fmt::RRL => 5,
             Fmt::RKL => 6,
@@ -262,6 +265,32 @@ ops! {
     EQ_P     = 0x73, RRR,  "eq.p";
     /// `hash a b` by the shape of parameter `imm`
     HASH_P   = 0x74, RRB,  "hash.p";
+
+    // types at run time (docs/generics.md "Types at run time"): a type is
+    // a number of the VM's (0: none); a type context the type of a generic
+    // class's instantiation, a generic method's arguments, or both
+    /// `a =` type `index` (a module's `types`), its type parameters those
+    /// of context `b` (`NO_REG`: none)
+    TYPE     = 0x78, RRT,  "type";
+    /// `a = new` object of type `index`, as `type` (its class concrete;
+    /// its hidden type field set: `typeof` reads it)
+    NEWT     = 0x79, RRT,  "newt";
+    /// `a =` type `b` as an instance of generic class `index` (a class,
+    /// interface or delegate: through its superclasses and interfaces, the
+    /// arguments put in), or 0
+    VIEW     = 0x7A, RRT,  "view";
+    /// `a =` the type of object `b` (null: 0)
+    TYPEOF   = 0x7B, RR,   "typeof";
+    /// `a =` the context of a generic method of a generic class: class
+    /// context `b`, the method's arguments `c`
+    CTX      = 0x7C, RRR,  "ctx";
+    /// `a = (b is type c)` as 0 / 1 (null is of no type)
+    IST      = 0x7D, RRR,  "ist";
+    /// `a = b` if `b is type c`, else null
+    AST      = 0x7E, RRR,  "ast";
+    /// `a = b` if `b` is of type `c` (or null and `c` a reference type),
+    /// else an InvalidCast fault
+    CASTT    = 0x7F, RRR,  "castt";
 }
 
 /// A placeholder, never past the loader?

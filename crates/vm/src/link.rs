@@ -614,7 +614,7 @@ impl Program {
             };
             let args: Option<Vec<Arg>> = t.args.iter().map(|&a| Arg::of(a)).collect();
             match args {
-                Some(args) if args.len() == params => classes.push(Sym::Inst(g, args)),
+                Some(args) if args.len() == params => classes.push(Sym::Inst(g, args, t.args.clone())),
                 _ => return Err(what()),
             }
         }
@@ -632,6 +632,7 @@ impl Program {
             fields: Vec::new(),
             own_classes: alloc::vec![NONE; own_c],
             own_methods: alloc::vec![NONE; own_m],
+            types: core::mem::take(&mut m.types),
         });
         let name_of = |p: &Program, s: u32| p.syms(k).strings.get(s as usize).map_or("?", |s| s.as_str()).to_string();
 
@@ -773,6 +774,31 @@ impl Program {
             )?;
             self.by_name.insert(name, id);
             self.syms_mut(k).own_classes[i] = id;
+        }
+        // a superclass or interface an instantiation: the class's parents
+        // as types (`types::Types::view`; its arguments may name own
+        // classes laid out after it)
+        for (i, c) in m.classes.iter().enumerate() {
+            if !c.type_params.is_empty() {
+                continue;
+            }
+            let id = self.syms(k).own_classes[i];
+            let parents: Vec<u32> = (c.super_class != NONE)
+                .then_some(c.super_class)
+                .into_iter()
+                .chain(c.interfaces.iter().copied())
+                .collect();
+            if parents
+                .iter()
+                .any(|&l| matches!(self.syms(k).classes.get(l as usize), Some(Sym::Inst(..))))
+            {
+                let descs: Option<Vec<_>> = parents
+                    .iter()
+                    .map(|&l| self.desc_of(k, TypeRef::class(l)))
+                    .collect();
+                let descs = descs.ok_or(LoadError::BadSuper { class: i as u32 })?;
+                self.generics.parents.insert(id, descs);
+            }
         }
         // a type's class to the program's (a generic's: none, erased)
         let map_type = |p: &Program, t: TypeRef| -> Option<TypeRef> {
@@ -1165,6 +1191,22 @@ pub(crate) fn check_code(p: &Program, mi: u32) -> Result<(), LoadError> {
                     })
             }
             Fmt::RRC => reg_ok(b[0]) && reg_ok(b[1]) && u16_at(2) < p.classes.len(),
+            // a context's register or none; the index the loader's
+            Fmt::RRT => {
+                let i = u16_at(2) as u32;
+                reg_ok(b[0])
+                    && (b[1] == op::NO_REG || reg_ok(b[1]))
+                    && match o {
+                        op::TYPE => i < p.descs_len(),
+                        op::VIEW => i < p.generics_len() && b[1] != op::NO_REG,
+                        // only concrete classes are instantiated
+                        _ => p.newt(i).is_some_and(|(c, _)| {
+                            p.classes.get(c as usize).is_some_and(|c| {
+                                !c.is(class_flags::ABSTRACT) && !c.is(class_flags::INTERFACE)
+                            })
+                        }),
+                    }
+            }
             Fmt::Call => {
                 let (dst, argc) = (b[2], b[3] as usize);
                 let args = &b[4..];

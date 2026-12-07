@@ -13,9 +13,13 @@ use ferrite_format::module::{
 use ferrite_format::op;
 use ferrite_format::PARAM_METHOD;
 use ferrite_format::{
-    ClassDef, ConstDef, FieldDef, Inst, Kind, MemberRef, MethodDef, Module, Require, TypeParam,
-    TypeRef, param_flags,
+    ClassDef, ConstDef, FieldDef, Inst, Kind, MemberRef, MethodDef, Module, Require, TypeList,
+    TypeParam, TypeRef, param_flags,
 };
+
+/// The hidden field of a generic class's objects that keeps their type
+/// (the VM's `types::TYPE_FIELD`; docs/generics.md "Types at run time").
+const TYPE_FIELD: &str = "<type>";
 
 use crate::ast::*;
 use crate::{Diag, Pos};
@@ -326,6 +330,9 @@ pub struct Gen<'a> {
     cur: Option<usize>,
     /// the type parameters of the method being declared or compiled
     mparams: Vec<TParam>,
+    /// the types the module's code asks for at run time, and theirs
+    mod_types: Vec<TypeList>,
+    type_ids: HashMap<TypeList, u16>,
     /// the module's method instantiations, and theirs by method
     mod_minsts: Vec<ferrite_format::MethodInst>,
     minst_ids: HashMap<usize, u32>,
@@ -370,6 +377,8 @@ pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
         throughs: HashMap::new(),
         cur: None,
         mparams: vec![],
+        mod_types: vec![],
+        type_ids: HashMap::new(),
         mod_minsts: vec![],
         minst_ids: HashMap::new(),
         minsts: HashMap::new(),
@@ -488,6 +497,7 @@ pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
         field_refs: g.field_refs,
         insts: g.mod_insts,
         method_insts: g.mod_minsts,
+        types: g.mod_types,
         classes,
         methods,
         entry,
@@ -558,6 +568,9 @@ fn relocate_imports(m: &mut Module) -> R<()> {
         i.method = method(i.method);
         i.args.iter_mut().for_each(ty);
     }
+    for t in &mut m.types {
+        t.items.iter_mut().for_each(ty);
+    }
     for c in &mut m.classes {
         for p in &mut c.type_params {
             p.bounds.iter_mut().for_each(ty);
@@ -588,6 +601,7 @@ fn relocate_imports(m: &mut Module) -> R<()> {
             let at = match fmt {
                 op::Fmt::RC => Some((pc + 2, false)),
                 op::Fmt::RRC => Some((pc + 3, false)),
+                op::Fmt::RRT if code[pc] == op::VIEW => Some((pc + 3, false)),
                 op::Fmt::Call => Some((pc + 1, true)),
                 _ => None,
             };
@@ -1379,6 +1393,134 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Method `mi`'s hidden parameters: its class's type arguments (a
+    /// static method of a generic class), its own (a generic method).
+    fn hidden(&self, mi: usize) -> (bool, bool) {
+        let m = &self.methods[mi];
+        let class = m.is_static && !self.classes[m.class].tparams.is_empty();
+        (class, !m.tparams.is_empty() || m.margs.is_some())
+    }
+
+    /// Does `t` name a type parameter?
+    fn has_param(&self, t: Ty) -> bool {
+        match t {
+            Ty::Param(..) => true,
+            Ty::Inst(i) => self.insts.borrow()[i].1.iter().any(|&a| self.has_param(a)),
+            Ty::Array(_) => self.has_param(self.elem_of(t).unwrap()),
+            _ => false,
+        }
+    }
+
+    /// Do class `c`'s objects keep their type (a generic class's, one
+    /// derived from it)?
+    fn has_type_field(&self, mut c: usize) -> bool {
+        loop {
+            if self.classes[c].fields.iter().any(|f| f.name == TYPE_FIELD) {
+                return true;
+            }
+            match self.classes[c].base {
+                Some(b) => c = b,
+                None => return false,
+            }
+        }
+    }
+
+    /// `tys` as the module's run-time type (a tuple: a generic method's
+    /// arguments): its index.
+    fn type_index(&mut self, tys: &[Ty], tuple: bool, pos: Pos) -> R<u16> {
+        let items = tys.iter().map(|&t| self.type_ref(t)).collect();
+        let t = TypeList { tuple, items };
+        if let Some(&i) = self.type_ids.get(&t) {
+            return Ok(i);
+        }
+        let i = u16::try_from(self.mod_types.len()).map_err(|_| Diag::new(pos, "too many types"))?;
+        self.mod_types.push(t.clone());
+        self.type_ids.insert(t, i);
+        Ok(i)
+    }
+
+    /// The code's type context (its class's type arguments, its method's)
+    /// in a register; None outside generic code.
+    fn ctx_val(&mut self, fx: &mut Fx, pos: Pos) -> R<Option<Val>> {
+        let cls = if self.classes[fx.class].tparams.is_empty() {
+            None
+        } else if fx.is_static {
+            Some(Val::fixed(Ty::Int, fx.class_ctx.expect("a static method of a generic class's context")))
+        } else {
+            // `this`'s type as an instance of this class
+            let r = fx.temp(false, pos)?;
+            fx.emit(&[op::TYPEOF, r, fx.this_reg]);
+            let g = self.class_operand(fx.class, pos)?;
+            fx.emit_rrf(op::VIEW, r, r, g);
+            Some(Val::temp(Ty::Int, r))
+        };
+        let m = fx.margs.map(|r| Val::fixed(Ty::Int, r));
+        Ok(match (cls, m) {
+            (Some(c), Some(m)) => {
+                fx.release(c);
+                let r = fx.temp(false, pos)?;
+                fx.emit(&[op::CTX, r, c.reg, m.reg]);
+                Some(Val::temp(Ty::Int, r))
+            }
+            (c, m) => c.or(m),
+        })
+    }
+
+    /// `tys` (a tuple: a generic method's arguments) as a type at run
+    /// time, in a register.
+    fn type_val(&mut self, fx: &mut Fx, tys: &[Ty], tuple: bool, pos: Pos) -> R<Val> {
+        let i = self.type_index(tys, tuple, pos)?;
+        let ctx = if tys.iter().any(|&t| self.has_param(t)) {
+            self.ctx_val(fx, pos)?
+        } else {
+            None
+        };
+        if let Some(c) = ctx {
+            fx.release(c);
+        }
+        let r = fx.temp(false, pos)?;
+        fx.emit_rrf(op::TYPE, r, ctx.map_or(op::NO_REG, |c| c.reg), i);
+        Ok(Val::temp(Ty::Int, r))
+    }
+
+    /// `r = new` object of type `ty` (a class, an instantiation): `newt`
+    /// when its objects keep their type.
+    fn emit_new(&mut self, fx: &mut Fx, r: u8, ty: Ty, pos: Pos) -> R<()> {
+        let (c, _) = self.class_args(ty).expect("a class");
+        if !self.has_type_field(c) {
+            let cop = self.class_ref_operand(ty, pos)?;
+            fx.emit_rc(op::NEW, r, cop);
+            return Ok(());
+        }
+        let i = self.type_index(&[ty], false, pos)?;
+        let ctx = if self.has_param(ty) {
+            self.ctx_val(fx, pos)?
+        } else {
+            None
+        };
+        if let Some(c) = ctx {
+            fx.release(c);
+        }
+        fx.emit_rrf(op::NEWT, r, ctx.map_or(op::NO_REG, |c| c.reg), i);
+        Ok(())
+    }
+
+    /// `x is t` / `x as t` / `(t)x` at run time for a type a class
+    /// operand can't name (an instantiation, a type parameter): `ist` /
+    /// `ast` / `castt`.
+    fn type_test(&mut self, fx: &mut Fx, o: u8, v: Val, target: Ty, pos: Pos) -> R<Val> {
+        let t = self.type_val(fx, &[target], false, pos)?;
+        fx.release(t);
+        fx.release(v);
+        let (ty, r) = match o {
+            op::IST => (Ty::Bool, fx.temp(false, pos)?),
+            op::AST => (target, fx.temp(true, pos)?),
+            _ => (target, fx.temp(target.rk(), pos)?),
+        };
+        fx.emit(&[o, r, v.reg, t.reg]);
+        Ok(Val::temp(ty, r))
+    }
+
     fn ty_name(&self, t: Ty) -> String {
         match t {
             Ty::Void => "void".into(),
@@ -1730,10 +1872,14 @@ impl<'a> Gen<'a> {
             let ty_of = |g: &Gen, t: TypeRef| type_of(g, lib, t, class, &mp, &class_of, &damaged);
             let is_static = m.is(flags::STATIC);
             let skip = !is_static as usize;
+            // (the hidden parameters last: docs/generics.md "Types at run time")
+            let hidden = (is_static && !self.classes[class].tparams.is_empty()) as usize + (!mp.is_empty()) as usize;
+            let shown = m.params.len().checked_sub(skip + hidden).ok_or_else(|| damaged("a method"))?;
             let params = m
                 .params
                 .iter()
                 .skip(skip)
+                .take(shown)
                 .map(|&t| ty_of(self, t))
                 .collect::<R<Vec<_>>>()?;
             let names = m.info.iter().map(|i| lib.str(i.name).to_string()).collect();
@@ -1983,6 +2129,19 @@ impl<'a> Gen<'a> {
                     decl.pos,
                     "an interface has methods only (no fields or constructors)",
                 ));
+            }
+            // a generic class's objects keep their type (`newt` sets it)
+            if !decl.type_params.is_empty()
+                && !decl.is_interface
+                && !fields.iter().any(|f| f.name == TYPE_FIELD)
+            {
+                fields.push(FieldInfo {
+                    name: TYPE_FIELD.to_string(),
+                    ty: Ty::Int,
+                    owner: c,
+                    private: true,
+                    event: false,
+                });
             }
             for (k, f) in decl.fields.iter().enumerate() {
                 if f.mods.is_const {
@@ -3126,6 +3285,10 @@ impl<'a> Gen<'a> {
             let r = self.type_ref(t);
             params.push(r);
         }
+        let (hc, hm) = self.hidden(mi);
+        for _ in 0..hc as usize + hm as usize {
+            params.push(TypeRef::prim(Kind::Int));
+        }
         MethodDef {
             class: self.classes[class].own.unwrap(),
             name: self.intern(&name),
@@ -3226,6 +3389,16 @@ impl<'a> Gen<'a> {
             .zip(&self.methods[mi].params)
             .map(|(p, t)| fx.alloc(t.rk(), p.pos))
             .collect::<R<_>>()?;
+        // the hidden ones after them: the class's type arguments, the
+        // method's
+        let (hc, hm) = self.hidden(mi);
+        let at = self.methods[mi].pos;
+        if hc {
+            fx.class_ctx = Some(fx.alloc(false, at)?);
+        }
+        if hm {
+            fx.margs = Some(fx.alloc(false, at)?);
+        }
         fx.push_scope();
         for ((p, &t), r) in param_decls
             .iter()
@@ -3521,8 +3694,7 @@ impl<'a> Gen<'a> {
             None => {
                 let c = self.synthetic_class("env", fx.class, None);
                 let r = fx.alloc(true, pos)?;
-                let cop = self.class_operand(c, pos)?;
-                fx.emit_rc(op::NEW, r, cop);
+                self.emit_new(fx, r, Ty::Class(c), pos)?;
                 fx.scopes.last_mut().unwrap().env = Some((r, c));
                 (r, c)
             }
@@ -4518,9 +4690,9 @@ impl<'a> Gen<'a> {
                 let args = &given(&slots);
                 let params = self.methods[ctor].params.clone();
                 let vals = self.arg_vals(fx, None, args, &params)?;
-                let (class_op, ctor_op) = (self.class_ref_operand(ty, pos)?, self.method_local(ctor)?);
+                let ctor_op = self.method_local(ctor)?;
                 let r = fx.temp(true, pos)?;
-                fx.emit_rc(op::NEW, r, class_op);
+                self.emit_new(fx, r, ty, pos)?;
                 let new_at = fx.last;
                 let regs: Vec<u8> = core::iter::once(r)
                     .chain(vals.iter().map(|v| v.reg))
@@ -4667,13 +4839,22 @@ impl<'a> Gen<'a> {
             ExprKind::Is(a, t) | ExprKind::As(a, t) => {
                 let is = matches!(e.kind, ExprKind::Is(..));
                 let target = self.resolve(t, pos)?;
-                self.no_test(target, pos)?;
-                let Ty::Class(tc) = target else {
+                let tested = matches!(target, Ty::Param(..) | Ty::Inst(_));
+                if !matches!(target, Ty::Class(_)) && !tested {
                     return Err(Diag::new(
                         pos,
-                        "`is` / `as` test for a class or an interface",
+                        "`is` / `as` test for a class, an interface or a type parameter",
                     ));
-                };
+                }
+                if !is && !target.is_ref() {
+                    return Err(Diag::new(
+                        pos,
+                        format!(
+                            "`as` gives null when it isn't one: `{}` must be a reference type (`where {0} : class`)",
+                            self.ty_name(target)
+                        ),
+                    ));
+                }
                 let v = self.expr(fx, a)?;
                 if !v.ty.is_ref() {
                     return Err(Diag::new(
@@ -4681,6 +4862,11 @@ impl<'a> Gen<'a> {
                         format!("`{}` is not an object", self.ty_name(v.ty)),
                     ));
                 }
+                if tested {
+                    let o = if is { op::IST } else { op::AST };
+                    return self.type_test(fx, o, v, target, pos);
+                }
+                let Ty::Class(tc) = target else { unreachable!() };
                 self.check_convertible(v.ty, target, pos)?;
                 let class_op = self.class_operand(tc, pos)?;
                 fx.release(v);
@@ -4723,7 +4909,9 @@ impl<'a> Gen<'a> {
                     // an upcast or no conversion: only the static type changes
                     return Ok(Val { ty: target, ..v });
                 }
-                self.no_test(target, pos)?;
+                if matches!(target, Ty::Param(..) | Ty::Inst(_)) && v.ty.is_ref() {
+                    return self.type_test(fx, op::CASTT, v, target, pos);
+                }
                 let Ty::Class(tc) = target else {
                     return Err(Diag::new(
                         pos,
@@ -4742,21 +4930,6 @@ impl<'a> Gen<'a> {
                 Ok(Val::temp(target, r))
             }
         }
-    }
-
-    /// A test at run time for a type parameter or a generic class's
-    /// instantiation can't be made: a reference argument isn't kept.
-    fn no_test(&self, t: Ty, pos: Pos) -> R<()> {
-        if matches!(t, Ty::Param(..) | Ty::Inst(_)) {
-            return Err(Diag::new(
-                pos,
-                format!(
-                    "a `{}` can't be told at run time (a generic class's reference arguments aren't kept)",
-                    self.ty_name(t)
-                ),
-            ));
-        }
-        Ok(())
     }
 
     /// Could a `from` be a `to` at run time? Classes must be related (one a
@@ -5213,8 +5386,26 @@ impl<'a> Gen<'a> {
         vals: &[Val],
         pos: Pos,
     ) -> R<Val> {
-        let regs: Vec<u8> = vals.iter().map(|v| v.reg).collect();
-        for &v in vals.iter().rev() {
+        // the hidden arguments: the class's type arguments (a static
+        // method of a generic class), the method's (a generic method)
+        let (hc, hm) = self.hidden(mi);
+        let mut extra = vec![];
+        if hc {
+            let m = &self.methods[mi];
+            let t = match m.via {
+                Some(i) => Ty::Inst(i),
+                None => self.this_ty(m.class),
+            };
+            extra.push(self.type_val(fx, &[t], false, pos)?);
+        }
+        if hm {
+            let Some((_, args)) = self.methods[mi].margs.clone() else {
+                unreachable!("generic method `{}` called without its type arguments", self.methods[mi].name);
+            };
+            extra.push(self.type_val(fx, &args, true, pos)?);
+        }
+        let regs: Vec<u8> = vals.iter().chain(&extra).map(|v| v.reg).collect();
+        for &v in extra.iter().rev().chain(vals.iter().rev()) {
             fx.release(v);
         }
         let mop = self.method_local(mi)?;
@@ -5986,8 +6177,7 @@ impl<'a> Gen<'a> {
         self.set_base(lc, dt);
         // the object
         let r = fx.temp(true, pos)?;
-        let cop = self.class_operand(lc, pos)?;
-        fx.emit_rc(op::NEW, r, cop);
+        self.emit_new(fx, r, Ty::Class(lc), pos)?;
         if !fx.is_static {
             let f = self.field_ref(lc, "this")?;
             fx.emit_rrf(op::PUTF, fx.this_reg, r, f);
@@ -6169,8 +6359,7 @@ impl<'a> Gen<'a> {
             }
         };
         let r = fx.temp(true, pos)?;
-        let cop = self.class_operand(lc, pos)?;
-        fx.emit_rc(op::NEW, r, cop);
+        self.emit_new(fx, r, Ty::Class(lc), pos)?;
         if let Some(t) = target {
             let f = self.field_ref(lc, "target")?;
             fx.emit_rrf(op::PUTF, t.reg, r, f);
@@ -6311,8 +6500,7 @@ impl<'a> Gen<'a> {
             .lookup_method(base, name)
             .ok_or_else(|| Diag::new(pos, format!("`{DELEGATE}` has no `{name}`")))?;
         let multi = fx.temp(true, pos)?;
-        let cop = self.class_operand(mc, pos)?;
-        fx.emit_rc(op::NEW, multi, cop);
+        self.emit_new(fx, multi, Ty::Class(mc), pos)?;
         let vals = [cur, v, Val::temp(Ty::Class(base), multi)];
         let r = self.call_with(fx, op::CALL, m, &vals, pos)?;
         Ok(Val { ty: dt, ..r })
@@ -7040,6 +7228,10 @@ struct Fx {
     /// (constructor call, its `new`) of the last `new C(...)`: `retarget`
     /// moves both to the destination
     ctor: Option<(usize, usize)>,
+    /// a static method of a generic class: the register of its hidden
+    /// parameter, its class's type arguments; a generic method: its own's
+    class_ctx: Option<u8>,
+    margs: Option<u8>,
     /// the register holding `this`
     this_reg: u8,
     /// where the `?.` chains being compiled go when an object is null,
@@ -7068,6 +7260,8 @@ impl Fx {
             ctor: None,
             this_reg: 0,
             null_exits: vec![],
+            class_ctx: None,
+            margs: None,
         }
     }
 

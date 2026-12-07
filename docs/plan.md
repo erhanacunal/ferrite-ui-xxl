@@ -2808,10 +2808,11 @@ phone follows once the tablet runs it (step 9).
    `??=`, `a?.b = v`, the framework's handlers as events;
    the framework shared by the processes: `Base`.)
 4. Generics: designed (docs/generics.md, 2026-12-07): C#'s, checked
-   where declared; one body for reference arguments (erased), one per
+   where declared; one body for reference arguments (shared), one per
    primitive shape made by the loader; then `Ferrite.Collections`.
    Built so far: the format and the loader (step 1), generic classes and
    interfaces (step 2), generic methods and delegates with inference
    (step 3), `Ferrite.Collections` with indexers and `foreach` over
-   enumerators (step 4); next run-time types of instantiations (`x is
-   Bag<View>`, `o is T`), then the measurements (step 5).
+   enumerators (step 4), types at run time (`x is Bag<View>`, `o is T`,
+   `(T)o`: a generic object's hidden `<type>`, generic code's hidden
+   context, the VM's `types.rs`); next the measurements (step 5).

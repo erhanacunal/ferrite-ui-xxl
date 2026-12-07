@@ -670,9 +670,13 @@ Bag<Box<int>> nested = new Bag<Box<int>>();   // `>>` closes both
   `T` has their members and converts to them; implies a reference type).
   Checked where an instantiation is written.
 - **Invariant:** a `Bag<Button>` is not a `Bag<View>`.
-- **No run-time tests of them:** `x is Bag<int>`, `(Bag<int>)x`, `x is T`
-  don't compile: a reference argument isn't kept at run time
-  (`Bag<string>` and `Bag<View>` are one class).
+- **Tested at run time:** `x is Bag<string>`, `(Bag<string>)x`,
+  `x as Bag<View>`, and in generic code `o is T`, `(T)o`, `o as T` (`as`
+  needs `where T : class`): an object of a generic class keeps its type
+  (`Bag<string>` and `Bag<View>` share their code, not their type; a
+  subclass's object is the instantiation its base names), generic code
+  gets its type arguments (docs/generics.md, "Types at run time"). An
+  array doesn't keep its element type: `x is T[]` is true of any array.
 - `x.GetHashCode()` on any value whose class has no `GetHashCode` of its
   own: an `int`, `char`, `bool`, `byte` its value; a `float` its bits; a
   `string` its content's (FNV-1a); an object its handle.

@@ -13,7 +13,8 @@
 //! - field operands index `field_refs` (class + name, resolved to a slot);
 //! - classes go on past the imports with `insts` (a generic class and its
 //!   type arguments: `List<int>`), methods with `method_insts` (a generic
-//!   method and its type arguments): version 12 (docs/generics.md).
+//!   method and its type arguments): version 12 (docs/generics.md);
+//! - `types` operands (`type`, `newt`) index `types`: version 13.
 //!
 //! Layout (little-endian):
 //!
@@ -28,6 +29,7 @@
 //! field refs:     count u32, each: class u32, name u32
 //! insts:          (version 12) count u32, each: class u32, args count u8 + types
 //! method insts:   (version 12) count u32, each: method u32, args count u8 + types
+//! types:          (version 13) count u32, each: tuple u8 (0 / 1), count u8 + types
 //! classes:        count u32, each: full name u32, super u32, flags u8,
 //!                 interfaces: count u16 + class u32 each,
 //!                 fields: count u16, each: name u32, flags u8, type,
@@ -57,13 +59,14 @@
 //! a primitive type).
 //!
 //! A module is written as version 10 unless a class has consts (11) or it
-//! has generics (12): the ones written before them read it as they did.
+//! has generics (13; 12 had no `types`): the ones written before them read
+//! it as they did.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const MAGIC: [u8; 4] = *b"FRX\0";
-pub const VERSION: u16 = 12;
+pub const VERSION: u16 = 13;
 /// The version written for a module without generics.
 pub const VERSION_NO_GENERICS: u16 = 11;
 /// The version written for a module without consts (what a firmware before
@@ -183,7 +186,7 @@ pub mod field_flags {
 }
 
 /// Kind of a value: what a register, field, parameter or return holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Kind {
     Void = 0,
@@ -239,6 +242,15 @@ pub struct MethodInst {
     /// and name)
     pub method: u32,
     pub args: Vec<TypeRef>,
+}
+
+/// A type as the code asks for it at run time (`type`, `newt`; version
+/// 13, docs/generics.md "Types at run time"): one type, or a generic
+/// method's type arguments together (`tuple`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TypeList {
+    pub tuple: bool,
+    pub items: Vec<TypeRef>,
 }
 
 /// What a generic body's code depends on in a type argument
@@ -342,7 +354,7 @@ impl Kind {
 
 /// A declared type: its (element) kind, for a reference its class (local
 /// index), and its array dimensions (`int[][]`: Int, 2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TypeRef {
     pub kind: Kind,
     pub class: u32,
@@ -527,6 +539,8 @@ pub struct Module {
     pub insts: Vec<Inst>,
     /// instantiated generic methods: local methods past the imports
     pub method_insts: Vec<MethodInst>,
+    /// the types its code asks for at run time
+    pub types: Vec<TypeList>,
     pub classes: Vec<ClassDef>,
     pub methods: Vec<MethodDef>,
     /// the `Program` class (own), or NONE for a library
@@ -599,6 +613,7 @@ impl Module {
     pub fn has_generics(&self) -> bool {
         !self.insts.is_empty()
             || !self.method_insts.is_empty()
+            || !self.types.is_empty()
             || self.classes.iter().any(|c| !c.type_params.is_empty())
             || self
                 .methods
@@ -656,6 +671,11 @@ impl Module {
             for t in &self.method_insts {
                 put32(&mut w, t.method);
                 put_types(&mut w, &t.args);
+            }
+            put32(&mut w, self.types.len() as u32);
+            for t in &self.types {
+                w.push(t.tuple as u8);
+                put_types(&mut w, &t.items);
             }
         }
         put32(&mut w, self.classes.len() as u32);
@@ -802,6 +822,19 @@ impl Module {
                 m.method_insts.push(MethodInst {
                     method,
                     args: r.types()?,
+                });
+            }
+        }
+        if version >= 13 {
+            for _ in 0..r.u32()? {
+                let tuple = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(ReadError::Kind),
+                };
+                m.types.push(TypeList {
+                    tuple,
+                    items: r.types()?,
                 });
             }
         }
@@ -1083,6 +1116,7 @@ mod tests {
             }],
             insts: vec![],
             method_insts: vec![],
+            types: vec![],
             entry: 0,
             label: 3,
             permissions: permissions::INTERNET | permissions::AUDIO,

@@ -25,6 +25,7 @@ pub mod storage;
 pub mod sys;
 pub mod link;
 mod tc;
+pub mod types;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -745,6 +746,8 @@ pub struct Vm {
     limits: Limits,
     /// the pc of the instruction `step` runs (a fault's place)
     at: u32,
+    /// the types met at run time (docs/generics.md "Types at run time")
+    types: types::Types,
     /// where the exception in flight was thrown: method, pc
     thrown_at: (u32, u32),
     /// instructions executed
@@ -993,6 +996,7 @@ impl Vm {
             // `tc`'s call writes frames up to it in place
             frames: Vec::with_capacity(limits.max_frames),
             at: 0,
+            types: types::Types::new(),
             thrown_at: (NONE, 0),
             pinned: Vec::new(),
             locals: Vec::new(),
@@ -2518,6 +2522,51 @@ impl Vm {
                 if !self.heap.set(obj, u16_at(3), v) {
                     return Err(Fault::BadAccess);
                 }
+            }
+            op::TYPE | op::NEWT | op::VIEW => {
+                let (d, i) = (a(), u16_at(3) as u32);
+                let ctx = match code[pc + 2] {
+                    op::NO_REG => 0,
+                    r => self.regs[r as usize + base],
+                };
+                match o {
+                    op::TYPE => self.regs[d] = self.types.resolve_at(&self.prog, i, ctx),
+                    op::VIEW => self.regs[d] = self.types.view(&self.prog, ctx, i),
+                    _ => {
+                        // (checked at load)
+                        let (class, desc) = self.prog.newt(i).ok_or(Fault::BadAccess)?;
+                        let t = self.types.resolve_at(&self.prog, desc, ctx);
+                        let h = self.new_object(class)?;
+                        if let Some(s) = self.types.type_slot(&self.prog, class) {
+                            self.heap.set(h, s as usize, t);
+                        }
+                        self.regs[d] = h;
+                    }
+                }
+            }
+            op::TYPEOF => {
+                let h = self.regs[b()];
+                self.regs[a()] = self.types.type_of(&self.prog, &self.heap, h);
+            }
+            op::CTX => {
+                let (x, y) = (self.regs[b()], self.regs[c()]);
+                self.regs[a()] = self.types.ctx(x, y);
+            }
+            op::IST | op::AST | op::CASTT => {
+                let (d, obj, t) = (a(), self.regs[b()], self.regs[c()]);
+                let yes = obj != 0 && self.types.is(&self.prog, &self.heap, obj, t);
+                self.regs[d] = match o {
+                    op::IST => yes as u32,
+                    op::AST => {
+                        if yes {
+                            obj
+                        } else {
+                            0
+                        }
+                    }
+                    _ if yes || obj == 0 && self.types.is_ref(t) => obj,
+                    _ => return Err(Fault::InvalidCast),
+                };
             }
             op::IS | op::AS | op::CAST => {
                 let (d, obj, class) = (a(), self.regs[b()], u16_at(3) as u32);

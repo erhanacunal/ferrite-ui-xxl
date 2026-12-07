@@ -198,7 +198,10 @@ Working branch: `main`.
   `generic.rs`: generics at load (docs/generics.md: templates, a
   module's `Syms`, a class / method made per shape of its arguments as
   modules name them, the placeholders written; kept in the base and its
-  image),
+  image), `types.rs`: types at run time (`x is Bag<View>`, `o is T`: a
+  generic class's objects' hidden `<type>` field set by `newt`, generic
+  code's context as hidden parameters; `type` / `view` / `ist` / ...,
+  `step`'s only),
   heap + GC (`heap.rs`; a collection also when the looper is idle 51 ms
   with the heap over half full, `Vm::idle`, Flutter's `NotifyIdle`),
   interpreter: threaded handlers (`tc.rs`, `become`; `Dispatch`: an

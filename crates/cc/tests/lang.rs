@@ -8068,14 +8068,13 @@ mod generics {
         assert!(e("Shapes<Program> s = null;").contains("a `IShape`"));
         assert!(e("Box<int> a = new Box<int>(1); Box<string> b = a;").contains("expected"));
         assert!(e("Box<int> a = new Box<string>(\"x\");").contains("expected"));
-        assert!(e("Box<int> a = new Box<int>(1); bool x = a is Box<int>;").contains("run time"));
-        assert!(e("Program p = this; Box<int> a = (Box<int>)p;").contains("run time"));
         assert!(in_g("T v; int F() { return v + v; }").contains("can't apply"));
         assert!(in_g("T v; bool F() { return v < v; }").contains("can't apply"));
         assert!(in_g("T v; string F() { return \"\" + v; }").contains("to a string"));
         assert!(in_g("T v; void F() { v = null; }").contains("expected"));
         assert!(in_g("T v; void F() { v.Run(); }").contains("no methods"));
-        assert!(in_g("T v; bool F(Program o) { return o is T; }").contains("run time"));
+        assert!(in_g("T v; T F(Program o) { return o as T; }").contains("reference type"));
+        assert!(in_g("T v; bool F() { return v is Program; }").contains("not an object"));
         assert!(in_g("T v; int F(int x) { return v == x ? 1 : 0; }").contains("can't apply"));
         assert!(in_g("extern void F(T x);").contains("extern"));
         assert!(
@@ -8198,6 +8197,133 @@ mod generics {
         let (out, r, _) = exec_with(vec![fw, lib], app, Limits::default());
         r.unwrap();
         assert_eq!(out, vec![4, 2, 1, 1, 1, 2, 30, 1]);
+    }
+
+    #[test]
+    fn types_at_run_time() {
+        let out = run("
+            interface I { }
+            interface IHas<T> : I { T Get(); }
+            class Bag<T> : I {
+                public T Item;
+                public Bag(T x) { Item = x; }
+                public bool Holds(I o) { return o is T; }
+                public T Take(I o) { return (T)o; }
+                public bool Same(I o) { return o is Bag<T>; }
+                public static Bag<T> Make(T x) { return new Bag<T>(x); }
+                public Bag<T> Again() { return Make(Item); }
+                public static Bag<Bag<T>> Wrap(T x) { return new Bag<Bag<T>>(Make(x)); }
+            }
+            class Box<T> : Bag<T> { public Box(T x) : base(x) { } }
+            class Words : Bag<string> { public Words() : base(\"w\") { } }
+            class Has : IHas<int> { public int Get() { return 1; } }
+            class HasS : IHas<string> { public string Get() { return \"s\"; } }
+            class Pair<A, B> : IHas<B> { public B b; public B Get() { return b; } }
+            class Program : I {
+                bool IsOf<U>(I o) { return o is U; }
+                U AsOf<U>(I o) where U : class { return o as U; }
+                Bag<U> MakeOf<U>(U x) { return new Bag<U>(x); }
+                int B(bool b) { return b ? 1 : 0; }
+                void Main() {
+                    I a = new Bag<string>(\"x\");
+                    Debug.Print(B(a is Bag<string>));             // 1
+                    Debug.Print(B(a is Bag<Program>));            // 0
+                    Debug.Print(B(a is Bag<int>));                // 0
+                    Bag<string> bs = (Bag<string>)a;
+                    Debug.Print(bs.Item.Length);                  // 1
+                    Debug.Print(B((a as Bag<Program>) == null));  // 1
+                    Bag<Program> bp = new Bag<Program>(this);
+                    Debug.Print(B(bp.Holds(this)));               // 1
+                    Debug.Print(B(bp.Holds(a)));                  // 0
+                    Debug.Print(B(bs.Same(a)));                   // 1
+                    Debug.Print(B(bs.Same(bp)));                  // 0
+                    Debug.Print(B(bs.Again() is Bag<string>));    // 1
+                    Debug.Print(B(Bag<string>.Wrap(\"z\") is Bag<Bag<string>>)); // 1
+                    Debug.Print(B(Bag<string>.Wrap(\"z\") is Bag<Bag<int>>));    // 0
+                    I x = new Box<string>(\"q\");
+                    Debug.Print(B(x is Bag<string>));             // 1 (a subclass)
+                    Debug.Print(B(x is Box<string>));             // 1
+                    Debug.Print(B(x is Box<Program>));            // 0
+                    I w = new Words();
+                    Debug.Print(B(w is Bag<string>));             // 1
+                    Debug.Print(B(w is Bag<Program>));            // 0
+                    Debug.Print(B(new Has() is IHas<int>));       // 1
+                    Debug.Print(B(new HasS() is IHas<int>));      // 0
+                    I pr = new Pair<int, string>();
+                    Debug.Print(B(pr is IHas<string>));           // 1
+                    Debug.Print(B(pr is IHas<int>));              // 0
+                    Debug.Print(B(IsOf<Program>(this)));          // 1
+                    Debug.Print(B(IsOf<Words>(this)));            // 0
+                    Debug.Print(B(IsOf<Bag<string>>(a)));         // 1
+                    Debug.Print(B(AsOf<Program>(this) == this));  // 1
+                    Debug.Print(B(AsOf<Words>(a) == null));       // 1
+                    Debug.Print(B(MakeOf<Program>(this) is Bag<Program>)); // 1
+                    Debug.Print(B(MakeOf(1) is Bag<int>));        // 1
+                    Debug.Print(B(MakeOf(1) is Bag<string>));     // 0
+                    Debug.Print(B(bp.Take(this) == this));        // 1
+                    Debug.Print(B(bp.Take(null) == null));        // 1
+                }
+            }");
+        assert_eq!(out, vec![1, 0, 0, 1, 1, 1, 0, 1, 0, 1, 1, 0, 1, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1]);
+        // casts that fail
+        let f = fault(
+            "interface I { } class Bag<T> : I { public T Take(I o) { return (T)o; } }
+             class Program : I { void Main() { new Bag<Bag<int>>().Take(this); } }",
+            Limits::default(),
+        );
+        assert!(matches!(f, Fault::InvalidCast), "{f:?}");
+        let f = fault(
+            "interface I { } class Bag<T> : I { }
+             class Program { void Main() { I o = new Bag<int>(); Bag<string> b = (Bag<string>)o; } }",
+            Limits::default(),
+        );
+        assert!(matches!(f, Fault::InvalidCast), "{f:?}");
+    }
+
+    #[test]
+    fn types_at_run_time_of_a_library() {
+        let fw = framework();
+        let lib = build_lib(
+            "namespace Gen;
+            public interface I { }
+            public class Bag<T> : I {
+                public T Item;
+                public Bag(T x) { Item = x; }
+                public bool Holds(I o) { return o is T; }
+                public static Bag<T> Make(T x) { return new Bag<T>(x); }
+                public static bool IsBag(I o) { return o is Bag<T>; }
+            }
+            public class Names : Bag<string> { public Names() : base(\"n\") { } }
+            public class Util {
+                public static bool Is<U>(I o) { return o is U; }
+                public static Bag<U> Of<U>(U x) { return Bag<U>.Make(x); }
+            }",
+            std::slice::from_ref(&fw),
+            "test.gen",
+        );
+        let app = "using Gen;
+            class Mine : Bag<Program> { public Mine(Program p) : base(p) { } }
+            class Program : I {
+                int B(bool b) { return b ? 1 : 0; }
+                void Main() {
+                    I a = Util.Of(\"x\");
+                    Debug.Print(B(a is Bag<string>));          // 1
+                    Debug.Print(B(a is Bag<Program>));         // 0
+                    Debug.Print(B(Util.Is<Bag<string>>(a)));   // 1
+                    Debug.Print(B(Util.Is<Program>(this)));    // 1
+                    I n = new Names();
+                    Debug.Print(B(n is Bag<string>));          // 1
+                    Debug.Print(B(Util.Is<Bag<int>>(n)));      // 0
+                    I m = new Mine(this);
+                    Debug.Print(B(m is Bag<Program>));         // 1
+                    Debug.Print(B(Util.Is<Bag<Program>>(m)));  // 1
+                    Debug.Print(B(new Bag<Program>(this).Holds(this))); // 1
+                    Debug.Print(B(Util.Of(this).Holds(a)));    // 0
+                }
+            }";
+        let (out, r, _) = exec_with(vec![fw, lib], app, Limits::default());
+        r.unwrap();
+        assert_eq!(out, vec![1, 0, 1, 1, 1, 0, 1, 1, 1, 0]);
     }
 
     #[test]

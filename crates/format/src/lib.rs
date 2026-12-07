@@ -10,5 +10,5 @@ pub mod op;
 
 pub use module::{
     ClassDef, ConstDef, FieldDef, Inst, Kind, MemberRef, MethodDef, MethodInst, Module, PARAM_METHOD, ReadError,
-    Require, Shape, TypeParam, TypeRef, param_flags, permissions, window,
+    Require, Shape, TypeList, TypeParam, TypeRef, param_flags, permissions, window,
 };

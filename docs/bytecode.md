@@ -5,8 +5,9 @@ it, the VM reads it. This page explains; the code is the reference.
 
 ## Module (`.frx`)
 
-Little-endian. Header `FRX\0`, version (12; 11 is still read, without
-generics, and written for a module that has none; 10 without consts,
+Little-endian. Header `FRX\0`, version (13; 12 is still read, without
+run-time types; 11 too, without generics, and written for a module that
+has none; 10 without consts,
 written for a module that has neither, so a firmware before them reads
 it; 9 too, without libraries), flags (bits 0-3: an app's
 window, `window::NAMES`: 0 an app's, 1 the status bar; the others 0),
@@ -28,6 +29,8 @@ id string + minimum version). Then the tables:
 - **method instantiations** (version 12): a generic method (a local
   method: own, or an import naming it by its class and name) and its type
   arguments. Local methods go on past the imports with these.
+- **types** (version 13): what `type` / `newt` name: a tuple flag u8
+  (1: a generic method's arguments) and types (count u16, each a type).
 - **classes:** full name, superclass (an earlier own class, an imported one,
   or `NONE`), flags (`INTERFACE`, `ABSTRACT`, `DELEGATE`), interfaces (implemented; an
   interface: extended), own fields (name, flags (`PRIVATE`, `EVENT`: the compiler's, only `+=` / `-=` from
@@ -153,6 +156,21 @@ that of the register named (its param register's):
 | `eq.p` 73 | a b c | `eq` (handles, words), `feq` (`Float`), `seq` (`Str`); b's parameter |
 | `hash.p` 74 | a b p | `hash a b` by the shape: words 0, `Float` 1, `Str` 2, `Ref` 3 |
 
+Types at run time (version 13; docs/generics.md, "Types at run time"):
+a type is a number of the VM's (0: none). Run by `step` only (no `tc`
+handler, compiled code exits to it); the inliner leaves a method with
+them alone.
+
+| op | operands | meaning |
+|---|---|---|
+| `type` 78 | a b index16 | a = type `index` of the module's `types` (the loader's description), its type parameters those of context b (FF: none) |
+| `newt` 79 | a b index16 | as `new` of the class of type `index` (a concrete class or instantiation), its hidden `<type>` field set to the type in context b |
+| `view` 7A | a b class | a = type b as an instance of generic class `class` (through superclasses and interfaces), else 0 |
+| `typeof` 7B | a b | a = the type of object b (its `<type>` field, else its class's; null 0) |
+| `ctx` 7C | a b c | a = the context of class context b and method arguments c |
+| `ist` 7D / `ast` 7E | a b c | a = (b is of type c) / b if it is, else null; null is of none |
+| `castt` 7F | a b c | a = b if it is of type c, or null and c a reference type; else an `InvalidCast` fault |
+
 The compiler uses the immediate forms when the right operand is a
 constant that fits 16 bits (`x - k` is `addi -k`; a constant 0 divisor
 stays `div` / `rem`, which fault at run time), compare-and-branch for an
@@ -254,7 +272,8 @@ the loader didn't make of a template), code ends in
 `ret` / `ret.void` / `jmp` / `throw`, a handler covers whole instructions
 (`start < end`), goes to an instruction start, names a class (or none)
 and a reference register, superclasses come first, imports and natives
-resolve, `new` names a concrete class, `call` targets a method with code,
+resolve, `new` names a concrete class (`newt` too, its type's class),
+`type` a type and `view` a generic class of the module, `call` targets a method with code,
 `call.virt` a virtual one, `call.iface` an interface method; interfaces
 have only abstract instance methods and no fields, `sconst` names a string
 of the module. A dispatched call checks the target's parameter count; array

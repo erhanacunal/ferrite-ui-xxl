@@ -239,6 +239,21 @@ pub fn code(m: &Module, code: &[u8]) -> String {
             }
             Fmt::RS => format!("r{}, {:?}", b[0], m.str(u16_at(1) as u32)),
             Fmt::RRC => format!("r{}, r{}, {}", b[0], b[1], class_text(m, u16_at(2) as u32)),
+            Fmt::RRT => {
+                let ctx = if b[1] == op::NO_REG { "-".to_string() } else { format!("r{}", b[1]) };
+                let what = match o {
+                    op::VIEW => class_text(m, u16_at(2) as u32),
+                    _ => m.types.get(u16_at(2) as usize).map_or("?".to_string(), |t| {
+                        let items: Vec<String> = t.items.iter().map(|&x| ty(m, x)).collect();
+                        if t.tuple {
+                            format!("<{}>", items.join(", "))
+                        } else {
+                            items.join(", ")
+                        }
+                    }),
+                };
+                format!("r{}, {ctx}, {what}", b[0])
+            }
             Fmt::RRF => {
                 let field = m
                     .field_refs

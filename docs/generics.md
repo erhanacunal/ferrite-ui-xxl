@@ -85,11 +85,57 @@ polymorphic recursion problem doesn't arise).
 - The VM stays memory-safe whatever is stored: every handle is checked at
   use, a string or array instruction checks the object's class.
 
-What it costs, in the language: no `x is List<string>`, no `(T)x`,
-`x is T`, `x as T` (a compile error: the compiler can't check them and
-the run time can't either). `is List<>` isn't C#; a check against the
-generic definition is left out with them. With no casts to `T`, the
-compiler's checks are sound: nothing but a `T` reaches a `T`.
+The code is shared, the type isn't lost: an object of a generic class
+keeps its type in a hidden field, and generic code gets its type
+arguments as hidden parameters (.NET's generic context, but only where a
+test needs it: "Types at run time" below), so `x is List<string>`,
+`(T)x`, `x is T` and `x as T` work. `is List<>` isn't C#; a check
+against the generic definition is left out.
+
+## Types at run time
+
+A test against an instantiation or a type parameter (`x is Bag<View>`,
+`o is T`, `(T)o`, `o as T`) needs what erasure took away. It is kept
+apart from the code that runs: no object header, dispatch, collector,
+`tc` handler or compiled code changes.
+
+- **A type is a number** of the VM's (`types.rs`, `Types`, interned per
+  VM; 0 none): a class, an instantiation (a generic class and argument
+  types), a primitive, an array, a tuple (a generic method's arguments),
+  a context (a generic method of a generic class: the class's
+  instantiation and the method's tuple).
+- **An object keeps its type** in a hidden `int` field, `<type>`, that
+  the compiler declares on a generic class that isn't derived from one
+  (a subclass inherits it, a plain one too: `class Words : Bag<string>`).
+  Every `new` of such a class is `newt`, which sets it: the type
+  resolved in the code's context (`new Bag<T>()` inside `Bag<T>`'s own
+  code is `Bag<string>` in a `Bag<string>`). An object without the field
+  (or with it unset) is of its class's type.
+- **Generic code's context:** an instance method of a generic class
+  reads it off `this` (`typeof`, then `view` as its own class: a
+  subclass's object is the base's instantiation its parents name); a
+  static method of a generic class takes it as a hidden last parameter
+  (its class's instantiation); a generic method as a hidden last one
+  (a tuple of its arguments), after the class's if both; `ctx` joins
+  the two when a generic method of a generic class needs them. Hidden
+  parameters are `int`s at the end, a library's dropped by the reader by
+  that rule; a caller passes them (`type` of the instantiation or tuple,
+  itself in the caller's context when it names a parameter).
+- **A test** is `type` of the target, then `ist` / `ast` / `castt`: an
+  instantiation's test views the object's type as the target's generic
+  class (through superclasses and interfaces, their arguments put in,
+  `view`; a plain class's parents kept by the loader when one is an
+  instantiation, a generic class's worked out from its definition) and
+  compares the two numbers; a class's is `is`'s; `castt` lets null
+  through only to a reference type.
+- **Arrays don't keep their element type** (`View[]` and `string[]` are
+  one class): `x is T[]` / `x is Bag<int>[]` test for any array.
+- `as T` needs `where T : class` (null must be a `T`).
+- What it costs: a word in a generic class's objects, a hidden argument
+  on a call to a static method of a generic class or to a generic method,
+  and the tests themselves through `step` (they're rare); `new` of a
+  generic class is `newt` (`step`'s, so not inlined or compiled).
+  Nothing for code that doesn't use them.
 
 ## The language
 
@@ -159,9 +205,10 @@ other reference its handle (stable while the object lives; `==` on them
 is identity, so it agrees). One new instruction, `hash a b imm8` (imm:
 the shape), so a body asks for it by shape.
 
-## The module format (version 12)
+## The module format (version 13)
 
-Version 11 still read; 12 written only for a module that has generics.
+Version 11 still read; 13 written only for a module that has generics
+(12, without run-time types, still read).
 
 - **Classes and methods:** their type parameters: count, and each one's
   constraints (flags: `CLASS`; a class / interfaces, as types).
@@ -178,6 +225,9 @@ Version 11 still read; 12 written only for a module that has generics.
 - **Registers:** besides `ref_regs` (known references), `param_regs`:
   (register, parameter) for each register whose kind is a parameter's.
   The loader builds the bitmap per shape.
+- **Types** (version 13): what `type` and `newt` name, each a list of
+  types and whether it is a tuple (a generic method's arguments); a
+  `newt`'s one type is its object's class or instantiation.
 - **Placeholder instructions**, only in generic bodies, never past the
   loader (like module-local indices): `newarr.p a b p` (`T[]`: words,
   references or bytes), `aget.p` / `aput.p` (`aget` / `bget`), `eq.p` /
@@ -257,6 +307,8 @@ A design of its own once generics are in.
 ## Open
 
 - Generic virtual methods; variance (`IEnumerable<out T>`).
+- Lambdas and method groups in generic code (their classes would carry
+  the context: a field of it, as the captured `this`).
 - `$"{t}"` on a `T`: a `ToString` by shape (as `hash`), or a constraint.
 
 ## Progress
@@ -318,6 +370,13 @@ A design of its own once generics are in.
   `Stack`, their enumerators, `KeyValuePair`, `KeyNotFoundException`) and
   `Action<T>` / `Func<...>` / `Predicate<T>` / `Comparison<T>` in
   `lib/Action.fr`; docs/framework.md, "Collections". Lang tests
-  `indexers_and_enumerators`, `collections`, ... Next: run-time types of
-  instantiations (level B: `x is Bag<View>`, `o is T`) before the
-  measurements.
+  `indexers_and_enumerators`, `collections`, ...
+- 2026-12-07, types at run time ("Types at run time"): `x is Bag<View>`,
+  `(Bag<string>)x`, `o is T`, `(T)o`, `o as T`. Module version 13 (its
+  `types`), instructions `type`, `newt`, `view`, `typeof`, `ctx`, `ist`,
+  `ast`, `castt` (`step`'s only); the VM's `types.rs`; the loader keeps
+  descriptions, `newt`'s classes and plain classes' generic parents (in
+  the base image too, its version 3); the compiler's `<type>` field,
+  hidden parameters, `emit_new`, `type_test`. Lang tests
+  `types_at_run_time`, `types_at_run_time_of_a_library`. Next: the
+  measurements (step 5).

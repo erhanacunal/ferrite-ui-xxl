@@ -13,9 +13,10 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use ferrite_format::module::{NONE, class_flags, flags};
 use ferrite_format::op::{self, Fmt};
-use ferrite_format::{Kind, MethodDef, PARAM_METHOD, Shape, TypeRef, param_flags};
+use ferrite_format::{Kind, MethodDef, PARAM_METHOD, Shape, TypeList, TypeRef, param_flags};
 
 use crate::link::{Class, LoadError, Method, Native, Program};
+use crate::types::Desc;
 
 /// A type argument as a module wrote it: a shape, or a parameter of the
 /// body it is in (`PARAM_METHOD` for the method's own).
@@ -45,8 +46,9 @@ pub(crate) enum Sym {
     Own(u32),
     /// a generic class itself: only an instantiation's
     Generic(u32),
-    /// a generic class and its arguments
-    Inst(u32, Vec<Arg>),
+    /// a generic class and its arguments: their shapes, their types as
+    /// the module wrote them (`Desc`s are made of them)
+    Inst(u32, Vec<Arg>, Vec<TypeRef>),
 }
 
 /// A module's method operand.
@@ -85,6 +87,8 @@ pub(crate) struct Syms {
     pub own_classes: Vec<u32>,
     /// own methods' (NONE: a template)
     pub own_methods: Vec<u32>,
+    /// the types its code asks for at run time (`type`, `newt`)
+    pub types: Vec<TypeList>,
 }
 
 /// A generic class.
@@ -192,6 +196,14 @@ pub(crate) struct Generics {
     pub pending: Vec<Body>,
     /// instantiations being laid out (a class that is its own superclass)
     pub making: Vec<(u32, Vec<Shape>)>,
+    /// the types code asks for (`type`'s operand), and their numbers
+    pub descs: Vec<Desc>,
+    pub desc_ids: BTreeMap<Desc, u32>,
+    /// `newt`'s operands: the class, the type's description
+    pub newts: Vec<(u32, u32)>,
+    /// a plain class whose superclass or interfaces are instantiations:
+    /// its direct ones, as types
+    pub parents: BTreeMap<u32, Vec<Desc>>,
 }
 
 /// How many of each a program has: rolled back to on a failed load.
@@ -200,6 +212,8 @@ pub(crate) struct Mark {
     syms: usize,
     classes: usize,
     templates: usize,
+    descs: usize,
+    newts: usize,
 }
 
 impl Generics {
@@ -208,12 +222,14 @@ impl Generics {
             syms: self.syms.len(),
             classes: self.classes.len(),
             templates: self.templates.len(),
+            descs: self.descs.len(),
+            newts: self.newts.len(),
         }
     }
 
     /// Back to `mark` (and to the program's first `nc` classes, `nm`
     /// methods, `nl` literals).
-    pub(crate) fn roll_back(&mut self, mark: Mark, base: (u32, u32), nc: u32, nm: u32, nl: u32) {
+    pub(crate) fn roll_back(&mut self, mark: Mark, base: (u32, u32, u32), nc: u32, nm: u32, nl: u32) {
         self.syms.truncate(mark.syms);
         self.classes.truncate(mark.classes);
         self.templates.truncate(mark.templates);
@@ -226,6 +242,11 @@ impl Generics {
         self.lits.retain(|_, &mut l| l < nl);
         self.pending.clear();
         self.making.clear();
+        self.descs.truncate(mark.descs);
+        let descs = self.descs.len() as u32;
+        self.desc_ids.retain(|_, &mut d| d < base.2 + descs);
+        self.newts.truncate(mark.newts);
+        self.parents.retain(|&c, _| c < nc);
     }
 }
 
@@ -260,9 +281,121 @@ impl Program {
         })
     }
 
-    pub(crate) fn gen_base_ids(&self) -> (u32, u32) {
+    /// The base's generic classes, templates, descriptions.
+    pub(crate) fn gen_base_ids(&self) -> (u32, u32, u32) {
         let (_, g, t) = self.gen_base();
-        (g, t)
+        (g, t, self.base_descs().0)
+    }
+
+    /// The base's descriptions and `newt`s.
+    fn base_descs(&self) -> (u32, u32) {
+        self.base
+            .as_ref()
+            .map_or((0, 0), |b| (b.generics.descs.len() as u32, b.generics.newts.len() as u32))
+    }
+
+    /// Description `d` (`type`'s operand).
+    pub(crate) fn desc(&self, d: u32) -> Option<&Desc> {
+        let n = self.base_descs().0;
+        match &self.base {
+            Some(b) if d < n => b.generics.descs.get(d as usize),
+            _ => self.generics.descs.get((d - n) as usize),
+        }
+    }
+
+    /// How many descriptions (`type`'s operands) there are.
+    pub(crate) fn descs_len(&self) -> u32 {
+        self.base_descs().0 + self.generics.descs.len() as u32
+    }
+
+    /// `newt` `i`: the class, the description.
+    pub(crate) fn newt(&self, i: u32) -> Option<(u32, u32)> {
+        let n = self.base_descs().1;
+        match &self.base {
+            Some(b) if i < n => b.generics.newts.get(i as usize).copied(),
+            _ => self.generics.newts.get((i - n) as usize).copied(),
+        }
+    }
+
+    pub(crate) fn newts_len(&self) -> u32 {
+        self.base_descs().1 + self.generics.newts.len() as u32
+    }
+
+    /// How many generic classes there are.
+    pub(crate) fn generics_len(&self) -> u32 {
+        self.next_generic()
+    }
+
+    /// Plain class `c`'s direct superclass and interfaces as types, when
+    /// one is an instantiation.
+    pub(crate) fn class_parents(&self, c: u32) -> Option<&Vec<Desc>> {
+        self.generics
+            .parents
+            .get(&c)
+            .or_else(|| self.base.as_ref()?.generics.parents.get(&c))
+    }
+
+    /// Generic class `g`'s direct superclass and interfaces as types (its
+    /// parameters its own).
+    pub(crate) fn generic_parents(&self, g: u32) -> Vec<Desc> {
+        let gd = self.generic(g);
+        let locals = (gd.sup != NONE).then_some(gd.sup).into_iter().chain(gd.interfaces.iter().copied());
+        locals
+            .filter_map(|l| self.desc_of(gd.syms, TypeRef::class(l)))
+            .collect()
+    }
+
+    /// Type `t` of `Syms` `k` as a description (None: not a type; a class
+    /// not laid out yet).
+    pub(crate) fn desc_of(&self, k: u32, t: TypeRef) -> Option<Desc> {
+        if t.dims > 0 {
+            let e = self.desc_of(k, TypeRef { dims: t.dims - 1, ..t })?;
+            return Some(Desc::Array(alloc::boxed::Box::new(e)));
+        }
+        Some(match t.kind {
+            Kind::Void => return None,
+            Kind::Param => Desc::Param(u8::try_from(t.class).ok()?),
+            Kind::Ref => match self.syms(k).classes.get(t.class as usize)? {
+                Sym::Class(c) => Desc::Class(*c),
+                Sym::Own(i) => match *self.syms(k).own_classes.get(*i as usize)? {
+                    NONE => return None,
+                    c => Desc::Class(c),
+                },
+                Sym::Inst(g, _, args) => {
+                    let args: Option<Vec<Desc>> = args.iter().map(|&a| self.desc_of(k, a)).collect();
+                    Desc::Inst(*g, args?)
+                }
+                Sym::Generic(_) => return None,
+            },
+            k => Desc::Prim(k as u8),
+        })
+    }
+
+    /// Type list `t` of `Syms` `k` as a description.
+    fn list_desc(&self, k: u32, t: &TypeList) -> Option<Desc> {
+        let items: Option<Vec<Desc>> = t.items.iter().map(|&x| self.desc_of(k, x)).collect();
+        let mut items = items?;
+        match (t.tuple, items.len()) {
+            (true, _) => Some(Desc::Tuple(items)),
+            (false, 1) => items.pop(),
+            _ => None,
+        }
+    }
+
+    /// Description `d`'s number (one each).
+    fn intern_desc(&mut self, d: Desc) -> u32 {
+        if let Some(&i) = self
+            .generics
+            .desc_ids
+            .get(&d)
+            .or_else(|| self.base.as_ref()?.generics.desc_ids.get(&d))
+        {
+            return i;
+        }
+        let i = self.descs_len();
+        self.generics.descs.push(d.clone());
+        self.generics.desc_ids.insert(d, i);
+        i
     }
 
     pub(crate) fn syms(&self, k: u32) -> &Syms {
@@ -458,7 +591,7 @@ impl Program {
                 Some(&c) if c != NONE => Ok(c),
                 _ => Err(bad("an own class not laid out yet")),
             },
-            Some(Sym::Inst(g, args)) => {
+            Some(Sym::Inst(g, args, _)) => {
                 let shapes: Option<Vec<Shape>> = args.iter().map(|&a| ctx.arg(a)).collect();
                 let shapes = shapes.ok_or_else(|| bad("a type argument out of range"))?;
                 self.instantiate(g, shapes)
@@ -752,6 +885,35 @@ impl Program {
                 Fmt::RS => {
                     let l = self.literal_of(k, local(code, pc + 2)).ok_or(bad_code.clone())?;
                     patch(code, pc + 2, l)?;
+                }
+                Fmt::RRT => {
+                    let l = local(code, pc + 3);
+                    let v = match o {
+                        op::VIEW => match self.syms(k).classes.get(l as usize) {
+                            Some(Sym::Generic(g)) => *g,
+                            _ => return Err(bad_code),
+                        },
+                        _ => {
+                            let t = self.syms(k).types.get(l as usize).cloned().ok_or(bad_code.clone())?;
+                            let d = self.list_desc(k, &t).ok_or(bad_code.clone())?;
+                            let d = self.intern_desc(d);
+                            if o == op::NEWT {
+                                // an object's class: a plain one or an instantiation's
+                                let c = match (t.tuple, t.items.as_slice()) {
+                                    (false, [x]) if x.kind == Kind::Ref && x.dims == 0 => {
+                                        self.resolve_class(k, x.class, ctx)?
+                                    }
+                                    _ => return Err(bad_code),
+                                };
+                                let i = self.newts_len();
+                                self.generics.newts.push((c, d));
+                                i
+                            } else {
+                                d
+                            }
+                        }
+                    };
+                    patch(code, pc + 3, v)?;
                 }
                 _ => {}
             }

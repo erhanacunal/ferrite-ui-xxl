@@ -16,15 +16,16 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use ferrite_format::module::{NONE, flags};
 use ferrite_format::module::Handler;
-use ferrite_format::{Kind, MethodDef, Shape, TypeRef};
+use ferrite_format::{Kind, MethodDef, Shape, TypeList, TypeRef};
 
 use crate::generic::{Arg, FSym, Generic, Generics, MSym, Sym, Syms, Template};
 use crate::link::{Base, Class, Method, Native, Natives, Package, Program};
+use crate::types::Desc;
 
 const MAGIC: [u8; 8] = *b"FRBASE\0\0";
 /// The layout below; a change to it, or to what the VM makes of a base
 /// (inlining, analysis) that a stamp wouldn't show, takes a new one.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 struct W(Vec<u8>);
 
@@ -325,9 +326,9 @@ impl Enc for Sym {
             Sym::Class(c) => (0u8, *c).put(w),
             Sym::Own(i) => (1u8, *i).put(w),
             Sym::Generic(g) => (2u8, *g).put(w),
-            Sym::Inst(g, args) => {
+            Sym::Inst(g, args, types) => {
                 (3u8, *g).put(w);
-                args.put(w);
+                (args.clone(), types.clone()).put(w);
             }
         }
     }
@@ -336,7 +337,10 @@ impl Enc for Sym {
             (0, c) => Sym::Class(c),
             (1, i) => Sym::Own(i),
             (2, g) => Sym::Generic(g),
-            (3, g) => Sym::Inst(g, Enc::get(r)?),
+            (3, g) => {
+                let (args, types) = Enc::get(r)?;
+                Sym::Inst(g, args, types)
+            }
             _ => return None,
         })
     }
@@ -393,11 +397,14 @@ impl Enc for Syms {
     fn put(&self, w: &mut W) {
         (self.strings.clone(), self.classes.clone(), self.methods.clone()).put(w);
         (self.fields.clone(), self.own_classes.clone(), self.own_methods.clone()).put(w);
+        self.types.put(w);
     }
     fn get(r: &mut R) -> Option<Self> {
         let (strings, classes, methods) = Enc::get(r)?;
         let (fields, own_classes, own_methods) = Enc::get(r)?;
+        let types = Enc::get(r)?;
         Some(Syms {
+            types,
             strings,
             classes,
             methods,
@@ -474,17 +481,67 @@ impl Enc for Template {
     }
 }
 
+impl Enc for TypeList {
+    fn put(&self, w: &mut W) {
+        (self.tuple, self.items.clone()).put(w);
+    }
+    fn get(r: &mut R) -> Option<Self> {
+        let (tuple, items) = Enc::get(r)?;
+        Some(TypeList { tuple, items })
+    }
+}
+
+impl Enc for Desc {
+    fn put(&self, w: &mut W) {
+        match self {
+            Desc::Class(c) => (0u8, *c).put(w),
+            Desc::Inst(g, a) => {
+                (1u8, *g).put(w);
+                a.put(w);
+            }
+            Desc::Param(p) => (2u8, *p as u32).put(w),
+            Desc::Prim(k) => (3u8, *k as u32).put(w),
+            Desc::Array(e) => {
+                (4u8, 0u32).put(w);
+                (**e).put(w);
+            }
+            Desc::Tuple(a) => {
+                (5u8, 0u32).put(w);
+                a.put(w);
+            }
+        }
+    }
+    fn get(r: &mut R) -> Option<Self> {
+        Some(match <(u8, u32)>::get(r)? {
+            (0, c) => Desc::Class(c),
+            (1, g) => Desc::Inst(g, Enc::get(r)?),
+            (2, p) => Desc::Param(u8::try_from(p).ok()?),
+            (3, k) => Desc::Prim(u8::try_from(k).ok()?),
+            (4, _) => Desc::Array(alloc::boxed::Box::new(Desc::get(r)?)),
+            (5, _) => Desc::Tuple(Enc::get(r)?),
+            _ => return None,
+        })
+    }
+}
+
 impl Enc for Generics {
     fn put(&self, w: &mut W) {
         (self.syms.clone(), self.classes.clone(), self.templates.clone()).put(w);
         (self.names.clone(), self.insts.clone(), self.inst_of.clone()).put(w);
         (self.owned.clone(), self.minsts.clone(), self.lits.clone()).put(w);
+        (self.descs.clone(), self.newts.clone(), self.parents.clone()).put(w);
     }
     fn get(r: &mut R) -> Option<Self> {
         let (syms, classes, templates) = Enc::get(r)?;
         let (names, insts, inst_of) = Enc::get(r)?;
         let (owned, minsts, lits) = Enc::get(r)?;
+        let (descs, newts, parents): (Vec<Desc>, _, _) = Enc::get(r)?;
+        let desc_ids = descs.iter().cloned().zip(0u32..).collect();
         Some(Generics {
+            descs,
+            desc_ids,
+            newts,
+            parents,
             syms,
             classes,
             templates,
