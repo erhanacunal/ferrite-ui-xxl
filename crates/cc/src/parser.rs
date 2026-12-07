@@ -154,17 +154,20 @@ impl Parser {
             self.expect("class")?;
         }
         let name = self.ident()?;
+        let mut type_params = self.type_params()?;
         let mut bases = vec![];
         if self.eat(":") {
-            bases.push(self.qname()?);
+            bases.push(self.base_ty()?);
             while self.eat(",") {
-                bases.push(self.qname()?);
+                bases.push(self.base_ty()?);
             }
         }
+        self.wheres(&mut type_params)?;
         self.expect("{")?;
         let mut c = ClassDecl {
             name,
             bases,
+            type_params,
             is_interface,
             is_abstract: class_mods.is_abstract,
             is_delegate: false,
@@ -246,6 +249,104 @@ impl Parser {
         Ok(c)
     }
 
+    /// `<T, U>` after a class's name (none: empty).
+    fn type_params(&mut self) -> R<Vec<TypeParamDecl>> {
+        let mut ps: Vec<TypeParamDecl> = vec![];
+        if !self.eat("<") {
+            return Ok(ps);
+        }
+        loop {
+            let pos = self.pos();
+            let name = self.ident()?;
+            if ps.iter().any(|p| p.name == name) {
+                return Err(Diag::new(pos, format!("type parameter `{name}` is given twice")));
+            }
+            ps.push(TypeParamDecl {
+                name,
+                class: false,
+                bounds: vec![],
+                pos,
+            });
+            if !self.eat(",") {
+                break;
+            }
+        }
+        self.close_angle()?;
+        Ok(ps)
+    }
+
+    /// `where T : class, IFoo` clauses, one per parameter.
+    fn wheres(&mut self, ps: &mut [TypeParamDecl]) -> R<()> {
+        while matches!(self.peek(), Tok::Ident(w) if w == "where") {
+            self.bump();
+            let pos = self.pos();
+            let name = self.ident()?;
+            let Some(k) = ps.iter().position(|p| p.name == name) else {
+                return Err(Diag::new(pos, format!("`{name}` is not a type parameter here")));
+            };
+            if ps[k].class || !ps[k].bounds.is_empty() {
+                return Err(Diag::new(pos, format!("`where {name}` is given twice")));
+            }
+            self.expect(":")?;
+            loop {
+                if self.is("class") {
+                    if ps[k].class || !ps[k].bounds.is_empty() {
+                        return Err(Diag::new(self.pos(), "`class` comes first in a `where`"));
+                    }
+                    self.bump();
+                    ps[k].class = true;
+                } else {
+                    let t = self.base_ty()?;
+                    ps[k].bounds.push(t);
+                }
+                if !self.eat(",") {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The `>` that closes a type argument list; of a `>>` / `>>>` the
+    /// first (the rest stays for the lists around).
+    fn close_angle(&mut self) -> R<()> {
+        match self.peek() {
+            Tok::Sym(">") => {
+                self.bump();
+            }
+            Tok::Sym(">>") => self.toks[self.at].tok = Tok::Sym(">"),
+            Tok::Sym(">>>") => self.toks[self.at].tok = Tok::Sym(">>"),
+            _ => return Err(self.unexpected("`>`")),
+        }
+        Ok(())
+    }
+
+    /// At `i`, a `<`: if a type argument list follows, the index after
+    /// its `>` (a `>>` may close it and the one around: `depth`).
+    fn skip_type_args(&self, mut i: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        loop {
+            match self.peek_at(i) {
+                Tok::Sym("<") => depth += 1,
+                Tok::Sym(c @ (">" | ">>" | ">>>")) => {
+                    let n = c.len();
+                    if n > depth {
+                        return None;
+                    }
+                    depth -= n;
+                    if depth == 0 {
+                        return Some(i + 1);
+                    }
+                }
+                Tok::Ident(_)
+                | Tok::Sym("." | "," | "[" | "]")
+                | Tok::Sym("int" | "bool" | "float" | "string" | "char" | "byte") => {}
+                _ => return None,
+            }
+            i += 1;
+        }
+    }
+
     /// `delegate R Name(params);`
     fn delegate(&mut self) -> R<ClassDecl> {
         let pos = self.pos();
@@ -269,6 +370,7 @@ impl Parser {
         Ok(ClassDecl {
             name,
             bases: vec![],
+            type_params: vec![],
             is_interface: false,
             is_abstract: true,
             is_delegate: true,
@@ -521,7 +623,19 @@ impl Parser {
                 self.bump();
                 Type::Byte
             }
-            Tok::Ident(_) => Type::Class(self.qname()?),
+            Tok::Ident(_) => {
+                let name = self.qname()?;
+                if self.eat("<") {
+                    let mut args = vec![self.ty()?];
+                    while self.eat(",") {
+                        args.push(self.ty()?);
+                    }
+                    self.close_angle()?;
+                    Type::Inst(name, args)
+                } else {
+                    Type::Class(name)
+                }
+            }
             _ => return Err(self.unexpected("a type")),
         })
     }
@@ -580,11 +694,17 @@ impl Parser {
         }
     }
 
-    /// The index after a (dotted) class name at `i` and its `[]`s.
+    /// The index after a (dotted) class name at `i`, its type arguments
+    /// and its `[]`s.
     fn skip_type_name(&self, mut i: usize) -> usize {
         i += 1;
         while *self.peek_at(i) == Tok::Sym(".") && matches!(self.peek_at(i + 1), Tok::Ident(_)) {
             i += 2;
+        }
+        if *self.peek_at(i) == Tok::Sym("<")
+            && let Some(j) = self.skip_type_args(i)
+        {
+            i = j;
         }
         while *self.peek_at(i) == Tok::Sym("[") && *self.peek_at(i + 1) == Tok::Sym("]") {
             i += 2;
@@ -1130,6 +1250,11 @@ impl Parser {
         while *self.peek_at(i) == Tok::Sym(".") && matches!(self.peek_at(i + 1), Tok::Ident(_)) {
             i += 2;
         }
+        if *self.peek_at(i) == Tok::Sym("<")
+            && let Some(j) = self.skip_type_args(i)
+        {
+            i = j;
+        }
         *self.peek_at(i) == Tok::Sym("[")
     }
 
@@ -1208,6 +1333,12 @@ impl Parser {
             Tok::Sym("false") => ExprKind::Bool(false),
             Tok::Sym("null") => ExprKind::Null,
             Tok::Sym("this") => ExprKind::This,
+            Tok::Sym("default") if self.is("(") => {
+                self.bump();
+                let t = self.ty()?;
+                self.expect(")")?;
+                ExprKind::Default(t)
+            }
             Tok::Sym("base") => ExprKind::Base,
             Tok::Sym("(") if self.at_cast() => {
                 let t = self.ty()?;
@@ -1222,8 +1353,8 @@ impl Parser {
             }
             Tok::Sym("new") => {
                 if matches!(self.peek(), Tok::Ident(_)) && !self.is_array_new() {
-                    let name = self.qname()?;
-                    ExprKind::New(name, self.args()?)
+                    let ty = self.base_ty()?;
+                    ExprKind::New(ty, self.args()?)
                 } else {
                     let base = self.base_ty()?;
                     self.expect("[")?;

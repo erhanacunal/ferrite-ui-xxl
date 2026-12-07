@@ -11,8 +11,10 @@ use ferrite_format::module::{
     Handler, NONE, ParamDefault, ParamInfo, class_flags, field_flags, flags,
 };
 use ferrite_format::op;
+use ferrite_format::PARAM_METHOD;
 use ferrite_format::{
-    ClassDef, ConstDef, FieldDef, Kind, MemberRef, MethodDef, Module, Require, TypeRef,
+    ClassDef, ConstDef, FieldDef, Inst, Kind, MemberRef, MethodDef, Module, Require, TypeParam,
+    TypeRef, param_flags,
 };
 
 use crate::ast::*;
@@ -41,11 +43,51 @@ enum Ty {
     Class(usize),
     /// an array type: index into `Gen::arrays` (its element type)
     Array(usize),
+    /// a type parameter of the class (or, `PARAM_METHOD` set, the method)
+    /// being compiled, and whether it is a reference (`where T : class`,
+    /// or a class / interface it must be)
+    Param(u8, bool),
+    /// a generic class with its arguments: index into `Gen::insts`
+    Inst(usize),
+}
+
+/// What a register holds for its whole method: the GC map's kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rk {
+    Prim,
+    Ref,
+    /// a type parameter's value: a reference or not by its argument's
+    /// shape (the module's `param_regs`)
+    Param(u8),
+}
+
+impl From<bool> for Rk {
+    fn from(is_ref: bool) -> Rk {
+        if is_ref { Rk::Ref } else { Rk::Prim }
+    }
 }
 
 impl Ty {
     fn is_ref(self) -> bool {
-        matches!(self, Ty::Null | Ty::Class(_) | Ty::Str | Ty::Array(_))
+        matches!(
+            self,
+            Ty::Null | Ty::Class(_) | Ty::Str | Ty::Array(_) | Ty::Inst(_) | Ty::Param(_, true)
+        )
+    }
+    /// The kind of a register holding one.
+    fn rk(self) -> Rk {
+        match self {
+            Ty::Param(p, _) => Rk::Param(p),
+            t => t.is_ref().into(),
+        }
+    }
+    /// Can a register of kind `k` take one (a move)? A reference type
+    /// parameter's value is a reference whatever its argument; `null`
+    /// goes into one.
+    fn fits(self, k: Rk) -> bool {
+        self.rk() == k
+            || (self.is_ref() && k == Rk::Ref)
+            || (self == Ty::Null && matches!(k, Rk::Param(_)))
     }
     fn is_num(self) -> bool {
         matches!(self, Ty::Int | Ty::Float)
@@ -113,6 +155,7 @@ struct ConstInfo {
     pos: Pos,
 }
 
+#[derive(Clone)]
 struct MethodInfo {
     class: usize,
     name: String,
@@ -133,6 +176,20 @@ struct MethodInfo {
     pos: Pos,
     /// own method: its index in the module (None = from a library)
     own: Option<u32>,
+    /// a generic class's method as one of its instantiations sees it
+    /// (`Gen::through`): the instantiation (`Gen::insts`), its types put in
+    via: Option<usize>,
+}
+
+/// A type parameter of a class.
+struct TParam {
+    name: String,
+    /// `where T : class`
+    class: bool,
+    /// a class and interfaces it must be (in its class's parameters)
+    bounds: Vec<Ty>,
+    /// a reference whatever its argument (`class` or bounds)
+    is_ref: bool,
 }
 
 struct ClassInfo {
@@ -158,6 +215,12 @@ struct ClassInfo {
     lib: Option<usize>,
     /// its own `const`s by name
     consts: HashMap<String, ConstInfo>,
+    /// a generic class's type parameters
+    tparams: Vec<TParam>,
+    /// its base class and interfaces with their arguments (in its own
+    /// parameters), when one of them is generic
+    base_ty: Option<Ty>,
+    iface_tys: Vec<Ty>,
 }
 
 /// The names a file sees: its namespace and `using`s.
@@ -246,6 +309,19 @@ pub struct Gen<'a> {
     /// a library: its public `const`s get getters too (`get_X`), for
     /// modules compiled when they were static properties
     library: bool,
+    /// generic classes with their arguments (`Ty::Inst`)
+    insts: RefCell<Vec<(usize, Vec<Ty>)>>,
+    /// the module's instantiations, and theirs by `Ty::Inst`
+    mod_insts: Vec<Inst>,
+    inst_ids: HashMap<usize, u32>,
+    /// (method, instantiation) → the method as it sees it (`through`)
+    throughs: HashMap<(usize, usize), usize>,
+    /// the class whose type parameters are in scope
+    cur: Option<usize>,
+    /// instantiations named before the classes were all declared: their
+    /// constraints are checked after (instantiation, class in scope, where)
+    checks: Vec<(usize, Option<usize>, Pos)>,
+    declared: bool,
 }
 
 pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
@@ -275,6 +351,13 @@ pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
         groups: HashMap::new(),
         event_ok: None,
         library: !opts.require_entry,
+        insts: RefCell::new(vec![]),
+        mod_insts: vec![],
+        inst_ids: HashMap::new(),
+        throughs: HashMap::new(),
+        cur: None,
+        checks: vec![],
+        declared: false,
     };
     for u in units {
         let s = g.scopes.len();
@@ -386,7 +469,7 @@ pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
         import_classes: g.import_classes,
         import_methods: g.import_methods,
         field_refs: g.field_refs,
-        insts: Vec::new(),
+        insts: g.mod_insts,
         method_insts: Vec::new(),
         classes,
         methods,
@@ -405,16 +488,27 @@ pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
 /// While compiling, import `k` has the local index `TEMP_IMPORT - k` (own
 /// classes and methods are still being added); afterwards it is `own + k`.
 const TEMP_IMPORT: u32 = u16::MAX as u32;
+/// So has instantiation `k` `TEMP_INST - k`; afterwards `own + imports + k`.
+const TEMP_INST: u32 = 0xC000;
 
 fn relocate_imports(m: &mut Module) -> R<()> {
     let (own_c, own_m) = (m.classes.len() as u32, m.methods.len() as u32);
     let (imp_c, imp_m) = (m.import_classes.len() as u32, m.import_methods.len() as u32);
-    if own_c + imp_c > TEMP_IMPORT || own_m + imp_m > TEMP_IMPORT {
+    let inst_c = m.insts.len() as u32;
+    if imp_c > TEMP_IMPORT - TEMP_INST
+        || own_c + inst_c > TEMP_INST
+        || own_c + imp_c + inst_c > TEMP_IMPORT
+        || own_m + imp_m > TEMP_IMPORT
+    {
         return Err(Diag::new(Pos::default(), "too many classes or methods"));
     }
     let class = |v: u32| {
-        if v != NONE && v + imp_c > TEMP_IMPORT {
+        if v == NONE {
+            v
+        } else if v + imp_c > TEMP_IMPORT {
             own_c + (TEMP_IMPORT - v)
+        } else if v <= TEMP_INST && v + inst_c > TEMP_INST {
+            own_c + imp_c + (TEMP_INST - v)
         } else {
             v
         }
@@ -434,7 +528,14 @@ fn relocate_imports(m: &mut Module) -> R<()> {
     for r in m.import_methods.iter_mut().chain(m.field_refs.iter_mut()) {
         r.class = class(r.class);
     }
+    for i in &mut m.insts {
+        i.class = class(i.class);
+        i.args.iter_mut().for_each(ty);
+    }
     for c in &mut m.classes {
+        for p in &mut c.type_params {
+            p.bounds.iter_mut().for_each(ty);
+        }
         c.super_class = class(c.super_class);
         for i in &mut c.interfaces {
             *i = class(*i);
@@ -507,13 +608,47 @@ impl<'a> Gen<'a> {
         u16::try_from(i).map_err(|_| Diag::new(pos, "too many classes"))
     }
 
+    /// Instantiation `i` (`Ty::Inst`): its module-local class index.
+    fn inst_local(&mut self, i: usize) -> u32 {
+        if let Some(&k) = self.inst_ids.get(&i) {
+            return k;
+        }
+        let (g, args) = self.insts.borrow()[i].clone();
+        let class = self.class_local(g);
+        let args = args.into_iter().map(|t| self.type_ref(t)).collect();
+        let k = TEMP_INST - self.mod_insts.len() as u32;
+        self.mod_insts.push(Inst { class, args });
+        self.inst_ids.insert(i, k);
+        k
+    }
+
+    /// A class type (a class or an instantiation): its local index.
+    fn class_ref(&mut self, t: Ty) -> u32 {
+        match t {
+            Ty::Class(c) => self.class_local(c),
+            Ty::Inst(i) => self.inst_local(i),
+            t => unreachable!("not a class: {t:?}"),
+        }
+    }
+
+    fn class_ref_operand(&mut self, t: Ty, pos: Pos) -> R<u16> {
+        let i = self.class_ref(t);
+        u16::try_from(i).map_err(|_| Diag::new(pos, "too many classes"))
+    }
+
     fn method_local(&mut self, mi: usize) -> R<u16> {
+        if self.methods[mi].via.is_none() && !self.classes[self.methods[mi].class].tparams.is_empty() {
+            unreachable!("`{}` of a generic class not through an instantiation", self.methods[mi].name);
+        }
         let i = match self.methods[mi].own {
             Some(o) => o,
             None => match self.method_imports.get(&mi) {
                 Some(&i) => i,
                 None => {
-                    let class = self.class_local(self.methods[mi].class);
+                    let class = match self.methods[mi].via {
+                        Some(v) => self.inst_local(v),
+                        None => self.class_local(self.methods[mi].class),
+                    };
                     let name = self.methods[mi].name.clone();
                     let name = self.intern(&name);
                     let i = TEMP_IMPORT - self.import_methods.len() as u32;
@@ -529,6 +664,11 @@ impl<'a> Gen<'a> {
     /// Field ref of field `name` declared by class `owner`.
     fn field_ref(&mut self, owner: usize, name: &str) -> R<u16> {
         let class = self.class_local(owner);
+        self.field_ref_in(class, name)
+    }
+
+    /// Field ref of field `name` of local class `class`.
+    fn field_ref_in(&mut self, class: u32, name: &str) -> R<u16> {
         let key = (class, name.to_string());
         let i = match self.field_ref_ids.get(&key) {
             Some(&i) => i,
@@ -559,6 +699,8 @@ impl<'a> Gen<'a> {
             Ty::Char => (Kind::Char, NONE),
             Ty::Byte => (Kind::Byte, NONE),
             Ty::Class(c) => (Kind::Ref, self.class_local(c)),
+            Ty::Inst(i) => (Kind::Ref, self.inst_local(i)),
+            Ty::Param(p, _) => (Kind::Param, p as u32),
             Ty::Null | Ty::Array(_) => unreachable!("no declared type"),
         };
         TypeRef { kind, class, dims }
@@ -581,6 +723,238 @@ impl<'a> Gen<'a> {
             Ty::Array(i) => Some(self.arrays.borrow()[i]),
             _ => None,
         }
+    }
+
+    // --- generics ---
+
+    /// Generic class `g` with arguments `args` (interned).
+    fn inst_of(&self, g: usize, args: Vec<Ty>) -> Ty {
+        let mut a = self.insts.borrow_mut();
+        match a.iter().position(|(c, x)| *c == g && *x == args) {
+            Some(i) => Ty::Inst(i),
+            None => {
+                a.push((g, args));
+                Ty::Inst(a.len() - 1)
+            }
+        }
+    }
+
+    /// Class `c` with arguments `args` (none: a plain class).
+    fn class_ty(&self, c: usize, args: Vec<Ty>) -> Ty {
+        if args.is_empty() {
+            Ty::Class(c)
+        } else {
+            self.inst_of(c, args)
+        }
+    }
+
+    /// A class type's class and its arguments.
+    fn class_args(&self, t: Ty) -> Option<(usize, Vec<Ty>)> {
+        match t {
+            Ty::Class(c) => Some((c, vec![])),
+            Ty::Inst(i) => Some(self.insts.borrow()[i].clone()),
+            _ => None,
+        }
+    }
+
+    /// Type parameter `k` of class `c`, as its own code sees it.
+    fn param_of(&self, c: usize, k: usize) -> Ty {
+        Ty::Param(k as u8, self.classes[c].tparams[k].is_ref)
+    }
+
+    /// The type of `this` in class `c`'s code: a generic class with its
+    /// own parameters.
+    fn this_ty(&self, c: usize) -> Ty {
+        let args = (0..self.classes[c].tparams.len())
+            .map(|k| self.param_of(c, k))
+            .collect();
+        self.class_ty(c, args)
+    }
+
+    /// `t` with the class parameters put in from `args`.
+    fn subst(&self, t: Ty, args: &[Ty]) -> Ty {
+        if args.is_empty() {
+            return t;
+        }
+        match t {
+            Ty::Param(p, _) if p & PARAM_METHOD == 0 => args[p as usize],
+            Ty::Inst(i) => {
+                let (g, a) = self.insts.borrow()[i].clone();
+                let a = a.iter().map(|&x| self.subst(x, args)).collect();
+                self.inst_of(g, a)
+            }
+            Ty::Array(_) => {
+                let e = self.elem_of(t).unwrap();
+                self.array_of(self.subst(e, args))
+            }
+            t => t,
+        }
+    }
+
+    /// The bounds of type parameter `p` in scope.
+    fn bounds_of(&self, p: u8) -> Vec<Ty> {
+        match self.cur {
+            Some(c) if p & PARAM_METHOD == 0 => self.classes[c]
+                .tparams
+                .get(p as usize)
+                .map_or(vec![], |t| t.bounds.clone()),
+            _ => vec![],
+        }
+    }
+
+    /// The base class and interfaces of class `c`, with their arguments.
+    fn supers(&self, c: usize) -> Vec<Ty> {
+        let info = &self.classes[c];
+        let base = info.base_ty.or(info.base.map(Ty::Class));
+        let ifaces: Vec<Ty> = if info.iface_tys.len() == info.interfaces.len() {
+            info.iface_tys.clone()
+        } else {
+            info.interfaces.iter().map(|&i| Ty::Class(i)).collect()
+        };
+        base.into_iter().chain(ifaces).collect()
+    }
+
+    /// A `t` as class `target` (itself, a base class, an interface it
+    /// implements): `target`'s arguments then; None if it isn't one.
+    fn as_class(&self, t: Ty, target: usize) -> Option<Vec<Ty>> {
+        if let Ty::Param(p, _) = t {
+            return self
+                .bounds_of(p)
+                .into_iter()
+                .find_map(|b| self.as_class(b, target));
+        }
+        let (c, args) = self.class_args(t)?;
+        if c == target {
+            return Some(args);
+        }
+        self.supers(c)
+            .into_iter()
+            .find_map(|s| self.as_class(self.subst(s, &args), target))
+    }
+
+    /// The classes whose members a `t` has: its class; a type parameter's
+    /// bounds.
+    fn classes_of(&self, t: Ty) -> Vec<usize> {
+        match t {
+            Ty::Class(c) => vec![c],
+            Ty::Inst(i) => vec![self.insts.borrow()[i].0],
+            Ty::Param(p, _) => self
+                .bounds_of(p)
+                .into_iter()
+                .filter_map(|b| self.class_args(b).map(|x| x.0))
+                .collect(),
+            _ => vec![],
+        }
+    }
+
+    /// Method `mi` as a `recv` sees it: a generic class's with the
+    /// receiver's arguments put in (a method of its own, referred to
+    /// through the instantiation); others as they are.
+    fn through(&mut self, mi: usize, recv: Ty) -> usize {
+        let owner = self.methods[mi].class;
+        if self.classes[owner].tparams.is_empty() || self.methods[mi].via.is_some() {
+            return mi;
+        }
+        let args = self
+            .as_class(recv, owner)
+            .expect("a member of the receiver's class");
+        let Ty::Inst(i) = self.inst_of(owner, args.clone()) else {
+            unreachable!()
+        };
+        if let Some(&m) = self.throughs.get(&(mi, i)) {
+            return m;
+        }
+        let mut m = self.methods[mi].clone();
+        m.params = m.params.iter().map(|&t| self.subst(t, &args)).collect();
+        m.ret = self.subst(m.ret, &args);
+        m.own = None;
+        m.via = Some(i);
+        let id = self.methods.len();
+        self.methods.push(m);
+        self.throughs.insert((mi, i), id);
+        id
+    }
+
+    /// Method `name` of a `recv` (through its instantiation).
+    fn method_in(&mut self, recv: Ty, name: &str) -> Option<usize> {
+        let mi = self
+            .classes_of(recv)
+            .into_iter()
+            .find_map(|c| self.lookup_method(c, name))?;
+        Some(self.through(mi, recv))
+    }
+
+    /// Property `name` of a `recv`: getter, setter, type (through its
+    /// instantiation).
+    fn prop_in(&mut self, recv: Ty, name: &str) -> Option<(Option<usize>, Option<usize>, Ty)> {
+        let (get, set, _) = self
+            .classes_of(recv)
+            .into_iter()
+            .find_map(|c| self.property(c, name))?;
+        let get = get.map(|m| self.through(m, recv));
+        let set = set.map(|m| self.through(m, recv));
+        let ty = match (get, set) {
+            (Some(g), _) => self.methods[g].ret,
+            (None, Some(s)) => self.methods[s].params[0],
+            (None, None) => unreachable!(),
+        };
+        Some((get, set, ty))
+    }
+
+    /// Field `name` of a `recv`: its type (the receiver's arguments put in)
+    /// and its declaring class's local index (an instantiation's).
+    fn field_in(&mut self, recv: Ty, name: &str) -> Option<(Ty, u32, usize)> {
+        let c = self
+            .classes_of(recv)
+            .into_iter()
+            .find(|&c| self.has_field(c, name))?;
+        let f = self.classes[c].fields.iter().find(|f| f.name == name)?;
+        let (ty, owner) = (f.ty, f.owner);
+        if self.classes[owner].tparams.is_empty() {
+            return Some((ty, self.class_local(owner), owner));
+        }
+        let args = self.as_class(recv, owner)?;
+        let ty = self.subst(ty, &args);
+        let it = self.inst_of(owner, args);
+        Some((ty, self.class_ref(it), owner))
+    }
+
+    /// Check generic class `g`'s constraints on `args` (written at `pos`).
+    fn check_args(&self, g: usize, args: &[Ty], pos: Pos) -> R<()> {
+        let info = &self.classes[g];
+        for (k, (p, &a)) in info.tparams.iter().zip(args).enumerate() {
+            let what = || {
+                format!(
+                    "`{}` isn't a type argument of `{}`: its `{}` is",
+                    self.ty_name(a),
+                    info.name,
+                    info.tparams[k].name
+                )
+            };
+            if p.is_ref && !a.is_ref() {
+                return Err(Diag::new(pos, format!("{} a reference type", what())));
+            }
+            for &b in &p.bounds {
+                let b = self.subst(b, args);
+                if !self.assignable(a, b) {
+                    return Err(Diag::new(pos, format!("{} a `{}`", what(), self.ty_name(b))));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The constraints of the instantiations named while declaring.
+    fn check_pending(&mut self) -> R<()> {
+        self.declared = true;
+        let cur = self.cur;
+        for (i, c, pos) in std::mem::take(&mut self.checks) {
+            self.cur = c;
+            let (g, args) = self.insts.borrow()[i].clone();
+            self.check_args(g, &args, pos)?;
+        }
+        self.cur = cur;
+        Ok(())
     }
 
     // --- names ---
@@ -638,7 +1012,7 @@ impl<'a> Gen<'a> {
         }
     }
 
-    fn resolve(&self, t: &Type, pos: Pos) -> R<Ty> {
+    fn resolve(&mut self, t: &Type, pos: Pos) -> R<Ty> {
         Ok(match t {
             Type::Void => Ty::Void,
             Type::Int => Ty::Int,
@@ -647,7 +1021,51 @@ impl<'a> Gen<'a> {
             Type::Byte => Ty::Byte,
             Type::Float => Ty::Float,
             Type::Str => Ty::Str,
-            Type::Class(n) => Ty::Class(self.resolve_class(n, pos)?),
+            Type::Class(n) => {
+                if let Some(c) = self.cur
+                    && let Some(k) = self.classes[c].tparams.iter().position(|p| p.name == *n)
+                {
+                    return Ok(self.param_of(c, k));
+                }
+                let c = self.resolve_class(n, pos)?;
+                let want = self.classes[c].tparams.len();
+                if want > 0 {
+                    return Err(Diag::new(
+                        pos,
+                        format!("`{n}` takes {want} type argument(s): `{n}<...>`"),
+                    ));
+                }
+                Ty::Class(c)
+            }
+            Type::Inst(n, args) => {
+                let c = self.resolve_class(n, pos)?;
+                let want = self.classes[c].tparams.len();
+                if want == 0 {
+                    return Err(Diag::new(pos, format!("`{n}` isn't generic")));
+                }
+                if args.len() != want {
+                    return Err(Diag::new(
+                        pos,
+                        format!("`{n}` takes {want} type argument(s), given {}", args.len()),
+                    ));
+                }
+                let mut tys = Vec::with_capacity(args.len());
+                for a in args {
+                    let t = self.resolve(a, pos)?;
+                    if matches!(t, Ty::Void) {
+                        return Err(Diag::new(pos, "`void` isn't a type argument"));
+                    }
+                    tys.push(t);
+                }
+                let t = self.inst_of(c, tys.clone());
+                let Ty::Inst(i) = t else { unreachable!() };
+                if self.declared {
+                    self.check_args(c, &tys, pos)?;
+                } else {
+                    self.checks.push((i, self.cur, pos));
+                }
+                t
+            }
             Type::Array(e) => {
                 let e = self.resolve(e, pos)?;
                 if e == Ty::Void {
@@ -701,6 +1119,18 @@ impl<'a> Gen<'a> {
             Ty::Byte => "byte".into(),
             Ty::Null => "null".into(),
             Ty::Class(c) => self.classes[c].name.clone(),
+            Ty::Param(p, _) => match self.cur {
+                Some(c) if p & PARAM_METHOD == 0 => self.classes[c]
+                    .tparams
+                    .get(p as usize)
+                    .map_or(format!("T{p}"), |t| t.name.clone()),
+                _ => format!("M{}", p & !PARAM_METHOD),
+            },
+            Ty::Inst(i) => {
+                let (g, args) = self.insts.borrow()[i].clone();
+                let args: Vec<String> = args.iter().map(|&a| self.ty_name(a)).collect();
+                format!("{}<{}>", self.classes[g].name, args.join(", "))
+            }
         }
     }
 
@@ -723,7 +1153,11 @@ impl<'a> Gen<'a> {
     fn assignable(&self, from: Ty, to: Ty) -> bool {
         match (from, to) {
             (Ty::Null, t) => t.is_ref(),
-            (Ty::Class(a), Ty::Class(b)) => self.is_subclass(a, b),
+            (Ty::Class(_) | Ty::Inst(_) | Ty::Param(..), Ty::Class(_) | Ty::Inst(_)) => {
+                let (b, args) = self.class_args(to).unwrap();
+                // invariant: the same arguments
+                self.as_class(from, b).is_some_and(|a| a == args)
+            }
             _ => from == to && from != Ty::Void,
         }
     }
@@ -745,6 +1179,20 @@ impl<'a> Gen<'a> {
         }
         self.expect_ty(v.ty, want, pos)?;
         Ok(v)
+    }
+
+    /// `v` (a `want` already) in a register of `want`'s kind: a `null`
+    /// for a type parameter moves into one (the placeholders read their
+    /// parameter from the register).
+    fn in_kind(&self, fx: &mut Fx, v: Val, want: Ty, pos: Pos) -> R<Val> {
+        let k = want.rk();
+        if !matches!(k, Rk::Param(_)) || fx.kinds[v.reg as usize] == k {
+            return Ok(v);
+        }
+        fx.release(v);
+        let r = fx.temp(k, pos)?;
+        fx.mov(r, v.reg);
+        Ok(Val::temp(want, r))
     }
 
     /// The value of type `got` just stored in `reg` as a `want` (in place).
@@ -806,10 +1254,24 @@ impl<'a> Gen<'a> {
                 is_delegate: c.is(class_flags::DELEGATE),
                 lib: Some(li),
                 consts: HashMap::new(),
+                tparams: c
+                    .type_params
+                    .iter()
+                    .enumerate()
+                    .map(|(k, p)| TParam {
+                        name: format!("T{k}"),
+                        class: p.flags & param_flags::CLASS != 0,
+                        bounds: vec![],
+                        is_ref: p.flags & param_flags::CLASS != 0 || !p.bounds.is_empty(),
+                    })
+                    .collect(),
+                base_ty: None,
+                iface_tys: vec![],
             });
             ids.push(id);
         }
-        // a lib-local class index → ours
+        let damaged = |what: &str| Diag::new(at, format!("library `{pkg}`: {what} is damaged"));
+        // a lib-local class index → ours (a plain class)
         let class_of = |g: &Gen, c: u32| -> R<usize> {
             let name = lib.class_name(c);
             g.by_name.get(name).copied().ok_or_else(|| {
@@ -819,7 +1281,43 @@ impl<'a> Gen<'a> {
                 )
             })
         };
-        let ty_of = |g: &Gen, t: TypeRef| -> R<Ty> {
+        // a lib-local class index (or instantiation) as a type, seen from
+        // class `ctx`'s code (its parameters)
+        fn class_ty(
+            g: &Gen,
+            lib: &Module,
+            c: u32,
+            ctx: usize,
+            class_of: &dyn Fn(&Gen, u32) -> R<usize>,
+            damaged: &dyn Fn(&str) -> Diag,
+        ) -> R<Ty> {
+            let n = lib.classes.len() + lib.import_classes.len();
+            if (c as usize) < n {
+                return Ok(Ty::Class(class_of(g, c)?));
+            }
+            let inst = lib.insts.get(c as usize - n).ok_or_else(|| damaged("a class index"))?;
+            if inst.class as usize >= n {
+                return Err(damaged("an instantiation"));
+            }
+            let gc = class_of(g, inst.class)?;
+            if g.classes[gc].tparams.len() != inst.args.len() {
+                return Err(damaged("an instantiation"));
+            }
+            let args = inst
+                .args
+                .iter()
+                .map(|&t| type_of(g, lib, t, ctx, class_of, damaged))
+                .collect::<R<Vec<_>>>()?;
+            Ok(g.inst_of(gc, args))
+        }
+        fn type_of(
+            g: &Gen,
+            lib: &Module,
+            t: TypeRef,
+            ctx: usize,
+            class_of: &dyn Fn(&Gen, u32) -> R<usize>,
+            damaged: &dyn Fn(&str) -> Diag,
+        ) -> R<Ty> {
             let mut ty = match t.kind {
                 Kind::Void => Ty::Void,
                 Kind::Int => Ty::Int,
@@ -828,27 +1326,38 @@ impl<'a> Gen<'a> {
                 Kind::Str => Ty::Str,
                 Kind::Char => Ty::Char,
                 Kind::Byte => Ty::Byte,
-                Kind::Ref => Ty::Class(class_of(g, t.class)?),
+                Kind::Ref => class_ty(g, lib, t.class, ctx, class_of, damaged)?,
                 Kind::Param => {
-                    return Err(Diag::new(
-                        at,
-                        format!("library `{pkg}` has generics, which the compiler doesn't take yet"),
-                    ));
+                    let p = g.classes[ctx]
+                        .tparams
+                        .get(t.class as usize)
+                        .ok_or_else(|| damaged("a type parameter"))?;
+                    Ty::Param(t.class as u8, p.is_ref)
                 }
             };
             for _ in 0..t.dims {
                 ty = g.array_of(ty);
             }
             Ok(ty)
-        };
+        }
         // classes are in base-first order (the loader checks it)
         for (i, c) in lib.classes.iter().enumerate() {
             let id = ids[i];
+            let ty_of = |g: &Gen, t: TypeRef| type_of(g, lib, t, id, &class_of, &damaged);
+            let mut base_ty = None;
             let base = if c.super_class == NONE {
                 None
             } else {
-                Some(class_of(self, c.super_class)?)
+                let t = class_ty(self, lib, c.super_class, id, &class_of, &damaged)?;
+                if matches!(t, Ty::Inst(_)) {
+                    base_ty = Some(t);
+                }
+                self.class_args(t).map(|x| x.0)
             };
+            for (k, p) in c.type_params.iter().enumerate() {
+                let bounds = p.bounds.iter().map(|&b| ty_of(self, b)).collect::<R<Vec<_>>>()?;
+                self.classes[id].tparams[k].bounds = bounds;
+            }
             let mut fields: Vec<FieldInfo> = match base {
                 Some(b) => self.classes[b]
                     .fields
@@ -869,11 +1378,12 @@ impl<'a> Gen<'a> {
                     event: f.flags & field_flags::EVENT != 0,
                 });
             }
-            let interfaces = c
+            let iface_tys = c
                 .interfaces
                 .iter()
-                .map(|&i| class_of(self, i))
+                .map(|&i| class_ty(self, lib, i, id, &class_of, &damaged))
                 .collect::<R<Vec<_>>>()?;
+            let interfaces = iface_tys.iter().map(|&t| self.class_args(t).unwrap().0).collect();
             let mut consts = HashMap::new();
             for k in &c.consts {
                 let damaged = || {
@@ -907,12 +1417,19 @@ impl<'a> Gen<'a> {
                 );
             }
             self.classes[id].base = base;
+            self.classes[id].base_ty = base_ty;
             self.classes[id].fields = fields;
             self.classes[id].interfaces = interfaces;
+            self.classes[id].iface_tys = iface_tys;
             self.classes[id].consts = consts;
         }
         for m in &lib.methods {
-            let class = ids[m.class as usize];
+            let class = *ids.get(m.class as usize).ok_or_else(|| damaged("a method's class"))?;
+            if !m.type_params.is_empty() {
+                // generic methods: not yet (docs/generics.md, step 3)
+                continue;
+            }
+            let ty_of = |g: &Gen, t: TypeRef| type_of(g, lib, t, class, &class_of, &damaged);
             let is_static = m.is(flags::STATIC);
             let skip = !is_static as usize;
             let params = m
@@ -966,6 +1483,7 @@ impl<'a> Gen<'a> {
                 is_abstract: m.is(flags::ABSTRACT),
                 pos: at,
                 own: None,
+                via: None,
             });
         }
         Ok(())
@@ -1004,15 +1522,64 @@ impl<'a> Gen<'a> {
                 is_delegate: decl.is_delegate,
                 lib: None,
                 consts: HashMap::new(),
+                tparams: decl
+                    .type_params
+                    .iter()
+                    .map(|p| TParam {
+                        name: p.name.clone(),
+                        class: p.class,
+                        bounds: vec![],
+                        is_ref: p.class || !p.bounds.is_empty(),
+                    })
+                    .collect(),
+                base_ty: None,
+                iface_tys: vec![],
             });
+            if decl.type_params.len() > PARAM_METHOD as usize {
+                return Err(Diag::new(decl.pos, "too many type parameters"));
+            }
         }
-        // bases, resolved in each class's scope: a class's base class comes
-        // first, the rest are interfaces
+        // type parameters' bounds, then bases, resolved in each class's
+        // scope: a class's base class comes first, the rest are interfaces
         for d in 0..self.decls.len() {
             let (decl, scope) = self.decls[d];
             self.scope = scope;
-            for (k, b) in decl.bases.iter().enumerate() {
-                let bc = self.resolve_class(b, decl.pos)?;
+            self.cur = Some(first + d);
+            for (k, p) in decl.type_params.iter().enumerate() {
+                if self.lookup_class(&p.name).ok().flatten().is_some() {
+                    return Err(Diag::new(
+                        p.pos,
+                        format!("type parameter `{}` has a class's name", p.name),
+                    ));
+                }
+                for (j, b) in p.bounds.iter().enumerate() {
+                    let t = self.resolve(b, p.pos)?;
+                    let Some((bc, _)) = self.class_args(t) else {
+                        return Err(Diag::new(
+                            p.pos,
+                            format!("`{}` is a class or an interface `{}` must be: not `{}`", p.name, p.name, self.ty_name(t)),
+                        ));
+                    };
+                    if j > 0 && !self.classes[bc].is_interface {
+                        return Err(Diag::new(
+                            p.pos,
+                            format!("`where {}`: a class first, then interfaces", p.name),
+                        ));
+                    }
+                    self.classes[first + d].tparams[k].bounds.push(t);
+                }
+            }
+        }
+        for d in 0..self.decls.len() {
+            let (decl, scope) = self.decls[d];
+            self.scope = scope;
+            self.cur = Some(first + d);
+            for (k, bt) in decl.bases.iter().enumerate() {
+                let t = self.resolve(bt, decl.pos)?;
+                let b = self.ty_name(t);
+                let Some((bc, _)) = self.class_args(t) else {
+                    return Err(Diag::new(decl.pos, format!("`{b}` can't be a base")));
+                };
                 if !self.classes[bc].is_interface {
                     if decl.is_interface {
                         return Err(Diag::new(
@@ -1027,10 +1594,14 @@ impl<'a> Gen<'a> {
                         ));
                     }
                     self.classes[first + d].base = Some(bc);
+                    if matches!(t, Ty::Inst(_)) {
+                        self.classes[first + d].base_ty = Some(t);
+                    }
                 } else if self.classes[first + d].interfaces.contains(&bc) {
-                    return Err(Diag::new(decl.pos, format!("`{b}` is listed twice")));
+                    return Err(Diag::new(decl.pos, format!("`{}` is listed twice", self.classes[bc].name)));
                 } else {
                     self.classes[first + d].interfaces.push(bc);
+                    self.classes[first + d].iface_tys.push(t);
                 }
             }
             // every delegate type derives from `Ferrite.Delegate` (its
@@ -1082,6 +1653,7 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+        self.check_pending()?;
         for (k, &d) in order.iter().enumerate() {
             self.classes[first + d].own = Some(k as u32);
             self.own_classes.push(first + d);
@@ -1090,6 +1662,7 @@ impl<'a> Gen<'a> {
             let (decl, scope) = self.decls[d];
             self.scope = scope;
             let c = first + d;
+            self.cur = Some(c);
             let base = self.classes[c].base;
             let mut fields: Vec<FieldInfo> = match base {
                 Some(b) => self.classes[b]
@@ -1161,6 +1734,7 @@ impl<'a> Gen<'a> {
             let (decl, scope) = self.decls[d];
             self.scope = scope;
             let c = first + d;
+            self.cur = Some(c);
             if !decl.is_interface {
                 self.declare_ctor(d, c)?;
             }
@@ -1169,9 +1743,11 @@ impl<'a> Gen<'a> {
             }
         }
         for &c in &self.own_classes.clone() {
+            self.cur = Some(c);
             self.check_implemented(c)?;
             self.check_const_names(c)?;
         }
+        self.cur = None;
         if self.library {
             for &d in &order {
                 for f in &self.decls[d].0.fields {
@@ -1221,6 +1797,7 @@ impl<'a> Gen<'a> {
                 is_abstract: false,
                 pos,
                 own: None,
+                via: None,
             };
             let mi = self.add_own_method(d, None, ctor);
             self.classes[c].ctor = Some(mi);
@@ -1249,6 +1826,11 @@ impl<'a> Gen<'a> {
         if md.is_private && (md.is_virtual || md.is_override || md.is_abstract) {
             return err(format!(
                 "a private method can't be virtual, override or abstract: `{n}`"
+            ));
+        }
+        if md.is_extern && !self.classes[c].tparams.is_empty() {
+            return err(format!(
+                "`{n}`: a generic class has no extern methods (a native has one signature)"
             ));
         }
         if md.is_extern && md.is_abstract {
@@ -1286,10 +1868,13 @@ impl<'a> Gen<'a> {
             is_abstract,
             pos: m.pos,
             own: None,
+            via: None,
         };
         let inherited = self.classes[c].base.and_then(|b| self.lookup_method(b, n));
         match (inherited, md.is_override) {
             (Some(b), true) => {
+                let this = self.this_ty(c);
+                let b = self.through(b, this);
                 let bm = &self.methods[b];
                 if !bm.is_virtual {
                     return err(format!(
@@ -1337,16 +1922,21 @@ impl<'a> Gen<'a> {
     /// A concrete class implements every abstract and interface method; an
     /// implementation of an interface method is a public instance method with
     /// its signature.
-    fn check_implemented(&self, c: usize) -> R<()> {
-        let info = &self.classes[c];
-        if info.is_interface {
+    fn check_implemented(&mut self, c: usize) -> R<()> {
+        if self.classes[c].is_interface {
             return Ok(());
         }
-        let pos = self.decls[info.decl.unwrap()].0.pos;
+        let this = self.this_ty(c);
         for im in self.interface_methods(c) {
+            let im = self.through(im, this);
+            let found = self
+                .lookup_method(c, &self.methods[im].name)
+                .map(|m| self.through(m, this));
+            let info = &self.classes[c];
+            let pos = self.decls[info.decl.unwrap()].0.pos;
             let want = &self.methods[im];
             let iname = &self.classes[want.class].name;
-            match self.lookup_method(c, &want.name).map(|m| &self.methods[m]) {
+            match found.map(|m| &self.methods[m]) {
                 Some(m)
                     if !m.is_static
                         && !m.private
@@ -1378,6 +1968,8 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+        let info = &self.classes[c];
+        let pos = self.decls[info.decl.unwrap()].0.pos;
         if !info.is_abstract {
             let mut k = Some(c);
             while let Some(x) = k {
@@ -1871,6 +2463,7 @@ impl<'a> Gen<'a> {
             is_abstract: false,
             pos,
             own: Some(self.own_methods.len() as u32),
+            via: None,
         });
         self.own_methods.push(mi);
         let def_base = self.method_header(mi);
@@ -1899,7 +2492,7 @@ impl<'a> Gen<'a> {
             Lit::Bool(b) => *b as u32,
             Lit::Null => 0,
         };
-        let r = fx.temp(ty.is_ref(), pos)?;
+        let r = fx.temp(ty.rk(), pos)?;
         fx.emit_ri(op::CONST, r, word as i32);
         Ok(Val::temp(ty, r))
     }
@@ -1926,7 +2519,7 @@ impl<'a> Gen<'a> {
         self.const_load(fx, ty, &v, pos)
     }
 
-    fn params(&self, ps: &[Param]) -> R<Vec<Ty>> {
+    fn params(&mut self, ps: &[Param]) -> R<Vec<Ty>> {
         let mut out = vec![];
         for (i, p) in ps.iter().enumerate() {
             if ps[..i].iter().any(|q| q.name == p.name) {
@@ -1998,9 +2591,11 @@ impl<'a> Gen<'a> {
     fn class_def(&mut self, c: usize) -> ClassDef {
         let name = self.classes[c].name.clone();
         let name = self.intern(&name);
-        let super_class = match self.classes[c].base {
-            Some(b) => self.class_local(b),
-            None => NONE,
+        self.cur = Some(c);
+        let super_class = match (self.classes[c].base_ty, self.classes[c].base) {
+            (Some(t), _) => self.class_ref(t),
+            (None, Some(b)) => self.class_local(b),
+            (None, None) => NONE,
         };
         let own: Vec<(String, Ty, u8)> = self.classes[c]
             .fields
@@ -2046,8 +2641,22 @@ impl<'a> Gen<'a> {
                 }
             })
             .collect();
-        let ifaces = self.classes[c].interfaces.clone();
-        let interfaces = ifaces.into_iter().map(|i| self.class_local(i)).collect();
+        let ifaces = self.supers(c);
+        let skip = self.classes[c].base.is_some() as usize;
+        let interfaces = ifaces[skip..].iter().map(|&t| self.class_ref(t)).collect();
+        let tparams: Vec<(bool, Vec<Ty>)> = self.classes[c]
+            .tparams
+            .iter()
+            .map(|p| (p.class, p.bounds.clone()))
+            .collect();
+        let type_params = tparams
+            .into_iter()
+            .map(|(class, bounds)| TypeParam {
+                flags: if class { param_flags::CLASS } else { 0 },
+                bounds: bounds.into_iter().map(|b| self.type_ref(b)).collect(),
+            })
+            .collect();
+        self.cur = None;
         let info = &self.classes[c];
         let flags = if info.is_interface {
             class_flags::INTERFACE
@@ -2069,7 +2678,7 @@ impl<'a> Gen<'a> {
             interfaces,
             fields,
             consts,
-            type_params: vec![],
+            type_params,
         }
     }
 
@@ -2124,7 +2733,8 @@ impl<'a> Gen<'a> {
             .collect();
         let mut params: Vec<TypeRef> = vec![];
         if !is_static {
-            params.push(self.type_ref(Ty::Class(class)));
+            let this = self.this_ty(class);
+            params.push(self.type_ref(this));
         }
         for t in param_tys {
             let r = self.type_ref(t);
@@ -2152,20 +2762,25 @@ impl<'a> Gen<'a> {
         if self.methods[mi].is_extern || self.methods[mi].is_abstract {
             let n = def_base.params.len();
             let mut refs = vec![0u8; n.div_ceil(8)];
+            let mut param_regs = vec![];
             for (i, t) in def_base.params.iter().enumerate() {
-                if t.is_ref() {
+                if t.kind == Kind::Param {
+                    param_regs.push((i as u8, t.class as u8));
+                } else if t.is_ref() {
                     refs[i / 8] |= 1 << (i % 8);
                 }
             }
             return Ok(MethodDef {
                 regs: n as u16,
                 ref_regs: refs,
+                param_regs,
                 ..def_base
             });
         }
         let (d, k) = self.sources[&mi];
         let (decl, scope) = self.decls[d];
         self.scope = scope;
+        self.cur = Some(class);
         let mut fx = Fx::new(class, is_static, ret);
         if !is_static {
             fx.alloc(true, Pos::default())?; // this = r0
@@ -2208,7 +2823,7 @@ impl<'a> Gen<'a> {
         let regs: Vec<u8> = param_decls
             .iter()
             .zip(&self.methods[mi].params)
-            .map(|(p, t)| fx.alloc(t.is_ref(), p.pos))
+            .map(|(p, t)| fx.alloc(t.rk(), p.pos))
             .collect::<R<_>>()?;
         fx.push_scope();
         for ((p, &t), r) in param_decls
@@ -2235,7 +2850,7 @@ impl<'a> Gen<'a> {
             return Err(Diag::new(pos, "not all code paths return a value"));
         } else if fx.needs_tail() {
             // only reachable by the verifier's eyes: keep code from running off the end
-            let r = fx.temp(ret.is_ref(), Pos::default())?;
+            let r = fx.temp(ret.rk(), Pos::default())?;
             fx.emit_ri(op::CONST, r, 0);
             fx.emit(&[op::RET, r]);
         }
@@ -2247,14 +2862,18 @@ impl<'a> Gen<'a> {
         fx.patch()?;
         let regs = fx.kinds.len();
         let mut ref_regs = vec![0u8; regs.div_ceil(8)];
-        for (r, &is_ref) in fx.kinds.iter().enumerate() {
-            if is_ref {
-                ref_regs[r / 8] |= 1 << (r % 8);
+        let mut param_regs = vec![];
+        for (r, &k) in fx.kinds.iter().enumerate() {
+            match k {
+                Rk::Ref => ref_regs[r / 8] |= 1 << (r % 8),
+                Rk::Param(p) => param_regs.push((r as u8, p)),
+                Rk::Prim => {}
             }
         }
         Ok(MethodDef {
             regs: regs as u16,
             ref_regs,
+            param_regs,
             code: fx.code,
             handlers: fx.handlers,
             ..def_base
@@ -2280,6 +2899,8 @@ impl<'a> Gen<'a> {
                 format!("base class `{}` has no constructor", self.classes[b].name),
             ));
         };
+        let this_ty = self.this_ty(fx.class);
+        let bc = self.through(bc, this_ty);
         if self.methods[bc].private {
             return Err(Diag::new(
                 pos,
@@ -2300,7 +2921,7 @@ impl<'a> Gen<'a> {
         let args = &given(&slots);
         let params = self.methods[bc].params.clone();
         let this = Val {
-            ty: Ty::Class(fx.class),
+            ty: this_ty,
             reg: 0,
             temp: false,
         };
@@ -2317,8 +2938,10 @@ impl<'a> Gen<'a> {
                     .iter()
                     .position(|f| f.name == fd.name)
                     .unwrap();
-                let fty = self.classes[class].fields[f].ty;
-                let fr = self.field_ref(class, &fd.name)?;
+                let _ = f;
+                let this = self.this_ty(class);
+                let (fty, cls, _) = self.field_in(this, &fd.name).unwrap();
+                let fr = self.field_ref_in(cls, &fd.name)?;
                 let v = self.expr_as(fx, init, fty)?;
                 fx.emit_rrf(op::PUTF, v.reg, 0, fr);
                 fx.release(v);
@@ -2491,6 +3114,7 @@ impl<'a> Gen<'a> {
             ));
             return Ok(());
         }
+        self.no_lambdas(fx.class, pos)?;
         let (env, class) = match fx.scopes.last().unwrap().env {
             Some(e) => e,
             None => {
@@ -2538,6 +3162,9 @@ impl<'a> Gen<'a> {
             is_delegate: false,
             lib: None,
             consts: HashMap::new(),
+            tparams: vec![],
+            base_ty: None,
+            iface_tys: vec![],
         });
         self.own_classes.push(id);
         id
@@ -2576,7 +3203,7 @@ impl<'a> Gen<'a> {
                         return Err(Diag::new(*pos, "a variable can't be `void`"));
                     }
                     (Some(t), Some(e)) => {
-                        let r = fx.alloc(t.is_ref(), *pos)?;
+                        let r = fx.alloc(t.rk(), *pos)?;
                         self.value_to(fx, e, r, t)?;
                         return self.bind_local(fx, name, t, r, *pos);
                     }
@@ -2586,7 +3213,7 @@ impl<'a> Gen<'a> {
                         if matches!(v.ty, Ty::Void | Ty::Null) {
                             return Err(Diag::new(*pos, "can't infer a type for `var` from this"));
                         }
-                        let r = fx.alloc(v.ty.is_ref(), *pos)?;
+                        let r = fx.alloc(v.ty.rk(), *pos)?;
                         fx.mov(r, v.reg);
                         fx.release(v);
                         return self.bind_local(fx, name, v.ty, r, *pos);
@@ -2594,7 +3221,7 @@ impl<'a> Gen<'a> {
                     (None, None) => return Err(Diag::new(*pos, "`var` needs an initializer")),
                 };
                 // declared without initializer: zero / null
-                let r = fx.alloc(ty.is_ref(), *pos)?;
+                let r = fx.alloc(ty.rk(), *pos)?;
                 fx.emit_ri(op::CONST, r, 0);
                 self.bind_local(fx, name, ty, r, *pos)?;
             }
@@ -2885,7 +3512,7 @@ impl<'a> Gen<'a> {
                 return Err(Diag::new(a.value.pos, "this has no value (`void`)"));
             }
             let (ty, r) = match out {
-                None => (va.ty, fx.temp(va.ty.is_ref(), pos)?),
+                None => (va.ty, fx.temp(va.ty.rk(), pos)?),
                 Some((t, r)) if self.assignable(va.ty, t) => (t, r),
                 Some((t, r)) if self.assignable(t, va.ty) => (va.ty, r),
                 Some((t, _)) => {
@@ -3056,8 +3683,8 @@ impl<'a> Gen<'a> {
         let (top, cont, test, end) = (fx.label(), fx.label(), fx.label(), fx.label());
         fx.jump(op::JMP, None, test);
         fx.bind(top);
-        let x = fx.alloc(var_ty.is_ref(), pos)?;
-        if var_ty.is_ref() != elem.is_ref() {
+        let x = fx.alloc(var_ty.rk(), pos)?;
+        if !elem.fits(var_ty.rk()) {
             return Err(Diag::new(
                 pos,
                 format!(
@@ -3196,7 +3823,7 @@ impl<'a> Gen<'a> {
     /// float).
     fn value_to(&mut self, fx: &mut Fx, e: &Expr, dst: u8, want: Ty) -> R<()> {
         let v = self.expr_as(fx, e, want)?;
-        if v.ty != Ty::Void && v.ty.is_ref() != fx.kinds[dst as usize] {
+        if v.ty != Ty::Void && !v.ty.fits(fx.kinds[dst as usize]) {
             self.expect_ty(v.ty, want, e.pos)?;
         }
         let got = self.val_to(fx, v, e, dst)?;
@@ -3208,7 +3835,7 @@ impl<'a> Gen<'a> {
         if v.ty == Ty::Void {
             return Err(Diag::new(e.pos, "this has no value (`void`)"));
         }
-        if v.ty.is_ref() != fx.kinds[dst as usize] {
+        if !v.ty.fits(fx.kinds[dst as usize]) {
             return Err(Diag::new(
                 e.pos,
                 format!("unexpected `{}` here", self.ty_name(v.ty)),
@@ -3271,7 +3898,7 @@ impl<'a> Gen<'a> {
                 self.expect_ty(x.ty, Ty::Int, i.pos)?;
                 fx.release(x);
                 fx.release(v);
-                let r = fx.temp(ty.is_ref(), pos)?;
+                let r = fx.temp(ty.rk(), pos)?;
                 fx.emit(&[code, r, v.reg, x.reg]);
                 Ok(Val::temp(ty, r))
             }
@@ -3299,15 +3926,17 @@ impl<'a> Gen<'a> {
                 };
                 fx.release(n);
                 let arr = fx.temp(true, pos)?;
-                let kind = match elem {
-                    Ty::Byte => 2,
-                    e => e.is_ref() as u8,
-                };
-                fx.emit(&[op::NEWARR, arr, n.reg, kind]);
+                match elem {
+                    // its kind by the argument's shape
+                    Ty::Param(p, _) => fx.emit(&[op::NEWARR_P, arr, n.reg, p]),
+                    Ty::Byte => fx.emit(&[op::NEWARR, arr, n.reg, 2]),
+                    e => fx.emit(&[op::NEWARR, arr, n.reg, e.is_ref() as u8]),
+                }
                 if let Some(items) = init {
                     let idx = fx.temp(false, pos)?;
                     for (k, item) in items.iter().enumerate() {
                         let v = self.expr_as(fx, item, elem)?;
+                        let v = self.in_kind(fx, v, elem, item.pos)?;
                         fx.emit_ri(op::CONST, idx, k as i32);
                         fx.emit(&[put_op(elem), v.reg, arr, idx]);
                         fx.release(v);
@@ -3330,7 +3959,7 @@ impl<'a> Gen<'a> {
                 if fx.is_static {
                     return Err(Diag::new(pos, "no `this` in a static method"));
                 }
-                Ok(Val::fixed(Ty::Class(fx.class), fx.this_reg))
+                Ok(Val::fixed(self.this_ty(fx.class), fx.this_reg))
             }
             ExprKind::Name(n) => {
                 if let Some(l) = fx.find(n)
@@ -3356,8 +3985,25 @@ impl<'a> Gen<'a> {
                 self.field_read(fx, o, name, pos)
             }
             ExprKind::Call(callee, args) => self.call(fx, callee, args, pos),
-            ExprKind::New(cn, args) => {
-                let c = self.resolve_class(cn, pos)?;
+            ExprKind::Default(t) => {
+                let ty = self.resolve(t, pos)?;
+                if ty == Ty::Void {
+                    return Err(Diag::new(pos, "`void` has no value"));
+                }
+                // the zero word: 0, false, 0.0, null in every shape
+                let r = fx.temp(ty.rk(), pos)?;
+                fx.emit_ri(op::CONST, r, 0);
+                Ok(Val::temp(ty, r))
+            }
+            ExprKind::New(t, args) => {
+                let ty = self.resolve(t, pos)?;
+                let Some((c, _)) = self.class_args(ty) else {
+                    return Err(Diag::new(
+                        pos,
+                        format!("`new {}(...)`: not a class", self.ty_name(ty)),
+                    ));
+                };
+                let cn = self.ty_name(ty);
                 if self.classes[c].is_abstract {
                     let what = if self.classes[c].is_interface {
                         "an interface"
@@ -3372,6 +4018,7 @@ impl<'a> Gen<'a> {
                 let Some(ctor) = self.classes[c].ctor else {
                     return Err(Diag::new(pos, format!("`{cn}` has no constructor")));
                 };
+                let ctor = self.through(ctor, ty);
                 if self.methods[ctor].private && fx.class != c {
                     return Err(Diag::new(pos, format!("`{cn}`'s constructor is private")));
                 }
@@ -3380,7 +4027,7 @@ impl<'a> Gen<'a> {
                 let args = &given(&slots);
                 let params = self.methods[ctor].params.clone();
                 let vals = self.arg_vals(fx, None, args, &params)?;
-                let (class_op, ctor_op) = (self.class_operand(c, pos)?, self.method_local(ctor)?);
+                let (class_op, ctor_op) = (self.class_ref_operand(ty, pos)?, self.method_local(ctor)?);
                 let r = fx.temp(true, pos)?;
                 fx.emit_rc(op::NEW, r, class_op);
                 let new_at = fx.last;
@@ -3392,7 +4039,7 @@ impl<'a> Gen<'a> {
                 for &v in vals.iter().rev() {
                     fx.release(v);
                 }
-                Ok(Val::temp(Ty::Class(c), r))
+                Ok(Val::temp(ty, r))
             }
             ExprKind::Binary(op_, a, b) => self.binary(fx, *op_, a, b, pos),
             ExprKind::Unary(u, a) => {
@@ -3423,7 +4070,7 @@ impl<'a> Gen<'a> {
                 if va.ty == Ty::Void {
                     return Err(Diag::new(a.pos, "this has no value (`void`)"));
                 }
-                let r = fx.temp(va.ty.is_ref(), pos)?;
+                let r = fx.temp(va.ty.rk(), pos)?;
                 fx.mov(r, va.reg);
                 fx.release(va);
                 fx.jump(op::JMP, None, end);
@@ -3525,6 +4172,7 @@ impl<'a> Gen<'a> {
             ExprKind::Is(a, t) | ExprKind::As(a, t) => {
                 let is = matches!(e.kind, ExprKind::Is(..));
                 let target = self.resolve(t, pos)?;
+                self.no_test(target, pos)?;
                 let Ty::Class(tc) = target else {
                     return Err(Diag::new(
                         pos,
@@ -3580,6 +4228,7 @@ impl<'a> Gen<'a> {
                     // an upcast or no conversion: only the static type changes
                     return Ok(Val { ty: target, ..v });
                 }
+                self.no_test(target, pos)?;
                 let Ty::Class(tc) = target else {
                     return Err(Diag::new(
                         pos,
@@ -3600,17 +4249,33 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// A test at run time for a type parameter or a generic class's
+    /// instantiation can't be made: a reference argument isn't kept.
+    fn no_test(&self, t: Ty, pos: Pos) -> R<()> {
+        if matches!(t, Ty::Param(..) | Ty::Inst(_)) {
+            return Err(Diag::new(
+                pos,
+                format!(
+                    "a `{}` can't be told at run time (a generic class's reference arguments aren't kept)",
+                    self.ty_name(t)
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Could a `from` be a `to` at run time? Classes must be related (one a
     /// base of the other); an interface may be implemented by a subclass.
     fn check_convertible(&self, from: Ty, to: Ty, pos: Pos) -> R<()> {
+        let related = |a: usize, b: usize| {
+            self.classes[a].is_interface
+                || self.classes[b].is_interface
+                || self.is_subclass(a, b)
+                || self.is_subclass(b, a)
+        };
         let ok = match (from, to) {
             (Ty::Null, Ty::Class(_)) => true,
-            (Ty::Class(a), Ty::Class(b)) => {
-                self.classes[a].is_interface
-                    || self.classes[b].is_interface
-                    || self.is_subclass(a, b)
-                    || self.is_subclass(b, a)
-            }
+            (_, Ty::Class(b)) => self.classes_of(from).into_iter().any(|a| related(a, b)),
             _ => false,
         };
         if ok {
@@ -3633,13 +4298,14 @@ impl<'a> Gen<'a> {
 
     /// Field `name` of class `c` as seen from the current method: its type
     /// and field-ref operand.
-    fn field_of(&mut self, fx: &Fx, c: usize, name: &str, pos: Pos) -> R<(Ty, u16)> {
-        let Some(f) = self.classes[c].fields.iter().find(|f| f.name == name) else {
+    fn field_of(&mut self, fx: &Fx, recv: Ty, name: &str, pos: Pos) -> R<(Ty, u16)> {
+        let Some((ty, class, owner)) = self.field_in(recv, name) else {
             return Err(Diag::new(
                 pos,
-                format!("`{}` has no field `{name}`", self.classes[c].name),
+                format!("`{}` has no field `{name}`", self.ty_name(recv)),
             ));
         };
+        let f = self.classes[owner].fields.iter().find(|f| f.name == name).unwrap();
         if f.private && f.owner != fx.class {
             return Err(Diag::new(pos, format!("field `{name}` is private")));
         }
@@ -3652,8 +4318,7 @@ impl<'a> Gen<'a> {
                 ),
             ));
         }
-        let (ty, owner) = (f.ty, f.owner);
-        Ok((ty, self.field_ref(owner, name)?))
+        Ok((ty, self.field_ref_in(class, name)?))
     }
 
     /// A bare name that isn't a local: a field of `this`.
@@ -3667,7 +4332,8 @@ impl<'a> Gen<'a> {
                 format!("field `{n}` used in a static method"),
             ));
         }
-        self.field_of(fx, fx.class, n, pos)
+        let this = self.this_ty(fx.class);
+        self.field_of(fx, this, n, pos)
     }
 
     /// Evaluate arguments into a fresh block of registers (the receiver slot
@@ -3778,12 +4444,14 @@ impl<'a> Gen<'a> {
                 if self.methods[mi].is_abstract {
                     return Err(Diag::new(pos, format!("`base.{n}` is abstract")));
                 }
-                (mi, Recv::Base)
+                let this = self.this_ty(fx.class);
+                (self.through(mi, this), Recv::Base)
             }
             ExprKind::Name(n)
                 if fx.find(n).is_none() && self.lookup_method(fx.class, n).is_some() =>
             {
-                let Some(mi) = self.lookup_method(fx.class, n) else {
+                let this = self.this_ty(fx.class);
+                let Some(mi) = self.method_in(this, n) else {
                     return Err(Diag::new(pos, format!("unknown method `{n}`")));
                 };
                 let recv = if self.methods[mi].is_static {
@@ -3795,6 +4463,7 @@ impl<'a> Gen<'a> {
             }
             ExprKind::Field(obj, n) => {
                 if let Some(c) = self.static_class(fx, obj)? {
+                    self.no_args(c, pos)?;
                     let Some(mi) = self.lookup_method(c, n) else {
                         return Err(Diag::new(
                             pos,
@@ -3831,22 +4500,27 @@ impl<'a> Gen<'a> {
                     unreachable!()
                 };
                 let o = self.expr(fx, obj)?;
+                if n == "GetHashCode"
+                    && args.is_empty()
+                    && (self.prim_name(o.ty).is_some() || matches!(o.ty, Ty::Array(_) | Ty::Param(..)))
+                {
+                    return self.hash_code(fx, o, pos);
+                }
                 if let Some(name) = self.prim_name(o.ty) {
                     return self.prim_call(fx, o, name, n, args, pos);
                 }
-                let method = match o.ty {
-                    Ty::Class(c) => self.lookup_method(c, n),
-                    _ => None,
-                };
-                let Some(mi) = method else {
+                if n == "GetHashCode" && args.is_empty() && self.method_in(o.ty, n).is_none() {
+                    return self.hash_code(fx, o, pos);
+                }
+                let Some(mi) = self.method_in(o.ty, n) else {
                     // a field / property holding a delegate
-                    let Ty::Class(c) = o.ty else {
+                    let Some(&c) = self.classes_of(o.ty).first() else {
                         return Err(Diag::new(
                             pos,
                             format!("`{}` has no methods", self.ty_name(o.ty)),
                         ));
                     };
-                    if !self.has_field(c, n) && self.property(c, n).is_none() {
+                    if self.field_in(o.ty, n).is_none() && self.prop_in(o.ty, n).is_none() {
                         return Err(Diag::new(
                             pos,
                             format!("`{}` has no method `{n}`", self.classes[c].name),
@@ -3877,9 +4551,9 @@ impl<'a> Gen<'a> {
                         ),
                     ));
                 }
-                (mi, Some(Val::fixed(Ty::Class(fx.class), fx.this_reg)))
+                (mi, Some(Val::fixed(self.this_ty(fx.class), fx.this_reg)))
             }
-            Recv::Base => (mi, Some(Val::fixed(Ty::Class(fx.class), fx.this_reg))),
+            Recv::Base => (mi, Some(Val::fixed(self.this_ty(fx.class), fx.this_reg))),
             Recv::Static => (mi, None),
             Recv::Delegate(f) => (self.delegate_target(&f, pos)?, Some(f)),
         };
@@ -3893,6 +4567,58 @@ impl<'a> Gen<'a> {
             return Err(Diag::new(pos, "constructors are called with `new`"));
         }
         self.finish_call(fx, mi, recv_val, args, matches!(recv, Recv::Base), pos)
+    }
+
+    /// `x.GetHashCode()` where `x`'s class has none: by its type (a type
+    /// parameter's by its argument's shape).
+    fn hash_code(&mut self, fx: &mut Fx, o: Val, pos: Pos) -> R<Val> {
+        let (code, k) = match o.ty {
+            Ty::Param(p, _) => (op::HASH_P, p),
+            Ty::Int | Ty::Bool | Ty::Char | Ty::Byte => (op::HASH, op::hash::WORD),
+            Ty::Float => (op::HASH, op::hash::FLOAT),
+            Ty::Str => (op::HASH, op::hash::STR),
+            Ty::Class(_) | Ty::Inst(_) | Ty::Array(_) => (op::HASH, op::hash::HANDLE),
+            t => {
+                return Err(Diag::new(
+                    pos,
+                    format!("a `{}` has no hash code", self.ty_name(t)),
+                ));
+            }
+        };
+        fx.release(o);
+        let r = fx.temp(false, pos)?;
+        fx.emit(&[code, r, o.reg, k]);
+        Ok(Val::temp(Ty::Int, r))
+    }
+
+    /// Lambdas and method groups (and what they capture) aren't made in
+    /// or of a generic class yet (docs/generics.md, step 3).
+    fn no_lambdas(&self, c: usize, pos: Pos) -> R<()> {
+        if self.classes[c].tparams.is_empty() {
+            return Ok(());
+        }
+        Err(Diag::new(
+            pos,
+            format!(
+                "not yet: a lambda or a method group in or of generic class `{}`",
+                self.classes[c].name
+            ),
+        ))
+    }
+
+    /// Class `c` named alone (`C.M()`): not a generic one.
+    fn no_args(&self, c: usize, pos: Pos) -> R<()> {
+        let n = self.classes[c].tparams.len();
+        if n > 0 {
+            return Err(Diag::new(
+                pos,
+                format!(
+                    "`{}` takes {n} type argument(s) (a static member of a generic class is reached from its own code only, for now)",
+                    self.classes[c].name
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// The framework class holding a primitive type's methods.
@@ -3980,7 +4706,7 @@ impl<'a> Gen<'a> {
                 temp: false,
             });
         }
-        let r = fx.temp(ret.is_ref(), pos)?;
+        let r = fx.temp(ret.rk(), pos)?;
         fx.call_dst(r);
         Ok(Val::temp(ret, r))
     }
@@ -4270,8 +4996,25 @@ impl<'a> Gen<'a> {
             fx.emit(&[code, r, fa.reg, fb.reg]);
             return Ok(Val::temp(ty, r));
         }
+        if eq
+            && let (Ty::Param(p, _), Ty::Param(q, _)) = (va.ty, vb.ty)
+        {
+            if p != q {
+                return Err(mismatch(self));
+            }
+            // as `==` is for the argument's type: the loader's choice by
+            // its shape (from `b`'s register)
+            fx.release(vb);
+            fx.release(va);
+            let r = fx.temp(false, pos)?;
+            fx.emit(&[op::EQ_P, r, va.reg, vb.reg]);
+            if o == BinOp::Ne {
+                fx.emit(&[op::NOT, r, r]);
+            }
+            return Ok(Val::temp(Ty::Bool, r));
+        }
         let (code, ty) = if eq {
-            let ok = (va.ty == vb.ty && !matches!(va.ty, Ty::Void))
+            let ok = (va.ty == vb.ty && !matches!(va.ty, Ty::Void | Ty::Param(..)))
                 || (va.ty.is_ref()
                     && vb.ty.is_ref()
                     && (self.assignable(va.ty, vb.ty) || self.assignable(vb.ty, va.ty)));
@@ -4329,10 +5072,11 @@ impl<'a> Gen<'a> {
                 }
                 if self.has_field(fx.class, n) {
                     let (ty, slot) = self.this_field(fx, n, target.pos)?;
-                    let obj = Val::fixed(Ty::Class(fx.class), fx.this_reg);
+                    let obj = Val::fixed(self.this_ty(fx.class), fx.this_reg);
                     return Ok(Place::Field { obj, ty, slot });
                 }
-                let Some((get, set, ty)) = self.property(fx.class, n) else {
+                let this = self.this_ty(fx.class);
+                let Some((get, set, ty)) = self.prop_in(this, n) else {
                     return Err(Diag::new(target.pos, format!("unknown name `{n}`")));
                 };
                 let is_static = self.methods[get.or(set).unwrap()].is_static;
@@ -4342,7 +5086,7 @@ impl<'a> Gen<'a> {
                         format!("property `{n}` used in a static method"),
                     ));
                 }
-                let recv = (!is_static).then_some(Val::fixed(Ty::Class(fx.class), fx.this_reg));
+                let recv = (!is_static).then_some(Val::fixed(self.this_ty(fx.class), fx.this_reg));
                 Ok(Place::Prop {
                     recv,
                     get,
@@ -4353,7 +5097,16 @@ impl<'a> Gen<'a> {
             }
             ExprKind::Field(obj, n) if matches!(obj.kind, ExprKind::Base) => {
                 let base = self.classes[fx.class].base.filter(|_| !fx.is_static);
-                let prop = base.and_then(|b| self.property(b, n));
+                let this = self.this_ty(fx.class);
+                let prop = base.and_then(|b| self.property(b, n)).map(|(g, s, _)| {
+                    let g = g.map(|m| self.through(m, this));
+                    let s = s.map(|m| self.through(m, this));
+                    let t = match (g, s) {
+                        (Some(g), _) => self.methods[g].ret,
+                        (None, s) => self.methods[s.unwrap()].params[0],
+                    };
+                    (g, s, t)
+                });
                 let Some((get, set, ty)) =
                     prop.filter(|p| !self.methods[p.0.or(p.1).unwrap()].is_static)
                 else {
@@ -4369,7 +5122,7 @@ impl<'a> Gen<'a> {
                 {
                     return Err(Diag::new(target.pos, format!("`base.{n}` is abstract")));
                 }
-                let recv = Some(Val::fixed(Ty::Class(fx.class), fx.this_reg));
+                let recv = Some(Val::fixed(self.this_ty(fx.class), fx.this_reg));
                 Ok(Place::Prop {
                     recv,
                     get,
@@ -4380,6 +5133,7 @@ impl<'a> Gen<'a> {
             }
             ExprKind::Field(obj, n) => {
                 if let Some(c) = self.static_class(fx, obj)? {
+                    self.no_args(c, target.pos)?;
                     if self.const_owner(c, n).is_some() {
                         return Err(Diag::new(
                             target.pos,
@@ -4475,7 +5229,7 @@ impl<'a> Gen<'a> {
                                 format!("instance method `{n}` used in a static method"),
                             ));
                         } else {
-                            Some(Val::fixed(Ty::Class(fx.class), fx.this_reg))
+                            Some(Val::fixed(self.this_ty(fx.class), fx.this_reg))
                         };
                         return self.method_group(fx, d, m, target, e.pos);
                     }
@@ -4541,6 +5295,7 @@ impl<'a> Gen<'a> {
     /// A lambda as a delegate `d`: a class deriving from `d` whose `Invoke`
     /// is the body, holding `this` and the environments in scope.
     fn lambda(&mut self, fx: &mut Fx, lam: &Lambda, d: usize, pos: Pos) -> R<Val> {
+        self.no_lambdas(fx.class, pos)?;
         let inv = self.invoke_of(d);
         let (pt, rt) = (self.methods[inv].params.clone(), self.methods[inv].ret);
         if lam.params.len() != pt.len() {
@@ -4613,6 +5368,7 @@ impl<'a> Gen<'a> {
             is_abstract: false,
             pos,
             own: Some(self.own_methods.len() as u32),
+            via: None,
         });
         self.own_methods.push(mi);
         self.classes[lc].methods.insert(name.into(), mi);
@@ -4635,7 +5391,7 @@ impl<'a> Gen<'a> {
         fx.alloc(true, pos)?; // r0: the lambda object
         let regs: Vec<u8> = pt
             .iter()
-            .map(|t| fx.alloc(t.is_ref(), pos))
+            .map(|t| fx.alloc(t.rk(), pos))
             .collect::<R<_>>()?;
         if !outer.is_static {
             let r = fx.alloc(true, pos)?;
@@ -4700,6 +5456,8 @@ impl<'a> Gen<'a> {
         target: Option<Val>,
         pos: Pos,
     ) -> R<Val> {
+        self.no_lambdas(fx.class, pos)?;
+        self.no_lambdas(self.methods[m].class, pos)?;
         let inv = self.invoke_of(d);
         let (pt, rt) = (self.methods[inv].params.clone(), self.methods[inv].ret);
         if self.methods[m].params != pt || self.methods[m].ret != rt {
@@ -4747,7 +5505,7 @@ impl<'a> Gen<'a> {
         ix.alloc(true, pos)?;
         let regs: Vec<u8> = pt
             .iter()
-            .map(|t| ix.alloc(t.is_ref(), pos))
+            .map(|t| ix.alloc(t.rk(), pos))
             .collect::<R<_>>()?;
         let recv = if has_target {
             let r = ix.alloc(true, pos)?;
@@ -4815,7 +5573,7 @@ impl<'a> Gen<'a> {
         ix.alloc(true, pos)?; // r0: this
         let regs: Vec<u8> = pt
             .iter()
-            .map(|t| ix.alloc(t.is_ref(), pos))
+            .map(|t| ix.alloc(t.rk(), pos))
             .collect::<R<_>>()?;
         let list = ix.alloc(true, pos)?;
         let f = self.field_ref(base, "list")?;
@@ -4869,7 +5627,7 @@ impl<'a> Gen<'a> {
 
     /// Member `name` of evaluated object `o`: a field or an instance property.
     fn member_of(&mut self, fx: &mut Fx, o: Val, name: &str, pos: Pos) -> R<Place> {
-        let Ty::Class(c) = o.ty else {
+        let Some(&c) = self.classes_of(o.ty).first() else {
             let what = if matches!(o.ty, Ty::Array(_) | Ty::Str) && name == "Length" {
                 "`Length` is read-only".to_string()
             } else {
@@ -4877,11 +5635,11 @@ impl<'a> Gen<'a> {
             };
             return Err(Diag::new(pos, what));
         };
-        if self.has_field(c, name) {
-            let (ty, slot) = self.field_of(fx, c, name, pos)?;
+        if self.field_in(o.ty, name).is_some() {
+            let (ty, slot) = self.field_of(fx, o.ty, name, pos)?;
             return Ok(Place::Field { obj: o, ty, slot });
         }
-        match self.property(c, name) {
+        match self.prop_in(o.ty, name) {
             Some((get, set, ty)) if !self.methods[get.or(set).unwrap()].is_static => {
                 Ok(Place::Prop {
                     recv: Some(o),
@@ -5017,7 +5775,7 @@ impl<'a> Gen<'a> {
                 ),
             ));
         }
-        let r = fx.temp(va.ty.is_ref(), pos)?;
+        let r = fx.temp(va.ty.rk(), pos)?;
         fx.mov(r, va.reg);
         fx.release(va);
         let end = fx.label();
@@ -5052,12 +5810,12 @@ impl<'a> Gen<'a> {
         Ok(match *p {
             Place::Local(l) => Val::fixed(l.ty, l.reg),
             Place::Field { obj, ty, slot } => {
-                let r = fx.temp(ty.is_ref(), pos)?;
+                let r = fx.temp(ty.rk(), pos)?;
                 fx.emit_rrf(op::GETF, r, obj.reg, slot);
                 Val::temp(ty, r)
             }
             Place::Index { arr, idx, ty } => {
-                let r = fx.temp(ty.is_ref(), pos)?;
+                let r = fx.temp(ty.rk(), pos)?;
                 fx.emit(&[get_op(ty), r, arr.reg, idx.reg]);
                 Val::temp(ty, r)
             }
@@ -5102,7 +5860,9 @@ impl<'a> Gen<'a> {
                 fx.release(obj);
             }
             Place::Index { arr, idx, ty } => {
-                fx.emit(&[put_op(ty), reg, arr.reg, idx.reg]);
+                let v = self.in_kind(fx, Val::fixed(ty, reg), ty, pos)?;
+                fx.emit(&[put_op(ty), v.reg, arr.reg, idx.reg]);
+                fx.release(v);
                 fx.release(idx);
                 fx.release(arr);
             }
@@ -5537,10 +6297,10 @@ struct Fx {
     is_static: bool,
     ret: Ty,
     code: Vec<u8>,
-    /// per register: holds references
-    kinds: Vec<bool>,
-    free_prim: Vec<u8>,
-    free_ref: Vec<u8>,
+    /// per register: its kind
+    kinds: Vec<Rk>,
+    /// freed registers, by kind
+    free: Vec<(Rk, u8)>,
     scopes: Vec<ScopeFrame>,
     loops: Vec<Loop>,
     /// the `try`s around the code, innermost last
@@ -5574,8 +6334,7 @@ impl Fx {
             ret,
             code: vec![],
             kinds: vec![],
-            free_prim: vec![],
-            free_ref: vec![],
+            free: vec![],
             scopes: vec![],
             loops: vec![],
             trys: vec![],
@@ -5625,37 +6384,29 @@ impl Fx {
         }
     }
 
-    fn new_reg(&mut self, is_ref: bool, pos: Pos) -> R<u8> {
+    fn new_reg(&mut self, k: Rk, pos: Pos) -> R<u8> {
         if self.kinds.len() >= MAX_REGS {
             return Err(Diag::new(pos, "method too large (over 256 registers)"));
         }
-        self.kinds.push(is_ref);
+        self.kinds.push(k);
         Ok((self.kinds.len() - 1) as u8)
     }
 
     /// A register of the given kind (a freed one if any).
-    fn alloc(&mut self, is_ref: bool, pos: Pos) -> R<u8> {
-        let pool = if is_ref {
-            &mut self.free_ref
-        } else {
-            &mut self.free_prim
-        };
-        match pool.pop() {
-            Some(r) => Ok(r),
-            None => self.new_reg(is_ref, pos),
+    fn alloc(&mut self, k: impl Into<Rk>, pos: Pos) -> R<u8> {
+        let k = k.into();
+        match self.free.iter().rposition(|&(fk, _)| fk == k) {
+            Some(i) => Ok(self.free.remove(i).1),
+            None => self.new_reg(k, pos),
         }
     }
 
-    fn temp(&mut self, is_ref: bool, pos: Pos) -> R<u8> {
-        self.alloc(is_ref, pos)
+    fn temp(&mut self, k: impl Into<Rk>, pos: Pos) -> R<u8> {
+        self.alloc(k, pos)
     }
 
     fn free(&mut self, r: u8) {
-        if self.kinds[r as usize] {
-            self.free_ref.push(r);
-        } else {
-            self.free_prim.push(r);
-        }
+        self.free.push((self.kinds[r as usize], r));
     }
 
     fn release(&mut self, v: Val) {
@@ -5677,7 +6428,7 @@ impl Fx {
         if v.temp {
             return Ok(v);
         }
-        let r = self.temp(v.ty.is_ref(), pos)?;
+        let r = self.temp(v.ty.rk(), pos)?;
         self.mov(r, v.reg);
         Ok(Val::temp(v.ty, r))
     }
@@ -6107,6 +6858,7 @@ impl Capture {
             | ExprKind::Bool(_)
             | ExprKind::Null
             | ExprKind::This
+            | ExprKind::Default(_)
             | ExprKind::Base => {}
         }
     }
@@ -6126,12 +6878,23 @@ fn prim_class_name(name: &str) -> Option<&'static str> {
     })
 }
 
-/// The instruction reading an element of an array of `elem`s.
+/// The instruction reading an element of an array of `elem`s (of a type
+/// parameter's: the loader's choice by its argument's shape, from the
+/// destination's kind).
 fn get_op(elem: Ty) -> u8 {
-    if elem == Ty::Byte { op::BGET } else { op::AGET }
+    match elem {
+        Ty::Byte => op::BGET,
+        Ty::Param(..) => op::AGET_P,
+        _ => op::AGET,
+    }
 }
 
-/// The instruction writing an element of an array of `elem`s.
+/// The instruction writing an element of an array of `elem`s (a type
+/// parameter's: by the value's register's kind).
 fn put_op(elem: Ty) -> u8 {
-    if elem == Ty::Byte { op::BPUT } else { op::APUT }
+    match elem {
+        Ty::Byte => op::BPUT,
+        Ty::Param(..) => op::APUT_P,
+        _ => op::APUT,
+    }
 }

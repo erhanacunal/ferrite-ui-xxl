@@ -1,7 +1,8 @@
 # Generics — design
 
-docs/language.md, "Not yet". Not built. This page is the design and the
-steps; progress goes at its end.
+docs/language.md, §9. Steps 1 and 2 built (generic classes and
+interfaces); this page is the design and the steps; progress goes at its
+end.
 
 ## What it is for
 
@@ -279,3 +280,19 @@ A design of its own once generics are in.
   arguments, too many, a primitive where `class` is asked, a placeholder
   outside a generic, a class its own superclass); a failed load takes
   its generics back. `hash` is `step`'s (the compiled code exits to it).
+- 2026-12-07, step 2: the compiler takes generic classes and interfaces
+  (`crates/cc`: the parser's type parameters, `where`, type arguments in
+  types and `new`, `>>` split where a list closes, `default(T)`;
+  codegen's `Ty::Param` / `Ty::Inst`, a member through the receiver's
+  arguments (`through`: a method of its own a generic class's member is
+  seen as, referred to by its instantiation; `field_in` / `prop_in`),
+  `as_class` for bases and assignability (invariant), the constraints
+  checked where an instantiation is written, a register's kind a third
+  one for a `T` (`Rk::Param`: the module's `param_regs`), the
+  placeholders for `T[]`, `==` on `T` and `GetHashCode()`; library
+  modules read with theirs). Lang tests `generics::generic_classes`,
+  `generic_class_forms`, `generic_bases_interfaces_and_constraints`,
+  `a_generic_library`, `generics_written_wrongly`, both ways and under
+  `qemu-arm`. Not yet: static members from outside their class
+  (`Bag<int>.M()`, with the expression-side `<` rule of step 3), lambdas
+  and method groups in or of a generic class.

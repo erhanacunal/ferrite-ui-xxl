@@ -7782,4 +7782,306 @@ mod generics {
         assert!(prog.generic_named("G.Box").is_some());
         assert!((nc..prog.classes.len()).any(|c| prog.classes[c].name == "G.Box<int>"));
     }
+
+    // --- written in the language (step 2: generic classes) ---
+
+    #[test]
+    fn generic_classes() {
+        let out = run("
+            class Box<T> {
+                private T value;
+                public Box(T value) { this.value = value; }
+                public T Get() { return value; }
+                public void Set(T v) { value = v; }
+                public bool Holds(T v) { return value == v; }
+                public bool Lacks(T v) { return value != v; }
+                public int Hash() { return value.GetHashCode(); }
+                public T Zero() { return default(T); }
+            }
+            class Bag<T> {
+                private T[] items = new T[2];
+                private int count;
+                public int Count { get { return count; } }
+                public void Add(T x) {
+                    if (count == items.Length) {
+                        T[] more = new T[count * 2];
+                        for (int i = 0; i < count; i++) { more[i] = items[i]; }
+                        items = more;
+                    }
+                    items[count++] = x;
+                }
+                public T At(int i) { return items[i]; }
+                public int IndexOf(T x) {
+                    for (int i = 0; i < count; i++) {
+                        if (items[i] == x) { return i; }
+                    }
+                    return -1;
+                }
+                public Box<T> First() { return new Box<T>(items[0]); }
+                public int Sum(Bag<int> other) { return other.At(0) + other.Count; }
+            }
+            class Point { public int x; public Point(int x) { this.x = x; } }
+            class Program {
+                void Main() {
+                    Box<int> a = new Box<int>(5);
+                    Debug.Print(a.Get());
+                    a.Set(7);
+                    Debug.Print(a.Get() + 1);
+                    Debug.Print(a.Holds(7) ? 1 : 0);
+                    Debug.Print(a.Lacks(7) ? 1 : 0);
+                    Box<string> s = new Box<string>(\"hi\");
+                    Debug.Print(s.Get().Length);
+                    string h = \"h\";
+                    Debug.Print(s.Holds(h + \"i\") ? 1 : 0);
+                    Box<Point> p = new Box<Point>(new Point(3));
+                    Debug.Print(p.Get().x);
+                    Debug.Print(p.Holds(new Point(3)) ? 1 : 0);
+                    Debug.Print(p.Holds(p.Get()) ? 1 : 0);
+                    Box<float> f = new Box<float>(1.5);
+                    Debug.Print((int)(f.Get() * 2));
+                    Debug.Print(f.Zero() == 0.0 ? 1 : 0);
+                    Bag<byte> b = new Bag<byte>();
+                    b.Add(1);
+                    b.Add(200);
+                    b.Add(3);
+                    Debug.Print(b.Count);
+                    Debug.Print(b.At(1));
+                    Debug.Print(b.IndexOf(3));
+                    Bag<string> names = new Bag<string>();
+                    names.Add(\"a\");
+                    names.Add(\"b\");
+                    names.Add(\"c\");
+                    Debug.Print(names.IndexOf(\"c\"));
+                    Debug.Print(names.First().Get().Length);
+                    Debug.Print(a.Hash());
+                    Debug.Print(s.Zero() == null ? 1 : 0);
+                    Debug.Print(p.Zero() == null ? 1 : 0);
+                    Bag<int> ints = new Bag<int>();
+                    ints.Add(40);
+                    Debug.Print(names.Sum(ints));
+                    Box<Box<int>> bb = new Box<Box<int>>(a);
+                    Debug.Print(bb.Get().Get());
+                    Box<int[]> arr = new Box<int[]>(new int[] { 4, 5 });
+                    Debug.Print(arr.Get()[1]);
+                }
+            }");
+        assert_eq!(out, vec![5, 8, 1, 0, 2, 1, 3, 0, 1, 3, 1, 3, 200, 2, 2, 1, 7, 1, 1, 41, 7, 5]);
+    }
+
+    #[test]
+    fn generic_class_forms() {
+        // auto-properties, `??` and `?:` on a `T`, `foreach` over a `T[]`,
+        // a static method and a const of a generic class, hash codes
+        let out = run("
+            class Box<T> where T : class {
+                public T Value { get; set; }
+                public T Or(T other) { return Value ?? other; }
+                public T Pick(bool a, T b) { return a ? Value : b; }
+            }
+            class Seq<T> {
+                T[] items;
+                public Seq(T[] items) { this.items = items; }
+                public static int Twice(int n) { return n * 2; }
+                public int Count() {
+                    int n = 0;
+                    foreach (T x in items) { n++; }
+                    return Twice(n);
+                }
+                public T Last() { T last = default(T); foreach (var x in items) { last = x; } return last; }
+                public bool Has(T y) { foreach (T x in items) { if (x == y) return true; } return false; }
+                public const int K = 3;
+            }
+            class Program {
+                void Main() {
+                    Box<string> b = new Box<string>();
+                    Debug.Print(b.Or(\"abc\").Length);
+                    b.Value = \"z\";
+                    Debug.Print(b.Or(\"abc\").Length);
+                    Debug.Print(b.Pick(false, \"four\").Length);
+                    Seq<int> s = new Seq<int>(new int[] { 1, 2, 3 });
+                    Debug.Print(s.Count());
+                    Debug.Print(s.Last());
+                    Debug.Print(s.Has(2) ? 1 : 0);
+                    Seq<char> c = new Seq<char>(new char[] { 'a', 'b' });
+                    Debug.Print(c.Last());
+                    Debug.Print(c.Has('c') ? 1 : 0);
+                    Debug.Print(\"x\".GetHashCode() == \"x\".GetHashCode() ? 1 : 0);
+                    Debug.Print(5.GetHashCode());
+                }
+            }");
+        assert_eq!(out, vec![3, 1, 4, 6, 3, 1, 98, 0, 1, 5]);
+    }
+
+    #[test]
+    fn generic_bases_interfaces_and_constraints() {
+        let out = run("
+            interface IShape { int Area(); }
+            class Sq : IShape {
+                int s;
+                public Sq(int s) { this.s = s; }
+                public int Area() { return s * s; }
+            }
+            interface ISource<T> { T Next(); }
+            class Counter : ISource<int> {
+                int n;
+                public int Next() { n++; return n; }
+            }
+            class Words : ISource<string> {
+                public string Next() { return \"word\"; }
+            }
+            class Pile<T> {
+                protected T[] items = new T[8];
+                protected int count;
+                public void Push(T x) { items[count++] = x; }
+                public T Pop() { count--; return items[count]; }
+                public int Count => count;
+                public virtual int Weight() { return count; }
+            }
+            class Shapes<T> : Pile<T> where T : IShape {
+                public int Total() {
+                    int t = 0;
+                    for (int i = 0; i < count; i++) { t += items[i].Area(); }
+                    return t;
+                }
+                public override int Weight() { return Total(); }
+                public IShape Top() { return items[count - 1]; }
+            }
+            class Names : Pile<string> {
+                public Names() { Push(\"first\"); }
+                public string Peek() { return items[count - 1]; }
+            }
+            class Holder<T> where T : class {
+                T held;
+                public bool Empty() { return held == null; }
+                public void Put(T x) { held = x; }
+                public T Take() { T x = held; held = null; return x; }
+            }
+            class Program {
+                int Drain(ISource<int> src, int n) {
+                    int t = 0;
+                    for (int i = 0; i < n; i++) { t += src.Next(); }
+                    return t;
+                }
+                void Main() {
+                    Shapes<Sq> sh = new Shapes<Sq>();
+                    sh.Push(new Sq(2));
+                    sh.Push(new Sq(3));
+                    Debug.Print(sh.Total());
+                    Pile<Sq> pile = sh;
+                    Debug.Print(pile.Weight());
+                    Debug.Print(sh.Top().Area());
+                    Debug.Print(sh.Pop().Area());
+                    Names n = new Names();
+                    n.Push(\"xyz\");
+                    Debug.Print(n.Peek().Length);
+                    Pile<string> st = n;
+                    Debug.Print(st.Pop().Length);
+                    Debug.Print(st.Count);
+                    Debug.Print(Drain(new Counter(), 3));
+                    ISource<string> w = new Words();
+                    Debug.Print(w.Next().Length);
+                    Holder<Program> h = new Holder<Program>();
+                    Debug.Print(h.Empty() ? 1 : 0);
+                    h.Put(this);
+                    Debug.Print(h.Empty() ? 1 : 0);
+                    Debug.Print(h.Take() == this ? 1 : 0);
+                    Debug.Print(h.Empty() ? 1 : 0);
+                }
+            }");
+        assert_eq!(out, vec![13, 13, 9, 9, 3, 3, 1, 6, 4, 1, 0, 1, 1]);
+    }
+
+    #[test]
+    fn a_generic_library() {
+        let fw = framework();
+        let lib = build_lib(
+            "namespace Gen;
+            public class Pair<A, B> {
+                public A first;
+                public B second;
+                public Pair(A a, B b) { first = a; second = b; }
+                public Pair<B, A> Swap() { return new Pair<B, A>(second, first); }
+                public bool Same(Pair<A, B> o) { return first == o.first && second == o.second; }
+            }
+            public class Cell<T> where T : class {
+                T v;
+                public bool Empty() { return v == null; }
+                public void Put(T x) { v = x; }
+                public T Take() { T x = v; v = null; return x; }
+            }
+            public interface IMap<K, V> { V Get(K key); }",
+            std::slice::from_ref(&fw),
+            "test.gen",
+        );
+        let app = "using Gen;
+            class Named : Cell<string> {
+                public int Size() { string s = Take(); Put(s); return s.Length; }
+            }
+            class Squares : IMap<int, int> {
+                public int Get(int key) { return key * key; }
+            }
+            class Program {
+                void Main() {
+                    Pair<int, string> p = new Pair<int, string>(4, \"abc\");
+                    Pair<string, int> q = p.Swap();
+                    Debug.Print(q.second);
+                    Debug.Print(q.first.Length);
+                    q.second = 9;
+                    Debug.Print(q.second);
+                    Debug.Print(p.Same(q.Swap()) ? 1 : 0);
+                    Debug.Print(q.Swap().Swap().Same(q) ? 1 : 0);
+                    Cell<Program> c = new Cell<Program>();
+                    Debug.Print(c.Empty() ? 1 : 0);
+                    c.Put(this);
+                    Debug.Print(c.Take() == this ? 1 : 0);
+                    Named nm = new Named();
+                    nm.Put(\"xy\");
+                    Debug.Print(nm.Size());
+                    IMap<int, int> m = new Squares();
+                    Debug.Print(m.Get(7));
+                    Pair<float, Pair<int, int>> deep = new Pair<float, Pair<int, int>>(0.5, new Pair<int, int>(1, 2));
+                    Debug.Print(deep.second.Swap().first);
+                }
+            }";
+        let (out, r, vm) = exec_with(vec![fw, lib], app, Limits::default());
+        r.unwrap();
+        assert_eq!(out, vec![4, 3, 9, 0, 1, 1, 1, 2, 49, 2]);
+        let names: Vec<&str> = vm.prog().classes.iter().map(|c| c.name.as_str()).collect();
+        for n in ["Gen.Pair<int,string>", "Gen.Pair<string,int>", "Gen.Cell<string>", "Gen.Cell<ref>", "Gen.Pair<float,ref>"] {
+            assert!(names.contains(&n), "{n} in {names:?}");
+        }
+    }
+
+    #[test]
+    fn generics_written_wrongly() {
+        let decl = "class Box<T> { public T v; public Box(T v) { this.v = v; } }
+            class Ref<T> where T : class { public T v; }
+            interface IShape { int Area(); }
+            class Shapes<T> where T : IShape { public T s; }";
+        let e = |body: &str| error(&format!("{decl} class Program {{ void Main() {{ {body} }} }}"));
+        let in_g = |members: &str| error(&format!("class G<T> {{ {members} }} class Program {{ void Main() {{ }} }}"));
+        assert!(e("Box b = null;").contains("takes 1 type argument(s)"));
+        assert!(e("Box<int, int> b = null;").contains("given 2"));
+        assert!(e("Program<int> b = null;").contains("isn't generic"));
+        assert!(e("Ref<int> r = null;").contains("a reference type"));
+        assert!(e("Shapes<Program> s = null;").contains("a `IShape`"));
+        assert!(e("Box<int> a = new Box<int>(1); Box<string> b = a;").contains("expected"));
+        assert!(e("Box<int> a = new Box<string>(\"x\");").contains("expected"));
+        assert!(e("Box<int> a = new Box<int>(1); bool x = a is Box<int>;").contains("run time"));
+        assert!(e("Program p = this; Box<int> a = (Box<int>)p;").contains("run time"));
+        assert!(in_g("T v; int F() { return v + v; }").contains("can't apply"));
+        assert!(in_g("T v; bool F() { return v < v; }").contains("can't apply"));
+        assert!(in_g("T v; string F() { return \"\" + v; }").contains("to a string"));
+        assert!(in_g("T v; void F() { v = null; }").contains("expected"));
+        assert!(in_g("T v; void F() { v.Run(); }").contains("no methods"));
+        assert!(in_g("T v; bool F(Program o) { return o is T; }").contains("run time"));
+        assert!(in_g("T v; int F(int x) { return v == x ? 1 : 0; }").contains("can't apply"));
+        assert!(in_g("extern void F(T x);").contains("extern"));
+        assert!(
+            error("delegate void Act(); class G<T> { void F() { } void H() { Act a = () => F(); } } class Program { void Main() { } }")
+                .contains("not yet")
+        );
+        assert!(error("class G<T, T> { } class Program { void Main() { } }").contains("twice"));
+        assert!(error("class G<T> where U : class { } class Program { void Main() { } }").contains("not a type parameter"));
+    }
 }

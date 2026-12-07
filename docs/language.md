@@ -621,6 +621,64 @@ direct when the program is loaded (class hierarchy analysis), and small
 methods are inlined, so a `virtual` or an interface costs nothing where it
 isn't used.
 
+### Generic classes and interfaces
+
+C#'s generics, not C++'s templates: a generic class is checked once,
+where it is written, against its constraints, and compiled once, into
+its module (a library's into the library); the loader makes its code per
+*shape* of the arguments (one body for every reference type, one for each
+primitive type; [generics.md](generics.md)).
+
+```csharp
+class Bag<T> {
+    T[] items = new T[4];
+    int count;
+    public int Count => count;
+    public void Add(T x) { /* grow */ items[count++] = x; }
+    public T At(int i) { return items[i]; }
+    public int IndexOf(T x) {
+        for (int i = 0; i < count; i++) { if (items[i] == x) return i; }
+        return -1;
+    }
+}
+
+interface IShape { int Area(); }
+class Shapes<T> : Bag<T> where T : IShape {
+    public int Total() { int t = 0; for (int i = 0; i < Count; i++) t += At(i).Area(); return t; }
+}
+class Names : Bag<string> { }
+
+var b = new Bag<int>();
+b.Add(3);
+Bag<Box<int>> nested = new Bag<Box<int>>();   // `>>` closes both
+```
+
+- **Type parameters** on classes and interfaces (`class Pair<A, B>`); a
+  base class or interface may be an instantiation (`: Bag<T>`,
+  `: Bag<string>`, `: ISource<int>`). A generic class is named with its
+  arguments wherever it is used (`Bag` alone doesn't compile).
+- **On a `T`** (no constraint): assign, pass, return, keep in fields and
+  `T[]`, `==` / `!=` (what `==` is for the argument's type: by value for
+  numbers, by content for strings, identity for objects), `default(T)`
+  (0, false, 0.0 or null), `x.GetHashCode()`. Nothing else: no
+  arithmetic, `<`, `"" + x`, `null`, member calls.
+- **Constraints:** `where T : class` (a reference type: `null`, `??`,
+  `== null`), `where T : Shape, IFoo` (a class first, then interfaces; a
+  `T` has their members and converts to them; implies a reference type).
+  Checked where an instantiation is written.
+- **Invariant:** a `Bag<Button>` is not a `Bag<View>`.
+- **No run-time tests of them:** `x is Bag<int>`, `(Bag<int>)x`, `x is T`
+  don't compile: a reference argument isn't kept at run time
+  (`Bag<string>` and `Bag<View>` are one class).
+- `x.GetHashCode()` on any value whose class has no `GetHashCode` of its
+  own: an `int`, `char`, `bool`, `byte` its value; a `float` its bits; a
+  `string` its content's (FNV-1a); an object its handle.
+- A generic class has no `extern` methods. Its static methods are
+  reached from its own code only, for now.
+- **Not yet** (docs/generics.md, step 3): generic methods (`T Max<T>(...)`)
+  and delegates (`Func<A, R>`), lambdas and method groups in or of a
+  generic class.
+
 ---
 
 ## 10. Properties
@@ -991,7 +1049,7 @@ What reads like C# but isn't quite:
 | Value types | structs, enums, `int?` | none |
 | Statements | `do`, `using`, `lock`, ... | `if`, `while`, `for`, `foreach`, `switch`, `try` |
 | `switch` | patterns, a whole switch one scope | constants only, a section a scope; an expression needs `_` |
-| Generics | yes | not yet |
+| Generics | classes, interfaces, methods, delegates; `is List<string>` | classes and interfaces (methods, delegates next); no run-time tests of them; `==` on a `T` allowed |
 | Threads | `Thread`, `Task`, `async` | one looper; parallel work in another process |
 | Out of memory, stack overflow | exceptions (some) | faults: the process ends |
 
@@ -999,6 +1057,6 @@ What reads like C# but isn't quite:
 
 ## 19. Not yet
 
-- Generics (design: docs/generics.md); a stack trace in an exception; `when` filters, `using`.
+- Generic methods and delegates (docs/generics.md, step 3); a stack trace in an exception; `when` filters, `using`.
 - Several compile errors per run, and warnings.
 - Permissions granted by the user at install, not just declared.

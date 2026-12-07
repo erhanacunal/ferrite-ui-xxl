@@ -2810,3 +2810,6 @@ phone follows once the tablet runs it (step 9).
 4. Generics: designed (docs/generics.md, 2026-12-07): C#'s, checked
    where declared; one body for reference arguments (erased), one per
    primitive shape made by the loader; then `Ferrite.Collections`.
+   Built so far: the format and the loader (step 1), generic classes and
+   interfaces in the compiler (step 2); next generic methods and
+   delegates (step 3).

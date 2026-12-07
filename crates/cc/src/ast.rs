@@ -13,6 +13,8 @@ pub enum Type {
     Byte,
     /// a class name as written (`View`, `Ferrite.UI.View`)
     Class(String),
+    /// a generic class with its arguments (`List<int>`)
+    Inst(String, Vec<Type>),
     /// `T[]`
     Array(Box<Type>),
 }
@@ -36,7 +38,9 @@ pub struct ClassDecl {
     pub name: String,
     /// `: A, IB, IC` as written: a class may name its base class first, then
     /// interfaces; an interface names the interfaces it extends
-    pub bases: Vec<String>,
+    pub bases: Vec<Type>,
+    /// `<T, U>` and their `where`s
+    pub type_params: Vec<TypeParamDecl>,
     pub is_interface: bool,
     pub is_abstract: bool,
     /// `delegate R Name(params);`: an abstract class with `abstract R Invoke(params)`
@@ -44,6 +48,17 @@ pub struct ClassDecl {
     pub fields: Vec<FieldDecl>,
     pub methods: Vec<MethodDecl>,
     pub ctors: Vec<MethodDecl>,
+    pub pos: Pos,
+}
+
+/// A type parameter: `T` and its `where T : class, IFoo`.
+#[derive(Clone, Debug)]
+pub struct TypeParamDecl {
+    pub name: String,
+    /// `class`: a reference type
+    pub class: bool,
+    /// a class and interfaces it must be
+    pub bounds: Vec<Type>,
     pub pos: Pos,
 }
 
@@ -255,7 +270,7 @@ pub enum ExprKind {
     /// `callee(args)`: callee is a `Name` or a `Field`
     Call(Box<Expr>, Vec<Expr>),
     /// `new A.B(args)`: the class name as written
-    New(String, Vec<Expr>),
+    New(Type, Vec<Expr>),
     /// `name: value`, an argument for the parameter of that name
     Named(String, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
@@ -273,6 +288,8 @@ pub enum ExprKind {
     As(Box<Expr>, Type),
     /// `(T)e`
     Cast(Type, Box<Expr>),
+    /// `default(T)`: its zero (0, false, 0.0, null)
+    Default(Type),
     /// `a[i]`
     Index(Box<Expr>, Box<Expr>),
     /// `(a, b) => e`, `x => { ... }`
