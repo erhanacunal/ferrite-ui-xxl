@@ -91,6 +91,8 @@ pub struct MethodDecl {
     pub mods: Mods,
     /// a constructor's `: base(args)`
     pub base_args: Option<Vec<Expr>>,
+    /// a generic method's `<T>` and its `where`s
+    pub type_params: Vec<TypeParamDecl>,
     pub pos: Pos,
 }
 
@@ -267,6 +269,9 @@ pub enum ExprKind {
     This,
     Name(String),
     Field(Box<Expr>, String),
+    /// a name or member with type arguments: `Max<int>`, `Bag<int>` (as in
+    /// `Bag<int>.M()`)
+    TypeArgs(Box<Expr>, Vec<Type>),
     /// `callee(args)`: callee is a `Name` or a `Field`
     Call(Box<Expr>, Vec<Expr>),
     /// `new A.B(args)`: the class name as written

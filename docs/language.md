@@ -673,11 +673,45 @@ Bag<Box<int>> nested = new Bag<Box<int>>();   // `>>` closes both
 - `x.GetHashCode()` on any value whose class has no `GetHashCode` of its
   own: an `int`, `char`, `bool`, `byte` its value; a `float` its bits; a
   `string` its content's (FNV-1a); an object its handle.
-- A generic class has no `extern` methods. Its static methods are
-  reached from its own code only, for now.
-- **Not yet** (docs/generics.md, step 3): generic methods (`T Max<T>(...)`)
-  and delegates (`Func<A, R>`), lambdas and method groups in or of a
-  generic class.
+- A generic class has no `extern` methods. Its static members are named
+  with its arguments: `Bag<int>.Of(3)`.
+
+### Generic methods and delegates
+
+```csharp
+delegate R Func<A, R>(A a);
+delegate int Comparison<T>(T a, T b);
+
+class Util {
+    public static T Max<T>(T a, T b, Comparison<T> compare) {
+        return compare(a, b) >= 0 ? a : b;
+    }
+    public static B[] Map<A, B>(A[] items, Func<A, B> f) { ... }
+}
+
+int m = Util.Max(3, 7, (a, b) => a - b);            // T: int
+int[] lens = Util.Map(new string[] { "x", "yy" }, s => s.Length);   // A: string, B: int
+string s = Util.Max<string>("ab", "c", (a, b) => a.Length - b.Length);
+Func<int, int> sq = x => x * x;
+```
+
+- **Generic methods**, static or instance, in any class (a generic
+  class's too: `Box<R> Map<R>(Func<T, R> f)`), with `where` as a class's.
+  Not `virtual`, `override`, `abstract`, `extern` or an interface's (a
+  vtable entry per instantiation: not yet).
+- **Type arguments** written (`Max<int>(...)`: a `<` after a name starts
+  them when they parse as a list and a `(` or `.` follows) or inferred
+  from the arguments, in order; a lambda's last: its parameters' types
+  from what the others fixed, and an expression lambda's result its
+  body's type (`s => s.Length`). What can't be told (`None<T>()`, only
+  `null`, a block lambda's result) needs them written.
+- **Generic delegates:** `delegate R Func<A, R>(A a);`. Lambdas, method
+  groups, `+=` / `-=` and events as for any delegate type.
+- A name with type arguments finds a generic class, without them a plain
+  one (C#'s arity in the name): `Action<T>` beside the framework's
+  `Action`.
+- **Not yet:** a lambda or method group in a generic class or method (its
+  class would be generic too), a generic method as a method group.
 
 ---
 
@@ -1049,7 +1083,7 @@ What reads like C# but isn't quite:
 | Value types | structs, enums, `int?` | none |
 | Statements | `do`, `using`, `lock`, ... | `if`, `while`, `for`, `foreach`, `switch`, `try` |
 | `switch` | patterns, a whole switch one scope | constants only, a section a scope; an expression needs `_` |
-| Generics | classes, interfaces, methods, delegates; `is List<string>` | classes and interfaces (methods, delegates next); no run-time tests of them; `==` on a `T` allowed |
+| Generics | classes, interfaces, methods, delegates; `is List<string>`; variance | the same without run-time tests of them, variance, generic virtual methods; `==` on a `T` allowed |
 | Threads | `Thread`, `Task`, `async` | one looper; parallel work in another process |
 | Out of memory, stack overflow | exceptions (some) | faults: the process ends |
 
@@ -1057,6 +1091,6 @@ What reads like C# but isn't quite:
 
 ## 19. Not yet
 
-- Generic methods and delegates (docs/generics.md, step 3); a stack trace in an exception; `when` filters, `using`.
+- Lambdas in generic code, generic virtual methods, variance (docs/generics.md); a stack trace in an exception; `when` filters, `using`.
 - Several compile errors per run, and warnings.
 - Permissions granted by the user at install, not just declared.

@@ -27,7 +27,7 @@ type R<T> = Result<T, Diag>;
 const MAX_REGS: usize = 255;
 
 /// A checked type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Ty {
     Void,
     Int,
@@ -179,9 +179,15 @@ struct MethodInfo {
     /// a generic class's method as one of its instantiations sees it
     /// (`Gen::through`): the instantiation (`Gen::insts`), its types put in
     via: Option<usize>,
+    /// a generic method's type parameters
+    tparams: Vec<TParam>,
+    /// a generic method with its type arguments (`Gen::instantiate`): the
+    /// method (as `via` sees it) and the arguments, its types put in
+    margs: Option<(usize, Vec<Ty>)>,
 }
 
-/// A type parameter of a class.
+/// A type parameter of a class or a method.
+#[derive(Clone)]
 struct TParam {
     name: String,
     /// `where T : class`
@@ -299,10 +305,10 @@ pub struct Gen<'a> {
     /// synthetic classes made so far (for unique names)
     synth: usize,
     /// a delegate type's multicast class in this module (`+=`), by type
-    multis: HashMap<usize, usize>,
+    multis: HashMap<Ty, usize>,
     /// a method group's class, by (delegate type, method): one per pair, so
     /// `-= obj.M` finds what `+= obj.M` added
-    groups: HashMap<(usize, usize), usize>,
+    groups: HashMap<(Ty, usize), usize>,
     /// the target of a `+=` / `-=` being compiled: an event of another
     /// class may be named there
     event_ok: Option<Pos>,
@@ -318,6 +324,13 @@ pub struct Gen<'a> {
     throughs: HashMap<(usize, usize), usize>,
     /// the class whose type parameters are in scope
     cur: Option<usize>,
+    /// the type parameters of the method being declared or compiled
+    mparams: Vec<TParam>,
+    /// the module's method instantiations, and theirs by method
+    mod_minsts: Vec<ferrite_format::MethodInst>,
+    minst_ids: HashMap<usize, u32>,
+    /// (generic method, its arguments) → the method they make
+    minsts: HashMap<(usize, Vec<Ty>), usize>,
     /// instantiations named before the classes were all declared: their
     /// constraints are checked after (instantiation, class in scope, where)
     checks: Vec<(usize, Option<usize>, Pos)>,
@@ -356,6 +369,10 @@ pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
         inst_ids: HashMap::new(),
         throughs: HashMap::new(),
         cur: None,
+        mparams: vec![],
+        mod_minsts: vec![],
+        minst_ids: HashMap::new(),
+        minsts: HashMap::new(),
         checks: vec![],
         declared: false,
     };
@@ -470,7 +487,7 @@ pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
         import_methods: g.import_methods,
         field_refs: g.field_refs,
         insts: g.mod_insts,
-        method_insts: Vec::new(),
+        method_insts: g.mod_minsts,
         classes,
         methods,
         entry,
@@ -495,10 +512,13 @@ fn relocate_imports(m: &mut Module) -> R<()> {
     let (own_c, own_m) = (m.classes.len() as u32, m.methods.len() as u32);
     let (imp_c, imp_m) = (m.import_classes.len() as u32, m.import_methods.len() as u32);
     let inst_c = m.insts.len() as u32;
+    let minst_m = m.method_insts.len() as u32;
     if imp_c > TEMP_IMPORT - TEMP_INST
         || own_c + inst_c > TEMP_INST
         || own_c + imp_c + inst_c > TEMP_IMPORT
-        || own_m + imp_m > TEMP_IMPORT
+        || imp_m > TEMP_IMPORT - TEMP_INST
+        || own_m + minst_m > TEMP_INST
+        || own_m + imp_m + minst_m > TEMP_IMPORT
     {
         return Err(Diag::new(Pos::default(), "too many classes or methods"));
     }
@@ -516,6 +536,8 @@ fn relocate_imports(m: &mut Module) -> R<()> {
     let method = |v: u32| {
         if v + imp_m > TEMP_IMPORT {
             own_m + (TEMP_IMPORT - v)
+        } else if v <= TEMP_INST && v + minst_m > TEMP_INST {
+            own_m + imp_m + (TEMP_INST - v)
         } else {
             v
         }
@@ -530,6 +552,10 @@ fn relocate_imports(m: &mut Module) -> R<()> {
     }
     for i in &mut m.insts {
         i.class = class(i.class);
+        i.args.iter_mut().for_each(ty);
+    }
+    for i in &mut m.method_insts {
+        i.method = method(i.method);
         i.args.iter_mut().for_each(ty);
     }
     for c in &mut m.classes {
@@ -547,6 +573,9 @@ fn relocate_imports(m: &mut Module) -> R<()> {
     for d in &mut m.methods {
         ty(&mut d.ret);
         d.params.iter_mut().for_each(ty);
+        for p in &mut d.type_params {
+            p.bounds.iter_mut().for_each(ty);
+        }
         for h in &mut d.handlers {
             h.class = class(h.class);
         }
@@ -639,6 +668,17 @@ impl<'a> Gen<'a> {
     fn method_local(&mut self, mi: usize) -> R<u16> {
         if self.methods[mi].via.is_none() && !self.classes[self.methods[mi].class].tparams.is_empty() {
             unreachable!("`{}` of a generic class not through an instantiation", self.methods[mi].name);
+        }
+        if let Some((of, args)) = self.methods[mi].margs.clone() {
+            if let Some(&k) = self.minst_ids.get(&mi) {
+                return Ok(k as u16);
+            }
+            let method = self.method_local(of)? as u32;
+            let args = args.into_iter().map(|t| self.type_ref(t)).collect();
+            let k = TEMP_INST - self.mod_minsts.len() as u32;
+            self.mod_minsts.push(ferrite_format::MethodInst { method, args });
+            self.minst_ids.insert(mi, k);
+            return Ok(k as u16);
         }
         let i = match self.methods[mi].own {
             Some(o) => o,
@@ -793,6 +833,12 @@ impl<'a> Gen<'a> {
 
     /// The bounds of type parameter `p` in scope.
     fn bounds_of(&self, p: u8) -> Vec<Ty> {
+        if p & PARAM_METHOD != 0 {
+            return self
+                .mparams
+                .get((p & !PARAM_METHOD) as usize)
+                .map_or(vec![], |t| t.bounds.clone());
+        }
         match self.cur {
             Some(c) if p & PARAM_METHOD == 0 => self.classes[c]
                 .tparams
@@ -867,12 +913,141 @@ impl<'a> Gen<'a> {
         let mut m = self.methods[mi].clone();
         m.params = m.params.iter().map(|&t| self.subst(t, &args)).collect();
         m.ret = self.subst(m.ret, &args);
+        for p in &mut m.tparams {
+            p.bounds = p.bounds.iter().map(|&t| self.subst(t, &args)).collect();
+        }
         m.own = None;
         m.via = Some(i);
         let id = self.methods.len();
         self.methods.push(m);
         self.throughs.insert((mi, i), id);
         id
+    }
+
+    /// `t` with the method parameters put in from `args` (None: left).
+    fn subst_m(&self, t: Ty, args: &[Option<Ty>]) -> Ty {
+        match t {
+            Ty::Param(p, _) if p & PARAM_METHOD != 0 => {
+                args.get((p & !PARAM_METHOD) as usize).copied().flatten().unwrap_or(t)
+            }
+            Ty::Inst(i) => {
+                let (g, a) = self.insts.borrow()[i].clone();
+                let a = a.iter().map(|&x| self.subst_m(x, args)).collect();
+                self.inst_of(g, a)
+            }
+            Ty::Array(_) => {
+                let e = self.elem_of(t).unwrap();
+                self.array_of(self.subst_m(e, args))
+            }
+            t => t,
+        }
+    }
+
+    /// Does `t` name a method's type parameter?
+    fn mentions_m(&self, t: Ty) -> bool {
+        match t {
+            Ty::Param(p, _) => p & PARAM_METHOD != 0,
+            Ty::Inst(i) => self.insts.borrow()[i].1.iter().any(|&a| self.mentions_m(a)),
+            Ty::Array(_) => self.mentions_m(self.elem_of(t).unwrap()),
+            _ => false,
+        }
+    }
+
+    /// What a parameter of type `p` (in a generic method's own
+    /// parameters) given an `a` says of them, into `bind`.
+    fn unify(&self, p: Ty, a: Ty, bind: &mut [Option<Ty>], name: &str, pos: Pos) -> R<()> {
+        match p {
+            Ty::Param(q, _) if q & PARAM_METHOD != 0 => {
+                if matches!(a, Ty::Null | Ty::Void) {
+                    return Ok(());
+                }
+                let k = (q & !PARAM_METHOD) as usize;
+                match bind[k] {
+                    None => bind[k] = Some(a),
+                    Some(b) if b == a => {}
+                    Some(b) => {
+                        return Err(Diag::new(
+                            pos,
+                            format!(
+                                "`{name}`'s type argument is both `{}` and `{}` here: write the type arguments",
+                                self.ty_name(b),
+                                self.ty_name(a)
+                            ),
+                        ));
+                    }
+                }
+            }
+            Ty::Inst(i) => {
+                let (g, ps) = self.insts.borrow()[i].clone();
+                if let Some(args) = self.as_class(a, g) {
+                    for (&x, y) in ps.iter().zip(args) {
+                        self.unify(x, y, bind, name, pos)?;
+                    }
+                }
+            }
+            Ty::Array(_) => {
+                if let (Some(pe), Some(ae)) = (self.elem_of(p), self.elem_of(a)) {
+                    self.unify(pe, ae, bind, name, pos)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Generic method `mi` with type arguments `args` (written at `pos`):
+    /// a method of its own whose types have them put in, referred to by a
+    /// method instantiation.
+    fn instantiate(&mut self, mi: usize, args: Vec<Ty>, pos: Pos) -> R<usize> {
+        let m = &self.methods[mi];
+        if m.tparams.len() != args.len() {
+            return Err(Diag::new(
+                pos,
+                format!(
+                    "`{}` takes {} type argument(s), given {}",
+                    m.name,
+                    m.tparams.len(),
+                    args.len()
+                ),
+            ));
+        }
+        let some: Vec<Option<Ty>> = args.iter().map(|&a| Some(a)).collect();
+        for (p, &a) in m.tparams.iter().zip(&args) {
+            if a == Ty::Void || a == Ty::Null {
+                return Err(Diag::new(pos, format!("`{}` isn't a type argument", self.ty_name(a))));
+            }
+            let what = || {
+                format!(
+                    "`{}` isn't a type argument of `{}`: its `{}` is",
+                    self.ty_name(a),
+                    m.name,
+                    p.name
+                )
+            };
+            if p.is_ref && !a.is_ref() {
+                return Err(Diag::new(pos, format!("{} a reference type", what())));
+            }
+            for &b in &p.bounds {
+                let b = self.subst_m(b, &some);
+                if !self.assignable(a, b) {
+                    return Err(Diag::new(pos, format!("{} a `{}`", what(), self.ty_name(b))));
+                }
+            }
+        }
+        let key = (mi, args.clone());
+        if let Some(&m) = self.minsts.get(&key) {
+            return Ok(m);
+        }
+        let mut m = self.methods[mi].clone();
+        m.params = m.params.iter().map(|&t| self.subst_m(t, &some)).collect();
+        m.ret = self.subst_m(m.ret, &some);
+        m.tparams = vec![];
+        m.own = None;
+        m.margs = Some((mi, args));
+        let id = self.methods.len();
+        self.methods.push(m);
+        self.minsts.insert(key, id);
+        Ok(id)
     }
 
     /// Method `name` of a `recv` (through its instantiation).
@@ -963,18 +1138,31 @@ impl<'a> Gen<'a> {
     /// and its parents, then the `using`s (and `Ferrite`), then the global
     /// namespace. A dotted name is tried as a full name first.
     fn lookup_class(&self, name: &str) -> Result<Option<usize>, String> {
+        self.lookup_class_of(name, None)
+    }
+
+    /// `lookup_class`, of the classes that are generic (`Some(true)`: as a
+    /// name with type arguments finds them, C#'s arity in the name) or not
+    /// (`Some(false)`) only.
+    fn lookup_class_of(&self, name: &str, generic: Option<bool>) -> Result<Option<usize>, String> {
+        let get = |n: &str| {
+            self.by_name
+                .get(n)
+                .copied()
+                .filter(|&c| generic.is_none_or(|g| g != self.classes[c].tparams.is_empty()))
+        };
         if let Some(c) = prim_class_name(name) {
-            return Ok(self.by_name.get(c).copied());
+            return Ok(get(c));
         }
         if name.contains('.')
-            && let Some(&c) = self.by_name.get(name)
+            && let Some(c) = get(name)
         {
             return Ok(Some(c));
         }
         let scope = &self.scopes[self.scope];
         let mut ns = scope.namespace.as_str();
         while !ns.is_empty() {
-            if let Some(&c) = self.by_name.get(&format!("{ns}.{name}")) {
+            if let Some(c) = get(&format!("{ns}.{name}")) {
                 return Ok(Some(c));
             }
             ns = ns.rfind('.').map_or("", |i| &ns[..i]);
@@ -986,7 +1174,7 @@ impl<'a> Gen<'a> {
             .map(String::as_str)
             .chain([CORE_NAMESPACE]);
         for u in usings {
-            if let Some(&c) = self.by_name.get(&format!("{u}.{name}")) {
+            if let Some(c) = get(&format!("{u}.{name}")) {
                 if let Some(f) = found
                     && f != c
                 {
@@ -1001,7 +1189,17 @@ impl<'a> Gen<'a> {
         if found.is_some() {
             return Ok(found);
         }
-        Ok(self.by_name.get(name).copied())
+        Ok(get(name))
+    }
+
+    /// The class a name with (`generic`) or without type arguments names:
+    /// one of its kind first, else any (for the error).
+    fn resolve_class_of(&self, name: &str, generic: bool, pos: Pos) -> R<usize> {
+        match self.lookup_class_of(name, Some(generic)) {
+            Ok(Some(c)) => Ok(c),
+            Ok(None) => self.resolve_class(name, pos),
+            Err(m) => Err(Diag::new(pos, m)),
+        }
     }
 
     fn resolve_class(&self, name: &str, pos: Pos) -> R<usize> {
@@ -1022,12 +1220,15 @@ impl<'a> Gen<'a> {
             Type::Float => Ty::Float,
             Type::Str => Ty::Str,
             Type::Class(n) => {
+                if let Some(k) = self.mparams.iter().position(|p| p.name == *n) {
+                    return Ok(Ty::Param(PARAM_METHOD | k as u8, self.mparams[k].is_ref));
+                }
                 if let Some(c) = self.cur
                     && let Some(k) = self.classes[c].tparams.iter().position(|p| p.name == *n)
                 {
                     return Ok(self.param_of(c, k));
                 }
-                let c = self.resolve_class(n, pos)?;
+                let c = self.resolve_class_of(n, false, pos)?;
                 let want = self.classes[c].tparams.len();
                 if want > 0 {
                     return Err(Diag::new(
@@ -1038,7 +1239,7 @@ impl<'a> Gen<'a> {
                 Ty::Class(c)
             }
             Type::Inst(n, args) => {
-                let c = self.resolve_class(n, pos)?;
+                let c = self.resolve_class_of(n, true, pos)?;
                 let want = self.classes[c].tparams.len();
                 if want == 0 {
                     return Err(Diag::new(pos, format!("`{n}` isn't generic")));
@@ -1107,6 +1308,25 @@ impl<'a> Gen<'a> {
         self.lookup_class(&p).map_err(|m| Diag::new(e.pos, m))
     }
 
+    /// The class `e` names for a static member (`C.M()`, `Bag<int>.M()`),
+    /// as a type; None when it isn't a class.
+    fn static_ty(&mut self, fx: &Fx, e: &Expr) -> R<Option<Ty>> {
+        if let ExprKind::TypeArgs(inner, targs) = &e.kind
+            && let Some(p) = dotted(inner)
+            && fx.find(&p).is_none()
+        {
+            let t = self.resolve(&Type::Inst(p, targs.clone()), e.pos)?;
+            return Ok(Some(t));
+        }
+        match self.static_class(fx, e)? {
+            Some(c) => {
+                self.no_args(c, e.pos)?;
+                Ok(Some(Ty::Class(c)))
+            }
+            None => Ok(None),
+        }
+    }
+
     fn ty_name(&self, t: Ty) -> String {
         match t {
             Ty::Void => "void".into(),
@@ -1124,7 +1344,10 @@ impl<'a> Gen<'a> {
                     .tparams
                     .get(p as usize)
                     .map_or(format!("T{p}"), |t| t.name.clone()),
-                _ => format!("M{}", p & !PARAM_METHOD),
+                _ => self
+                    .mparams
+                    .get((p & !PARAM_METHOD) as usize)
+                    .map_or(format!("M{}", p & !PARAM_METHOD), |t| t.name.clone()),
             },
             Ty::Inst(i) => {
                 let (g, args) = self.insts.borrow()[i].clone();
@@ -1288,6 +1511,7 @@ impl<'a> Gen<'a> {
             lib: &Module,
             c: u32,
             ctx: usize,
+            mp: &[TParam],
             class_of: &dyn Fn(&Gen, u32) -> R<usize>,
             damaged: &dyn Fn(&str) -> Diag,
         ) -> R<Ty> {
@@ -1306,7 +1530,7 @@ impl<'a> Gen<'a> {
             let args = inst
                 .args
                 .iter()
-                .map(|&t| type_of(g, lib, t, ctx, class_of, damaged))
+                .map(|&t| type_of(g, lib, t, ctx, mp, class_of, damaged))
                 .collect::<R<Vec<_>>>()?;
             Ok(g.inst_of(gc, args))
         }
@@ -1315,6 +1539,7 @@ impl<'a> Gen<'a> {
             lib: &Module,
             t: TypeRef,
             ctx: usize,
+            mp: &[TParam],
             class_of: &dyn Fn(&Gen, u32) -> R<usize>,
             damaged: &dyn Fn(&str) -> Diag,
         ) -> R<Ty> {
@@ -1326,13 +1551,19 @@ impl<'a> Gen<'a> {
                 Kind::Str => Ty::Str,
                 Kind::Char => Ty::Char,
                 Kind::Byte => Ty::Byte,
-                Kind::Ref => class_ty(g, lib, t.class, ctx, class_of, damaged)?,
+                Kind::Ref => class_ty(g, lib, t.class, ctx, mp, class_of, damaged)?,
                 Kind::Param => {
-                    let p = g.classes[ctx]
-                        .tparams
-                        .get(t.class as usize)
-                        .ok_or_else(|| damaged("a type parameter"))?;
-                    Ty::Param(t.class as u8, p.is_ref)
+                    let k = t.class as u8;
+                    let p = if k & PARAM_METHOD != 0 {
+                        mp.get((k & !PARAM_METHOD) as usize)
+                    } else {
+                        g.classes[ctx].tparams.get(k as usize)
+                    };
+                    let p = p.ok_or_else(|| damaged("a type parameter"))?;
+                    if t.class > 0xFF {
+                        return Err(damaged("a type parameter"));
+                    }
+                    Ty::Param(k, p.is_ref)
                 }
             };
             for _ in 0..t.dims {
@@ -1343,12 +1574,12 @@ impl<'a> Gen<'a> {
         // classes are in base-first order (the loader checks it)
         for (i, c) in lib.classes.iter().enumerate() {
             let id = ids[i];
-            let ty_of = |g: &Gen, t: TypeRef| type_of(g, lib, t, id, &class_of, &damaged);
+            let ty_of = |g: &Gen, t: TypeRef| type_of(g, lib, t, id, &[], &class_of, &damaged);
             let mut base_ty = None;
             let base = if c.super_class == NONE {
                 None
             } else {
-                let t = class_ty(self, lib, c.super_class, id, &class_of, &damaged)?;
+                let t = class_ty(self, lib, c.super_class, id, &[], &class_of, &damaged)?;
                 if matches!(t, Ty::Inst(_)) {
                     base_ty = Some(t);
                 }
@@ -1381,7 +1612,7 @@ impl<'a> Gen<'a> {
             let iface_tys = c
                 .interfaces
                 .iter()
-                .map(|&i| class_ty(self, lib, i, id, &class_of, &damaged))
+                .map(|&i| class_ty(self, lib, i, id, &[], &class_of, &damaged))
                 .collect::<R<Vec<_>>>()?;
             let interfaces = iface_tys.iter().map(|&t| self.class_args(t).unwrap().0).collect();
             let mut consts = HashMap::new();
@@ -1425,11 +1656,26 @@ impl<'a> Gen<'a> {
         }
         for m in &lib.methods {
             let class = *ids.get(m.class as usize).ok_or_else(|| damaged("a method's class"))?;
-            if !m.type_params.is_empty() {
-                // generic methods: not yet (docs/generics.md, step 3)
-                continue;
+            let mut mp: Vec<TParam> = m
+                .type_params
+                .iter()
+                .enumerate()
+                .map(|(k, p)| TParam {
+                    name: format!("M{k}"),
+                    class: p.flags & param_flags::CLASS != 0,
+                    bounds: vec![],
+                    is_ref: p.flags & param_flags::CLASS != 0 || !p.bounds.is_empty(),
+                })
+                .collect();
+            for (k, p) in m.type_params.iter().enumerate() {
+                let bounds = p
+                    .bounds
+                    .iter()
+                    .map(|&b| type_of(self, lib, b, class, &mp, &class_of, &damaged))
+                    .collect::<R<Vec<_>>>()?;
+                mp[k].bounds = bounds;
             }
-            let ty_of = |g: &Gen, t: TypeRef| type_of(g, lib, t, class, &class_of, &damaged);
+            let ty_of = |g: &Gen, t: TypeRef| type_of(g, lib, t, class, &mp, &class_of, &damaged);
             let is_static = m.is(flags::STATIC);
             let skip = !is_static as usize;
             let params = m
@@ -1484,6 +1730,8 @@ impl<'a> Gen<'a> {
                 pos: at,
                 own: None,
                 via: None,
+                tparams: mp,
+                margs: None,
             });
         }
         Ok(())
@@ -1708,7 +1956,7 @@ impl<'a> Gen<'a> {
                 if ty == Ty::Void {
                     return Err(Diag::new(f.pos, "a field can't be `void`"));
                 }
-                if f.mods.is_event && !matches!(ty, Ty::Class(d) if self.classes[d].is_delegate) {
+                if f.mods.is_event && self.delegate_of(ty).is_none() {
                     return Err(Diag::new(f.pos, "an event's type is a delegate"));
                 }
                 fields.push(FieldInfo {
@@ -1798,6 +2046,8 @@ impl<'a> Gen<'a> {
                 pos,
                 own: None,
                 via: None,
+                tparams: vec![],
+                margs: None,
             };
             let mi = self.add_own_method(d, None, ctor);
             self.classes[c].ctor = Some(mi);
@@ -1812,7 +2062,6 @@ impl<'a> Gen<'a> {
         let n = &m.name;
         let md = m.mods;
         let in_iface = decl.is_interface;
-        let is_abstract = md.is_abstract || in_iface;
         if in_iface
             && (md.is_static || md.is_extern || md.is_virtual || md.is_override || md.is_private)
         {
@@ -1851,6 +2100,76 @@ impl<'a> Gen<'a> {
                 "method `{n}` is already declared (no overloading yet)"
             ));
         }
+        if !m.type_params.is_empty() {
+            if in_iface || md.is_virtual || md.is_override || md.is_abstract || md.is_extern {
+                return err(format!(
+                    "generic method `{n}`: not virtual, override, abstract, extern or an interface's (not yet)"
+                ));
+            }
+            if m.type_params.len() > PARAM_METHOD as usize {
+                return err(format!("`{n}`: too many type parameters"));
+            }
+        }
+        self.mparams = self.declare_tparams(&m.type_params)?;
+        let r = self.declare_method_typed(d, c, k, m);
+        self.mparams = vec![];
+        r
+    }
+
+    /// A method's (or class's) type parameters: their names, then their
+    /// bounds (the parameters in scope, `self.mparams` for a method's).
+    fn declare_tparams(&mut self, ps: &[TypeParamDecl]) -> R<Vec<TParam>> {
+        let mut out: Vec<TParam> = ps
+            .iter()
+            .map(|p| TParam {
+                name: p.name.clone(),
+                class: p.class,
+                bounds: vec![],
+                is_ref: p.class || !p.bounds.is_empty(),
+            })
+            .collect();
+        let class_names: Vec<String> = self
+            .cur
+            .map(|c| self.classes[c].tparams.iter().map(|t| t.name.clone()).collect())
+            .unwrap_or_default();
+        for p in ps {
+            if class_names.contains(&p.name) || self.lookup_class(&p.name).ok().flatten().is_some() {
+                return Err(Diag::new(
+                    p.pos,
+                    format!("type parameter `{}` has the name of a type in scope", p.name),
+                ));
+            }
+        }
+        self.mparams = out.clone();
+        for (k, p) in ps.iter().enumerate() {
+            for (j, b) in p.bounds.iter().enumerate() {
+                let t = self.resolve(b, p.pos)?;
+                let Some((bc, _)) = self.class_args(t) else {
+                    return Err(Diag::new(
+                        p.pos,
+                        format!("`{}` must be a class or an interface, not `{}`", p.name, self.ty_name(t)),
+                    ));
+                };
+                if j > 0 && !self.classes[bc].is_interface {
+                    return Err(Diag::new(
+                        p.pos,
+                        format!("`where {}`: a class first, then interfaces", p.name),
+                    ));
+                }
+                out[k].bounds.push(t);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `declare_method` with the method's type parameters in scope.
+    fn declare_method_typed(&mut self, d: usize, c: usize, k: usize, m: &MethodDecl) -> R<()> {
+        let decl = self.decls[d].0;
+        let err = |msg: String| Err(Diag::new(m.pos, msg));
+        let n = &m.name;
+        let md = m.mods;
+        let in_iface = decl.is_interface;
+        let is_abstract = md.is_abstract || in_iface;
         let params = self.params(&m.params)?;
         let (names, defaults) = self.param_info(c, &m.params, &params)?;
         let info = MethodInfo {
@@ -1869,6 +2188,8 @@ impl<'a> Gen<'a> {
             pos: m.pos,
             own: None,
             via: None,
+            tparams: self.mparams.clone(),
+            margs: None,
         };
         let inherited = self.classes[c].base.and_then(|b| self.lookup_method(b, n));
         match (inherited, md.is_override) {
@@ -2464,6 +2785,8 @@ impl<'a> Gen<'a> {
             pos,
             own: Some(self.own_methods.len() as u32),
             via: None,
+            tparams: vec![],
+            margs: None,
         });
         self.own_methods.push(mi);
         let def_base = self.method_header(mi);
@@ -2731,6 +3054,14 @@ impl<'a> Gen<'a> {
                 },
             })
             .collect();
+        let tparams = self.methods[mi].tparams.clone();
+        let type_params = tparams
+            .into_iter()
+            .map(|p| TypeParam {
+                flags: if p.class { param_flags::CLASS } else { 0 },
+                bounds: p.bounds.into_iter().map(|b| self.type_ref(b)).collect(),
+            })
+            .collect();
         let mut params: Vec<TypeRef> = vec![];
         if !is_static {
             let this = self.this_ty(class);
@@ -2751,14 +3082,13 @@ impl<'a> Gen<'a> {
             ref_regs: vec![],
             code: vec![],
             handlers: vec![],
-            type_params: vec![],
+            type_params,
             param_regs: vec![],
         }
     }
 
     fn method_body(&mut self, mi: usize, def_base: MethodDef) -> R<MethodDef> {
-        let info = &self.methods[mi];
-        let (class, is_static, ret) = (info.class, info.is_static, info.ret);
+        let class = self.methods[mi].class;
         if self.methods[mi].is_extern || self.methods[mi].is_abstract {
             let n = def_base.params.len();
             let mut refs = vec![0u8; n.div_ceil(8)];
@@ -2781,6 +3111,22 @@ impl<'a> Gen<'a> {
         let (decl, scope) = self.decls[d];
         self.scope = scope;
         self.cur = Some(class);
+        self.mparams = self.methods[mi].tparams.clone();
+        let r = self.method_code(mi, def_base, decl, k);
+        self.mparams = vec![];
+        r
+    }
+
+    /// `method_body`'s code, the method's type parameters in scope.
+    fn method_code(
+        &mut self,
+        mi: usize,
+        def_base: MethodDef,
+        decl: &'a ClassDecl,
+        k: Option<usize>,
+    ) -> R<MethodDef> {
+        let info = &self.methods[mi];
+        let (class, is_static, ret) = (info.class, info.is_static, info.ret);
         let mut fx = Fx::new(class, is_static, ret);
         if !is_static {
             fx.alloc(true, Pos::default())?; // this = r0
@@ -3977,7 +4323,7 @@ impl<'a> Gen<'a> {
                 if let Some((o, n)) = self.const_ref(fx, e)? {
                     return self.const_read(fx, o, &n, pos);
                 }
-                if matches!(obj.kind, ExprKind::Base) || self.static_class(fx, obj)?.is_some() {
+                if matches!(obj.kind, ExprKind::Base) || self.static_ty(fx, obj)?.is_some() {
                     let p = self.place(fx, e, None)?;
                     return self.read(fx, p, pos);
                 }
@@ -4161,6 +4507,10 @@ impl<'a> Gen<'a> {
             }
             ExprKind::IncDec(target, d, prefix) => self.inc_dec(fx, target, *d, *prefix, pos),
             ExprKind::Base => Err(Diag::new(pos, "`base` is used only as `base.Method(...)`")),
+            ExprKind::TypeArgs(..) => Err(Diag::new(
+                pos,
+                "type arguments here: a generic method is called (`M<int>(...)`), a generic class's static member named (`C<int>.M()`)",
+            )),
             ExprKind::Lambda(_) => Err(Diag::new(
                 pos,
                 "a lambda needs a delegate type here (`var` can't hold one)",
@@ -4420,6 +4770,17 @@ impl<'a> Gen<'a> {
             /// a delegate value: call its `Invoke`
             Delegate(Val),
         }
+        // `M<int>(...)`: the method's type arguments, written
+        let (callee, targs) = match &callee.kind {
+            ExprKind::TypeArgs(inner, t) => {
+                let mut tys = Vec::with_capacity(t.len());
+                for x in t {
+                    tys.push(self.resolve(x, pos)?);
+                }
+                (&**inner, Some(tys))
+            }
+            _ => (callee, None),
+        };
         let (mi, recv) = match &callee.kind {
             ExprKind::Field(obj, n) if matches!(obj.kind, ExprKind::Base) => {
                 let base = self.classes[fx.class].base.filter(|_| !fx.is_static);
@@ -4462,12 +4823,11 @@ impl<'a> Gen<'a> {
                 (mi, recv)
             }
             ExprKind::Field(obj, n) => {
-                if let Some(c) = self.static_class(fx, obj)? {
-                    self.no_args(c, pos)?;
-                    let Some(mi) = self.lookup_method(c, n) else {
+                if let Some(st) = self.static_ty(fx, obj)? {
+                    let Some(mi) = self.method_in(st, n) else {
                         return Err(Diag::new(
                             pos,
-                            format!("`{}` has no method `{n}`", self.classes[c].name),
+                            format!("`{}` has no method `{n}`", self.ty_name(st)),
                         ));
                     };
                     if !self.methods[mi].is_static {
@@ -4528,6 +4888,9 @@ impl<'a> Gen<'a> {
                     }
                     let f = self.field_read(fx, o, n, pos)?;
                     let inv = self.delegate_target(&f, pos)?;
+                    if targs.is_some() {
+                        return Err(Diag::new(pos, format!("`{n}` isn't a generic method")));
+                    }
                     return self.finish_call(fx, inv, Some(f), args, false, pos);
                 };
                 if self.methods[mi].is_static {
@@ -4566,6 +4929,16 @@ impl<'a> Gen<'a> {
         if self.methods[mi].is_ctor {
             return Err(Diag::new(pos, "constructors are called with `new`"));
         }
+        let mi = match targs {
+            Some(_) if self.methods[mi].tparams.is_empty() => {
+                return Err(Diag::new(
+                    pos,
+                    format!("`{}` isn't a generic method", self.methods[mi].name),
+                ));
+            }
+            Some(t) => self.instantiate(mi, t, pos)?,
+            None => mi,
+        };
         self.finish_call(fx, mi, recv_val, args, matches!(recv, Recv::Base), pos)
     }
 
@@ -4594,6 +4967,9 @@ impl<'a> Gen<'a> {
     /// Lambdas and method groups (and what they capture) aren't made in
     /// or of a generic class yet (docs/generics.md, step 3).
     fn no_lambdas(&self, c: usize, pos: Pos) -> R<()> {
+        if !self.mparams.is_empty() {
+            return Err(Diag::new(pos, "not yet: a lambda or a method group in a generic method"));
+        }
         if self.classes[c].tparams.is_empty() {
             return Ok(());
         }
@@ -4712,9 +5088,12 @@ impl<'a> Gen<'a> {
     }
 
     /// `Invoke` of a delegate value.
-    fn delegate_target(&self, f: &Val, pos: Pos) -> R<usize> {
+    fn delegate_target(&mut self, f: &Val, pos: Pos) -> R<usize> {
         match f.ty {
-            Ty::Class(d) if self.classes[d].is_delegate => Ok(self.invoke_of(d)),
+            t if self.delegate_of(t).is_some() => {
+                let inv = self.invoke_of(self.delegate_of(t).unwrap());
+                Ok(self.through(inv, t))
+            }
             t => Err(Diag::new(
                 pos,
                 format!("a `{}` can't be called", self.ty_name(t)),
@@ -4732,6 +5111,9 @@ impl<'a> Gen<'a> {
         direct: bool,
         pos: Pos,
     ) -> R<Val> {
+        if !self.methods[mi].tparams.is_empty() {
+            return self.inferred_call(fx, mi, recv_val, args, direct, pos);
+        }
         let dispatch = if direct {
             op::CALL
         } else {
@@ -4741,6 +5123,100 @@ impl<'a> Gen<'a> {
         let params = self.methods[mi].params.clone();
         let vals = self.arg_vals(fx, recv_val, &given(&slots), &params)?;
         self.call_with(fx, dispatch, mi, &vals, pos)
+    }
+
+    /// A call of generic method `mi` with no type arguments written: they
+    /// are inferred from the arguments, in order, the lambdas last (their
+    /// parameters' types from what the others fixed; an expression
+    /// lambda's result its body's).
+    fn inferred_call(
+        &mut self,
+        fx: &mut Fx,
+        mi: usize,
+        recv_val: Option<Val>,
+        args: &[Expr],
+        direct: bool,
+        pos: Pos,
+    ) -> R<Val> {
+        let slots = self.arrange(mi, 0, args, pos)?;
+        let given = given(&slots);
+        let params = self.methods[mi].params.clone();
+        let name = self.methods[mi].name.clone();
+        let mut bind: Vec<Option<Ty>> = vec![None; self.methods[mi].tparams.len()];
+        let mut vals: Vec<Option<Val>> = recv_val.into_iter().map(Some).collect();
+        let off = vals.len();
+        let mut later = vec![];
+        for (k, a) in given.iter().enumerate() {
+            if writes_locals(a) {
+                for v in vals.iter_mut().flatten() {
+                    *v = fx.copy_to_temp(*v, a.pos)?;
+                }
+            }
+            let open = self.subst_m(params[k], &bind);
+            if matches!(a.kind, ExprKind::Lambda(_)) && self.mentions_m(open) {
+                vals.push(None);
+                later.push(k);
+                continue;
+            }
+            let v = if self.mentions_m(open) {
+                self.expr(fx, a)?
+            } else {
+                let v = self.expr_as(fx, a, open)?;
+                self.coerce(fx, v, open, a.pos)?
+            };
+            self.unify(params[k], v.ty, &mut bind, &name, a.pos)?;
+            vals.push(Some(v));
+        }
+        for k in later {
+            let ExprKind::Lambda(l) = &given[k].kind else {
+                unreachable!()
+            };
+            let open = self.subst_m(params[k], &bind);
+            let Some(d) = self.delegate_of(open) else {
+                return Err(Diag::new(
+                    given[k].pos,
+                    format!("a lambda for a `{}`", self.ty_name(open)),
+                ));
+            };
+            let v = self.lambda(fx, l, open, d, given[k].pos)?;
+            self.unify(params[k], v.ty, &mut bind, &name, given[k].pos)?;
+            vals[off + k] = Some(v);
+        }
+        let mut targs = Vec::with_capacity(bind.len());
+        for (j, b) in bind.iter().enumerate() {
+            match b {
+                Some(t) => targs.push(*t),
+                None => {
+                    return Err(Diag::new(
+                        pos,
+                        format!(
+                            "`{name}`'s `{}` can't be told from the arguments: write it (`{name}<...>(...)`)",
+                            self.methods[mi].tparams[j].name
+                        ),
+                    ));
+                }
+            }
+        }
+        let m2 = self.instantiate(mi, targs, pos)?;
+        let ptys = self.methods[m2].params.clone();
+        let mut out = Vec::with_capacity(vals.len());
+        for (i, v) in vals.into_iter().enumerate() {
+            let v = v.unwrap();
+            out.push(if i < off {
+                v
+            } else {
+                let want = ptys[i - off];
+                let p = given[i - off].pos;
+                let v = self.coerce(fx, v, want, p)?;
+                self.in_kind(fx, v, want, p)?
+            });
+        }
+        let dispatch = if direct {
+            op::CALL
+        } else {
+            self.dispatch_op(m2)
+        };
+        self.call_with(fx, dispatch, m2, &out, pos)
     }
 
     fn binary(&mut self, fx: &mut Fx, o: BinOp, a: &Expr, b: &Expr, pos: Pos) -> R<Val> {
@@ -5132,8 +5608,8 @@ impl<'a> Gen<'a> {
                 })
             }
             ExprKind::Field(obj, n) => {
-                if let Some(c) = self.static_class(fx, obj)? {
-                    self.no_args(c, target.pos)?;
+                if let Some(st) = self.static_ty(fx, obj)? {
+                    let c = self.class_args(st).unwrap().0;
                     if self.const_owner(c, n).is_some() {
                         return Err(Diag::new(
                             target.pos,
@@ -5141,7 +5617,7 @@ impl<'a> Gen<'a> {
                         ));
                     }
                     let prop = self
-                        .property(c, n)
+                        .prop_in(st, n)
                         .filter(|p| self.methods[p.0.or(p.1).unwrap()].is_static);
                     let Some((get, set, ty)) = prop else {
                         return Err(Diag::new(
@@ -5210,11 +5686,9 @@ impl<'a> Gen<'a> {
     /// `e` as a value of type `want`: a lambda or a method group becomes a
     /// delegate object, an int widens to a float.
     fn expr_as(&mut self, fx: &mut Fx, e: &Expr, want: Ty) -> R<Val> {
-        if let Ty::Class(d) = want
-            && self.classes[d].is_delegate
-        {
+        if let Some(d) = self.delegate_of(want) {
             match &e.kind {
-                ExprKind::Lambda(l) => return self.lambda(fx, l, d, e.pos),
+                ExprKind::Lambda(l) => return self.lambda(fx, l, want, d, e.pos),
                 ExprKind::Name(n)
                     if fx.find(n).is_none()
                         && !self.has_field(fx.class, n)
@@ -5231,7 +5705,7 @@ impl<'a> Gen<'a> {
                         } else {
                             Some(Val::fixed(self.this_ty(fx.class), fx.this_reg))
                         };
-                        return self.method_group(fx, d, m, target, e.pos);
+                        return self.method_group(fx, want, m, target, e.pos);
                     }
                 }
                 ExprKind::Field(obj, n) if !matches!(obj.kind, ExprKind::Base) => {
@@ -5240,7 +5714,7 @@ impl<'a> Gen<'a> {
                             .lookup_method(c, n)
                             .filter(|&m| self.methods[m].is_static)
                         {
-                            return self.method_group(fx, d, m, None, e.pos);
+                            return self.method_group(fx, want, m, None, e.pos);
                         }
                     } else {
                         let o = self.expr(fx, obj)?;
@@ -5255,7 +5729,7 @@ impl<'a> Gen<'a> {
                                     format!("`{n}` is static: use `{}.{n}`", self.classes[c].name),
                                 ));
                             }
-                            return self.method_group(fx, d, m, Some(o), e.pos);
+                            return self.method_group(fx, want, m, Some(o), e.pos);
                         }
                         let v = self.field_read(fx, o, n, e.pos)?;
                         return self.coerce(fx, v, want, e.pos);
@@ -5294,16 +5768,31 @@ impl<'a> Gen<'a> {
 
     /// A lambda as a delegate `d`: a class deriving from `d` whose `Invoke`
     /// is the body, holding `this` and the environments in scope.
-    fn lambda(&mut self, fx: &mut Fx, lam: &Lambda, d: usize, pos: Pos) -> R<Val> {
+    fn lambda(&mut self, fx: &mut Fx, lam: &Lambda, dt: Ty, d: usize, pos: Pos) -> R<Val> {
         self.no_lambdas(fx.class, pos)?;
         let inv = self.invoke_of(d);
+        let inv = self.through(inv, dt);
         let (pt, rt) = (self.methods[inv].params.clone(), self.methods[inv].ret);
+        if pt.iter().any(|&t| self.mentions_m(t)) {
+            return Err(Diag::new(
+                pos,
+                "the lambda's parameters' types can't be told here: write the type arguments",
+            ));
+        }
+        // a generic method's call infers it from an expression body
+        let infer = self.mentions_m(rt);
+        if infer && !matches!(lam.body, LambdaBody::Expr(_)) {
+            return Err(Diag::new(
+                pos,
+                "the lambda's result type can't be told from a block: write the type arguments",
+            ));
+        }
         if lam.params.len() != pt.len() {
             return Err(Diag::new(
                 pos,
                 format!(
                     "`{}` takes {} parameter(s), the lambda {}",
-                    self.classes[d].name,
+                    self.ty_name(dt),
                     pt.len(),
                     lam.params.len()
                 ),
@@ -5328,8 +5817,22 @@ impl<'a> Gen<'a> {
             self.add_field(lc, &format!("env{k}"), Ty::Class(ec));
         }
         let mi = self.synthetic_invoke(lc, &pt, rt, pos);
-        let def = self.lambda_method(fx, lc, mi, lam, pos)?;
+        let def = self.lambda_method(fx, lc, mi, lam, infer, pos)?;
         self.pending.insert(mi, def);
+        // the delegate type, its result now known
+        let dt = if infer {
+            let got = self.methods[mi].ret;
+            let mut bind = vec![None; PARAM_METHOD as usize];
+            self.unify(rt, got, &mut bind, "the lambda", pos)?;
+            let t = self.subst_m(dt, &bind);
+            if self.mentions_m(t) {
+                return Err(Diag::new(pos, "the lambda's result type can't be told: write the type arguments"));
+            }
+            t
+        } else {
+            dt
+        };
+        self.set_base(lc, dt);
         // the object
         let r = fx.temp(true, pos)?;
         let cop = self.class_operand(lc, pos)?;
@@ -5342,7 +5845,21 @@ impl<'a> Gen<'a> {
             let f = self.field_ref(lc, &format!("env{k}"))?;
             fx.emit_rrf(op::PUTF, reg, r, f);
         }
-        Ok(Val::temp(Ty::Class(d), r))
+        Ok(Val::temp(dt, r))
+    }
+
+    /// A delegate type's class.
+    fn delegate_of(&self, t: Ty) -> Option<usize> {
+        let (c, _) = self.class_args(t)?;
+        self.classes[c].is_delegate.then_some(c)
+    }
+
+    /// Synthetic class `lc` derives from delegate type `dt` (an
+    /// instantiation: its arguments too).
+    fn set_base(&mut self, lc: usize, dt: Ty) {
+        if matches!(dt, Ty::Inst(_)) {
+            self.classes[lc].base_ty = Some(dt);
+        }
     }
 
     /// The `Invoke` override of a synthetic delegate class.
@@ -5369,6 +5886,8 @@ impl<'a> Gen<'a> {
             pos,
             own: Some(self.own_methods.len() as u32),
             via: None,
+            tparams: vec![],
+            margs: None,
         });
         self.own_methods.push(mi);
         self.classes[lc].methods.insert(name.into(), mi);
@@ -5383,10 +5902,10 @@ impl<'a> Gen<'a> {
         lc: usize,
         mi: usize,
         lam: &Lambda,
+        infer: bool,
         pos: Pos,
     ) -> R<MethodDef> {
         let (pt, rt) = (self.methods[mi].params.clone(), self.methods[mi].ret);
-        let def_base = self.method_header(mi);
         let mut fx = Fx::new(outer.class, outer.is_static, rt);
         fx.alloc(true, pos)?; // r0: the lambda object
         let regs: Vec<u8> = pt
@@ -5429,6 +5948,18 @@ impl<'a> Gen<'a> {
             self.bind_local(&mut fx, &p.name, t, r, p.pos)?;
         }
         match &lam.body {
+            LambdaBody::Expr(e) if infer => {
+                let v = self.expr(&mut fx, e)?;
+                if matches!(v.ty, Ty::Void | Ty::Null) {
+                    return Err(Diag::new(
+                        e.pos,
+                        "the lambda's result type can't be told: write the type arguments",
+                    ));
+                }
+                self.methods[mi].ret = v.ty;
+                fx.ret = v.ty;
+                fx.emit(&[op::RET, v.reg]);
+            }
             LambdaBody::Expr(e) if rt == Ty::Void => {
                 let v = self.discarded(&mut fx, e)?;
                 fx.release(v);
@@ -5443,6 +5974,7 @@ impl<'a> Gen<'a> {
                 self.body_tail(&mut fx, b, rt, pos)?;
             }
         }
+        let def_base = self.method_header(mi);
         self.finish(fx, def_base)
     }
 
@@ -5451,29 +5983,37 @@ impl<'a> Gen<'a> {
     fn method_group(
         &mut self,
         fx: &mut Fx,
-        d: usize,
+        dt: Ty,
         m: usize,
         target: Option<Val>,
         pos: Pos,
     ) -> R<Val> {
         self.no_lambdas(fx.class, pos)?;
         self.no_lambdas(self.methods[m].class, pos)?;
+        if !self.methods[m].tparams.is_empty() {
+            return Err(Diag::new(
+                pos,
+                format!("not yet: generic method `{}` as a delegate (wrap it in a lambda)", self.methods[m].name),
+            ));
+        }
+        let d = self.delegate_of(dt).unwrap();
         let inv = self.invoke_of(d);
+        let inv = self.through(inv, dt);
         let (pt, rt) = (self.methods[inv].params.clone(), self.methods[inv].ret);
         if self.methods[m].params != pt || self.methods[m].ret != rt {
             return Err(Diag::new(
                 pos,
                 format!(
                     "`{}` doesn't match the delegate `{}`",
-                    self.methods[m].name, self.classes[d].name
+                    self.methods[m].name, self.ty_name(dt)
                 ),
             ));
         }
-        let lc = match self.groups.get(&(d, m)) {
+        let lc = match self.groups.get(&(dt, m)) {
             Some(&lc) => lc,
             None => {
-                let lc = self.group_class(fx, d, m, pos)?;
-                self.groups.insert((d, m), lc);
+                let lc = self.group_class(fx, dt, inv, m, pos)?;
+                self.groups.insert((dt, m), lc);
                 lc
             }
         };
@@ -5485,16 +6025,17 @@ impl<'a> Gen<'a> {
             fx.emit_rrf(op::PUTF, t.reg, r, f);
             fx.release(t);
         }
-        Ok(Val::temp(Ty::Class(d), r))
+        Ok(Val::temp(dt, r))
     }
 
     /// The class of method group `m` as a delegate `d`: its `Invoke` calls
     /// `m` on the stored target (an instance method's), its `Matches` is
     /// true for another of the same class and target.
-    fn group_class(&mut self, fx: &Fx, d: usize, m: usize, pos: Pos) -> R<usize> {
-        let inv = self.invoke_of(d);
+    fn group_class(&mut self, fx: &Fx, dt: Ty, inv: usize, m: usize, pos: Pos) -> R<usize> {
+        let d = self.delegate_of(dt).unwrap();
         let (pt, rt) = (self.methods[inv].params.clone(), self.methods[inv].ret);
         let lc = self.synthetic_class("method", fx.class, Some(d));
+        self.set_base(lc, dt);
         let has_target = !self.methods[m].is_static;
         if has_target {
             self.add_field(lc, "target", Ty::Class(self.methods[m].class));
@@ -5553,10 +6094,12 @@ impl<'a> Gen<'a> {
     /// This module's multicast class of delegate type `d`: its `Invoke`
     /// calls each of the invocation list (`Ferrite.Delegate`'s `list`) in
     /// order, the last one's result its own.
-    fn multi_class(&mut self, fx: &Fx, d: usize, pos: Pos) -> R<usize> {
-        if let Some(&mc) = self.multis.get(&d) {
+    fn multi_class(&mut self, fx: &Fx, dt: Ty, pos: Pos) -> R<usize> {
+        if let Some(&mc) = self.multis.get(&dt) {
             return Ok(mc);
         }
+        self.no_lambdas(fx.class, pos)?;
+        let d = self.delegate_of(dt).unwrap();
         let Some(&base) = self.by_name.get(DELEGATE) else {
             return Err(Diag::new(
                 pos,
@@ -5564,9 +6107,11 @@ impl<'a> Gen<'a> {
             ));
         };
         let inv = self.invoke_of(d);
+        let inv = self.through(inv, dt);
         let (pt, rt) = (self.methods[inv].params.clone(), self.methods[inv].ret);
         let mc = self.synthetic_class("multi", fx.class, Some(d));
-        self.multis.insert(d, mc);
+        self.set_base(mc, dt);
+        self.multis.insert(dt, mc);
         let mi = self.synthetic_invoke(mc, &pt, rt, pos);
         let def_base = self.method_header(mi);
         let mut ix = Fx::new(fx.class, true, rt);
@@ -5607,8 +6152,8 @@ impl<'a> Gen<'a> {
 
     /// `cur += v` (`add`) / `cur -= v` on delegates of type `d`:
     /// `Delegate.Combine` / `Remove` into a new multicast object.
-    fn combine(&mut self, fx: &mut Fx, d: usize, add: bool, cur: Val, v: Val, pos: Pos) -> R<Val> {
-        let mc = self.multi_class(fx, d, pos)?;
+    fn combine(&mut self, fx: &mut Fx, dt: Ty, add: bool, cur: Val, v: Val, pos: Pos) -> R<Val> {
+        let mc = self.multi_class(fx, dt, pos)?;
         let base = self.by_name[DELEGATE];
         let name = if add { "Combine" } else { "Remove" };
         let m = self
@@ -5619,10 +6164,7 @@ impl<'a> Gen<'a> {
         fx.emit_rc(op::NEW, multi, cop);
         let vals = [cur, v, Val::temp(Ty::Class(base), multi)];
         let r = self.call_with(fx, op::CALL, m, &vals, pos)?;
-        Ok(Val {
-            ty: Ty::Class(d),
-            ..r
-        })
+        Ok(Val { ty: dt, ..r })
     }
 
     /// Member `name` of evaluated object `o`: a field or an instance property.
@@ -5893,13 +6435,12 @@ impl<'a> Gen<'a> {
             None => self.expr_as(fx, value, ty)?,
             // `d += f` / `d -= f`: a multicast delegate
             Some(o @ (BinOp::Add | BinOp::Sub))
-                if matches!(ty, Ty::Class(d) if self.classes[d].is_delegate) =>
+                if self.delegate_of(ty).is_some() =>
             {
-                let Ty::Class(d) = ty else { unreachable!() };
                 let cur = self.load(fx, &p, pos)?;
                 let cur = fx.stabilize(cur, value, pos)?;
                 let v = self.expr_as(fx, value, ty)?;
-                self.combine(fx, d, o == BinOp::Add, cur, v, pos)?
+                self.combine(fx, ty, o == BinOp::Add, cur, v, pos)?
             }
             Some(o) => {
                 let cur = self.load(fx, &p, pos)?;
@@ -6800,6 +7341,7 @@ impl Capture {
         match &e.kind {
             ExprKind::Name(n) => self.use_name(n),
             ExprKind::Field(a, _)
+            | ExprKind::TypeArgs(a, _)
             | ExprKind::Unary(_, a)
             | ExprKind::Is(a, _)
             | ExprKind::As(a, _)

@@ -1,8 +1,8 @@
 # Generics — design
 
-docs/language.md, §9. Steps 1 and 2 built (generic classes and
-interfaces); this page is the design and the steps; progress goes at its
-end.
+docs/language.md, §9. Steps 1 to 3 built (the loader; generic classes,
+interfaces, methods and delegates in the compiler); this page is the
+design and the steps; progress goes at its end.
 
 ## What it is for
 
@@ -296,3 +296,18 @@ A design of its own once generics are in.
   `qemu-arm`. Not yet: static members from outside their class
   (`Bag<int>.M()`, with the expression-side `<` rule of step 3), lambdas
   and method groups in or of a generic class.
+- 2026-12-07, step 3: generic methods (`MethodInfo::tparams`, the method's
+  parameters in scope as `Gen::mparams`, `PARAM_METHOD` params; a call
+  made through `instantiate`: a method of its own, referred to by a
+  method instantiation), their type arguments written (`ExprKind::TypeArgs`,
+  the `<` rule narrowed to a following `(` or `.`; also `Bag<int>.M()`)
+  or inferred (`inferred_call`: `unify` over the arguments in order, the
+  lambdas last, an expression lambda's result from its body); generic
+  delegates (a delegate type is a `Ty`: `delegate_of`, the lambda's and
+  method group's and multicast classes derive from the instantiation);
+  a name with type arguments finds a generic class, without a plain one;
+  library modules' generic methods read. Lang tests
+  `generic_methods_and_delegates`, `generic_methods_of_a_library`,
+  `generic_methods_written_wrongly`. Not yet: lambdas and method groups
+  in generic code (their classes would be generic), generic virtual
+  methods, a generic method as a method group.

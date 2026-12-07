@@ -8084,4 +8084,143 @@ mod generics {
         assert!(error("class G<T, T> { } class Program { void Main() { } }").contains("twice"));
         assert!(error("class G<T> where U : class { } class Program { void Main() { } }").contains("not a type parameter"));
     }
+
+    // --- step 3: generic methods and delegates ---
+
+    #[test]
+    fn generic_methods_and_delegates() {
+        let out = run("
+            delegate R Func<A, R>(A a);
+            delegate int Comparison<T>(T a, T b);
+            delegate void Action<T>(T x);
+            class Util {
+                public static T Max<T>(T a, T b, Comparison<T> compare) { return compare(a, b) >= 0 ? a : b; }
+                public static T First<T>(T[] items) { return items[0]; }
+                public static int Count<T>(T[] items, T x) { int n = 0; foreach (T y in items) { if (y == x) n++; } return n; }
+                public static B[] Map<A, B>(A[] items, Func<A, B> f) {
+                    B[] out = new B[items.Length];
+                    for (int i = 0; i < items.Length; i++) { out[i] = f(items[i]); }
+                    return out;
+                }
+                public static T Pick<T>(T a, T b) where T : class { return a ?? b; }
+            }
+            class Box<T> {
+                T v;
+                public Box(T v) { this.v = v; }
+                public T Get() { return v; }
+                public Box<R> Map<R>(Func<T, R> f) { return new Box<R>(f(v)); }
+                public static Box<T> Of(T v) { return new Box<T>(v); }
+                public Box<T> Twice() { return Of(v); }
+            }
+            class Program {
+                int Sq(int x) { return x * x; }
+                void Main() {
+                    Debug.Print(Util.Max(3, 7, (a, b) => a - b));
+                    Debug.Print(Util.Max<string>(\"ab\", \"c\", (a, b) => a.Length - b.Length).Length);
+                    Debug.Print(Util.First(new int[] { 9, 8 }));
+                    Debug.Print(Util.Count(new string[] { \"a\", \"b\", \"a\" }, \"a\"));
+                    int[] lens = Util.Map(new string[] { \"x\", \"yyy\" }, s => s.Length);
+                    Debug.Print(lens[1]);
+                    string[] strs = Util.Map(new int[] { 5 }, n => $\"<{n}>\");
+                    Debug.Print(strs[0].Length);
+                    Func<int, int> f = Sq;
+                    Debug.Print(f(6));
+                    Func<int, int> g = x => x + 1;
+                    Debug.Print(g(f(2)));
+                    Box<int> b = new Box<int>(4);
+                    Box<string> bs = b.Map(x => $\"{x}{x}\");
+                    Debug.Print(bs.Get().Length);
+                    Debug.Print(Box<int>.Of(11).Twice().Get());
+                    Debug.Print(Util.Pick<string>(null, \"zz\").Length);
+                    Action<int> say = x => Debug.Print(x * 100);
+                    say += x => Debug.Print(x * 1000);
+                    say(3);
+                    Comparison<float> cf = (p, q) => (int)(p - q);
+                    Debug.Print(cf(5.5, 2.0));
+                }
+            }");
+        assert_eq!(out, vec![7, 2, 9, 2, 3, 3, 36, 5, 2, 11, 2, 300, 3000, 3]);
+    }
+
+    #[test]
+    fn generic_methods_of_a_library() {
+        let fw = framework();
+        let lib = build_lib(
+            "namespace Gen;
+            public delegate R Fn<A, R>(A a);
+            public delegate bool Test<T>(T x);
+            public class Seq<T> {
+                T[] items;
+                public Seq(T[] items) { this.items = items; }
+                public int Count => items.Length;
+                public T At(int i) { return items[i]; }
+                public Seq<R> Map<R>(Fn<T, R> f) {
+                    R[] out = new R[items.Length];
+                    for (int i = 0; i < items.Length; i++) { out[i] = f(items[i]); }
+                    return new Seq<R>(out);
+                }
+                public int CountIf(Test<T> t) {
+                    int n = 0;
+                    foreach (T x in items) { if (t(x)) { n++; } }
+                    return n;
+                }
+            }
+            public class Seqs {
+                public static Seq<T> Of<T>(T a, T b) { T[] x = new T[2]; x[0] = a; x[1] = b; return new Seq<T>(x); }
+                public static T Last<T>(Seq<T> s) where T : class { return s.Count == 0 ? null : s.At(s.Count - 1); }
+                public static int Find<T>(Seq<T> s, T x) {
+                    for (int i = 0; i < s.Count; i++) { if (s.At(i) == x) { return i; } }
+                    return -1;
+                }
+            }",
+            std::slice::from_ref(&fw),
+            "test.gen",
+        );
+        let app = "using Gen;
+            class Program {
+                bool Even(int x) { return x % 2 == 0; }
+                void Main() {
+                    Seq<int> s = Seqs.Of(3, 4);
+                    Debug.Print(s.At(1));
+                    Seq<string> t = s.Map(x => $\"#{x}\");
+                    Debug.Print(Seqs.Last(t).Length);
+                    Debug.Print(Seqs.Find(t, \"#4\"));
+                    Debug.Print(Seqs.Find(Seqs.Of(1.5, 2.5), 2.5));
+                    Debug.Print(s.CountIf(Even));
+                    Debug.Print(t.CountIf(x => x.Length == 2));
+                    Seq<Seq<int>> nested = Seqs.Of(s, s.Map<int>(x => x * 10));
+                    Debug.Print(nested.At(1).At(0));
+                    Fn<int, bool> big = x => x > 3;
+                    Debug.Print(big(4) ? 1 : 0);
+                }
+            }";
+        let (out, r, _) = exec_with(vec![fw, lib], app, Limits::default());
+        r.unwrap();
+        assert_eq!(out, vec![4, 2, 1, 1, 1, 2, 30, 1]);
+    }
+
+    #[test]
+    fn generic_methods_written_wrongly() {
+        let decl = "delegate R Fn<A, R>(A a);
+            class U {
+                public static T Id<T>(T x) { return x; }
+                public static T Ref<T>(T x) where T : class { return x; }
+                public static T None<T>() { return default(T); }
+                public static R Apply<A, R>(A a, Fn<A, R> f) { return f(a); }
+            }";
+        let e = |body: &str| error(&format!("{decl} class Program {{ void Main() {{ {body} }} }}"));
+        assert!(e("int x = U.None();").contains("can't be told"));
+        assert!(e("int x = U.Id<int, int>(1);").contains("given 2"));
+        assert!(e("int x = U.Ref(1);").contains("a reference type"));
+        assert!(e("U.Ref<int>(1);").contains("a reference type"));
+        assert!(e("int x = U.Id<string>(1);").contains("expected"));
+        assert!(e("int x = U.Apply(1, x => { return x; });").contains("block"));
+        assert!(e("int x = U.Apply(null, x => 1);").contains("can't be told"));
+        assert!(e("Program p = this; int x = p.Main<int>();").contains("isn't a generic method"));
+        assert!(e("Fn<int, int> f = U.Id;").contains("not yet"));
+        assert!(error("class G { virtual T F<T>(T x) { return x; } } class Program { void Main() { } }").contains("not virtual"));
+        assert!(error("interface I { T F<T>(T x); } class Program { void Main() { } }").contains("not virtual"));
+        assert!(error("class G { int x; T F<T>(T a) { Fn<int, int> f = y => y; return a; } } delegate R Fn<A, R>(A a); class Program { void Main() { } }").contains("not yet"));
+        assert!(error("class G { void F<Program>() { } } class Program { void Main() { } }").contains("name of a type"));
+    }
 }

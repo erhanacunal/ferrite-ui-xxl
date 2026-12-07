@@ -202,12 +202,21 @@ impl Parser {
                     body,
                     mods,
                     base_args,
+                    type_params: vec![],
                     pos,
                 });
                 continue;
             }
             let ty = self.ty()?;
             let name = self.ident()?;
+            let mut type_params = if self.is("<") {
+                self.type_params()?
+            } else {
+                vec![]
+            };
+            if !type_params.is_empty() && !self.is("(") {
+                return Err(Diag::new(pos, "only a method has type parameters"));
+            }
             if mods.is_const && (self.is("{") || self.is("=>") || self.is("(")) {
                 return Err(Diag::new(pos, "only a field can be `const`"));
             }
@@ -215,6 +224,7 @@ impl Parser {
                 self.property(&mut c, ty, name, mods, pos)?;
             } else if self.is("(") {
                 let params = self.params()?;
+                self.wheres(&mut type_params)?;
                 let body = if mods.is_extern || mods.is_abstract || is_interface {
                     self.expect(";")?;
                     None
@@ -228,6 +238,7 @@ impl Parser {
                     body,
                     mods,
                     base_args: None,
+                    type_params,
                     pos,
                 });
             } else {
@@ -347,13 +358,35 @@ impl Parser {
         }
     }
 
+    /// At a `<` after a name in an expression: a type argument list (C#'s
+    /// rule, narrowed: it parses as one and a `(` or a `.` follows)?
+    fn at_type_args(&self) -> bool {
+        self.is("<")
+            && self
+                .skip_type_args(0)
+                .is_some_and(|i| matches!(self.peek_at(i), Tok::Sym("(" | ".")))
+    }
+
+    /// `<T, U>` in an expression.
+    fn type_args(&mut self) -> R<Vec<Type>> {
+        self.expect("<")?;
+        let mut args = vec![self.ty()?];
+        while self.eat(",") {
+            args.push(self.ty()?);
+        }
+        self.close_angle()?;
+        Ok(args)
+    }
+
     /// `delegate R Name(params);`
     fn delegate(&mut self) -> R<ClassDecl> {
         let pos = self.pos();
         self.expect("delegate")?;
         let ret = self.ty()?;
         let name = self.ident()?;
+        let mut type_params = self.type_params()?;
         let params = self.params()?;
+        self.wheres(&mut type_params)?;
         self.expect(";")?;
         let invoke = MethodDecl {
             name: "Invoke".into(),
@@ -365,12 +398,13 @@ impl Parser {
                 ..Mods::default()
             },
             base_args: None,
+            type_params: vec![],
             pos,
         };
         Ok(ClassDecl {
             name,
             bases: vec![],
-            type_params: vec![],
+            type_params,
             is_interface: false,
             is_abstract: true,
             is_delegate: true,
@@ -546,6 +580,7 @@ impl Parser {
                     ..mods
                 },
                 base_args: None,
+                type_params: vec![],
                 pos,
             });
         }
@@ -576,6 +611,7 @@ impl Parser {
                     ..mods
                 },
                 base_args: None,
+                type_params: vec![],
                 pos,
             });
         }
@@ -1180,6 +1216,13 @@ impl Parser {
                     kind: ExprKind::Field(Box::new(e), name),
                     pos,
                 };
+                if self.at_type_args() {
+                    let args = self.type_args()?;
+                    e = Expr {
+                        kind: ExprKind::TypeArgs(Box::new(e), args),
+                        pos,
+                    };
+                }
             } else if self.is("(") {
                 let args = self.args()?;
                 e = Expr {
@@ -1305,6 +1348,10 @@ impl Parser {
                     pos,
                 }];
                 self.lambda_body(params)?
+            }
+            Tok::Ident(n) if self.at_type_args() => {
+                let args = self.type_args()?;
+                ExprKind::TypeArgs(Box::new(Expr { kind: ExprKind::Name(n), pos }), args)
             }
             Tok::Ident(n) => ExprKind::Name(n),
             Tok::Sym("(") if self.at_lambda() => {
