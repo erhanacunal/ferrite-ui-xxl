@@ -999,6 +999,6 @@ What reads like C# but isn't quite:
 
 ## 19. Not yet
 
-- Generics; a stack trace in an exception; `when` filters, `using`.
+- Generics (design: docs/generics.md); a stack trace in an exception; `when` filters, `using`.
 - Several compile errors per run, and warnings.
 - Permissions granted by the user at install, not just declared.

@@ -1,0 +1,265 @@
+# Generics — design
+
+docs/language.md, "Not yet". Not built. This page is the design and the
+steps; progress goes at its end.
+
+## What it is for
+
+The framework has no collections: every list is an array grown by hand
+(`ViewGroup.children`, `Delegate.list`, `Json`'s stacks, `Recycler`'s
+pools), and an app writes the same. With generics: `List<T>`,
+`Dictionary<K, V>`, `Queue<T>`, `Func<A, R>` / `Action<T>` /
+`Comparison<T>`, written once in the framework, checked by the compiler.
+
+## C#'s generics, not C++'s templates
+
+Both put a type where a parameter was; they differ in when the code is
+checked and where it lives.
+
+| | C++ template | C# generics (ours) |
+|---|---|---|
+| Checked | where it is used, after `T` is put in: whatever `T` has compiles, an error comes out of the library's insides | where it is declared, against its constraints: `T` has only what `where` gives it |
+| Code | a copy in every unit that uses it; the source in a header | compiled once, in its module |
+| At run time | gone | known where the design keeps it (below) |
+
+Templates don't fit this system:
+
+- **The framework is a module of its own, linked once and shared**
+  (`Base`, its image, the zygote). A template's copies would be the
+  apps': `List<View>` in every app, none of it in the base, its class
+  hierarchy analysis and compiled code redone per process. A generic body
+  is the framework's, loaded once.
+- **A module is a compiler's declarations** (types carry the class; no
+  header files). A template needs its source to be used; a generic needs
+  its signature.
+- **Errors where they belong.** A generic body that compiles is right for
+  every `T` its constraints allow.
+
+## The one rule that decides the rest
+
+A register has one kind for a whole method (primitive or reference): the
+GC map is one bitmap a method, and an object's references one bitmap a
+class (`Class::ref_slots`). So one body can't serve `List<int>` and
+`List<View>`: in one `T`'s register holds a handle the collector traces,
+in the other a number it must not.
+
+.NET's answer, ours: **one body shared by every reference type
+argument; a body of its own for each primitive one**, made by the loader
+from the one the module carries.
+
+## Shapes
+
+A type argument's *shape* is what the body's code depends on:
+
+| shape | types | what differs |
+|---|---|---|
+| `Ref` | classes, interfaces, delegates, arrays | a traced register; `==` compares handles |
+| `Str` | `string` | traced; `==` by content |
+| `Int`, `Bool`, `Char` | | a word; `==` as ints |
+| `Float` | | `==` IEEE's (`feq`) |
+| `Byte` | | a `T[]` is packed (`bget` / `bput`) |
+
+`Str` is apart from `Ref` so that `==` on a `T` is never decided at run
+time: in every instantiation it is what `==` means for the argument's
+type (as written outside generic code). An instantiation is a generic
+class or method with a shape for each of its parameters:
+`Dictionary<string, View>` is `Dictionary<Str, Ref>`, the same code as
+`Dictionary<string, Button>`. At most 7^n of a definition with n
+parameters, made only as modules ask for them, so in practice one to
+three.
+
+Kinds are finite, so the set is too: a body of `Foo<T>` that uses
+`Foo<List<T>>` asks for `Foo<Ref>`, not for an endless chain (C++'s
+polymorphic recursion problem doesn't arise).
+
+## Reference arguments are erased
+
+`List<string>` and `List<View>` are the same run-time class
+(`List<Ref>`'s): the type argument of a reference shape isn't kept.
+
+- The run time already erases array element types: a `View[]` and a
+  `string[]` are both `ARRAY_REF` objects.
+- No hidden argument (.NET's generic context) on every shared call, no
+  dictionary of types per instantiation.
+- The VM stays memory-safe whatever is stored: every handle is checked at
+  use, a string or array instruction checks the object's class.
+
+What it costs, in the language: no `x is List<string>`, no `(T)x`,
+`x is T`, `x as T` (a compile error: the compiler can't check them and
+the run time can't either). `is List<>` isn't C#; a check against the
+generic definition is left out with them. With no casts to `T`, the
+compiler's checks are sound: nothing but a `T` reaches a `T`.
+
+## The language
+
+```csharp
+public class Box<T> {
+    private T value;
+    public Box(T value) { this.value = value; }
+    public T Get() { return value; }
+}
+
+public class List<T> {
+    private T[] items = new T[4];
+    private int count;
+    public int Count { get { return count; } }
+    public T this[int i] { ... }            // when indexers come; Get(i) till then
+    public void Add(T item) { ... }
+    public int IndexOf(T item) {            // == on T: the argument type's
+        for (int i = 0; i < count; i++) {
+            if (items[i] == item) return i;
+        }
+        return -1;
+    }
+    public void Sort(Comparison<T> compare) { ... }
+}
+
+public delegate int Comparison<T>(T a, T b);
+public delegate R Func<A, R>(A a);
+
+T Max<T>(T a, T b, Comparison<T> compare) {
+    return compare(a, b) >= 0 ? a : b;
+}
+
+var names = new List<string>();
+names.Add("a");
+int m = Max(3, 7, (a, b) => a - b);        // T inferred: int
+```
+
+- **Generic classes, interfaces, delegates; generic methods** (static or
+  instance; not `virtual` / `abstract` / interface members in the first
+  version: a virtual generic method is .NET's hardest case, a vtable
+  entry per instantiation).
+- **Constraints:** `where T : class` (reference shapes only: `T` may be
+  `null`, `== null`), `where T : SomeClass, IFoo` (their members on a
+  `T`; implies `class`: primitives implement nothing). No `new()` (a
+  shared body can't know what to make; a `Func<T>` instead).
+- **On an unconstrained `T`:** assign, pass, return, store in fields and
+  `T[]`, `==` / `!=` (as above), `default(T)` (the zero word: 0, false,
+  0.0, null in every shape), `GetHashCode()` (below). Not: arithmetic,
+  `< >`, `$"{t}"`, `null` (needs `class`), member calls.
+- **Inference** of a generic method's arguments from its call's
+  arguments (lambdas last: their parameters' types from what the others
+  fixed), else written: `Max<int>(a, b, c)`.
+- **Invariant**: a `List<Button>` is not a `List<View>` (no `in` / `out`
+  in the first version).
+- **Inheritance:** `class Names : List<string>`, `class Sorted<T> :
+  List<T>`, `class IntCompare : IComparer<int>`.
+- **Names:** a generic and a plain class may not share a name in a
+  namespace (`Ferrite.Stack` is a view): the collections go in
+  `Ferrite.Collections`.
+
+### Hash codes
+
+`Dictionary<K, V>` needs a key's hash. `x.GetHashCode()` on any type:
+an `int`, `char`, `bool`, `byte` its value; a `float` its bits (`-0` as
+`0`); a `string` its content's (FNV-1a over the UTF-8, not kept); any
+other reference its handle (stable while the object lives; `==` on them
+is identity, so it agrees). One new instruction, `hash a b imm8` (imm:
+the shape), so a body asks for it by shape.
+
+## The module format (version 12)
+
+Version 11 still read; 12 written only for a module that has generics.
+
+- **Classes and methods:** their type parameters: count, and each one's
+  constraints (flags: `CLASS`; a class / interfaces, as types).
+- **Types:** a new kind `Param` (8): `class` is the parameter's index,
+  bit 15 set for a method's own; an instantiated class (`List<int>`,
+  `List<T>` inside another generic) a `Ref` whose `class` names an entry
+  of a new table:
+- **Instantiations:** a generic class (own or imported) and its
+  arguments (types, which may be `Param`s).
+- **Code operands** that name a class (`new`, `is`, `cast`, ...), a field
+  or a method may name an instantiation (field refs and import methods
+  gain an instantiation as their class; a method ref its method type
+  arguments).
+- **Registers:** besides `ref_regs` (known references), `param_regs`:
+  (register, parameter) for each register whose kind is a parameter's.
+  The loader builds the bitmap per shape.
+- **Placeholder instructions**, only in generic bodies, never past the
+  loader (like module-local indices): `newarr.p a b p` (`T[]`: words,
+  references or bytes), `aget.p` / `aput.p` (`aget` / `bget`), `eq.p` /
+  `ne.p` / `jeq.p` / `jne.p` (`eq` / `feq` / `seq` / handles), `hash.p`.
+  `p` names a parameter; the loader writes the concrete instruction
+  (same length or padded with `nop`) per instantiation.
+
+## The loader
+
+- Keeps every generic definition as loaded (`Program::generics`: its
+  module-local operands resolved as far as they go without the
+  arguments), in the base too, so an app's `List<int>` is made from the
+  framework's body in the process's own table entries (`Table`: the
+  base's, then its own), `List<Ref>` once in the base if the framework
+  uses it.
+- An instantiation is made when a module names it: a class (its layout,
+  `ref_slots` from its fields' shapes, its vtable / itable from its
+  methods' instantiations), its methods' copies with the placeholders
+  written and the `param_regs` folded into `ref_regs`; then the usual
+  checks (`link.rs`), inlining, class hierarchy analysis. A
+  name for faults and `fr dis`: `Ferrite.Collections.List<int>`, `<ref>`
+  for a reference shape.
+- From there on an instantiated method is a method like any other:
+  the interpreter, `tc`, the inliner and the AOT compiler see no
+  generics.
+- The base image (`image.rs`) writes the definitions and the base's
+  instantiations.
+- No natives in generic classes (resolved by name; a native has one
+  signature).
+
+## The compiler
+
+- `Ty::Param(i)` and `Ty::Inst(usize)` (an index into
+  `Gen::insts`: a class and its arguments, interned as `Gen::arrays`
+  are); a member's type through the receiver's arguments
+  (substitution); assignability invariant.
+- Parsing: type arguments in a type (`List<int> x`, `new List<int>()`,
+  `: List<T>`) are unambiguous; in an expression (`Max<int>(a, b)`) C#'s
+  rule: `<` starts a type argument list if it parses as one and the token
+  after `>` is `(`, `)`, `]`, `;`, `,`, `.`, ... . The lexer's `>>` /
+  `>>>` split where a type argument list closes.
+- A generic body is checked once, against the constraints; the code
+  uses the placeholders where an instruction depends on a shape.
+- Library modules read as declarations as now, with their type
+  parameters.
+
+## Nullable value types (after)
+
+C#'s `int?` is the generic struct `Nullable<int>` and the compiler's
+lifting. We have no structs, and a `Nullable<T>` class would allocate
+for every `int?`. So `int?` is the compiler's: two registers (the value,
+a `bool` that it is there), two slots in a field, `?.` / `??` / `== null`
+on them; `T?` in a generic body the same for a primitive shape, a
+reference's null for a reference shape (the loader's choice per shape).
+A design of its own once generics are in.
+
+## Steps
+
+1. **Format and loader:** version 12, `Param`, instantiations, the
+   placeholders, `hash`; `link.rs` making instantiations, the base's
+   definitions kept and its image; tests on hand-written modules (the
+   loader's checks on a bad one).
+2. **Compiler, classes:** generic classes and interfaces, their
+   members, constraints, `default(T)`, `==` on `T`; lang tests (both
+   ways, `qemu-lang.sh`).
+3. **Compiler, methods and delegates:** generic methods, inference,
+   generic delegates with lambdas.
+4. **The framework:** `Ferrite.Collections` (`List<T>`,
+   `Dictionary<K, V>`, `HashSet<T>`, `Queue<T>`, `Stack<T>`), `Func` /
+   `Action` / `Comparison`; docs/framework.md.
+5. **Measured:** a `List<int>` and a `List<View>` against the arrays by
+   hand (`examples/bench`, the phone), the load time of an app's
+   instantiations; then the framework's own lists moved where it reads
+   better (`ViewGroup`, `Delegate`), the golden tests' counts the same or
+   fewer.
+
+## Open
+
+- Indexers (`list[i]`) and `foreach` over a `List<T>` (an enumerator
+  pattern, or the compiler's for known collections): with step 4.
+- Generic virtual methods; variance (`IEnumerable<out T>`).
+- `$"{t}"` on a `T`: a `ToString` by shape (as `hash`), or a constraint.
+
+## Progress
+
+(none yet)

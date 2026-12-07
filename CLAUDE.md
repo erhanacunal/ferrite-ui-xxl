@@ -18,6 +18,7 @@ Working branch: `main`.
   chain and the system at run time, layer by layer.
 - `docs/bytecode.md` — module format and instruction set.
 - `docs/aot.md` — compiling to ARM on the device: design, steps.
+- `docs/generics.md` — generics: design, steps.
 - Reference implementation for the platform (BSP, HAL, display lists, GPU
   player, fonts, storage, net): `../ferrite-ui-xl` and its `docs/notes/`.
 

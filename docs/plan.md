@@ -2807,3 +2807,6 @@ phone follows once the tablet runs it (step 9).
 3. (Done 2026-11-27: multicast delegates, events, `?.` / `?[` / `??` /
    `??=`, `a?.b = v`, the framework's handlers as events;
    the framework shared by the processes: `Base`.)
+4. Generics: designed (docs/generics.md, 2026-12-07): C#'s, checked
+   where declared; one body for reference arguments (erased), one per
+   primitive shape made by the loader; then `Ferrite.Collections`.
