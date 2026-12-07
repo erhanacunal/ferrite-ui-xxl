@@ -488,7 +488,9 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   (`Clock`: the wall clock, `System::wall_offset_us`, the zone, 24-hour;
   `DateTime`: dates in the language),
   `Thread.fr` (`Thread`, `Lock`: `threads.rs`; `lock (x)` the
-  parser's), `Delegate.fr` (every delegate type's base: the invocation list of a
+  parser's), `Concurrent.fr` (`Ferrite.Concurrent`, in the language on
+  `Lock`: `Handler`, `HandlerThread`, `Executor`, `Future<T>`,
+  `CountDownLatch`, `Semaphore`, `BlockingQueue<T>`), `Delegate.fr` (every delegate type's base: the invocation list of a
   multicast one, `+=` / `-=`; `event` fields), `Exception.fr`
   (exceptions: a method's `handlers` and `throw`; `Vm::catch` unwinds, the
   VM's faults thrown as these classes; the compiler's `try_stmt`, `leave`

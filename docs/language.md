@@ -1121,7 +1121,7 @@ What reads like C# but isn't quite:
 | `lock` | on any object (`Monitor`), or a `Lock` | on a `Ferrite.Lock` (or what has `Enter()` / `Exit()`) |
 | `switch` | patterns, a whole switch one scope | constants only, a section a scope; an expression needs `_` |
 | Generics | classes, interfaces, methods, delegates; `is List<string>`; variance | the same without run-time tests of them, variance, generic virtual methods; `==` on a `T` allowed |
-| Threads | `Thread`, `Task`, `async`; on several cores | `Thread` and `Lock`, taking turns on one core (green threads); no `Task`, `async` yet; parallel work in another process |
+| Threads | `Thread`, `Task`, `async`; on several cores | `Thread` and `Lock`, taking turns on one core (green threads); `Ferrite.Concurrent`'s executor and futures, no `async` yet; parallel work in another process |
 | Out of memory, stack overflow | exceptions (some) | faults: the process ends |
 
 ---

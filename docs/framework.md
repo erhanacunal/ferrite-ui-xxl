@@ -69,6 +69,24 @@ holder, counted. `Wait(ms = -1)` lets go of it till another thread
 then takes it again: whether it was pulsed. `lock (l) { ... }` takes it
 for a block (docs/language.md §6). Lang tests `threads_*`.
 
+`Concurrent.fr`, namespace `Ferrite.Concurrent` (`using
+Ferrite.Concurrent;`), on `Lock`; every wait a time in ms (below 0: as
+long as it takes): `HandlerThread` (Android's: a thread with a loop of
+its own; `Post` / `PostDelayed` (false once it quits), `Remove(action)`,
+`Quit()` (what is posted dropped), `QuitSafely()` (what is due now runs
+first); it keeps the app alive till it quits), `Handler(thread = null)`
+(posts to a `HandlerThread`, or to the looper from any thread;
+`RemoveCallbacks(action)`), `Executor(threads = 2)` (Java's
+ExecutorService: `Execute(action)`, `Submit(func)`: a `Future<T>`,
+`Shutdown()`, `IsShutdown`, `AwaitIdle(ms)`; its threads made as work
+comes and gone when none is left), `Future<T>` (`Get(ms)`: the result, the
+work's exception as an `ExecutionException` (`Cause`), a
+`TimeoutException`; `Cancel()` before it runs, `IsDone`, `IsCancelled`;
+`ContinueWith(done, failed)` on the looper), `CountDownLatch(n)`
+(`CountDown`, `Wait(ms)`, `Count`), `Semaphore(initial, max = 0)`
+(`Wait(ms)`, `Release(n)`, `CurrentCount`), `BlockingQueue<T>(capacity =
+0)` (`Add(x, ms)`, `Take(ms)`, `Poll(fallback)`, `Count`).
+
 ## Messages from outside
 
 `Looper.SetHandler(handler)` (a `MessageHandler`: `void (int what, int

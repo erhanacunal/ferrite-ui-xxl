@@ -8827,3 +8827,124 @@ fn threads_leave_drawing_to_the_looper() {
         ]
     );
 }
+
+/// A HandlerThread's loop (by time, then posting order; `Remove`, `QuitSafely`), a Handler
+/// to it and one to the looper (`RemoveCallbacks`).
+#[test]
+fn threads_handlers() {
+    let log = logs(
+        r#"
+        using Ferrite.Concurrent;
+        class Program {
+            HandlerThread worker;
+            void Say(string s) { Debug.Log(s + " on " + (Thread.CurrentId() == 1 ? "the looper" : "the worker")); }
+            void Dropped() { Debug.Log("never"); }
+            void Main() {
+                worker = new HandlerThread("loop");
+                worker.Start();
+                var h = new Handler(worker);
+                h.PostDelayed(30, () => Say("30"));
+                h.Post(() => Say("a"));
+                h.Post(() => Say("b"));
+                h.PostDelayed(10, () => Say("10"));
+                h.PostDelayed(20, Dropped);
+                h.RemoveCallbacks(Dropped);
+                var main = new Handler();
+                main.PostDelayed(15, () => Say("15"));
+                main.PostDelayed(16, Dropped);
+                main.RemoveCallbacks(Dropped);
+                main.PostDelayed(40, () => {
+                    h.PostDelayed(1000, () => Debug.Log("never, quit"));
+                    h.Post(() => Say("last"));
+                    worker.QuitSafely();
+                    Debug.Log("posted after: " + h.Post(() => Debug.Log("never")));
+                });
+            }
+        }
+        "#,
+    );
+    assert_eq!(
+        log,
+        [
+            "a on the worker",
+            "b on the worker",
+            "10 on the worker",
+            "15 on the looper",
+            "30 on the worker",
+            "posted after: false",
+            "last on the worker",
+        ]
+    );
+}
+
+/// An executor of two threads: futures' results, a failure as an `ExecutionException`,
+/// `ContinueWith` on the looper, a timeout, a cancelled one, `AwaitIdle`; a latch, a
+/// semaphore, a bounded `BlockingQueue`.
+#[test]
+fn threads_executors_and_friends() {
+    let log = logs(
+        r#"
+        using Ferrite.Concurrent;
+        class Program {
+            int Sum(int n) { int s = 0; for (int i = 1; i <= n; i++) { s += i; } return s; }
+            void Main() {
+                var ex = new Executor(2);
+                var a = ex.Submit(() => Sum(1000));
+                var b = ex.Submit(() => Sum(2000));
+                var slow = ex.Submit<string>(() => { Thread.Sleep(50); return "slow"; });
+                var never = ex.Submit(() => 1);
+                Debug.Log("cancelled " + never.Cancel() + ", " + never.IsCancelled);
+                var bad = ex.Submit<int>(() => { throw new FormatException("no"); });
+                Debug.Log("sums " + a.Get() + " " + b.Get());
+                try { slow.Get(10); } catch (TimeoutException) { Debug.Log("not yet"); }
+                Debug.Log(slow.Get());
+                try { bad.Get(); } catch (ExecutionException e) { Debug.Log(e.Message + " / " + e.Cause.Message); }
+                try { never.Get(); } catch (InvalidOperationException e) { Debug.Log(e.Message); }
+                var c = ex.Submit(() => Sum(10));
+                c.ContinueWith(v => Debug.Log("continued with " + v + " on " + Thread.CurrentId()));
+                Debug.Log("idle " + ex.AwaitIdle());
+
+                var latch = new CountDownLatch(3);
+                for (int i = 0; i < 3; i++) { ex.Execute(() => latch.CountDown()); }
+                Debug.Log("latch " + latch.Wait(100) + " " + latch.Count);
+
+                var sem = new Semaphore(1, 1);
+                Debug.Log("sem " + sem.Wait(0) + " " + sem.Wait(5));
+                ex.Execute(() => { Thread.Sleep(10); sem.Release(); });
+                Debug.Log("sem after release " + sem.Wait());
+                try { sem.Release(); sem.Release(); } catch (InvalidOperationException e) { Debug.Log(e.Message); }
+
+                var q = new BlockingQueue<int>(2);
+                ex.Execute(() => { for (int i = 1; i <= 5; i++) { q.Add(i); } q.Add(-1); });
+                int total = 0;
+                int got = q.Take();
+                while (got != -1) { total += got; got = q.Take(); }
+                Debug.Log("queue " + total + ", empty " + q.Poll(99));
+                try { q.Take(5); } catch (TimeoutException e) { Debug.Log(e.Message); }
+                ex.Shutdown();
+                Debug.Log("after shutdown " + ex.Execute(() => Debug.Log("never")) + " " + ex.Submit(() => 1).IsCancelled);
+            }
+        }
+        "#,
+    );
+    assert_eq!(
+        log,
+        [
+            "cancelled true, true",
+            "sums 500500 2001000",
+            "not yet",
+            "slow",
+            "The work threw: no / no",
+            "The work was cancelled.",
+            "idle true",
+            "latch true 0",
+            "sem true false",
+            "sem after release true",
+            "The semaphore is full.",
+            "queue 15, empty 99",
+            "The operation has timed out.",
+            "after shutdown false true",
+            "continued with 55 on 1",
+        ]
+    );
+}

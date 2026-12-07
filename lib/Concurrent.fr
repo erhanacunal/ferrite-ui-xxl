@@ -1,0 +1,607 @@
+namespace Ferrite.Concurrent;
+
+using Ferrite.Collections;
+
+// What threads hand each other (docs/threads.md, step 9; `using
+// Ferrite.Concurrent;`, Java's java.util.concurrent), written on Lock's
+// Wait and Pulse: a thread with a message loop of its own and the Handler
+// that posts to one (Android's HandlerThread, Handler), an executor and its
+// futures (Java's ExecutorService, Future), CountDownLatch, Semaphore,
+// BlockingQueue. Every wait takes a time in milliseconds (below 0: as long
+// as it takes) by the looper's clock.
+
+// Work a thread runs (an executor's).
+public interface IWork {
+    void Run();
+}
+
+// Work done on the looper's thread when another thread has finished
+// something (generic code can't make an Action yet: docs/generics.md).
+public interface IDelivery {
+    void Deliver();
+}
+
+// A delivery posted to the looper.
+class LooperPost {
+    private IDelivery delivery;
+
+    public LooperPost(IDelivery delivery) {
+        this.delivery = delivery;
+    }
+
+    public void Post() {
+        Looper.Post(Go);
+    }
+
+    private void Go() {
+        delivery.Deliver();
+    }
+}
+
+// The time left of a wait of `ms` begun at `start` (Looper.Millis()): -1
+// for one without an end, else 0 or more.
+class Waits {
+    public static int Left(int start, int ms) {
+        if (ms < 0) {
+            return -1;
+        }
+        int left = ms - (Looper.Millis() - start);
+        return left < 0 ? 0 : left;
+    }
+}
+
+// An exception the work threw, given to whoever asks for its result.
+public class ExecutionException : Exception {
+    private Exception cause;
+
+    public ExecutionException(Exception cause) : base("The work threw: " + (cause != null ? cause.Message : "?")) {
+        this.cause = cause;
+    }
+
+    public Exception Cause => cause;
+}
+
+// A wait that ran out of time.
+public class TimeoutException : Exception {
+    public TimeoutException(string message = null) : base(message) { }
+    protected override string DefaultMessage() {
+        return "The operation has timed out.";
+    }
+}
+
+// An action posted to a HandlerThread's loop, due at a time.
+class Queued {
+    public int due;
+    public Action action;
+
+    public Queued(int due, Action action) {
+        this.due = due;
+        this.action = action;
+    }
+}
+
+// A thread with a message loop of its own (Android's HandlerThread): what
+// is posted to it runs on it, one at a time, by time then posting order.
+// It waits for work till Quit(), so it keeps the app alive till then (as
+// any thread that isn't a daemon).
+public class HandlerThread : Thread {
+    private Lock l;
+    private List<Queued> queue;
+    private bool quitting;
+
+    public HandlerThread(string name = null) : base(null, name) {
+        l = new Lock();
+        queue = new List<Queued>();
+    }
+
+    // runs `action` on the thread `ms` milliseconds from now, at the
+    // earliest: false once it quits
+    public bool PostDelayed(int ms, Action action) {
+        lock (l) {
+            if (quitting) {
+                return false;
+            }
+            int due = Looper.Millis() + (ms < 0 ? 0 : ms);
+            int at = queue.Count;
+            while (at > 0 && queue[at - 1].due - due > 0) {
+                at--;
+            }
+            queue.Insert(at, new Queued(due, action));
+            l.Pulse();
+            return true;
+        }
+    }
+
+    public bool Post(Action action) {
+        return PostDelayed(0, action);
+    }
+
+    // drops what is posted and not yet running that `Matches` `action`
+    public void Remove(Action action) {
+        lock (l) {
+            for (int i = queue.Count - 1; i >= 0; i--) {
+                if (queue[i].action.Matches(action)) {
+                    queue.RemoveAt(i);
+                }
+            }
+        }
+    }
+
+    // ends the loop: what is posted is dropped (the piece running ends first)
+    public void Quit() {
+        lock (l) {
+            quitting = true;
+            queue.Clear();
+            l.Pulse();
+        }
+    }
+
+    // ends the loop once what is due now has run; what is due later is dropped
+    public void QuitSafely() {
+        lock (l) {
+            quitting = true;
+            int now = Looper.Millis();
+            for (int i = queue.Count - 1; i >= 0; i--) {
+                if (queue[i].due - now > 0) {
+                    queue.RemoveAt(i);
+                }
+            }
+            l.Pulse();
+        }
+    }
+
+    public override void Run() {
+        while (true) {
+            Action next = null;
+            lock (l) {
+                while (next == null) {
+                    if (queue.Count == 0) {
+                        if (quitting) {
+                            return;
+                        }
+                        l.Wait();
+                    } else {
+                        int wait = queue[0].due - Looper.Millis();
+                        if (wait <= 0) {
+                            next = queue[0].action;
+                            queue.RemoveAt(0);
+                        } else {
+                            l.Wait(wait);
+                        }
+                    }
+                }
+            }
+            next();
+        }
+    }
+}
+
+// An action the looper is to run, until it is removed.
+class Posted {
+    private Handler handler;
+    public Action action;
+    public bool removed;
+
+    public Posted(Handler handler, Action action) {
+        this.handler = handler;
+        this.action = action;
+    }
+
+    public void Run() {
+        if (!removed) {
+            handler.Ran(this);
+            action();
+        }
+    }
+}
+
+// Posts work to a thread's loop (Android's Handler): the looper's (no
+// thread given: as Looper.Post, from any thread), or a HandlerThread's.
+public class Handler {
+    private HandlerThread thread;
+    private Lock l;
+    private List<Posted> pending;
+
+    public Handler(HandlerThread thread = null) {
+        this.thread = thread;
+        l = new Lock();
+        pending = new List<Posted>();
+    }
+
+    // false: its HandlerThread has quit
+    public bool Post(Action action) {
+        return PostDelayed(0, action);
+    }
+
+    public bool PostDelayed(int ms, Action action) {
+        if (thread != null) {
+            return thread.PostDelayed(ms, action);
+        }
+        var p = new Posted(this, action);
+        lock (l) {
+            pending.Add(p);
+        }
+        Looper.PostDelayed(ms, p.Run);
+        return true;
+    }
+
+    // what it posted and hasn't run that `Matches` `action` dropped
+    public void RemoveCallbacks(Action action) {
+        if (thread != null) {
+            thread.Remove(action);
+            return;
+        }
+        lock (l) {
+            for (int i = pending.Count - 1; i >= 0; i--) {
+                if (pending[i].action.Matches(action)) {
+                    pending[i].removed = true;
+                    pending.RemoveAt(i);
+                }
+            }
+        }
+    }
+
+    public void Ran(Posted p) {
+        lock (l) {
+            pending.Remove(p);
+        }
+    }
+}
+
+// The result of work given to an Executor (Java's Future, C#'s Task<T>):
+// Get() waits for it; ContinueWith has it delivered on the looper's thread.
+public class Future<T> : IWork, IDelivery {
+    private Func<T> func;
+    private Lock l;
+    // 0 waiting, 1 running, 2 done, 3 cancelled
+    private int state;
+    private T value;
+    private Exception error;
+    private Action<T> done;
+    private Action<Exception> failed;
+
+    public Future(Func<T> func) {
+        this.func = func;
+        l = new Lock();
+    }
+
+    // done, or cancelled
+    public bool IsDone => state >= 2;
+    public bool IsCancelled => state == 3;
+
+    // the work won't run, if it hasn't begun: whether so
+    public bool Cancel() {
+        lock (l) {
+            if (state != 0) {
+                return false;
+            }
+            state = 3;
+            l.PulseAll();
+            return true;
+        }
+    }
+
+    public void Run() {
+        lock (l) {
+            if (state != 0) {
+                return;
+            }
+            state = 1;
+        }
+        T v = default(T);
+        Exception e = null;
+        try {
+            v = func();
+        } catch (Exception x) {
+            e = x;
+        }
+        bool deliver = false;
+        lock (l) {
+            value = v;
+            error = e;
+            state = 2;
+            l.PulseAll();
+            deliver = done != null || failed != null;
+        }
+        if (deliver) {
+            new LooperPost(this).Post();
+        }
+    }
+
+    // its result, waiting `ms` at most (TimeoutException); the work's
+    // exception as an ExecutionException; cancelled: InvalidOperationException
+    public T Get(int ms = -1) {
+        int start = Looper.Millis();
+        lock (l) {
+            while (state < 2) {
+                int left = Waits.Left(start, ms);
+                if (left == 0) {
+                    throw new TimeoutException();
+                }
+                l.Wait(left);
+            }
+            if (state == 3) {
+                throw new InvalidOperationException("The work was cancelled.");
+            }
+            if (error != null) {
+                throw new ExecutionException(error);
+            }
+            return value;
+        }
+    }
+
+    // `done` with the result (or `failed` with the work's exception) run on
+    // the looper's thread once it is done
+    public void ContinueWith(Action<T> done, Action<Exception> failed = null) {
+        bool now = false;
+        lock (l) {
+            this.done = done;
+            this.failed = failed;
+            now = state == 2;
+        }
+        if (now) {
+            new LooperPost(this).Post();
+        }
+    }
+
+    public void Deliver() {
+        if (error != null) {
+            if (failed != null) {
+                failed(error);
+            }
+        } else if (done != null) {
+            done(value);
+        }
+    }
+}
+
+// An action as work.
+class ActionWork : IWork {
+    private Action action;
+
+    public ActionWork(Action action) {
+        this.action = action;
+    }
+
+    public void Run() {
+        action();
+    }
+}
+
+// Runs work on up to `threads` threads of its own (Java's ExecutorService
+// of a fixed pool, C#'s thread pool): a thread is made for work while
+// fewer run, and ends when none is left, so an idle executor keeps no
+// thread and the app ends as it would without it. An exception an action
+// given to Execute doesn't catch ends the app, as a thread's; Submit's is
+// its Future's.
+public class Executor {
+    private Lock l;
+    private Queue<IWork> work;
+    private int threads;
+    private int running;
+    private bool shut;
+
+    public Executor(int threads = 2) {
+        this.threads = threads < 1 ? 1 : threads;
+        l = new Lock();
+        work = new Queue<IWork>();
+    }
+
+    // false once shut down
+    public bool Execute(Action action) {
+        return Add(new ActionWork(action));
+    }
+
+    // the work's Future (cancelled at once once shut down)
+    public Future<T> Submit<T>(Func<T> func) {
+        var f = new Future<T>(func);
+        if (!Add(f)) {
+            f.Cancel();
+        }
+        return f;
+    }
+
+    private bool Add(IWork w) {
+        lock (l) {
+            if (shut) {
+                return false;
+            }
+            work.Enqueue(w);
+            if (running < threads) {
+                running++;
+                var t = new Thread(Work, "executor");
+                t.Start();
+            }
+            return true;
+        }
+    }
+
+    private void Work() {
+        while (true) {
+            IWork w = null;
+            lock (l) {
+                if (work.Count == 0) {
+                    running--;
+                    l.PulseAll();
+                    return;
+                }
+                w = work.Dequeue();
+            }
+            w.Run();
+        }
+    }
+
+    // no more work taken; what was given still runs
+    public void Shutdown() {
+        lock (l) {
+            shut = true;
+        }
+    }
+
+    public bool IsShutdown => shut;
+
+    // waits `ms` at most till nothing is left to run or running: whether so
+    public bool AwaitIdle(int ms = -1) {
+        int start = Looper.Millis();
+        lock (l) {
+            while (running > 0 || work.Count > 0) {
+                int left = Waits.Left(start, ms);
+                if (left == 0) {
+                    return false;
+                }
+                l.Wait(left);
+            }
+            return true;
+        }
+    }
+}
+
+// Threads wait till a count reaches zero (Java's CountDownLatch, C#'s
+// CountdownEvent).
+public class CountDownLatch {
+    private Lock l;
+    private int count;
+
+    public CountDownLatch(int count) {
+        this.count = count < 0 ? 0 : count;
+        l = new Lock();
+    }
+
+    public int Count => count;
+
+    public void CountDown() {
+        lock (l) {
+            if (count > 0) {
+                count--;
+                if (count == 0) {
+                    l.PulseAll();
+                }
+            }
+        }
+    }
+
+    // waits `ms` at most for zero: whether it came
+    public bool Wait(int ms = -1) {
+        int start = Looper.Millis();
+        lock (l) {
+            while (count > 0) {
+                int left = Waits.Left(start, ms);
+                if (left == 0) {
+                    return false;
+                }
+                l.Wait(left);
+            }
+            return true;
+        }
+    }
+}
+
+// A number of permits threads take and give back (C#'s SemaphoreSlim,
+// Java's Semaphore): Wait takes one, waiting while none is left.
+public class Semaphore {
+    private Lock l;
+    private int count;
+    private int max;
+
+    // `max` 0: no limit
+    public Semaphore(int initial, int max = 0) {
+        this.max = max;
+        count = initial < 0 ? 0 : initial;
+        if (max > 0 && count > max) {
+            count = max;
+        }
+        l = new Lock();
+    }
+
+    public int CurrentCount => count;
+
+    // takes a permit, waiting `ms` at most for one: whether it got it
+    public bool Wait(int ms = -1) {
+        int start = Looper.Millis();
+        lock (l) {
+            while (count == 0) {
+                int left = Waits.Left(start, ms);
+                if (left == 0) {
+                    return false;
+                }
+                l.Wait(left);
+            }
+            count--;
+            return true;
+        }
+    }
+
+    // gives `n` back (past `max`: InvalidOperationException, nothing given)
+    public void Release(int n = 1) {
+        lock (l) {
+            if (max > 0 && count + n > max) {
+                throw new InvalidOperationException("The semaphore is full.");
+            }
+            count += n;
+            l.PulseAll();
+        }
+    }
+}
+
+// A queue threads hand items through (Java's BlockingQueue, C#'s
+// BlockingCollection): Take waits while it is empty, Add while it is full
+// (`capacity` 0: never full).
+public class BlockingQueue<T> {
+    private Lock l;
+    private Queue<T> items;
+    private int capacity;
+
+    public BlockingQueue(int capacity = 0) {
+        this.capacity = capacity < 0 ? 0 : capacity;
+        l = new Lock();
+        items = new Queue<T>();
+    }
+
+    public int Count => items.Count;
+
+    // adds `x`, waiting `ms` at most for room: whether it did
+    public bool Add(T x, int ms = -1) {
+        int start = Looper.Millis();
+        lock (l) {
+            while (capacity > 0 && items.Count >= capacity) {
+                int left = Waits.Left(start, ms);
+                if (left == 0) {
+                    return false;
+                }
+                l.Wait(left);
+            }
+            items.Enqueue(x);
+            l.PulseAll();
+            return true;
+        }
+    }
+
+    // the first item, waiting for one (TimeoutException after `ms`)
+    public T Take(int ms = -1) {
+        int start = Looper.Millis();
+        lock (l) {
+            while (items.Count == 0) {
+                int left = Waits.Left(start, ms);
+                if (left == 0) {
+                    throw new TimeoutException();
+                }
+                l.Wait(left);
+            }
+            T x = items.Dequeue();
+            l.PulseAll();
+            return x;
+        }
+    }
+
+    // the first item if there is one, else `fallback` at once
+    public T Poll(T fallback) {
+        lock (l) {
+            if (items.Count == 0) {
+                return fallback;
+            }
+            T x = items.Dequeue();
+            l.PulseAll();
+            return x;
+        }
+    }
+}

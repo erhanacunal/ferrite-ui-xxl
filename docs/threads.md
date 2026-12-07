@@ -1,8 +1,8 @@
 # Threads in the language — design
 
-docs/language.md §17, docs/framework.md "Threads". Steps 1 to 8 built
+docs/language.md §17, docs/framework.md "Threads". Steps 1 to 9 built
 (green threads in the VM, `Thread`, `Lock`, `lock`, the board's
-preemption, drawing the looper's); this page is the design and the steps; progress goes at its
+preemption, drawing the looper's, `Ferrite.Concurrent`); this page is the design and the steps; progress goes at its
 end.
 
 ## Where it starts
@@ -147,12 +147,22 @@ Phase 1, green threads:
    `TextAscent`, `LineHeight`) and decoding images are anyone's
    (`intrinsics::looper_only`). Lang test
    `threads_leave_drawing_to_the_looper`.
-9. **Above**: `Handler` / `HandlerThread` (a looper per thread: the
-   messages a thread's), an executor (a pool of threads, `Future`),
-   `CountDownLatch`, `Semaphore`, `BlockingQueue`; `Task<T>` (`Task.Run`,
-   `ContinueWith` on the looper) after lambdas in generic code
-   (docs/generics.md). `async` / `await` are another matter: C#'s state
-   machine in the compiler, no threads needed.
+9. **Above**: done, in the language alone (`lib/Concurrent.fr`, namespace
+   `Ferrite.Concurrent`: its names would hide an app's own in `Ferrite`,
+   as `Handler` hid a test's delegate), on `Lock`'s `Wait` / `Pulse`:
+   `HandlerThread` (a loop of its own: by time, then posting order;
+   `Remove`, `Quit`, `QuitSafely`) and `Handler` (to one, or to the
+   looper: `RemoveCallbacks` by `Matches`), `Executor` (up to N threads
+   made as work comes, each ending when none is left: an idle executor
+   keeps no thread, so the app ends as without it; `Execute`, `Submit`,
+   `Shutdown`, `AwaitIdle`) and `Future<T>` (`Get(ms)`: the work's
+   exception as an `ExecutionException`, `TimeoutException`; `Cancel`;
+   `ContinueWith` on the looper, through `IDelivery`: generic code can't
+   make an `Action` yet), `CountDownLatch`, `Semaphore`,
+   `BlockingQueue<T>`. Lang tests `threads_handlers`,
+   `threads_executors_and_friends`. Not yet: `async` / `await` (C#'s
+   state machine in the compiler, no threads needed), a `Task.Run` with
+   lambdas in generic code (docs/generics.md).
 10. An example (`examples/threads`: workers computing beside the
     looper's ticks; done) and a golden test (a worker computing while the
     UI animates); `fr ps` the threads; a fault's report naming its
