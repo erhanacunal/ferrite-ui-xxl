@@ -83,6 +83,10 @@ pub(crate) enum Block {
     Enter(u32),
     /// `Lock.Wait`: till pulsed or `until`, then the lock free again (its `count` given back)
     Wait { lock: u32, until: u64, count: u32, pulsed: bool, seq: u64 },
+    /// an intrinsic's work on the host's thread (`offload`): till its `job` is done
+    Job,
+    /// an SQLite call: till another thread's off the VM's is back (`Sql::busy`)
+    SqlBusy,
 }
 
 /// A thread of the language.
@@ -95,6 +99,8 @@ pub(crate) struct Thread {
     pub(crate) block: Block,
     /// not started yet: the method its frame 0 runs (`Thread.Run` as its class has it)
     pub(crate) fresh: Option<u32>,
+    /// its intrinsic's work on the host's thread (`Block::Job`)
+    pub(crate) job: Option<alloc::sync::Arc<crate::offload::Pending>>,
     /// its registers and frames while another runs (while it runs: spares)
     regs: Vec<u32>,
     frames: Vec<Frame>,
@@ -110,6 +116,7 @@ impl Thread {
             daemon,
             block: Block::None,
             fresh: None,
+            job: None,
             regs: Vec::new(),
             frames: Vec::with_capacity(max_frames),
             at: 0,
@@ -255,6 +262,8 @@ impl Vm {
             Block::Sleep(at) => return at,
             Block::Join { id, until } => return if self.threads.alive(id) { until } else { 0 },
             Block::Enter(l) => return if free(l) { 0 } else { u64::MAX },
+            Block::Job => return if t.job.as_ref().is_none_or(|p| p.is_done()) { 0 } else { u64::MAX },
+            Block::SqlBusy => return if self.sql.busy { u64::MAX } else { 0 },
             Block::Wait { lock, until, pulsed, .. } => {
                 return if !pulsed && self.now < until {
                     until
@@ -296,7 +305,8 @@ impl Vm {
             return Err(Slice::Done);
         }
         let (n, cur) = (self.threads.list.len(), self.threads.cur);
-        if self.threads.list[cur].block == Block::None
+        // (a job back already: its thread goes on with its turn)
+        if matches!(self.threads.list[cur].block, Block::None | Block::Job)
             && self.steps < self.threads.switch_at
             && !switch_wanted()
             && self.ready_at(cur) <= self.now
@@ -381,7 +391,7 @@ impl Vm {
 
     /// The running thread blocked on `b`: the intrinsic runs again once it can go on. Inside
     /// a native's call into the VM (`invoke`) it can't wait: [`Fault::CantWait`].
-    fn wait_for(&mut self, b: Block) -> Result<u32, Fault> {
+    pub(crate) fn wait_for(&mut self, b: Block) -> Result<u32, Fault> {
         if !self.can_block {
             return Err(Fault::CantWait);
         }

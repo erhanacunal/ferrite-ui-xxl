@@ -1001,43 +1001,54 @@ impl Vm {
                 if a(0) == 0 {
                     return Err(Fault::NullReference);
                 }
-                let data = if matches!(op, Op::ImageDecode) {
-                    let name = self.text(a(1))?;
-                    let Some(data) = self.prog.resource(&name).cloned() else {
-                        return Ok(0);
-                    };
-                    data
-                } else {
-                    alloc::sync::Arc::from(self.bytes_of(a(1))?)
+                type Decoded = (Option<ferrite_gfx::Image>, Option<ferrite_image::Gif>, Option<u64>);
+                // (run again, its work done on the host's thread: its outcome)
+                let (r, gif, ticks) = match self.job_result::<Decoded>() {
+                    Some(r) => r?,
+                    None => {
+                        let data = if matches!(op, Op::ImageDecode) {
+                            let name = self.text(a(1))?;
+                            let Some(data) = self.prog.resource(&name).cloned() else {
+                                return Ok(0);
+                            };
+                            data
+                        } else {
+                            alloc::sync::Arc::from(self.bytes_of(a(1))?)
+                        };
+                        let clock = self.clock;
+                        self.run_off(data.len() >= crate::offload::WORTH, move || -> Decoded {
+                            let t = clock.map(|c| c());
+                            // a GIF: its first frame, the rest kept to be asked for
+                            // (one frame only: nothing kept)
+                            let mut gif = None;
+                            let r = if ferrite_image::is_gif(&data) {
+                                ferrite_image::Gif::new(data.clone()).map(|mut g| {
+                                    let img = g.frame(0);
+                                    gif = (g.frames() > 1).then_some(g);
+                                    img
+                                })
+                            } else {
+                                ferrite_image::decode(&data)
+                            };
+                            let ticks = clock.zip(t).map(|(c, t)| c().wrapping_sub(t) as u64);
+                            (r.ok(), gif, ticks)
+                        })?
+                    }
                 };
-                let t = self.clock.map(|c| c());
-                // a GIF: its first frame, the rest kept to be asked for
-                // (one frame only: nothing kept)
-                let mut gif = None;
-                let r = if ferrite_image::is_gif(&data) {
-                    ferrite_image::Gif::new(data.clone()).map(|mut g| {
-                        let img = g.frame(0);
-                        gif = (g.frames() > 1).then_some(g);
-                        img
-                    })
-                } else {
-                    ferrite_image::decode(&data)
-                };
-                if let (Some(c), Some(t), Ok(img)) = (self.clock, t, &r) {
-                    let ticks = c().wrapping_sub(t) as u64;
+                if let (Some(ticks), Some(img)) = (ticks, &r) {
                     self.decoded += 1;
                     self.decode_ticks += ticks;
                     self.last_decode = (img.width(), img.height(), ticks);
                 }
                 match r {
-                    Ok(img) => {
+                    Some(img) => {
                         self.images.insert(a(0), alloc::sync::Arc::new(img));
                         if let Some(g) = gif {
                             self.gifs.insert(a(0), (g, 0));
                         }
                         1
                     }
-                    Err(_) => 0,
+                    None => 0,
                 }
             }
             Op::SoundDecode | Op::SoundDecodeBytes | Op::SoundTone | Op::SoundMillis | Op::SoundPlay

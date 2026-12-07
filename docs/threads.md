@@ -173,7 +173,33 @@ query (a statement's step), ... run on a kernel thread of the runtime's
 (`user/rt`, as its HTTP already does), the green thread that called
 waiting (`Block`) till it is done; the others, the looper too, go on.
 libuv's thread pool, Go's hand-off at a system call. Point 2 above solved
-without sharing the heap.
+without sharing the heap. In two parts:
+
+- **A, the runtime's work** (done): `crates/vm/src/offload.rs`. A host
+  gives `Vm::offload` (`Offload::start(job)`); an intrinsic's slow part,
+  what it needs moved in, runs as a `Job` there while its green thread
+  waits (`Block::Job`, `Thread::job`), and when the thread runs again the
+  intrinsic does too and takes the outcome (`job_result`). Only with
+  another thread to run, where the thread can wait (not in a native's
+  call into the VM): else, and without a host's, the work runs on the
+  VM's thread as before (the sim, `fr run`). What goes out:
+  `Image.Decode` / `FromBytes` of 16 KiB and more (`WORTH`), SQLite's
+  `Execute` and a statement's step (`sql.rs`' `sql_off`: the database or
+  statement out of its table meanwhile, every other SQLite call waiting,
+  `Block::SqlBusy`; a statement whose last step took under 2 ms runs its
+  next on the VM's thread, `Stmt::quick`, timed one step in 16 while it
+  is quick: the runtime's clock is a call to the kernel). `user/rt`'s
+  `offload.rs`: one kernel thread made at the first job, the jobs in
+  order, the core given to it as each comes (`yield_now`: a short one is
+  done when the VM's thread has the core back, and its green thread goes
+  on, `schedule`), each done poking the looper; the runtime's calls to
+  the kernel one thread's at a time (`ask`: an answer too long for its
+  buffer is kept by the kernel per process). The tests' host runs a job
+  at once (`AtOnce`, lang test `threads_work_off_the_vm`).
+- **B, the kernel's files**: a process's file call (`CALL`) is served on
+  its own task, and every thread of the process waits for the storage;
+  next, the file calls handed to a task of the storage's, only the
+  calling thread parked till its answer (as `CONNECT` / `RECV` are).
 
 Phase 2, threads on several cores sharing the heap (big; only if needed):
 
@@ -208,3 +234,11 @@ Phase 2, threads on several cores sharing the heap (big; only if needed):
   virtual 61.9 / 69.5 / 65.5, array 7.5 / 13.4 / 11 (noisy); the rest
   the same within noise. What is left is the loop's load, compare and
   branch (ART's suspend check costs the same).
+- 2026-12-07: Phase 1.5, part A, on the phone (1100 MHz):
+  `examples/threads` with a third worker asking SQLite for a 2 s step (a
+  recursive query of a million rows): the looper's latest tick 33-43 ms
+  late (on the VM's thread it would wait the whole step). 5000 inserts
+  on a thread beside the looper: 396 ms all on the VM's thread, 880 ms
+  with every step a job (a sleep, a wake, a poke and a turn each), 593
+  ms quick statements kept on the VM's thread but timed each step (two
+  `TIME` calls), 454-466 ms timed one step in 16.

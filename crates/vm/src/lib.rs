@@ -18,6 +18,7 @@ pub mod memory;
 mod generic;
 mod image;
 mod inline;
+pub mod offload;
 pub mod table;
 mod intrinsics;
 mod sql;
@@ -36,6 +37,7 @@ use ferrite_format::op;
 pub use heap::Heap;
 pub use link::{Base, Bases, Images, LoadError, Method, Native, Natives, Package, Program};
 pub use table::Table;
+pub use offload::Offload;
 
 /// Class ids of the built-in heap objects (outside the program's classes).
 pub mod builtin {
@@ -842,6 +844,9 @@ pub struct Vm {
     /// where `Ferrite.Files` keeps the app's files (None: there are none
     /// and nothing is written)
     pub files: Option<&'static dyn Files>,
+    /// the host's threads for an intrinsic's slow work while other threads
+    /// run (`offload`; None: done on the VM's)
+    pub offload: Option<&'static dyn Offload>,
     /// the clipboard when the system has none (`System::set_clipboard`
     /// false): this process's alone
     pub clip: Option<String>,
@@ -1057,6 +1062,7 @@ impl Vm {
             pid: 1,
             system: None,
             files: None,
+            offload: None,
             clip: None,
             screen: (1280, 800),
             density: 1,

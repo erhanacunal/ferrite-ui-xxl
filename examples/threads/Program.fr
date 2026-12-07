@@ -2,10 +2,13 @@
 // waiting (primes in loops, Fibonacci by recursion), while the looper ticks
 // every 100 ms and notes how late each tick came. On the board the VM gives
 // each thread its turn by the runtime's 10 ms clock (step 7): the ticks stay
-// within a slice or two of their time instead of waiting for the work.
+// within a slice or two of their time instead of waiting for the work. A third
+// asks SQLite for work that takes one call (a step): the runtime runs it on a
+// kernel thread of its own while the looper goes on (Phase 1.5).
 class Program {
     Thread primes;
     Thread fib;
+    Thread sql;
     int last;
     int ticks;
     int worst;
@@ -37,9 +40,28 @@ class Program {
             int f = Fib(27);
             Debug.Log($"fib: Fib(27) = {f} in {Looper.Millis() - t0} ms");
         }, "fib");
+        sql = new Thread(() => {
+            int t0 = Looper.Millis();
+            var db = new SqliteDatabase("threads.db");
+            db.Execute("DROP TABLE IF EXISTS t");
+            db.Execute("CREATE TABLE t(n INTEGER)");
+            var ins = db.Prepare("INSERT INTO t(n) VALUES (?)");
+            db.BeginTransaction();
+            for (int i = 0; i < 5000; i++) {
+                ins.BindInt(1, i);
+                ins.Execute();
+            }
+            db.SetTransactionSuccessful();
+            db.EndTransaction();
+            int t1 = Looper.Millis();
+            int sum = db.QueryInt("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000000) SELECT sum(x % 7) FROM c");
+            db.Close();
+            Debug.Log($"sql: 5000 rows in {t1 - t0} ms, a step of {Looper.Millis() - t1} ms ({sum})");
+        }, "sql");
         last = Looper.Millis();
         primes.Start();
         fib.Start();
+        sql.Start();
         Looper.PostDelayed(100, Tick);
     }
 
@@ -54,7 +76,7 @@ class Program {
         if (ticks % 10 == 0) {
             Debug.Log($"looper: {ticks} ticks, the latest {worst} ms late");
         }
-        if (primes.IsAlive || fib.IsAlive) {
+        if (primes.IsAlive || fib.IsAlive || sql.IsAlive) {
             Looper.PostDelayed(100, Tick);
         } else {
             Debug.Log($"done: {ticks} ticks, the latest {worst} ms late");

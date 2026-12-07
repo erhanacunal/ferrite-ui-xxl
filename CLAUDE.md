@@ -207,6 +207,9 @@ Working branch: `main`.
   `preempted` build's slices by the host's word, `SWITCH` /
   `request_switch`: `tc`'s `branch!` and calls, compiled code's loop
   heads and method starts read it; `user/rt`'s `ticker.rs` sets it),
+  `offload.rs`: an intrinsic's slow work (an image decoded, SQLite's
+  steps) on the host's thread (`Vm::offload`, `user/rt`'s `offload.rs`)
+  while its green thread waits, `Block::Job`,
   `types.rs`: types at run time (`x is Bag<View>`, `o is T`: a
   generic class's objects' hidden `<type>` field set by `newt`, generic
   code's context as hidden parameters; `type` / `view` / `ist` / ...,

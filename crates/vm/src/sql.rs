@@ -103,7 +103,19 @@ pub(crate) struct Stmt {
     db: u32,
     /// the last failure's message
     error: String,
+    /// its last step took less than [`SLOW_US`]: the next runs on the VM's
+    /// thread (a trip to the host's costs more than it); a new one's first
+    /// goes there (timed one step in [`TIMED`] while quick: the clock can
+    /// be a call to the kernel)
+    quick: bool,
+    steps: u32,
 }
+
+const TIMED: u32 = 16;
+
+/// A step that took this long (µs) makes its statement's next go to the
+/// host's thread (`Stmt::quick`).
+const SLOW_US: u64 = 2000;
 
 #[derive(Default)]
 pub(crate) struct Sql {
@@ -111,6 +123,16 @@ pub(crate) struct Sql {
     stmts: BTreeMap<u32, Stmt>,
     /// why the last open or prepare failed (its object has no entry)
     failed: String,
+    /// a database or statement out with a job on the host's thread
+    /// (`sql_off`): the other calls wait till it is back
+    pub(crate) busy: bool,
+}
+
+/// What a job off the VM's thread has of the app's SQLite: a database or a
+/// statement, by its object's handle, out of its table meanwhile.
+enum Held {
+    Db(u32, Db),
+    Stmt(u32, Stmt),
 }
 
 impl Sql {
@@ -156,7 +178,57 @@ impl Vm {
         e.code as u32
     }
 
+    /// `work` on what `take` takes out of the tables, off the VM's thread
+    /// where it can (`run_off`), then put back; meanwhile the other SQLite
+    /// calls wait (`Block::SqlBusy`): SQLite's lock would hold them anyway.
+    fn sql_off(
+        &mut self,
+        worth: bool,
+        take: impl FnOnce(&mut Sql) -> Result<Held, Fault>,
+        work: impl FnOnce(&mut Held) -> u32 + Send + 'static,
+    ) -> Result<u32, Fault> {
+        let (held, r) = match self.job_result::<(Held, u32)>() {
+            Some(r) => {
+                let r = r?;
+                self.sql.busy = false;
+                r
+            }
+            None => {
+                if self.sql.busy {
+                    return Err(self.wait_for(crate::threads::Block::SqlBusy).err().unwrap_or(Fault::Blocked));
+                }
+                let mut held = take(&mut self.sql)?;
+                match self.run_off(worth, move || {
+                    let r = work(&mut held);
+                    (held, r)
+                }) {
+                    Ok(r) => r,
+                    Err(f) => {
+                        if f == Fault::Blocked {
+                            self.sql.busy = true;
+                        }
+                        return Err(f);
+                    }
+                }
+            }
+        };
+        match held {
+            Held::Db(h, d) => {
+                self.sql.dbs.insert(h, d);
+            }
+            Held::Stmt(h, s) => {
+                self.sql.stmts.insert(h, s);
+            }
+        }
+        Ok(r)
+    }
+
     pub(crate) fn sql(&mut self, op: Op, a: &[u32]) -> Result<u32, Fault> {
+        if self.sql.busy {
+            // a call off the VM's thread has a database or statement out: this one waits
+            // (or, the thread's own, run again, takes its outcome)
+            return self.sql_off(true, |_| Err(Fault::BadAccess), |_| 0);
+        }
         Ok(match op {
             Op::SqlOpen => {
                 if a[0] == 0 {
@@ -198,13 +270,20 @@ impl Vm {
                 0
             }
             Op::SqlExec => {
-                let sql = self.text(a[1])?;
+                let (h, sql) = (a[0], self.text(a[1])?);
                 self.sql_clock();
-                let d = self.sql_db(a[0])?;
-                match d.db.exec(&sql) {
-                    Ok(()) => 0,
-                    Err(e) => Self::sql_failed(&mut d.error, e),
-                }
+                self.sql_db(h)?;
+                return self.sql_off(
+                    true,
+                    |s| s.dbs.remove(&h).map(|d| Held::Db(h, d)).ok_or(Fault::BadAccess),
+                    move |held| match held {
+                        Held::Db(_, d) => match d.db.exec(&sql) {
+                            Ok(()) => 0,
+                            Err(e) => Self::sql_failed(&mut d.error, e),
+                        },
+                        Held::Stmt(..) => 0,
+                    },
+                );
             }
             Op::SqlError => {
                 let e = match self.sql.dbs.get(&a[0]) {
@@ -244,6 +323,8 @@ impl Vm {
                                     stmt,
                                     db: h,
                                     error: String::new(),
+                                    quick: false,
+                                    steps: 0,
                                 },
                             );
                             0
@@ -258,13 +339,34 @@ impl Vm {
                 }
             }
             Op::SqlStep => {
+                let h = a[0];
                 self.sql_clock();
-                let st = self.sql_stmt(a[0])?;
-                match st.stmt.step() {
-                    Ok(Step::Row) => ferrite_sqlite::ROW as u32,
-                    Ok(Step::Done) => ferrite_sqlite::DONE as u32,
-                    Err(e) => Self::sql_failed(&mut st.error, e),
-                }
+                let worth = !self.sql_stmt(h)?.quick;
+                let clock = self.time_us;
+                return self.sql_off(
+                    worth,
+                    |s| s.stmts.remove(&h).map(|st| Held::Stmt(h, st)).ok_or(Fault::BadAccess),
+                    move |held| match held {
+                        Held::Stmt(_, st) => {
+                            st.steps = st.steps.wrapping_add(1);
+                            let timed = !st.quick || st.steps % TIMED == 0;
+                            let t0 = clock.filter(|_| timed).map(|c| c());
+                            let r = match st.stmt.step() {
+                                Ok(Step::Row) => ferrite_sqlite::ROW as u32,
+                                Ok(Step::Done) => ferrite_sqlite::DONE as u32,
+                                Err(e) => Self::sql_failed(&mut st.error, e),
+                            };
+                            // (no clock: quick, the tests' way, where time is the turn's)
+                            match (clock, t0) {
+                                (None, _) => st.quick = true,
+                                (Some(c), Some(t0)) => st.quick = c().saturating_sub(t0) < SLOW_US,
+                                _ => {}
+                            }
+                            r
+                        }
+                        Held::Db(..) => 0,
+                    },
+                );
             }
             Op::SqlReset | Op::SqlFinalize => {
                 let st = self.sql_stmt(a[0])?;

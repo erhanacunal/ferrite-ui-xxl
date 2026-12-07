@@ -2827,5 +2827,6 @@ phone follows once the tablet runs it (step 9).
    `lock` statement (steps 1-6), the board's preemption (step 7:
    the runtime's ticker, a check where loops turn; `examples/threads`);
    drawing the looper's alone (step 8), `Ferrite.Concurrent`
-   (step 9: handlers, an executor, futures, ...); next calls that block
-   off the VM's thread (Phase 1.5).
+   (step 9: handlers, an executor, futures, ...), slow work off the
+   VM's thread (Phase 1.5, part A: images, SQLite); next the kernel's
+   file calls off the process's task (part B).

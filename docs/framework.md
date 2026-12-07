@@ -458,6 +458,10 @@ SQLite refuses: a `SqliteException`, `Code` SQLite's extended result code
 (`Code & 255` the primary one: 19 a constraint, 1 the SQL, 26 not a
 database) and its message. 'now' and 'localtime' are the system's clock
 and zone. Lang test `sqlite_databases`, `cargo test -p ferrite-sqlite`.
+On a thread with others beside it, an `Execute` or a step that takes
+long runs on a thread of the runtime's while the others (the looper too)
+go on; the other SQLite calls wait for it (docs/threads.md, Phase 1.5).
+`Image.Load` / `FromBytes` of 16 KiB or more the same.
 
 ## Collections
 

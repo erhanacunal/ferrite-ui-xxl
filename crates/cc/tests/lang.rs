@@ -218,6 +218,24 @@ mod code_mem {
 /// Run `modules` both ways: threaded dispatch and every instruction in
 /// `Vm::step` (the reference) must agree on the output, the fault and where,
 /// the instruction count and the heap. The threaded run is returned.
+/// The host's threads for the VM's slow work (`Vm::offload`), as a test
+/// has them: a job run at once, the thread that asked waiting all the same
+/// (what it changes is only the order the threads take turns in).
+struct AtOnce;
+
+/// The jobs `AtOnce` has run.
+static JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl ferrite_vm::Offload for AtOnce {
+    fn start(&self, job: ferrite_vm::offload::Job) -> Result<(), ferrite_vm::offload::Job> {
+        JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        job();
+        Ok(())
+    }
+}
+
+static AT_ONCE: AtOnce = AtOnce;
+
 fn run_both(modules: Vec<Module>, limits: Limits) -> (Rec, Result<(), FaultAt>, Vm) {
     let bytes: Vec<Vec<u8>> = modules.iter().map(|m| m.write()).collect();
     // `slice`: run in `resume`s of that many instructions
@@ -249,6 +267,7 @@ fn run_both(modules: Vec<Module>, limits: Limits) -> (Rec, Result<(), FaultAt>, 
         }
         let mut vm = Vm::new(prog, limits);
         vm.threaded = threaded;
+        vm.offload = Some(&AT_ONCE);
         #[cfg(all(target_arch = "arm", feature = "aot"))]
         if compiled > 0 {
             vm.compile(&code_mem::Mem, true);
@@ -8947,4 +8966,46 @@ fn threads_executors_and_friends() {
             "continued with 55 on 1",
         ]
     );
+}
+
+/// SQLite's steps off the VM's thread (docs/threads.md, Phase 1.5): the thread that asked
+/// waits for its job, the others for the database it has out; alone, it runs on the VM's.
+#[test]
+fn threads_work_off_the_vm() {
+    let before = JOBS.load(std::sync::atomic::Ordering::Relaxed);
+    let log = logs(
+        r#"
+        class Program {
+            int Fill(string name) {
+                var db = new SqliteDatabase(name + ".db");
+                db.Execute("CREATE TABLE t(n INTEGER)");
+                var ins = db.Prepare("INSERT INTO t(n) VALUES (?)");
+                for (int i = 1; i <= 20; i++) {
+                    ins.BindInt(1, i);
+                    ins.Execute();
+                }
+                int sum = db.QueryInt("SELECT sum(n) FROM t");
+                db.Close();
+                return sum;
+            }
+            void Main() {
+                Debug.Log("alone " + Fill("alone"));
+                var a = new Thread(() => Debug.Log("a " + Fill("a")));
+                var b = new Thread(() => Debug.Log("b " + Fill("b")));
+                a.Start();
+                b.Start();
+                Debug.Log("looper " + Fill("looper"));
+                a.Join();
+                b.Join();
+                Debug.Log("done");
+            }
+        }
+        "#,
+    );
+    let mut sorted = log.clone();
+    sorted.sort();
+    assert_eq!(sorted, ["a 210", "alone 210", "b 210", "done", "looper 210"], "{log:?}");
+    assert_eq!(log[0], "alone 210");
+    assert_eq!(log[4], "done");
+    assert!(JOBS.load(std::sync::atomic::Ordering::Relaxed) > before, "jobs run off the VM's");
 }
