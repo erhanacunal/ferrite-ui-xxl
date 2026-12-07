@@ -186,6 +186,9 @@ ops! {
     I2F      = 0x4C, RR,   "i2f";
     /// `a = (int)b`, toward zero, saturating, NaN = 0
     F2I      = 0x4D, RR,   "f2i";
+    /// `a = b`'s hash code, by `imm` (`hash::WORD` ...): a word itself, a
+    /// float's bits (-0 as 0), a string's content's, a handle
+    HASH     = 0x4E, RRB,  "hash";
 
     /// `a = new array of b elements` (b < 0 faults); imm 1 = references
     /// (null), 0 = primitives (zero), 2 = bytes (zero, four to a word)
@@ -244,6 +247,47 @@ ops! {
     JLEI     = 0x6D, RKL,  "jlei";
     JGTI     = 0x6E, RKL,  "jgti";
     JGEI     = 0x6F, RKL,  "jgei";
+
+    // placeholders: only in a generic body (docs/generics.md); the loader
+    // writes each instantiation's instruction in their place, of the same
+    // length, by the shape of a type parameter: `imm`'s, else that of the
+    // register named (its `MethodDef::param_regs`)
+    /// `newarr a b` of `T[]`, T = parameter `imm`: words, references or bytes
+    NEWARR_P = 0x70, RRB,  "newarr.p";
+    /// `aget` / `bget`, T = `a`'s parameter
+    AGET_P   = 0x71, RRR,  "aget.p";
+    /// `aput` / `bput`, T = `a`'s parameter
+    APUT_P   = 0x72, RRR,  "aput.p";
+    /// `eq` / `feq` / `seq`, T = `b`'s parameter: `==` as the argument's
+    EQ_P     = 0x73, RRR,  "eq.p";
+    /// `hash a b` by the shape of parameter `imm`
+    HASH_P   = 0x74, RRB,  "hash.p";
+}
+
+/// A placeholder, never past the loader?
+pub const fn is_placeholder(op: u8) -> bool {
+    matches!(op, NEWARR_P..=HASH_P)
+}
+
+/// `hash`'s kinds.
+pub mod hash {
+    /// the value itself (an int, a bool, a char, a byte)
+    pub const WORD: u8 = 0;
+    /// a float's bits, -0 as 0
+    pub const FLOAT: u8 = 1;
+    /// a string's content's (FNV-1a over its UTF-8; null: 0)
+    pub const STR: u8 = 2;
+    /// the handle (identity; null: 0)
+    pub const HANDLE: u8 = 3;
+}
+
+/// A string's hash code (`hash::STR`): FNV-1a over its UTF-8.
+pub fn str_hash(bytes: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        h = (h ^ b as u32).wrapping_mul(0x0100_0193);
+    }
+    h
 }
 
 /// The comparison `k` (0 = eq, ne, lt, le, gt, 5 = ge: the order of `eq`...

@@ -10,7 +10,10 @@
 //!   `i - classes.len()` (`import_classes`);
 //! - method `i`: own method `i` if `i < methods.len()`, else
 //!   `import_methods[i - methods.len()]`;
-//! - field operands index `field_refs` (class + name, resolved to a slot).
+//! - field operands index `field_refs` (class + name, resolved to a slot);
+//! - classes go on past the imports with `insts` (a generic class and its
+//!   type arguments: `List<int>`), methods with `method_insts` (a generic
+//!   method and its type arguments): version 12 (docs/generics.md).
 //!
 //! Layout (little-endian):
 //!
@@ -23,13 +26,16 @@
 //! import classes: count u32, each: full name u32
 //! import methods: count u32, each: class u32, name u32
 //! field refs:     count u32, each: class u32, name u32
+//! insts:          (version 12) count u32, each: class u32, args count u8 + types
+//! method insts:   (version 12) count u32, each: method u32, args count u8 + types
 //! classes:        count u32, each: full name u32, super u32, flags u8,
 //!                 interfaces: count u16 + class u32 each,
 //!                 fields: count u16, each: name u32, flags u8, type,
 //!                 consts (version 11; a version 9 / 10 module has none):
 //!                 count u16, each: name u32, flags u8, kind u8, value u32
 //!                 (a word: an int, a byte, a char, a bool (0 / 1) or a
-//!                 float's bits; a string: its index)
+//!                 float's bits; a string: its index),
+//!                 type params (version 12)
 //! methods:        count u32, each: class u32, name u32, flags u16, ret type,
 //!                 params: count u8 + types,
 //!                 declared params: count u8, each: name u32, default: tag u8
@@ -37,24 +43,29 @@
 //!                 regs u16,
 //!                 ref map ((regs + 7) / 8 bytes), code: len u32 + bytes,
 //!                 handlers: count u16, each: start u16, end u16, target
-//!                 u16, class u32 (NONE: any), reg u8
+//!                 u16, class u32 (NONE: any), reg u8,
+//!                 type params (version 12), param regs (version 12):
+//!                 count u8, each: reg u8, param u8
 //! resources:      count u32, each: name len u16 + UTF-8, data len u32 + bytes
 //! libraries:      count u32, each: name len u16 + UTF-8, data len u32 + bytes
 //!                 (version 10; a version 9 module has none)
-//! type = kind u8 + class u32 (a Ref's class, else NONE) + array dims u8
+//! type = kind u8 + class u32 (a Ref's class, a Param's index, else NONE) + array dims u8
+//! type params = count u8, each: flags u8, bounds count u8 + types
 //! ```
 //!
 //! Names are string indices. `NONE` marks "no class" (no superclass, no entry,
 //! a primitive type).
 //!
-//! A module is written as version 10 unless a class has consts: the ones
-//! written before them read it as they did.
+//! A module is written as version 10 unless a class has consts (11) or it
+//! has generics (12): the ones written before them read it as they did.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const MAGIC: [u8; 4] = *b"FRX\0";
-pub const VERSION: u16 = 11;
+pub const VERSION: u16 = 12;
+/// The version written for a module without generics.
+pub const VERSION_NO_GENERICS: u16 = 11;
 /// The version written for a module without consts (what a firmware before
 /// them reads).
 pub const VERSION_NO_CONSTS: u16 = 10;
@@ -187,6 +198,129 @@ pub enum Kind {
     Char = 6,
     /// 0..=255 (`byte`); a `byte[]` packs four to a word
     Byte = 7,
+    /// a type parameter (version 12): `TypeRef::class` is its index, with
+    /// `PARAM_METHOD` for a method's own (docs/generics.md)
+    Param = 8,
+}
+
+/// In a type parameter's index (a `Param`'s class, a placeholder's
+/// operand, a param register's): the method's own, not its class's.
+pub const PARAM_METHOD: u8 = 0x80;
+
+/// A type parameter's flags.
+pub mod param_flags {
+    /// `where T : class`: a reference type argument only
+    pub const CLASS: u8 = 1 << 0;
+}
+
+/// A type parameter of a generic class or method: its constraints (the
+/// loader keeps `CLASS`; the bounds are a compiler's).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TypeParam {
+    pub flags: u8,
+    /// a class, interfaces it must be, extend or implement (local types)
+    pub bounds: Vec<TypeRef>,
+}
+
+/// A generic class and its type arguments (`List<int>`, `List<T>` inside
+/// another generic): a local class index past the imports names one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Inst {
+    /// the generic class (local: own or imported)
+    pub class: u32,
+    pub args: Vec<TypeRef>,
+}
+
+/// A generic method and its type arguments: a local method index past the
+/// imports names one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MethodInst {
+    /// the generic method (local: own, or an import naming it by its class
+    /// and name)
+    pub method: u32,
+    pub args: Vec<TypeRef>,
+}
+
+/// What a generic body's code depends on in a type argument
+/// (docs/generics.md, "Shapes"): one body per shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum Shape {
+    /// a class, interface, delegate or array: a traced handle
+    Ref = 0,
+    /// a string: traced, `==` by content
+    Str = 1,
+    Int = 2,
+    Bool = 3,
+    Char = 4,
+    Float = 5,
+    /// a `T[]` is packed
+    Byte = 6,
+}
+
+impl Shape {
+    pub const ALL: [Shape; 7] = [
+        Shape::Ref,
+        Shape::Str,
+        Shape::Int,
+        Shape::Bool,
+        Shape::Char,
+        Shape::Float,
+        Shape::Byte,
+    ];
+
+    pub fn from_u8(b: u8) -> Option<Shape> {
+        Shape::ALL.get(b as usize).copied()
+    }
+
+    /// The shape of a type that isn't a parameter (None: `void`, a
+    /// parameter).
+    pub fn of(t: TypeRef) -> Option<Shape> {
+        if t.dims > 0 {
+            return (t.kind != Kind::Void).then_some(Shape::Ref);
+        }
+        Some(match t.kind {
+            Kind::Ref => Shape::Ref,
+            Kind::Str => Shape::Str,
+            Kind::Int => Shape::Int,
+            Kind::Bool => Shape::Bool,
+            Kind::Char => Shape::Char,
+            Kind::Float => Shape::Float,
+            Kind::Byte => Shape::Byte,
+            Kind::Void | Kind::Param => return None,
+        })
+    }
+
+    /// The kind a value of this shape has.
+    pub fn kind(self) -> Kind {
+        match self {
+            Shape::Ref => Kind::Ref,
+            Shape::Str => Kind::Str,
+            Shape::Int => Kind::Int,
+            Shape::Bool => Kind::Bool,
+            Shape::Char => Kind::Char,
+            Shape::Float => Kind::Float,
+            Shape::Byte => Kind::Byte,
+        }
+    }
+
+    /// Does a value of this shape hold a handle?
+    pub fn is_ref(self) -> bool {
+        matches!(self, Shape::Ref | Shape::Str)
+    }
+
+    /// Its name in an instantiation's (`List<int>`, `List<ref>`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Shape::Ref => "ref",
+            Shape::Str => "string",
+            Shape::Int => "int",
+            Shape::Bool => "bool",
+            Shape::Char => "char",
+            Shape::Float => "float",
+            Shape::Byte => "byte",
+        }
+    }
 }
 
 impl Kind {
@@ -200,6 +334,7 @@ impl Kind {
             5 => Kind::Str,
             6 => Kind::Char,
             7 => Kind::Byte,
+            8 => Kind::Param,
             _ => return None,
         })
     }
@@ -269,6 +404,8 @@ pub struct ClassDef {
     /// its `const`s: for a compiler using the module, which puts their
     /// values where they are used. The loader drops them.
     pub consts: Vec<ConstDef>,
+    /// a generic class's (none: not generic)
+    pub type_params: Vec<TypeParam>,
 }
 
 /// A `const`: its name, flags (`field_flags::PRIVATE`), kind (`Int`,
@@ -335,6 +472,12 @@ pub struct MethodDef {
     pub code: Vec<u8>,
     /// where an exception thrown in the code goes, searched in order
     pub handlers: Vec<Handler>,
+    /// a generic method's own (none: not generic)
+    pub type_params: Vec<TypeParam>,
+    /// (register, type parameter): the registers whose kind is a type
+    /// parameter's (`PARAM_METHOD` for the method's own); the loader marks
+    /// them as references in the instantiations of reference shapes
+    pub param_regs: Vec<(u8, u8)>,
 }
 
 /// A `catch`: an exception thrown by an instruction in `start..end` (code
@@ -380,6 +523,10 @@ pub struct Module {
     pub import_classes: Vec<u32>,
     pub import_methods: Vec<MemberRef>,
     pub field_refs: Vec<MemberRef>,
+    /// instantiated generic classes: local classes past the imports
+    pub insts: Vec<Inst>,
+    /// instantiated generic methods: local methods past the imports
+    pub method_insts: Vec<MethodInst>,
     pub classes: Vec<ClassDef>,
     pub methods: Vec<MethodDef>,
     /// the `Program` class (own), or NONE for a library
@@ -415,32 +562,63 @@ impl Module {
         self.strings.get(i as usize).map_or("?", |s| s.as_str())
     }
 
-    /// Full name of local class `c` (own or imported).
+    /// Full name of local class `c` (own or imported; an instantiation's:
+    /// its generic class's).
     pub fn class_name(&self, c: u32) -> &str {
         let n = self.classes.len();
+        let k = n + self.import_classes.len();
         match c as usize {
             i if i < n => self.str(self.classes[i].name),
-            i => self.import_classes.get(i - n).map_or("?", |&s| self.str(s)),
+            i if i < k => self.str(self.import_classes[i - n]),
+            i => match self.insts.get(i - k) {
+                Some(t) if (t.class as usize) < k => self.class_name(t.class),
+                _ => "?",
+            },
         }
     }
 
-    /// Class and name of local method `m` (own or imported).
+    /// Class and name of local method `m` (own or imported; an
+    /// instantiation's: its generic method's).
     pub fn method_ref(&self, m: u32) -> Option<MemberRef> {
         let n = self.methods.len();
+        let k = n + self.import_methods.len();
         match m as usize {
             i if i < n => Some(MemberRef {
                 class: self.methods[i].class,
                 name: self.methods[i].name,
             }),
-            i => self.import_methods.get(i - n).copied(),
+            i if i < k => self.import_methods.get(i - n).copied(),
+            i => match self.method_insts.get(i - k) {
+                Some(t) if (t.method as usize) < k => self.method_ref(t.method),
+                _ => None,
+            },
         }
+    }
+
+    /// Has it generics (type parameters, instantiations): version 12?
+    pub fn has_generics(&self) -> bool {
+        !self.insts.is_empty()
+            || !self.method_insts.is_empty()
+            || self.classes.iter().any(|c| !c.type_params.is_empty())
+            || self
+                .methods
+                .iter()
+                .any(|m| !m.type_params.is_empty() || !m.param_regs.is_empty())
     }
 
     pub fn write(&self) -> Vec<u8> {
         let mut w = Vec::new();
         w.extend_from_slice(&MAGIC);
-        let consts = self.classes.iter().any(|c| !c.consts.is_empty());
-        put16(&mut w, if consts { VERSION } else { VERSION_NO_CONSTS });
+        let generics = self.has_generics();
+        let consts = generics || self.classes.iter().any(|c| !c.consts.is_empty());
+        put16(
+            &mut w,
+            match (generics, consts) {
+                (true, _) => VERSION,
+                (false, true) => VERSION_NO_GENERICS,
+                _ => VERSION_NO_CONSTS,
+            },
+        );
         put16(&mut w, self.window & window::MASK);
         put32(&mut w, self.name);
         put32(&mut w, self.package_version);
@@ -468,6 +646,18 @@ impl Module {
                 put32(&mut w, r.name);
             }
         }
+        if generics {
+            put32(&mut w, self.insts.len() as u32);
+            for t in &self.insts {
+                put32(&mut w, t.class);
+                put_types(&mut w, &t.args);
+            }
+            put32(&mut w, self.method_insts.len() as u32);
+            for t in &self.method_insts {
+                put32(&mut w, t.method);
+                put_types(&mut w, &t.args);
+            }
+        }
         put32(&mut w, self.classes.len() as u32);
         for c in &self.classes {
             put32(&mut w, c.name);
@@ -491,6 +681,9 @@ impl Module {
                     w.push(k.kind as u8);
                     put32(&mut w, k.value);
                 }
+            }
+            if generics {
+                put_params(&mut w, &c.type_params);
             }
         }
         put32(&mut w, self.methods.len() as u32);
@@ -526,6 +719,14 @@ impl Module {
                 put16(&mut w, h.target);
                 put32(&mut w, h.class);
                 w.push(h.reg);
+            }
+            if generics {
+                put_params(&mut w, &m.type_params);
+                w.push(m.param_regs.len() as u8);
+                for &(r, p) in &m.param_regs {
+                    w.push(r);
+                    w.push(p);
+                }
             }
         }
         for files in [&self.resources, &self.libraries] {
@@ -588,6 +789,22 @@ impl Module {
                 name: r.u32()?,
             });
         }
+        if version >= 12 {
+            for _ in 0..r.u32()? {
+                let class = r.u32()?;
+                m.insts.push(Inst {
+                    class,
+                    args: r.types()?,
+                });
+            }
+            for _ in 0..r.u32()? {
+                let method = r.u32()?;
+                m.method_insts.push(MethodInst {
+                    method,
+                    args: r.types()?,
+                });
+            }
+        }
         for _ in 0..r.u32()? {
             let name = r.u32()?;
             let super_class = r.u32()?;
@@ -620,6 +837,7 @@ impl Module {
                     });
                 }
             }
+            let type_params = if version >= 12 { r.params()? } else { Vec::new() };
             m.classes.push(ClassDef {
                 name,
                 super_class,
@@ -627,6 +845,7 @@ impl Module {
                 interfaces,
                 fields,
                 consts,
+                type_params,
             });
         }
         for _ in 0..r.u32()? {
@@ -665,6 +884,13 @@ impl Module {
                     reg: r.u8()?,
                 });
             }
+            let (mut type_params, mut param_regs) = (Vec::new(), Vec::new());
+            if version >= 12 {
+                type_params = r.params()?;
+                for _ in 0..r.u8()? {
+                    param_regs.push((r.u8()?, r.u8()?));
+                }
+            }
             m.methods.push(MethodDef {
                 class,
                 name,
@@ -676,6 +902,8 @@ impl Module {
                 ref_regs,
                 code,
                 handlers,
+                type_params,
+                param_regs,
             });
         }
         m.resources = r.files()?;
@@ -701,6 +929,21 @@ fn put_type(w: &mut Vec<u8>, t: TypeRef) {
     w.push(t.kind as u8);
     put32(w, t.class);
     w.push(t.dims);
+}
+
+fn put_types(w: &mut Vec<u8>, ts: &[TypeRef]) {
+    w.push(ts.len() as u8);
+    for &t in ts {
+        put_type(w, t);
+    }
+}
+
+fn put_params(w: &mut Vec<u8>, ps: &[TypeParam]) {
+    w.push(ps.len() as u8);
+    for p in ps {
+        w.push(p.flags);
+        put_types(w, &p.bounds);
+    }
 }
 
 struct Reader<'a> {
@@ -747,6 +990,21 @@ impl<'a> Reader<'a> {
             class: self.u32()?,
             dims: self.u8()?,
         })
+    }
+    fn types(&mut self) -> Result<Vec<TypeRef>, ReadError> {
+        let n = self.u8()?;
+        (0..n).map(|_| self.ty()).collect()
+    }
+    fn params(&mut self) -> Result<Vec<TypeParam>, ReadError> {
+        let n = self.u8()?;
+        (0..n)
+            .map(|_| {
+                Ok(TypeParam {
+                    flags: self.u8()?,
+                    bounds: self.types()?,
+                })
+            })
+            .collect()
     }
 }
 
@@ -798,6 +1056,7 @@ mod tests {
                         value: 3,
                     },
                 ],
+                type_params: vec![],
             }],
             methods: vec![MethodDef {
                 class: 0,
@@ -819,7 +1078,11 @@ mod tests {
                     reg: 0,
                 }],
                 code: vec![crate::op::RET_VOID],
+                type_params: vec![],
+                param_regs: vec![],
             }],
+            insts: vec![],
+            method_insts: vec![],
             entry: 0,
             label: 3,
             permissions: permissions::INTERNET | permissions::AUDIO,
@@ -838,8 +1101,41 @@ mod tests {
             }],
         };
         let bytes = m.write();
-        assert_eq!(bytes[4..6], VERSION.to_le_bytes());
+        assert_eq!(bytes[4..6], VERSION_NO_GENERICS.to_le_bytes());
         assert_eq!(Module::read(&bytes), Ok(m.clone()));
+        // generics: version 12
+        let mut g = m.clone();
+        g.classes[0].type_params = vec![
+            TypeParam::default(),
+            TypeParam {
+                flags: param_flags::CLASS,
+                bounds: vec![TypeRef::class(1)],
+            },
+        ];
+        g.classes[0].fields[0].ty = TypeRef {
+            kind: Kind::Param,
+            class: 1,
+            dims: 1,
+        };
+        g.insts = vec![Inst {
+            class: 0,
+            args: vec![TypeRef::prim(Kind::Int), TypeRef::class(1)],
+        }];
+        g.method_insts = vec![MethodInst {
+            method: 1,
+            args: vec![TypeRef {
+                kind: Kind::Param,
+                class: PARAM_METHOD as u32,
+                dims: 0,
+            }],
+        }];
+        g.methods[0].type_params = vec![TypeParam::default()];
+        g.methods[0].param_regs = vec![(3, 0), (4, PARAM_METHOD)];
+        let bytes = g.write();
+        assert_eq!(bytes[4..6], VERSION.to_le_bytes());
+        assert_eq!(Module::read(&bytes), Ok(g.clone()));
+        assert_eq!(g.class_name(2), "App.Program");
+        assert_eq!(g.method_ref(2), Some(MemberRef { class: 1, name: 1 }));
         // no consts: version 10, as a firmware before them reads it
         let mut plain = m.clone();
         plain.classes[0].consts.clear();

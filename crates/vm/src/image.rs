@@ -16,14 +16,15 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use ferrite_format::module::{NONE, flags};
 use ferrite_format::module::Handler;
-use ferrite_format::{Kind, MethodDef, TypeRef};
+use ferrite_format::{Kind, MethodDef, Shape, TypeRef};
 
+use crate::generic::{Arg, FSym, Generic, Generics, MSym, Sym, Syms, Template};
 use crate::link::{Base, Class, Method, Native, Natives, Package, Program};
 
 const MAGIC: [u8; 8] = *b"FRBASE\0\0";
 /// The layout below; a change to it, or to what the VM makes of a base
 /// (inlining, analysis) that a stamp wouldn't show, takes a new one.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 struct W(Vec<u8>);
 
@@ -235,6 +236,8 @@ impl Enc for Method {
                 ref_regs,
                 code,
                 handlers,
+                type_params: Vec::new(),
+                param_regs: Vec::new(),
             },
             name: mname,
             // resolved again (`read`)
@@ -291,6 +294,211 @@ impl Enc for Package {
     }
 }
 
+impl Enc for Shape {
+    fn put(&self, w: &mut W) {
+        (*self as u8).put(w);
+    }
+    fn get(r: &mut R) -> Option<Self> {
+        Shape::from_u8(u8::get(r)?)
+    }
+}
+
+impl Enc for Arg {
+    fn put(&self, w: &mut W) {
+        match *self {
+            Arg::Shape(s) => (0u8, s as u8).put(w),
+            Arg::Param(p) => (1u8, p).put(w),
+        }
+    }
+    fn get(r: &mut R) -> Option<Self> {
+        match <(u8, u8)>::get(r)? {
+            (0, s) => Shape::from_u8(s).map(Arg::Shape),
+            (1, p) => Some(Arg::Param(p)),
+            _ => None,
+        }
+    }
+}
+
+impl Enc for Sym {
+    fn put(&self, w: &mut W) {
+        match self {
+            Sym::Class(c) => (0u8, *c).put(w),
+            Sym::Own(i) => (1u8, *i).put(w),
+            Sym::Generic(g) => (2u8, *g).put(w),
+            Sym::Inst(g, args) => {
+                (3u8, *g).put(w);
+                args.put(w);
+            }
+        }
+    }
+    fn get(r: &mut R) -> Option<Self> {
+        Some(match <(u8, u32)>::get(r)? {
+            (0, c) => Sym::Class(c),
+            (1, i) => Sym::Own(i),
+            (2, g) => Sym::Generic(g),
+            (3, g) => Sym::Inst(g, Enc::get(r)?),
+            _ => return None,
+        })
+    }
+}
+
+impl Enc for MSym {
+    fn put(&self, w: &mut W) {
+        match self {
+            MSym::Method(m) => (0u8, *m).put(w),
+            MSym::Own(i) => (1u8, *i).put(w),
+            MSym::Template(t) => (2u8, *t).put(w),
+            MSym::Member(c, n) => {
+                (3u8, *c).put(w);
+                n.put(w);
+            }
+            MSym::Inst(m, args) => {
+                (4u8, *m).put(w);
+                args.put(w);
+            }
+        }
+    }
+    fn get(r: &mut R) -> Option<Self> {
+        Some(match <(u8, u32)>::get(r)? {
+            (0, m) => MSym::Method(m),
+            (1, i) => MSym::Own(i),
+            (2, t) => MSym::Template(t),
+            (3, c) => MSym::Member(c, Enc::get(r)?),
+            (4, m) => MSym::Inst(m, Enc::get(r)?),
+            _ => return None,
+        })
+    }
+}
+
+impl Enc for FSym {
+    fn put(&self, w: &mut W) {
+        match self {
+            FSym::Slot(s) => (0u8, *s as u32).put(w),
+            FSym::Member(c, n) => {
+                (1u8, *c).put(w);
+                n.put(w);
+            }
+        }
+    }
+    fn get(r: &mut R) -> Option<Self> {
+        Some(match <(u8, u32)>::get(r)? {
+            (0, s) => FSym::Slot(u16::try_from(s).ok()?),
+            (1, c) => FSym::Member(c, Enc::get(r)?),
+            _ => return None,
+        })
+    }
+}
+
+impl Enc for Syms {
+    fn put(&self, w: &mut W) {
+        (self.strings.clone(), self.classes.clone(), self.methods.clone()).put(w);
+        (self.fields.clone(), self.own_classes.clone(), self.own_methods.clone()).put(w);
+    }
+    fn get(r: &mut R) -> Option<Self> {
+        let (strings, classes, methods) = Enc::get(r)?;
+        let (fields, own_classes, own_methods) = Enc::get(r)?;
+        Some(Syms {
+            strings,
+            classes,
+            methods,
+            fields,
+            own_classes,
+            own_methods,
+        })
+    }
+}
+
+impl Enc for Generic {
+    fn put(&self, w: &mut W) {
+        (self.name.clone(), self.package, self.flags).put(w);
+        (self.params.clone(), self.syms, self.sup).put(w);
+        (self.interfaces.clone(), self.fields.clone()).put(w);
+        (self.methods.clone(), self.generic_methods.clone()).put(w);
+    }
+    fn get(r: &mut R) -> Option<Self> {
+        let (name, package, flags) = Enc::get(r)?;
+        let (params, syms, sup) = Enc::get(r)?;
+        let (interfaces, fields) = Enc::get(r)?;
+        let (methods, generic_methods) = Enc::get(r)?;
+        Some(Generic {
+            name,
+            package,
+            flags,
+            params,
+            syms,
+            sup,
+            interfaces,
+            fields,
+            methods,
+            generic_methods,
+        })
+    }
+}
+
+impl Enc for Template {
+    fn put(&self, w: &mut W) {
+        let d = &self.def;
+        (self.syms, self.name.clone(), self.params.clone()).put(w);
+        (self.owner, d.class, d.name).put(w);
+        (d.flags, d.ret, d.params.clone()).put(w);
+        (d.regs, d.ref_regs.clone(), d.code.clone()).put(w);
+        (d.handlers.clone(), d.param_regs.clone()).put(w);
+    }
+    fn get(r: &mut R) -> Option<Self> {
+        let (syms, name, params) = Enc::get(r)?;
+        let (owner, class, dname) = Enc::get(r)?;
+        let (flags, ret, dparams) = Enc::get(r)?;
+        let (regs, ref_regs, code) = Enc::get(r)?;
+        let (handlers, param_regs) = Enc::get(r)?;
+        Some(Template {
+            syms,
+            name,
+            params,
+            owner,
+            def: MethodDef {
+                class,
+                name: dname,
+                flags,
+                ret,
+                params: dparams,
+                info: Vec::new(),
+                regs,
+                ref_regs,
+                code,
+                handlers,
+                // (the flags kept in `params`)
+                type_params: Vec::new(),
+                param_regs,
+            },
+        })
+    }
+}
+
+impl Enc for Generics {
+    fn put(&self, w: &mut W) {
+        (self.syms.clone(), self.classes.clone(), self.templates.clone()).put(w);
+        (self.names.clone(), self.insts.clone(), self.inst_of.clone()).put(w);
+        (self.owned.clone(), self.minsts.clone(), self.lits.clone()).put(w);
+    }
+    fn get(r: &mut R) -> Option<Self> {
+        let (syms, classes, templates) = Enc::get(r)?;
+        let (names, insts, inst_of) = Enc::get(r)?;
+        let (owned, minsts, lits) = Enc::get(r)?;
+        Some(Generics {
+            syms,
+            classes,
+            templates,
+            names,
+            insts,
+            inst_of,
+            owned,
+            minsts,
+            lits,
+            ..Generics::default()
+        })
+    }
+}
+
 /// FNV-1a, 64 bits.
 pub(crate) fn fnv(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -313,6 +521,7 @@ impl Base {
         (self.names.clone(), self.packages.clone()).put(&mut w);
         (self.sites.clone(), self.uses.clone(), self.inlined.clone()).put(&mut w);
         self.pristine.put(&mut w);
+        self.generics.put(&mut w);
         let sum = fnv(&w.0);
         sum.put(&mut w);
         w.0
@@ -336,6 +545,7 @@ impl Base {
         let (names, packages) = Enc::get(&mut r)?;
         let (sites, uses, inlined) = Enc::get(&mut r)?;
         let mut pristine: BTreeMap<u32, Method> = Enc::get(&mut r)?;
+        let gd = Generics::get(&mut r)?;
         if r.at != body.len() || methods.len() > NONE as usize {
             return None;
         }
@@ -368,6 +578,7 @@ impl Base {
             uses,
             inlined,
             pristine,
+            generics: gd,
         }))
     }
 }

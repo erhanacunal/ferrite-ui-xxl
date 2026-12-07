@@ -386,6 +386,8 @@ pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
         import_classes: g.import_classes,
         import_methods: g.import_methods,
         field_refs: g.field_refs,
+        insts: Vec::new(),
+        method_insts: Vec::new(),
         classes,
         methods,
         entry,
@@ -827,6 +829,12 @@ impl<'a> Gen<'a> {
                 Kind::Char => Ty::Char,
                 Kind::Byte => Ty::Byte,
                 Kind::Ref => Ty::Class(class_of(g, t.class)?),
+                Kind::Param => {
+                    return Err(Diag::new(
+                        at,
+                        format!("library `{pkg}` has generics, which the compiler doesn't take yet"),
+                    ));
+                }
             };
             for _ in 0..t.dims {
                 ty = g.array_of(ty);
@@ -2061,6 +2069,7 @@ impl<'a> Gen<'a> {
             interfaces,
             fields,
             consts,
+            type_params: vec![],
         }
     }
 
@@ -2132,6 +2141,8 @@ impl<'a> Gen<'a> {
             ref_regs: vec![],
             code: vec![],
             handlers: vec![],
+            type_params: vec![],
+            param_regs: vec![],
         }
     }
 

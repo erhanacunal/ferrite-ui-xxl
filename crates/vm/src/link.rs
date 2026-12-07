@@ -12,7 +12,7 @@
 //! register can only fault, not corrupt. Kind checking (a full verifier) is
 //! a later step.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec;
@@ -21,6 +21,7 @@ use ferrite_format::module::{NONE, class_flags, flags};
 use ferrite_format::op::{self, Fmt};
 use ferrite_format::{Kind, MethodDef, Module, TypeRef, permissions, window};
 
+use crate::generic::{Arg, Ctx, FSym, Generic, Generics, MSym, Sym, Syms, Template};
 use crate::heap::{Layout, Refs};
 use crate::table::Table;
 
@@ -75,6 +76,10 @@ pub enum LoadError {
     /// an override / interface implementation whose parameter or return
     /// kinds differ: `Class.method`
     SignatureMismatch(String),
+    /// a generic class or method used wrongly (without its arguments, with
+    /// too many or too few, a primitive where `class` is asked; a class its
+    /// own superclass), or an instantiation of nothing: what
+    BadGeneric(String),
     /// an interface used as a superclass, a class as an interface, or an
     /// interface with fields
     BadInterface {
@@ -166,6 +171,8 @@ pub struct Program {
     /// while a base is made: per method, the methods whose code was
     /// inlined into it after class hierarchy analysis
     pub(crate) inlined: Option<BTreeMap<u32, Vec<u32>>>,
+    /// its generics (on a base: after the base's)
+    pub(crate) generics: Generics,
 }
 
 /// Modules linked once and shared by the programs made on it (the
@@ -189,6 +196,8 @@ pub struct Base {
     /// as loaded, the methods the analysis (and the inlining after it)
     /// changed
     pub(crate) pristine: BTreeMap<u32, Method>,
+    /// its generics: the templates, the instantiations it made
+    pub(crate) generics: Generics,
 }
 
 impl Base {
@@ -217,6 +226,7 @@ impl Base {
             uses,
             inlined,
             pristine,
+            generics: prog.generics,
         })
     }
 
@@ -425,8 +435,11 @@ impl Program {
     pub fn load(&mut self, module: Module, natives: &mut impl Natives) -> Result<(), LoadError> {
         let (nc, nm, nl) = (self.classes.len(), self.methods.len(), self.literals.len());
         let (entry, perms, win) = (self.entry, self.permissions, self.window);
+        let mark = self.generics.mark();
         let r = self.link(module, natives);
         if r.is_err() {
+            let base = self.gen_base_ids();
+            self.generics.roll_back(mark, base, nc as u32, nm as u32, nl as u32);
             for c in nc..self.classes.len() {
                 let name = self.classes[c].name.clone();
                 self.by_name.remove(&name);
@@ -563,113 +576,102 @@ impl Program {
         }
         let package = self.packages.len() as u16;
 
-        // local class index → global
-        let mut class_map: Vec<u32> = (0..own_c as u32).map(|i| base_c + i).collect();
+        // local classes: own (a generic one a generic class), imported, instantiations
+        let k = self.next_syms();
+        let mut classes: Vec<Sym> = Vec::with_capacity(own_c + m.import_classes.len() + m.insts.len());
+        let mut next_g = self.next_generic();
+        for (i, c) in m.classes.iter().enumerate() {
+            if c.type_params.is_empty() {
+                classes.push(Sym::Own(i as u32));
+            } else {
+                classes.push(Sym::Generic(next_g));
+                next_g += 1;
+            }
+        }
         for &name in &m.import_classes {
             let n = m.str(name);
-            let c = self
-                .class(n)
-                .ok_or_else(|| LoadError::MissingClass(n.to_string()))?;
-            if !required.contains(&self.classes[c as usize].package) {
+            let (sym, pkg) = match (self.class(n), self.generic_named(n)) {
+                (Some(c), _) => (Sym::Class(c), self.classes[c as usize].package),
+                (None, Some(g)) => (Sym::Generic(g), self.generic(g).package),
+                _ => return Err(LoadError::MissingClass(n.to_string())),
+            };
+            if !required.contains(&pkg) {
                 return Err(LoadError::NotRequired(n.to_string()));
             }
-            class_map.push(c);
+            classes.push(sym);
         }
-        let map_class = |c: u32| class_map.get(c as usize).copied();
-        let map_type = |t: TypeRef| -> Option<TypeRef> {
-            if t.kind == Kind::Ref && t.class != NONE {
-                Some(TypeRef {
-                    class: map_class(t.class)?,
-                    ..t
-                })
-            } else {
-                Some(t)
+        let n_named = classes.len();
+        for t in &m.insts {
+            let what = || LoadError::BadGeneric(m.class_name(t.class).to_string());
+            let g = match classes.get(t.class as usize) {
+                Some(Sym::Generic(g)) if (t.class as usize) < n_named => *g,
+                _ => return Err(what()),
+            };
+            let params = match g.checked_sub(self.next_generic()) {
+                // own: not registered yet
+                Some(_) => m.classes[t.class as usize].type_params.len(),
+                None => self.generic(g).params.len(),
+            };
+            let args: Option<Vec<Arg>> = t.args.iter().map(|&a| Arg::of(a)).collect();
+            match args {
+                Some(args) if args.len() == params => classes.push(Sym::Inst(g, args)),
+                _ => return Err(what()),
             }
+        }
+        let n_classes = classes.len() as u32;
+        // a type's class (a reference's) is one of them; a parameter only in a generic's
+        let type_ok = |t: TypeRef, generic: bool| match t.kind {
+            Kind::Ref => t.class == NONE || t.class < n_classes,
+            Kind::Param => generic,
+            _ => true,
         };
+        self.generics.syms.push(Syms {
+            strings: core::mem::take(&mut m.strings),
+            classes,
+            methods: Vec::new(),
+            fields: Vec::new(),
+            own_classes: alloc::vec![NONE; own_c],
+            own_methods: alloc::vec![NONE; own_m],
+        });
+        let name_of = |p: &Program, s: u32| p.syms(k).strings.get(s as usize).map_or("?", |s| s.as_str()).to_string();
 
-        // own classes, after their superclasses
+        // own generic classes
         for (i, c) in m.classes.iter().enumerate() {
-            let name = m.str(c.name).to_string();
-            if self.class(&name).is_some() {
+            if c.type_params.is_empty() {
+                continue;
+            }
+            let name = name_of(self, c.name);
+            if self.class(&name).is_some() || self.generic_named(&name).is_some() {
                 return Err(LoadError::DuplicateClass(name));
             }
-            let super_ok = c.super_class == NONE
-                || (c.super_class as usize) < i
-                || (c.super_class as usize) >= own_c && map_class(c.super_class).is_some();
-            if !super_ok {
-                return Err(LoadError::BadSuper { class: i as u32 });
-            }
-            let super_class = if c.super_class == NONE {
-                NONE
-            } else {
-                class_map[c.super_class as usize]
+            let fields: Option<Vec<(String, TypeRef)>> = (c.fields.iter())
+                .map(|f| type_ok(f.ty, true).then(|| (name_of(self, f.name), f.ty)))
+                .collect();
+            let in_range = |l: &u32| *l < n_classes;
+            let ok = (c.super_class == NONE || in_range(&c.super_class)) && c.interfaces.iter().all(in_range);
+            let (Some(fields), true) = (fields, ok) else {
+                return Err(LoadError::BadGeneric(name));
             };
-            let bad_iface = LoadError::BadInterface { class: i as u32 };
-            let is_iface = c.is(class_flags::INTERFACE);
-            if self
-                .classes
-                .get(super_class as usize)
-                .is_some_and(|s| s.is(class_flags::INTERFACE))
-                || is_iface && (super_class != NONE || !c.fields.is_empty())
-            {
-                return Err(bad_iface);
-            }
-            let mut interfaces: Vec<u32> = match self.classes.get(super_class as usize) {
-                Some(s) => s.interfaces.clone(),
-                None => Vec::new(),
-            };
-            for &li in &c.interfaces {
-                let ok = (li as usize) < i || (li as usize) >= own_c;
-                let gi = map_class(li).filter(|_| ok).ok_or(bad_iface.clone())?;
-                let iface = &self.classes[gi as usize];
-                if !iface.is(class_flags::INTERFACE) {
-                    return Err(bad_iface);
-                }
-                interfaces.extend_from_slice(&iface.interfaces);
-            }
-            if is_iface {
-                interfaces.push(base_c + i as u32);
-            }
-            interfaces.sort_unstable();
-            interfaces.dedup();
-            let (mut slots, mut refs) = match self.classes.get(super_class as usize) {
-                Some(s) => (s.slots as usize, s.ref_slots.clone()),
-                None => (0, Vec::new()),
-            };
-            let mut fields = Vec::new();
-            for f in &c.fields {
-                if map_type(f.ty).is_none() || f.ty.kind == Kind::Void {
-                    return Err(LoadError::BadSuper { class: i as u32 });
-                }
-                if refs.len() * 8 <= slots {
-                    refs.push(0);
-                }
-                if f.ty.is_ref() {
-                    refs[slots / 8] |= 1 << (slots % 8);
-                }
-                fields.push((m.str(f.name).to_string(), slots as u16));
-                slots += 1;
-            }
-            if slots > u16::MAX as usize {
-                return Err(LoadError::TooManySlots { class: i as u32 });
-            }
-            self.by_name.insert(name.clone(), base_c + i as u32);
-            self.classes.push(Class {
+            let g = self.next_generic();
+            self.generics.names.insert(name.clone(), g);
+            self.generics.classes.push(Generic {
                 name,
-                super_class,
-                slots: slots as u16,
-                ref_slots: refs,
+                package,
+                flags: c.flags,
+                params: c.type_params.iter().map(|p| p.flags).collect(),
+                syms: k,
+                sup: c.super_class,
+                interfaces: c.interfaces.clone(),
                 fields,
                 methods: Vec::new(),
-                flags: c.flags,
-                package,
-                interfaces,
-                vtable: Vec::new(),
-                itable: Vec::new(),
+                generic_methods: Vec::new(),
             });
+            debug_assert!(matches!(self.syms(k).classes[i], Sym::Generic(x) if x == g));
         }
 
-        // own methods join their classes (so imports and calls can find them)
+        // own methods of generic classes, generic methods: templates
+        let mut tmpl_of = alloc::vec![NONE; own_m];
+        let mut member_names: BTreeSet<(u32, String)> = BTreeSet::new();
         for (i, d) in m.methods.iter().enumerate() {
             let bad = LoadError::BadMethod {
                 method: base_m + i as u32,
@@ -677,99 +679,274 @@ impl Program {
             if d.class as usize >= own_c {
                 return Err(bad);
             }
-            let name = m.str(d.name).to_string();
-            let cls = &mut self.classes[class_map[d.class as usize] as usize];
-            if cls.methods.iter().any(|(n, _)| *n == name) {
+            let owner = self.syms(k).classes[d.class as usize].clone();
+            let of_generic = matches!(owner, Sym::Generic(_));
+            if !of_generic && d.type_params.is_empty() {
+                if !d.param_regs.is_empty() {
+                    return Err(bad);
+                }
+                continue;
+            }
+            let generic_method = !d.type_params.is_empty();
+            let types_ok = type_ok(d.ret, true) && d.params.iter().all(|&p| type_ok(p, true));
+            if d.is(flags::NATIVE)
+                || !types_ok
+                || generic_method && (d.is(flags::VIRTUAL) || d.is(flags::ABSTRACT))
+            {
                 return Err(bad);
             }
-            cls.methods.push((name, base_m + i as u32));
+            let name = name_of(self, d.name);
+            let t = self.next_template();
+            self.generics.templates.push(Template {
+                syms: k,
+                name: name.clone(),
+                def: MethodDef {
+                    info: Vec::new(),
+                    ..d.clone()
+                },
+                params: d.type_params.iter().map(|p| p.flags).collect(),
+                owner: if of_generic { NONE } else { d.class },
+            });
+            tmpl_of[i] = t;
+            if let Sym::Generic(g) = owner {
+                // (names unique in the class)
+                if !member_names.insert((g, name.clone())) {
+                    return Err(bad);
+                }
+                let gd = self.generic_mut(g);
+                if generic_method {
+                    gd.generic_methods.push((name, t));
+                } else {
+                    gd.methods.push(t);
+                }
+            }
         }
 
-        // local method index → global
-        let mut method_map: Vec<u32> = (0..own_m as u32).map(|i| base_m + i).collect();
-        for r in &m.import_methods {
-            let n = m.str(r.name);
-            let c = map_class(r.class).ok_or(LoadError::BadMethod { method: NONE })?;
-            let found = self.find_method(c, n).filter(|&g| g < base_m);
-            method_map.push(found.ok_or_else(|| {
-                LoadError::MissingMethod(alloc::format!("{}.{n}", self.classes[c as usize].name))
-            })?);
+        // own classes, after their superclasses (an instantiation laid out as it is met)
+        let none = Ctx::default();
+        for (i, c) in m.classes.iter().enumerate() {
+            if !c.type_params.is_empty() {
+                continue;
+            }
+            let name = name_of(self, c.name);
+            if self.class(&name).is_some() || self.generic_named(&name).is_some() {
+                return Err(LoadError::DuplicateClass(name));
+            }
+            let bad_super = LoadError::BadSuper { class: i as u32 };
+            let bad_iface = LoadError::BadInterface { class: i as u32 };
+            // an own class before it, an imported one, an instantiation
+            let earlier = |p: &Program, l: u32| match p.syms(k).classes.get(l as usize) {
+                Some(Sym::Own(j)) => (*j as usize) < i,
+                Some(Sym::Class(_) | Sym::Inst(..)) => true,
+                _ => false,
+            };
+            let super_class = if c.super_class == NONE {
+                NONE
+            } else if earlier(self, c.super_class) {
+                self.resolve_class(k, c.super_class, &none)?
+            } else {
+                return Err(bad_super);
+            };
+            let mut ifaces = Vec::new();
+            for &li in &c.interfaces {
+                if !earlier(self, li) {
+                    return Err(bad_iface);
+                }
+                ifaces.push(self.resolve_class(k, li, &none)?);
+            }
+            let mut fields = Vec::new();
+            for f in &c.fields {
+                if !type_ok(f.ty, false) || f.ty.kind == Kind::Void {
+                    return Err(bad_super);
+                }
+                fields.push((name_of(self, f.name), f.ty.is_ref()));
+            }
+            let id = self.add_class(
+                name.clone(),
+                super_class,
+                &ifaces,
+                &fields,
+                c.flags,
+                package,
+                bad_iface,
+                LoadError::TooManySlots { class: i as u32 },
+            )?;
+            self.by_name.insert(name, id);
+            self.syms_mut(k).own_classes[i] = id;
         }
-        // field ref → slot
-        let mut field_map: Vec<u16> = Vec::with_capacity(m.field_refs.len());
-        for r in &m.field_refs {
-            let n = m.str(r.name);
-            let c = map_class(r.class).ok_or(LoadError::BadMethod { method: NONE })?;
-            field_map.push(self.find_field(c, n).ok_or_else(|| {
-                LoadError::MissingField(alloc::format!("{}.{n}", self.classes[c as usize].name))
-            })?);
-        }
+        // a type's class to the program's (a generic's: none, erased)
+        let map_type = |p: &Program, t: TypeRef| -> Option<TypeRef> {
+            match t.kind {
+                Kind::Ref if t.class != NONE => {
+                    let class = match p.syms(k).classes.get(t.class as usize)? {
+                        Sym::Class(c) => *c,
+                        Sym::Own(i) => p.syms(k).own_classes[*i as usize],
+                        _ => NONE,
+                    };
+                    Some(TypeRef { class, ..t })
+                }
+                Kind::Param => None,
+                _ => Some(t),
+            }
+        };
 
-        // methods: types and code to global indices
-        let mut lit_map: Vec<u32> = alloc::vec![NONE; m.strings.len()];
+        // own methods join their classes (so imports and calls can find them)
         for (i, d) in m.methods.iter().enumerate() {
-            let gi = base_m + i as u32;
+            let owner = self.syms(k).own_classes[d.class as usize];
+            let gi = self.methods.len() as u32;
             let bad = LoadError::BadMethod { method: gi };
-            let params: Option<Vec<TypeRef>> = d.params.iter().map(|&t| map_type(t)).collect();
-            let mut def = MethodDef {
-                class: class_map[d.class as usize],
-                ret: map_type(d.ret).ok_or(bad.clone())?,
+            if owner == NONE || !d.type_params.is_empty() {
+                if owner != NONE {
+                    // a generic method of a plain class
+                    let t = tmpl_of[i];
+                    let name = name_of(self, d.name);
+                    if self.owned(owner, &name).is_some() || self.find_method(owner, &name).is_some() {
+                        return Err(bad);
+                    }
+                    self.generics.owned.insert((owner, name), t);
+                }
+                continue;
+            }
+            let name = name_of(self, d.name);
+            let cls = &self.classes[owner as usize];
+            if cls.methods.iter().any(|(n, _)| *n == name) || self.owned(owner, &name).is_some() {
+                return Err(bad);
+            }
+            let params: Option<Vec<TypeRef>> = d.params.iter().map(|&t| map_type(self, t)).collect();
+            let def = MethodDef {
+                class: owner,
+                ret: map_type(self, d.ret).ok_or(bad.clone())?,
                 params: params.ok_or(bad.clone())?,
                 // the compiler's (module-local strings): not kept
                 info: Vec::new(),
+                code: Vec::new(),
                 ..d.clone()
             };
-            let mut literal = |s: usize| -> Option<u32> {
-                let text = m.strings.get(s)?;
-                if lit_map[s] == NONE {
-                    lit_map[s] = self.literals.len() as u32;
-                    self.literals.push(text.as_bytes().to_vec());
-                }
-                Some(lit_map[s])
-            };
-            relocate(
-                &mut def.code,
-                &class_map,
-                &method_map,
-                &field_map,
-                &mut literal,
-            )
-            .map_err(|pc| LoadError::BadCode { method: gi, pc })?;
-            for h in &mut def.handlers {
-                if h.class != NONE {
-                    h.class = map_class(h.class).ok_or(bad.clone())?;
-                }
-            }
+            self.classes[owner as usize].methods.push((name.clone(), gi));
             self.methods.push(Method {
                 def,
-                name: m.str(d.name).to_string(),
+                name,
                 native: Native::default(),
                 vslot: NONE,
                 origins: Vec::new(),
             });
+            self.syms_mut(k).own_methods[i] = gi;
         }
-        for c in base_c..base_c + own_c as u32 {
+
+        // local methods: own, imported (a method of a class, or of an
+        // instantiation by name), instantiations; field refs
+        let mut methods: Vec<MSym> = Vec::with_capacity(own_m + m.import_methods.len() + m.method_insts.len());
+        for (i, &t) in tmpl_of.iter().enumerate() {
+            methods.push(if t == NONE { MSym::Own(i as u32) } else { MSym::Template(t) });
+        }
+        for r in &m.import_methods {
+            let n = name_of(self, r.name);
+            let sym = match self.syms(k).classes.get(r.class as usize) {
+                Some(&Sym::Class(c)) => match self.find_method(c, &n).filter(|&g| g < base_m) {
+                    Some(g) => MSym::Method(g),
+                    None if self.owned(c, &n).is_some() => MSym::Member(r.class, n),
+                    None => {
+                        return Err(LoadError::MissingMethod(alloc::format!(
+                            "{}.{n}",
+                            self.classes[c as usize].name
+                        )));
+                    }
+                },
+                Some(Sym::Inst(..) | Sym::Generic(_)) => MSym::Member(r.class, n),
+                Some(&Sym::Own(j)) => {
+                    let c = self.syms(k).own_classes[j as usize];
+                    return Err(LoadError::MissingMethod(alloc::format!(
+                        "{}.{n}",
+                        self.classes[c as usize].name
+                    )));
+                }
+                None => return Err(LoadError::BadMethod { method: NONE }),
+            };
+            methods.push(sym);
+        }
+        let n_named = methods.len() as u32;
+        for t in &m.method_insts {
+            let args: Option<Vec<Arg>> = t.args.iter().map(|&a| Arg::of(a)).collect();
+            match args {
+                Some(args) if t.method < n_named => methods.push(MSym::Inst(t.method, args)),
+                _ => return Err(LoadError::BadGeneric(alloc::format!("method instantiation {}", methods.len()))),
+            }
+        }
+        let mut fields: Vec<FSym> = Vec::with_capacity(m.field_refs.len());
+        for r in &m.field_refs {
+            let n = name_of(self, r.name);
+            let c = match self.syms(k).classes.get(r.class as usize) {
+                Some(&Sym::Class(c)) => c,
+                Some(&Sym::Own(j)) => self.syms(k).own_classes[j as usize],
+                Some(Sym::Inst(..) | Sym::Generic(_)) => {
+                    fields.push(FSym::Member(r.class, n));
+                    continue;
+                }
+                None => return Err(LoadError::BadMethod { method: NONE }),
+            };
+            fields.push(FSym::Slot(self.find_field(c, &n).ok_or_else(|| {
+                LoadError::MissingField(alloc::format!("{}.{n}", self.classes[c as usize].name))
+            })?));
+        }
+        let syms = self.syms_mut(k);
+        syms.methods = methods;
+        syms.fields = fields;
+
+        // own methods' code to the program's
+        for (i, d) in m.methods.iter().enumerate() {
+            let gi = self.syms(k).own_methods[i];
+            if gi == NONE {
+                continue;
+            }
+            let mut code = d.code.clone();
+            self.relocate(gi, k, &mut code, &none, &[])?;
+            let mut handlers = d.handlers.clone();
+            for h in &mut handlers {
+                if h.class != NONE {
+                    h.class = self
+                        .resolve_class(k, h.class, &none)
+                        .map_err(|_| LoadError::BadMethod { method: gi })?;
+                }
+            }
+            let def = &mut self.methods[gi as usize].def;
+            def.code = code;
+            def.handlers = handlers;
+        }
+        // and those made of templates (which may make more)
+        self.make_bodies()?;
+        if self.classes.len() > u16::MAX as usize + 1 || self.methods.len() > u16::MAX as usize + 1 {
+            return Err(LoadError::TooBig);
+        }
+        for c in base_c..self.classes.len() as u32 {
             self.build_tables(c)?;
         }
-        for gi in base_m..base_m + own_m as u32 {
+        for gi in base_m..self.methods.len() as u32 {
             self.check_method(gi, natives)?;
         }
         crate::inline::inline_calls(self, base_m);
 
         if m.entry != NONE {
-            if m.entry as usize >= own_c {
-                return Err(LoadError::BadEntry);
+            let e = self.syms(k).own_classes.get(m.entry as usize).copied();
+            match e {
+                Some(c) if c != NONE => self.entry = c,
+                _ => return Err(LoadError::BadEntry),
             }
-            self.entry = class_map[m.entry as usize];
         }
         if m.entry != NONE {
             self.permissions = m.permissions;
             self.window = m.window;
         }
+        let package_id = name_of(self, m.name);
+        let label = (m.label != NONE).then(|| name_of(self, m.label));
+        // a module with no templates: no instantiation will read its names
+        if tmpl_of.iter().all(|&t| t == NONE) {
+            *self.syms_mut(k) = Syms::default();
+            self.generics.lits.retain(|&(s, _), _| s != k);
+        }
         self.packages.push(Package {
-            id: m.str(m.name).to_string(),
+            id: package_id,
             version: m.package_version,
-            label: (m.label != NONE).then(|| m.str(m.label).to_string()),
+            label,
             permissions: m.permissions,
             resources: core::mem::take(&mut m.resources)
                 .into_iter()
@@ -933,56 +1110,6 @@ impl Program {
     }
 }
 
-/// Rewrite a method's module-local operands to global ones. Err(pc) on an
-/// undecodable instruction or an index out of range.
-fn relocate(
-    code: &mut [u8],
-    classes: &[u32],
-    methods: &[u32],
-    fields: &[u16],
-    literal: &mut impl FnMut(usize) -> Option<u32>,
-) -> Result<(), u32> {
-    let mut pc = 0;
-    while pc < code.len() {
-        let (fmt, _) = op::info(code[pc]).ok_or(pc as u32)?;
-        let size = op::len(code, pc).ok_or(pc as u32)?;
-        if pc + size > code.len() {
-            return Err(pc as u32);
-        }
-        let patch = |code: &mut [u8], i: usize, v: Option<u32>| -> Result<(), u32> {
-            let v = v.filter(|&v| v <= u16::MAX as u32).ok_or(pc as u32)?;
-            code[i..i + 2].copy_from_slice(&(v as u16).to_le_bytes());
-            Ok(())
-        };
-        let local = |code: &[u8], i: usize| u16::from_le_bytes([code[i], code[i + 1]]) as usize;
-        match fmt {
-            Fmt::RC => {
-                let v = classes.get(local(code, pc + 2)).copied();
-                patch(code, pc + 2, v)?;
-            }
-            Fmt::RRC => {
-                let v = classes.get(local(code, pc + 3)).copied();
-                patch(code, pc + 3, v)?;
-            }
-            Fmt::Call => {
-                let v = methods.get(local(code, pc + 1)).copied();
-                patch(code, pc + 1, v)?;
-            }
-            Fmt::RRF => {
-                let v = fields.get(local(code, pc + 3)).map(|&s| s as u32);
-                patch(code, pc + 3, v)?;
-            }
-            Fmt::RS => {
-                let v = literal(local(code, pc + 2));
-                patch(code, pc + 2, v)?;
-            }
-            _ => {}
-        }
-        pc += size;
-    }
-    Ok(())
-}
-
 pub(crate) fn check_code(p: &Program, mi: u32) -> Result<(), LoadError> {
     let m = &p.methods[mi as usize];
     let code = &m.code;
@@ -1010,8 +1137,10 @@ pub(crate) fn check_code(p: &Program, mi: u32) -> Result<(), LoadError> {
             Fmt::None | Fmt::L => true,
             Fmt::R | Fmt::RI | Fmt::RL => reg_ok(b[0]),
             Fmt::RR | Fmt::RRF => reg_ok(b[0]) && reg_ok(b[1]),
-            // `newarr`'s kinds: words, references, bytes
-            Fmt::RRB => reg_ok(b[0]) && reg_ok(b[1]) && b[2] <= 2,
+            // never past the loader
+            _ if op::is_placeholder(o) => false,
+            // `newarr`'s kinds: words, references, bytes; `hash`'s
+            Fmt::RRB => reg_ok(b[0]) && reg_ok(b[1]) && b[2] <= if o == op::HASH { op::hash::HANDLE } else { 2 },
             Fmt::RS => reg_ok(b[0]) && u16_at(1) < p.literals.len(),
             Fmt::RRR => reg_ok(b[0]) && reg_ok(b[1]) && reg_ok(b[2]),
             Fmt::RRK => {

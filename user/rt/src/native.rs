@@ -243,6 +243,8 @@ impl Natives {
             (Kind::Float, _) => Ret::Float,
             (Kind::Str, _) => Ret::String,
             (Kind::Ref, _) => Ret::Object,
+            // (a generic's: never a native)
+            (Kind::Param, _) => return None,
         };
         self.bound.push(Bound { address, params, ret });
         Some(Native::open(BOUND | (self.bound.len() - 1) as u32))

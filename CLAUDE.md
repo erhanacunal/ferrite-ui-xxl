@@ -195,6 +195,10 @@ Working branch: `main`.
   (arrays and strings in place, new ones; never a collection, unless
   it runs the VM again: `Host::call_vm`, `Vm::invoke`, what it holds
   kept by `Vm::keep`),
+  `generic.rs`: generics at load (docs/generics.md: templates, a
+  module's `Syms`, a class / method made per shape of its arguments as
+  modules name them, the placeholders written; kept in the base and its
+  image),
   heap + GC (`heap.rs`; a collection also when the looper is idle 51 ms
   with the heap over half full, `Vm::idle`, Flutter's `NotifyIdle`),
   interpreter: threaded handlers (`tc.rs`, `become`; `Dispatch`: an

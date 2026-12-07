@@ -5,9 +5,10 @@ it, the VM reads it. This page explains; the code is the reference.
 
 ## Module (`.frx`)
 
-Little-endian. Header `FRX\0`, version (11; 10 is still read, without
-consts, and written for a module that has none, so a firmware before them
-reads it; 9 too, without libraries), flags (bits 0-3: an app's
+Little-endian. Header `FRX\0`, version (12; 11 is still read, without
+generics, and written for a module that has none; 10 without consts,
+written for a module that has neither, so a firmware before them reads
+it; 9 too, without libraries), flags (bits 0-3: an app's
 window, `window::NAMES`: 0 an app's, 1 the status bar; the others 0),
 package id (string),
 package version, entry class (an own class, `Program`, or `NONE` =
@@ -19,6 +20,14 @@ id string + minimum version). Then the tables:
 - **import classes:** full names of classes defined by modules loaded before.
 - **import methods:** (class, name) of methods of imported classes.
 - **field refs:** (class, name) of every field the code reads or writes.
+- **instantiations** (version 12): a generic class (own or imported) and
+  its type arguments, types (`List<int>`; inside a generic body
+  `List<T>`, a `Param` among them). Local classes go on past the imports
+  with these: any class operand, a field ref's or an import method's
+  class, a superclass, an interface or a type's class may name one.
+- **method instantiations** (version 12): a generic method (a local
+  method: own, or an import naming it by its class and name) and its type
+  arguments. Local methods go on past the imports with these.
 - **classes:** full name, superclass (an earlier own class, an imported one,
   or `NONE`), flags (`INTERFACE`, `ABSTRACT`, `DELEGATE`), interfaces (implemented; an
   interface: extended), own fields (name, flags (`PRIVATE`, `EVENT`: the compiler's, only `+=` / `-=` from
@@ -27,7 +36,10 @@ id string + minimum version). Then the tables:
   `Byte`; another fails the read) and value u32: the word (a float's
   bits, a bool 0 / 1), a string's index). The compiler puts their values
   into the code of whoever uses them (docs/language.md, "Constants"); the
-  loader drops them, so nothing in them reaches the VM.
+  loader drops them, so nothing in them reaches the VM. Then (version
+  12) its type parameters: count u8, each flags (`param_flags::CLASS`:
+  a reference type argument only) and its bounds (types: for a compiler;
+  the loader keeps `CLASS`). A class with any is generic.
 - **methods:** class, name, flags (`STATIC`, `NATIVE`, `CTOR`, `PRIVATE`,
   `VIRTUAL` = has a vtable slot, `ABSTRACT` = no code),
   return type, parameter types (an instance method's first is the receiver),
@@ -40,7 +52,10 @@ id string + minimum version). Then the tables:
   register (u8)): an exception thrown by an instruction in `start..end`
   that is a `class` goes into the register and the code goes on at
   `target`; the first that takes it, in order (the compiler puts inner
-  `try`s' first). A constructor is named `.ctor`.
+  `try`s' first). Then (version 12) its type parameters (as a class's: a
+  generic method) and its param registers: count u8, each a register and
+  the type parameter its kind is (`PARAM_METHOD` 0x80 set: the method's
+  own). A constructor is named `.ctor`.
 - **resources:** the package's files under `res/` (images and the like):
   name (its path there, `/`-separated; length u16 + UTF-8), data (length
   u32 + bytes), as they are.
@@ -52,10 +67,12 @@ id string + minimum version). Then the tables:
 A type is a kind, for `Ref` a class, and array dimensions (`int[][]` = Int,
 2). Kinds: `Void` 0, `Int` 1, `Bool` 2, `Float` 3, `Ref` 4, `Str` 5, `Char` 6 (a code point), `Byte` 7 (0..=255; an array of them is packed). Types
 carry the class so a compiler can read a library module as its declarations
-(no header files).
+(no header files). `Param` 8 (version 12) is a type parameter: its index in
+`class`, `PARAM_METHOD` set for a method's own (`T[]`: `Param`, 1).
 
 Local indices: class `i` is own class `i` below the own count, else import
-`i - own`; methods the same; a field operand indexes the field refs.
+`i - own`, then instantiation `i - own - imports`; methods the same (method
+instantiations past the imports); a field operand indexes the field refs.
 
 ## Execution model
 
@@ -109,6 +126,7 @@ code offsets), immediates four.
 | `fneg` 45 | a b | a = -b |
 | `feq`…`fge` 46–4B | a b c | a = (b op c) as 0 / 1 (false with a NaN, but `fne`) |
 | `i2f` 4C / `f2i` 4D | a b | a = (float)b / (int)b (toward zero, saturating, NaN = 0) |
+| `hash` 4E | a b imm8 | a = b's hash code by imm (`op::hash`): 0 the word itself (an int, bool, char, byte), 1 a float's bits (-0 as 0), 2 a string's content's (FNV-1a over its UTF-8; null 0), 3 the handle (identity); another imm doesn't load |
 | `newarr` 50 | a b imm8 | a = a new array of b elements (b < 0 faults); imm 0 = words (zero), 1 = references (null), 2 = bytes (zero, packed); another imm doesn't load |
 | `alen` 51 | a b | a = b.Length |
 | `aget` 52 / `aput` 53 | a b c | a = b[c] / b[c] = a of a word or reference array (null b, c outside faults; a byte array is `BadAccess`) |
@@ -121,6 +139,19 @@ code offsets), immediates four.
 | `concat` 5D | a n (kind r)… | a = the texts of the n parts joined in one new string (3 + 2n bytes); kind 0 string (null = ""), 1 int, 2 char, 3 bool, 4 float (`op::cat`). The compiler makes one per `+` chain's string part (up to 33 parts, a longer chain joins in steps) |
 | `addi` 60, `muli` 61, `divi` 62, `remi` 63, `andi` 64, `ori` 65, `xori` 66, `shli` 67, `shri` 68, `ushri` 69 | a b imm16 | int a = b op imm (signed 16-bit; as `add`…`ushr`; `divi` / `remi` by 0 don't load) |
 | `jeqi`…`jgei` 6A–6F | a imm16 target | jump if (a op imm) (`jeqi` / `jnei` with 0 also test a handle for null) |
+
+Placeholders (version 12), only in a generic body, never past the
+loader: it writes each instantiation's instruction in their place, of the
+same length, by the shape of a type parameter (docs/generics.md,
+"Shapes") — the imm's (a type parameter, as a param register's), else
+that of the register named (its param register's):
+
+| op | operands | becomes |
+|---|---|---|
+| `newarr.p` 70 | a b p | `newarr a b` of words, references (`Ref`, `Str`) or bytes (`Byte`) |
+| `aget.p` 71 / `aput.p` 72 | a b c | `aget` / `aput`, `bget` / `bput` for `Byte`; a's parameter |
+| `eq.p` 73 | a b c | `eq` (handles, words), `feq` (`Float`), `seq` (`Str`); b's parameter |
+| `hash.p` 74 | a b p | `hash a b` by the shape: words 0, `Float` 1, `Str` 2, `Ref` 3 |
 
 The compiler uses the immediate forms when the right operand is a
 constant that fits 16 bits (`x - k` is `addi -k`; a constant 0 divisor
@@ -152,6 +183,25 @@ interface it implements (directly, via its superclass or via extended
 interfaces) to the public instance method of that name, found in the vtable
 or along the class chain. A concrete class with an abstract vtable entry or
 an unimplemented interface method fails the load (`Unimplemented`).
+
+### Generics (`crates/vm/src/generic.rs`)
+
+docs/generics.md. A generic class's methods and a generic method are
+templates: kept as the module had them, with its names (`Syms`) resolved
+as far as they go without the type arguments (an own or imported class,
+a method, a slot), the rest kept by name: an instantiation, a member of
+one. When a module names an instantiation, the loader makes it for the
+shapes of its arguments, once per program (a base's once for every
+process on it): a class `List<int>` (`List<ref>` for every reference
+type) laid out after its superclass, its fields' references by their
+shapes, then its methods (and a generic method's `Max<int>`), each a
+copy of its template with the operands resolved for those shapes (more
+instantiations made as met), the placeholders written, its param
+registers marked as references where their shape is `Ref` or `Str`.
+Then the same checks, tables and inlining as any module's methods: the
+interpreter sees no generics. A generic method isn't virtual; a native
+method can't be generic, nor in a generic class. A failed load takes
+its templates and instantiations back with the rest.
 
 ## Inlining (`crates/vm/src/inline.rs`)
 
@@ -199,7 +249,8 @@ the lang tests run each program both ways and compare.
 Every instruction decodes, register operands are inside the frame, branch
 targets are instruction starts, indices are in range, a call passes the
 callee's parameter count (its argument and destination registers inside
-the frame), `ret` matches the return kind, code ends in
+the frame), `ret` matches the return kind, no placeholder (in a method
+the loader didn't make of a template), code ends in
 `ret` / `ret.void` / `jmp` / `throw`, a handler covers whole instructions
 (`start < end`), goes to an instruction start, names a class (or none)
 and a reference register, superclasses come first, imports and natives

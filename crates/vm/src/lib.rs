@@ -15,6 +15,7 @@ pub mod hosted;
 mod binder;
 pub mod aot;
 pub mod memory;
+mod generic;
 mod image;
 mod inline;
 pub mod table;
@@ -2109,7 +2110,14 @@ impl Vm {
         }
     }
 
-    /// Length of array `h`.
+    /// String `h`'s hash code (`op::hash::STR`).
+    fn str_hash(&self, h: u32) -> Result<u32, Fault> {
+        const TEXT: usize = builtin::STRING_HEADER * 4;
+        let (len, _) = self.str_header(h)?;
+        let t = self.heap.slot_bytes(h).ok_or(Fault::BadAccess)?;
+        Ok(op::str_hash(t.get(TEXT..TEXT + len).ok_or(Fault::BadAccess)?))
+    }
+
     /// The length of array `h` (of words, or a byte array's).
     fn array_len(&self, h: u32) -> Result<usize, Fault> {
         if h == 0 {
@@ -2544,6 +2552,14 @@ impl Vm {
             op::FGE => fbin!(|x, y| (x >= y) as u32),
             op::I2F => self.regs[a()] = (self.regs[b()] as i32 as f32).to_bits(),
             op::F2I => self.regs[a()] = f32::from_bits(self.regs[b()]) as i32 as u32,
+            op::HASH => {
+                let v = self.regs[b()];
+                self.regs[a()] = match code[pc + 3] {
+                    op::hash::FLOAT if v == 0x8000_0000 => 0,
+                    op::hash::STR if v != 0 => self.str_hash(v)?,
+                    _ => v,
+                };
+            }
             op::NEWARR => {
                 let n = self.regs[b()] as i32;
                 if n < 0 {

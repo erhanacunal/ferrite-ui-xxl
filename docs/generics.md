@@ -262,4 +262,20 @@ A design of its own once generics are in.
 
 ## Progress
 
-(none yet)
+- 2026-12-07, step 1: the format's version 12 (`Kind::Param`, type
+  parameters on classes and methods, `insts` / `method_insts` as local
+  classes and methods past the imports, `param_regs`), `Shape`, the
+  placeholders `newarr.p` / `aget.p` / `aput.p` / `eq.p` / `hash.p` and
+  `hash` (docs/bytecode.md). The loader (`crates/vm/src/generic.rs`,
+  `link.rs`): templates and each module's `Syms`, instantiations made by
+  shape as modules name them (classes laid out, methods' signatures, then
+  their bodies), kept in the base and its image (`FRBASE` version 2) so
+  a process's are made on it. Lang tests `generics::...`: a library
+  written by hand (`Box<T>`, `Bag<T>` over `T[]` with `==` and hash
+  codes, `Util.Wrap<T>`) and an app using it for int, string, a class,
+  float, byte: the same output on a base (through its image) and without,
+  `tc` and `step`, and under `qemu-arm` compiled; one class per shape,
+  the reference slots, the placeholders' instructions; errors (no
+  arguments, too many, a primitive where `class` is asked, a placeholder
+  outside a generic, a class its own superclass); a failed load takes
+  its generics back. `hash` is `step`'s (the compiled code exits to it).

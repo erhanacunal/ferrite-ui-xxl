@@ -7238,3 +7238,548 @@ fn shared_storage() {
         ]
     );
 }
+
+/// Generics as the loader takes them (docs/generics.md, step 1): modules
+/// written by hand, as the compiler doesn't make them yet.
+mod generics {
+    use super::*;
+    use ferrite_format::module::{NONE, flags};
+    use ferrite_format::{
+        ClassDef, FieldDef, Inst, Kind, MemberRef, MethodDef, MethodInst, PARAM_METHOD, Require, TypeParam,
+        TypeRef, param_flags,
+    };
+
+    const T0: TypeRef = TypeRef {
+        kind: Kind::Param,
+        class: 0,
+        dims: 0,
+    };
+    const M0: TypeRef = TypeRef {
+        kind: Kind::Param,
+        class: PARAM_METHOD as u32,
+        dims: 0,
+    };
+
+    fn prim(k: Kind) -> TypeRef {
+        TypeRef::prim(k)
+    }
+
+    /// A module put together by hand.
+    struct B {
+        m: Module,
+    }
+
+    impl B {
+        fn new(package: &str, requires: &[&str]) -> B {
+            let mut b = B {
+                m: Module {
+                    entry: NONE,
+                    label: NONE,
+                    package_version: 1,
+                    ..Module::default()
+                },
+            };
+            b.m.name = b.s(package);
+            for r in requires {
+                let name = b.s(r);
+                b.m.requires.push(Require { name, version: 1 });
+            }
+            b
+        }
+        fn s(&mut self, t: &str) -> u32 {
+            if let Some(i) = self.m.strings.iter().position(|x| x == t) {
+                return i as u32;
+            }
+            self.m.strings.push(t.into());
+            self.m.strings.len() as u32 - 1
+        }
+        fn class(&mut self, name: &str, params: usize, fields: &[(&str, TypeRef)]) -> u32 {
+            let name = self.s(name);
+            let fields = fields
+                .iter()
+                .map(|&(n, ty)| FieldDef {
+                    name: self.s(n),
+                    flags: 0,
+                    ty,
+                })
+                .collect();
+            self.m.classes.push(ClassDef {
+                name,
+                super_class: NONE,
+                flags: 0,
+                interfaces: vec![],
+                fields,
+                consts: vec![],
+                type_params: vec![TypeParam::default(); params],
+            });
+            self.m.classes.len() as u32 - 1
+        }
+        /// (local classes: own first, so imports and insts after all own ones)
+        fn import(&mut self, name: &str) -> u32 {
+            let s = self.s(name);
+            self.m.import_classes.push(s);
+            (self.m.classes.len() + self.m.import_classes.len() - 1) as u32
+        }
+        fn inst(&mut self, class: u32, args: &[TypeRef]) -> u32 {
+            self.m.insts.push(Inst {
+                class,
+                args: args.to_vec(),
+            });
+            (self.m.classes.len() + self.m.import_classes.len() + self.m.insts.len() - 1) as u32
+        }
+        fn field(&mut self, class: u32, name: &str) -> u16 {
+            let name = self.s(name);
+            self.m.field_refs.push(MemberRef { class, name });
+            self.m.field_refs.len() as u16 - 1
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn method(
+            &mut self,
+            class: u32,
+            name: &str,
+            flags: u16,
+            ret: TypeRef,
+            params: &[TypeRef],
+            regs: u16,
+            refs: &[u8],
+            param_regs: &[(u8, u8)],
+            code: Vec<u8>,
+        ) -> u32 {
+            let name = self.s(name);
+            let mut ref_regs = vec![0u8; (regs as usize).div_ceil(8)];
+            for &r in refs {
+                ref_regs[r as usize / 8] |= 1 << (r % 8);
+            }
+            self.m.methods.push(MethodDef {
+                class,
+                name,
+                flags,
+                ret,
+                params: params.to_vec(),
+                info: vec![],
+                regs,
+                ref_regs,
+                code,
+                handlers: vec![],
+                type_params: vec![],
+                param_regs: param_regs.to_vec(),
+            });
+            self.m.methods.len() as u32 - 1
+        }
+        /// (local methods: own first; add them all before these)
+        fn import_method(&mut self, class: u32, name: &str) -> u16 {
+            let name = self.s(name);
+            self.m.import_methods.push(MemberRef { class, name });
+            (self.m.methods.len() + self.m.import_methods.len() - 1) as u16
+        }
+        fn method_inst(&mut self, method: u16, args: &[TypeRef]) -> u16 {
+            self.m.method_insts.push(MethodInst {
+                method: method as u32,
+                args: args.to_vec(),
+            });
+            (self.m.methods.len() + self.m.import_methods.len() + self.m.method_insts.len() - 1) as u16
+        }
+    }
+
+    // instructions
+    fn w(o: u8, rest: &[u8]) -> Vec<u8> {
+        let mut v = vec![o];
+        v.extend_from_slice(rest);
+        v
+    }
+    fn le(x: u16) -> [u8; 2] {
+        x.to_le_bytes()
+    }
+    fn rrr(o: u8, a: u8, b: u8, c: u8) -> Vec<u8> {
+        w(o, &[a, b, c])
+    }
+    fn rrb(o: u8, a: u8, b: u8, k: u8) -> Vec<u8> {
+        w(o, &[a, b, k])
+    }
+    fn rrf(o: u8, a: u8, b: u8, f: u16) -> Vec<u8> {
+        w(o, &[a, b, le(f)[0], le(f)[1]])
+    }
+    fn new(a: u8, class: u32) -> Vec<u8> {
+        let c = le(class as u16);
+        w(op::NEW, &[a, c[0], c[1]])
+    }
+    fn konst(a: u8, v: u32) -> Vec<u8> {
+        let mut x = vec![op::CONST, a];
+        x.extend_from_slice(&v.to_le_bytes());
+        x
+    }
+    fn sconst(a: u8, s: u32) -> Vec<u8> {
+        let c = le(s as u16);
+        w(op::SCONST, &[a, c[0], c[1]])
+    }
+    fn call(m: u16, dst: u8, args: &[u8]) -> Vec<u8> {
+        let c = le(m);
+        let mut x = vec![op::CALL, c[0], c[1], dst, args.len() as u8];
+        x.extend_from_slice(args);
+        x
+    }
+    fn ret(a: u8) -> Vec<u8> {
+        vec![op::RET, a]
+    }
+    const RV: u8 = op::RET_VOID;
+    const NO: u8 = op::NO_REG;
+
+    /// test.gen: `Box<T>` (a value), `Bag<T>` (an array of them: `T[]`,
+    /// `==`, hash codes), `Util.Wrap<T>` (a generic method making a
+    /// `Box<T>`).
+    fn library() -> Module {
+        let mut b = B::new("test.gen", &[]);
+        let gbox = b.class("G.Box", 1, &[("value", T0)]);
+        let tarr = TypeRef { dims: 1, ..T0 };
+        let gbag = b.class("G.Bag", 1, &[("items", tarr), ("count", prim(Kind::Int))]);
+        let util = b.class("G.Util", 0, &[]);
+        let box_t = b.inst(gbox, &[T0]);
+        let bag_t = b.inst(gbag, &[T0]);
+        let box_m = b.inst(gbox, &[M0]);
+        let value = b.field(box_t, "value");
+        let items = b.field(bag_t, "items");
+        let count = b.field(bag_t, "count");
+        let (rb, rg) = (TypeRef::class(box_t), TypeRef::class(bag_t));
+        let int = prim(Kind::Int);
+        let void = TypeRef::VOID;
+        b.method(gbox, ".ctor", flags::CTOR, void, &[rb, T0], 2, &[0], &[(1, 0)], [rrf(op::PUTF, 1, 0, value), vec![RV]].concat());
+        b.method(gbox, "Get", 0, T0, &[rb], 2, &[0], &[(1, 0)], [rrf(op::GETF, 1, 0, value), ret(1)].concat());
+        b.method(gbox, "Set", 0, void, &[rb, T0], 2, &[0], &[(1, 0)], [rrf(op::PUTF, 1, 0, value), vec![RV]].concat());
+        b.method(
+            gbag,
+            ".ctor",
+            flags::CTOR,
+            void,
+            &[rg],
+            3,
+            &[0, 2],
+            &[],
+            [konst(1, 8), rrb(op::NEWARR_P, 2, 1, 0), rrf(op::PUTF, 2, 0, items), vec![RV]].concat(),
+        );
+        // Add(T x): items[count++] = x
+        b.method(
+            gbag,
+            "Add",
+            0,
+            void,
+            &[rg, T0],
+            5,
+            &[0, 2],
+            &[(1, 0)],
+            [
+                rrf(op::GETF, 2, 0, items),
+                rrf(op::GETF, 3, 0, count),
+                rrr(op::APUT_P, 1, 2, 3),
+                w(op::ADDI, &[3, 3, 1, 0]),
+                rrf(op::PUTF, 3, 0, count),
+                vec![RV],
+            ]
+            .concat(),
+        );
+        // At(int i): items[i]
+        b.method(
+            gbag,
+            "At",
+            0,
+            T0,
+            &[rg, int],
+            4,
+            &[0, 2],
+            &[(3, 0)],
+            [rrf(op::GETF, 2, 0, items), rrr(op::AGET_P, 3, 2, 1), ret(3)].concat(),
+        );
+        // IndexOf(T x): the first i with items[i] == x, else -1
+        b.method(
+            gbag,
+            "IndexOf",
+            0,
+            int,
+            &[rg, T0],
+            7,
+            &[0, 2],
+            &[(1, 0), (5, 0)],
+            [
+                rrf(op::GETF, 2, 0, items),           // 0
+                rrf(op::GETF, 3, 0, count),           // 5
+                konst(4, 0),                          // 10
+                w(op::JGE, &[4, 3, 43, 0]),           // 16: test
+                rrr(op::AGET_P, 5, 2, 4),             // 21
+                rrr(op::EQ_P, 6, 5, 1),               // 25
+                w(op::JNZ, &[6, 41, 0]),              // 29
+                w(op::ADDI, &[4, 4, 1, 0]),           // 33
+                w(op::JMP, &[16, 0]),                 // 38
+                ret(4),                               // 41: found
+                konst(4, -1i32 as u32),               // 43: none
+                ret(4),
+            ]
+            .concat(),
+        );
+        b.method(gbag, "Hash", 0, int, &[rg, T0], 3, &[0], &[(1, 0)], [rrb(op::HASH_P, 2, 1, 0), ret(2)].concat());
+        // static Box<T> Wrap<T>(T v): new Box<T>(v)
+        let wrap_code_at = b.m.methods.len();
+        b.method(util, "Wrap", flags::STATIC, TypeRef::class(box_m), &[M0], 2, &[1], &[(0, PARAM_METHOD)], vec![]);
+        b.m.methods[wrap_code_at].type_params = vec![TypeParam::default()];
+        let ctor_m = b.import_method(box_m, ".ctor");
+        b.m.methods[wrap_code_at].code = [new(1, box_m), call(ctor_m, NO, &[1, 0]), ret(1)].concat();
+        b.m
+    }
+
+    /// The app: each of them used, its results printed.
+    fn app() -> Module {
+        let mut b = B::new("test.app", &["ferrite.framework", "test.gen"]);
+        let prog = b.class("Program", 0, &[]);
+        b.m.entry = prog;
+        let debug = b.import("Ferrite.Debug");
+        let gbox = b.import("G.Box");
+        let gbag = b.import("G.Bag");
+        let util = b.import("G.Util");
+        let box_i = b.inst(gbox, &[prim(Kind::Int)]);
+        let box_s = b.inst(gbox, &[prim(Kind::Str)]);
+        let box_p = b.inst(gbox, &[TypeRef::class(prog)]);
+        let bag_f = b.inst(gbag, &[prim(Kind::Float)]);
+        let bag_b = b.inst(gbag, &[prim(Kind::Byte)]);
+        let bag_s = b.inst(gbag, &[prim(Kind::Str)]);
+        let bag_i = b.inst(gbag, &[prim(Kind::Int)]);
+        b.method(prog, ".ctor", flags::CTOR, TypeRef::VOID, &[TypeRef::class(prog)], 1, &[0], &[], vec![RV]);
+        let main_at = b.method(prog, "Main", 0, TypeRef::VOID, &[TypeRef::class(prog)], 8, &[0, 2, 5, 6], &[], vec![]);
+        let print = b.import_method(debug, "Print");
+        let im = |b: &mut B, c: u32, n: &str| b.import_method(c, n);
+        let (bi_new, bi_get) = (im(&mut b, box_i, ".ctor"), im(&mut b, box_i, "Get"));
+        let (bs_new, bs_get) = (im(&mut b, box_s, ".ctor"), im(&mut b, box_s, "Get"));
+        let (bp_new, bp_get) = (im(&mut b, box_p, ".ctor"), im(&mut b, box_p, "Get"));
+        let (bf_new, bf_add, bf_index, bf_hash) = (
+            im(&mut b, bag_f, ".ctor"),
+            im(&mut b, bag_f, "Add"),
+            im(&mut b, bag_f, "IndexOf"),
+            im(&mut b, bag_f, "Hash"),
+        );
+        let (bb_new, bb_add, bb_at, bb_index) = (
+            im(&mut b, bag_b, ".ctor"),
+            im(&mut b, bag_b, "Add"),
+            im(&mut b, bag_b, "At"),
+            im(&mut b, bag_b, "IndexOf"),
+        );
+        let (bs2_new, bs2_add, bs2_index, bs2_hash) = (
+            im(&mut b, bag_s, ".ctor"),
+            im(&mut b, bag_s, "Add"),
+            im(&mut b, bag_s, "IndexOf"),
+            im(&mut b, bag_s, "Hash"),
+        );
+        let (bi2_new, bi2_hash) = (im(&mut b, bag_i, ".ctor"), im(&mut b, bag_i, "Hash"));
+        let wrap = im(&mut b, util, "Wrap");
+        let wrap_i = b.method_inst(wrap, &[prim(Kind::Int)]);
+        let (hi, a, xy, x, y) = (b.s("hi"), b.s("a"), b.s("xy"), b.s("x"), b.s("y"));
+        let p = |r: u8| call(print, NO, &[r]);
+        b.m.methods[main_at as usize].code = [
+            // Box<int>: 5
+            new(2, box_i),
+            konst(1, 5),
+            call(bi_new, NO, &[2, 1]),
+            call(bi_get, 3, &[2]),
+            p(3),
+            // Box<string>: "hi".Length
+            new(2, box_s),
+            sconst(5, hi),
+            call(bs_new, NO, &[2, 5]),
+            call(bs_get, 6, &[2]),
+            rrr(op::SLEN, 3, 6, 0)[..3].to_vec(),
+            p(3),
+            // Box<Program>: this back
+            new(2, box_p),
+            call(bp_new, NO, &[2, 0]),
+            call(bp_get, 6, &[2]),
+            rrr(op::EQ, 3, 6, 0),
+            p(3),
+            // Bag<float>: IndexOf(2.5) 1, Hash(-0.0) 0
+            new(2, bag_f),
+            call(bf_new, NO, &[2]),
+            konst(4, 1.5f32.to_bits()),
+            call(bf_add, NO, &[2, 4]),
+            konst(4, 2.5f32.to_bits()),
+            call(bf_add, NO, &[2, 4]),
+            call(bf_index, 3, &[2, 4]),
+            p(3),
+            konst(4, (-0.0f32).to_bits()),
+            call(bf_hash, 3, &[2, 4]),
+            p(3),
+            // Bag<byte>: packed, At(0) 200, IndexOf(7) 1
+            new(2, bag_b),
+            call(bb_new, NO, &[2]),
+            konst(1, 200),
+            call(bb_add, NO, &[2, 1]),
+            konst(1, 7),
+            call(bb_add, NO, &[2, 1]),
+            konst(1, 0),
+            call(bb_at, 3, &[2, 1]),
+            p(3),
+            konst(1, 7),
+            call(bb_index, 3, &[2, 1]),
+            p(3),
+            // Bag<string>: == by content, its hash too
+            new(2, bag_s),
+            call(bs2_new, NO, &[2]),
+            sconst(5, a),
+            call(bs2_add, NO, &[2, 5]),
+            sconst(5, xy),
+            call(bs2_add, NO, &[2, 5]),
+            sconst(5, x),
+            sconst(6, y),
+            rrr(op::SCAT, 6, 5, 6),
+            call(bs2_index, 3, &[2, 6]),
+            p(3),
+            call(bs2_hash, 3, &[2, 6]),
+            sconst(5, xy),
+            call(bs2_hash, 7, &[2, 5]),
+            rrr(op::EQ, 3, 3, 7),
+            p(3),
+            // Bag<int>: Hash(42) 42
+            new(2, bag_i),
+            call(bi2_new, NO, &[2]),
+            konst(1, 42),
+            call(bi2_hash, 3, &[2, 1]),
+            p(3),
+            // Util.Wrap<int>(9).Get(): 9
+            konst(1, 9),
+            call(wrap_i, 2, &[1]),
+            call(bi_get, 3, &[2]),
+            p(3),
+            vec![RV],
+        ]
+        .concat();
+        b.m
+    }
+
+    #[test]
+    fn instantiations_by_shape() {
+        let fw = framework();
+        let (lib, app) = (library(), app());
+        // (white space as one)
+        let text = ferrite_cc::dis::module(&lib).split_whitespace().collect::<Vec<_>>().join(" ");
+        for line in [
+            "class G.Box<T0>",
+            "inst #5 G.Box<M0>",
+            "newarr.p r2, r1, T0",
+            "aget.p r5, r2, r4",
+            "static G.Box<M0> Wrap<M0>(M0)",
+            "params [ r0:M0 ]",
+        ] {
+            assert!(text.contains(line), "{line}");
+        }
+        let (host, r, vm) = run_both(vec![fw.clone(), lib.clone(), app.clone()], Limits::default());
+        r.unwrap();
+        assert_eq!(host.out, [5, 2, 1, 1, 0, 200, 1, 1, 1, 42, 9]);
+        // one class a shape; a reference's traced
+        let p = vm.prog();
+        let named = |n: &str| (0..p.classes.len()).filter(|&c| p.classes[c].name == n).collect::<Vec<_>>();
+        for n in ["G.Box<int>", "G.Box<string>", "G.Box<ref>", "G.Bag<float>", "G.Bag<byte>", "G.Bag<string>"] {
+            assert_eq!(named(n).len(), 1, "{n}");
+        }
+        let refs = |n: &str| p.classes[named(n)[0]].ref_slots.clone();
+        assert_eq!(refs("G.Box<string>"), [1]);
+        assert_eq!(refs("G.Box<ref>"), [1]);
+        assert!(refs("G.Box<int>").iter().all(|&b| b == 0));
+        assert_eq!(refs("G.Bag<byte>"), [1], "items: a T[]");
+        // the placeholders written: a packed byte array, `seq`
+        let code_of = |c: &str, m: &str| {
+            let c = named(c)[0] as u32;
+            p.methods[p.find_method(c, m).unwrap() as usize].code.clone()
+        };
+        assert!(code_of("G.Bag<byte>", ".ctor").contains(&op::NEWARR));
+        assert!(code_of("G.Bag<byte>", "At").contains(&op::BGET));
+        assert!(code_of("G.Bag<string>", "IndexOf").contains(&op::SEQ));
+        assert!(code_of("G.Bag<float>", "IndexOf").contains(&op::FEQ));
+
+        // the library's instantiations made in the base, the app's on it
+        let mut prog = Program::new();
+        prog.load(fw.clone(), &mut Rec::default()).unwrap();
+        prog.load(lib.clone(), &mut Rec::default()).unwrap();
+        let base = Base::new(prog);
+        let mut on = Program::on(&base);
+        on.load(app, &mut Rec::default()).unwrap();
+        assert!(on.classes.shared() < on.classes.len());
+        assert!(
+            (0..on.classes.shared()).all(|c| !on.classes[c].name.starts_with("G.Box<")),
+            "the library made none"
+        );
+    }
+
+    /// Load `lib` and an app that is only `main`'s code over `insts` of it.
+    fn load_with(lib: Module, app: impl FnOnce(&mut B)) -> Option<LoadError> {
+        let mut b = B::new("test.app", &["ferrite.framework", "test.gen"]);
+        let prog = b.class("Program", 0, &[]);
+        b.m.entry = prog;
+        app(&mut b);
+        load(vec![framework(), lib, b.m]).err()
+    }
+
+    #[test]
+    fn generics_used_wrongly() {
+        // a generic class without its arguments
+        let e = load_with(library(), |b| {
+            let gbox = b.import("G.Box");
+            b.method(0, "Main", 0, TypeRef::VOID, &[TypeRef::class(0)], 2, &[0, 1], &[], [new(1, gbox), vec![RV]].concat());
+        });
+        assert!(matches!(e, Some(LoadError::BadGeneric(_))), "{e:?}");
+        // too many arguments
+        let e = load_with(library(), |b| {
+            let gbox = b.import("G.Box");
+            b.inst(gbox, &[prim(Kind::Int), prim(Kind::Int)]);
+        });
+        assert!(matches!(e, Some(LoadError::BadGeneric(_))), "{e:?}");
+        // a primitive where `class` is asked
+        let mut lib = library();
+        lib.classes[0].type_params[0].flags = param_flags::CLASS;
+        let e = load_with(lib, |b| {
+            let gbox = b.import("G.Box");
+            let box_i = b.inst(gbox, &[prim(Kind::Int)]);
+            b.method(0, "Main", 0, TypeRef::VOID, &[TypeRef::class(0)], 2, &[0, 1], &[], [new(1, box_i), vec![RV]].concat());
+        });
+        assert!(matches!(e, Some(LoadError::BadGeneric(ref n)) if n == "G.Box<int>"), "{e:?}");
+        // a placeholder outside a generic body
+        let e = load_with(library(), |b| {
+            b.method(0, "Main", 0, TypeRef::VOID, &[TypeRef::class(0)], 3, &[0, 2], &[], [konst(1, 1), rrb(op::NEWARR_P, 2, 1, 0), vec![RV]].concat());
+        });
+        assert!(matches!(e, Some(LoadError::BadCode { .. })), "{e:?}");
+        // a generic class its own superclass
+        let mut lib = B::new("test.gen", &[]);
+        let gloop = lib.class("G.Loop", 1, &[]);
+        let loop_t = lib.inst(gloop, &[T0]);
+        lib.m.classes[gloop as usize].super_class = loop_t;
+        let e = load_with(lib.m, |b| {
+            let l = b.import("G.Loop");
+            let li = b.inst(l, &[prim(Kind::Int)]);
+            b.method(0, "Main", 0, TypeRef::VOID, &[TypeRef::class(0)], 2, &[0, 1], &[], [new(1, li), vec![RV]].concat());
+        });
+        assert!(matches!(e, Some(LoadError::BadGeneric(_))), "{e:?}");
+    }
+
+    #[test]
+    fn a_failed_load_takes_its_generics_back() {
+        let mut prog = Program::new();
+        prog.load(framework(), &mut Rec::default()).unwrap();
+        let (nc, nm, nl) = (prog.classes.len(), prog.methods.len(), prog.literals.len());
+        // Util.Bad makes a Box<int> and calls what it hasn't: the load fails
+        // after Box<int> was made
+        let mut lib = B::new("test.gen", &[]);
+        let gbox = lib.class("G.Box", 1, &[("value", T0)]);
+        let util = lib.class("G.Util", 0, &[]);
+        let box_t = lib.inst(gbox, &[T0]);
+        let box_i = lib.inst(gbox, &[prim(Kind::Int)]);
+        let value = lib.field(box_t, "value");
+        let rb = TypeRef::class(box_t);
+        lib.method(gbox, "Get", 0, T0, &[rb], 2, &[0], &[(1, 0)], [rrf(op::GETF, 1, 0, value), ret(1)].concat());
+        let s = lib.s("text");
+        let bad_at = lib.method(util, "Bad", flags::STATIC, TypeRef::VOID, &[], 2, &[0, 1], &[], vec![]);
+        let nothing = lib.import_method(box_i, "Nothing");
+        lib.m.methods[bad_at as usize].code = [new(0, box_i), sconst(1, s), call(nothing, NO, &[0]), vec![RV]].concat();
+        let e = prog.load(lib.m.clone(), &mut Rec::default());
+        assert_eq!(e, Err(LoadError::MissingMethod("G.Box<int>.Nothing".into())));
+        assert_eq!((prog.classes.len(), prog.methods.len(), prog.literals.len()), (nc, nm, nl));
+        assert!(prog.generic_named("G.Box").is_none());
+        // without the call it loads
+        lib.m.methods[bad_at as usize].code = [new(0, box_i), vec![RV]].concat();
+        prog.load(lib.m, &mut Rec::default()).unwrap();
+        assert!(prog.generic_named("G.Box").is_some());
+        assert!((nc..prog.classes.len()).any(|c| prog.classes[c].name == "G.Box<int>"));
+    }
+}
