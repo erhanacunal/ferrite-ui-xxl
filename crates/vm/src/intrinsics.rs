@@ -538,6 +538,19 @@ fn ch(c: u32) -> char {
     char::from_u32(c).unwrap_or('\u{FFFD}')
 }
 
+/// Whether intrinsic `class.op` is the looper thread's alone: what records a frame, shows
+/// it, or touches a view's node (measuring the screen and text is anyone's).
+fn looper_only(class: &str, op: Op) -> bool {
+    match class {
+        VIEW => true,
+        SCREEN => !matches!(
+            op,
+            Op::ScreenWidth | Op::ScreenHeight | Op::ScreenInset | Op::TextWidth | Op::TextAscent | Op::LineHeight
+        ),
+        _ => false,
+    }
+}
+
 /// Char index of byte offset `b` in `s`.
 fn char_index(s: &str, b: usize) -> u32 {
     s[..b].chars().count() as u32
@@ -546,7 +559,11 @@ fn char_index(s: &str, b: usize) -> u32 {
 impl Vm {
     /// Run intrinsic `id` (without `BIT`).
     pub(crate) fn intrinsic(&mut self, id: u32, args: &[u32]) -> Result<u32, Fault> {
-        let op = TABLE.get(id as usize).ok_or(Fault::BadAccess)?.2;
+        let (class, _, op, ..) = *TABLE.get(id as usize).ok_or(Fault::BadAccess)?;
+        // (drawing and views are the looper's thread's, as Android's)
+        if self.threads.cur != 0 && looper_only(class, op) {
+            return Err(Fault::WrongThread);
+        }
         let a = |i: usize| args[i];
         // what is recorded is in pixels: units times the density
         let d = self.density.clamp(1, 8) as i32;

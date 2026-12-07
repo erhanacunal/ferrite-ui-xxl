@@ -54,8 +54,10 @@ core up when it waits, or after 10 000 instructions), so a long piece of
 work on one keeps the looper answering, but isn't done sooner (on the
 board each gets ~10 ms at a time: the runtime's clock). The app lives while a thread that isn't a daemon runs, until `Looper.Quit()`;
 an exception a thread doesn't catch ends it. `Looper.Post` from a thread
-runs the action on the looper's (Android's `runOnUiThread`); views, the
-screen and windows are the looper's alone. A two-way Binder transaction
+runs the action on the looper's (Android's `runOnUiThread`); drawing, the
+screen and views' nodes are the looper's alone: another thread's
+`InvalidOperationException` (measuring the screen and text, decoding
+images: anyone's). A two-way Binder transaction
 only on the looper's thread (another's: refused, as a native's call).
 
 `Lock` (C# 13's `System.Threading.Lock` with `Monitor`'s `Wait` and

@@ -2826,4 +2826,5 @@ phone follows once the tablet runs it (step 9).
    (Phase 2). Built: the VM's threads, `Ferrite.Thread` / `Lock`, the
    `lock` statement (steps 1-6), the board's preemption (step 7:
    the runtime's ticker, a check where loops turn; `examples/threads`);
-   next the looper's views only on its thread (step 8).
+   drawing the looper's alone (step 8); next a looper per thread, an
+   executor (step 9).

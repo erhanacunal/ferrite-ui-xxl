@@ -1,8 +1,8 @@
 # Threads in the language — design
 
-docs/language.md §17, docs/framework.md "Threads". Steps 1 to 7 built
+docs/language.md §17, docs/framework.md "Threads". Steps 1 to 8 built
 (green threads in the VM, `Thread`, `Lock`, `lock`, the board's
-preemption); this page is the design and the steps; progress goes at its
+preemption, drawing the looper's); this page is the design and the steps; progress goes at its
 end.
 
 ## Where it starts
@@ -138,9 +138,15 @@ Phase 1, green threads:
    into the VM, or with one thread, the word is cleared instead). The same
    check is Phase 2's safepoint. `schedule` reads the host's clock live
    (`time_now`): a message comes due while the threads run.
-8. **The looper's only**: views, `Screen`, `Window`, `Canvas`, `View.*`
-   intrinsics refuse another thread (`InvalidOperationException`,
-   Android's `CalledFromWrongThreadException`).
+8. **The looper's only**: done. `Screen`'s drawing and showing and
+   `View`'s node intrinsics (so `Window`, `Canvas`, every view's drawing)
+   refuse another thread: `Fault::WrongThread`, an
+   `InvalidOperationException` ("Only the looper's thread may draw and
+   touch views.", Android's `CalledFromWrongThreadException`);
+   measuring (`Screen.Width` / `Height` / `Inset`, `TextWidth`,
+   `TextAscent`, `LineHeight`) and decoding images are anyone's
+   (`intrinsics::looper_only`). Lang test
+   `threads_leave_drawing_to_the_looper`.
 9. **Above**: `Handler` / `HandlerThread` (a looper per thread: the
    messages a thread's), an executor (a pool of threads, `Future`),
    `CountDownLatch`, `Semaphore`, `BlockingQueue`; `Task<T>` (`Task.Run`,

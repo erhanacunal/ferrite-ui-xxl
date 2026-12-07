@@ -254,6 +254,9 @@ pub enum Fault {
     /// a thread's wait where it can't wait: in a native's call into the VM (thrown as an
     /// `InvalidOperationException`)
     CantWait,
+    /// drawing, or a view's node, on a thread but the looper's (an
+    /// `InvalidOperationException`: Android's `CalledFromWrongThreadException`)
+    WrongThread,
 }
 
 /// The framework's delegate posted to the looper.
@@ -1790,6 +1793,27 @@ impl Vm {
         (method, self.prog.origin(method, pc))
     }
 
+    /// The exception a fault is thrown as: an object of `class`, with a message for the
+    /// threads' (the others' the class's own).
+    fn fault_object(&mut self, fault: Fault, class: u32) -> Result<u32, Fault> {
+        let message = match fault {
+            Fault::CantWait => "A thread can't wait in a native's call into the VM.",
+            Fault::WrongThread => "Only the looper's thread may draw and touch views.",
+            _ => return self.new_object(class),
+        };
+        let slot = self.prog.class("Ferrite.Exception").and_then(|e| self.prog.find_field(e, "message"));
+        let text = self.new_string(message.as_bytes())?;
+        let mark = self.kept();
+        self.keep(text);
+        let h = self.new_object(class);
+        self.release(mark);
+        let h = h?;
+        if let Some(slot) = slot {
+            self.heap.set(h, slot as usize, text);
+        }
+        Ok(h)
+    }
+
     /// The exception class a fault is thrown as (the framework's), if it
     /// is one a program may catch.
     fn exception_class(&self, fault: Fault) -> Option<u32> {
@@ -1800,7 +1824,7 @@ impl Vm {
             Fault::IndexOutOfRange => "Ferrite.IndexOutOfRangeException",
             Fault::NegativeSize => "Ferrite.OverflowException",
             Fault::Format => "Ferrite.FormatException",
-            Fault::CantWait => "Ferrite.InvalidOperationException",
+            Fault::CantWait | Fault::WrongThread => "Ferrite.InvalidOperationException",
             _ => return None,
         };
         self.prog.class(name)
@@ -1818,7 +1842,7 @@ impl Vm {
                     return Err(f);
                 };
                 let method = self.frames.last().map_or(NONE, |f| f.method);
-                let h = self.new_object(class)?;
+                let h = self.fault_object(f, class)?;
                 // the instruction that faulted
                 self.thrown_at = (method, self.at);
                 h

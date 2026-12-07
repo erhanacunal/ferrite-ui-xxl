@@ -8789,3 +8789,41 @@ fn threads_refusals_and_timeouts() {
     let text = vm.fault_text(r.unwrap_err());
     assert!(text.starts_with("fault: Format in Program<lambda0>.Invoke"), "{text}");
 }
+
+/// Drawing and views are the looper thread's (Android's `CalledFromWrongThreadException`):
+/// another thread's draw throws, its measuring doesn't.
+#[test]
+fn threads_leave_drawing_to_the_looper() {
+    let log = main_logs(
+        r#"
+        var t = new Thread(() => {
+            Debug.Log("measured " + (Screen.TextWidth("abc", 16) > 0) + ", " + (Screen.Width() > 0));
+            try {
+                Screen.FillRect(0, 0, 10, 10, 0);
+            } catch (InvalidOperationException e) {
+                Debug.Log("draw: " + e.Message);
+            }
+            try {
+                var v = new View();
+                v.Invalidate();
+                Debug.Log("a view made, asked to draw");
+            } catch (InvalidOperationException e) {
+                Debug.Log("view: " + e.Message);
+            }
+        });
+        t.Start();
+        t.Join();
+        Screen.FillRect(0, 0, 10, 10, 0);
+        Debug.Log("the looper drew");
+        "#,
+    );
+    assert_eq!(
+        log,
+        [
+            "measured true, true",
+            "draw: Only the looper's thread may draw and touch views.",
+            "a view made, asked to draw",
+            "the looper drew",
+        ]
+    );
+}
