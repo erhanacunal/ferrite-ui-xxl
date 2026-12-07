@@ -1,0 +1,163 @@
+namespace GenBench;
+
+using Ferrite.Collections;
+
+// Times the generic collections (docs/generics.md, step 5) against the
+// same by hand: a bare array, and a class over one as the framework had
+// before generics (`IntList`, `NodeList`: what `List<int>` / `List<Node>`
+// replace). As examples/bench: ns per pass, the empty loop's time taken
+// out. `fr run examples/genbench`; on a board `fr run --host BOARD`.
+
+class Node {
+    public int value;
+    public Node(int v) { value = v; }
+}
+
+class Bag<T> {
+    public T item;
+}
+
+// a list of ints by hand: the checks List<int> makes
+class IntList {
+    int[] items = new int[4];
+    int count;
+    public int Count => count;
+    public int Get(int i) {
+        if (i < 0 || i >= count) { throw new ArgumentOutOfRangeException("index"); }
+        return items[i];
+    }
+    public void Set(int i, int v) {
+        if (i < 0 || i >= count) { throw new ArgumentOutOfRangeException("index"); }
+        items[i] = v;
+    }
+    public void Add(int v) {
+        if (count == items.Length) {
+            int[] more = new int[count * 2];
+            for (int i = 0; i < count; i++) { more[i] = items[i]; }
+            items = more;
+        }
+        items[count] = v;
+        count++;
+    }
+    public void Clear() { for (int i = 0; i < count; i++) { items[i] = 0; } count = 0; }
+}
+
+class NodeList {
+    Node[] items = new Node[4];
+    int count;
+    public Node Get(int i) {
+        if (i < 0 || i >= count) { throw new ArgumentOutOfRangeException("index"); }
+        return items[i];
+    }
+    public void Add(Node v) {
+        if (count == items.Length) {
+            Node[] more = new Node[count * 2];
+            for (int i = 0; i < count; i++) { more[i] = items[i]; }
+            items = more;
+        }
+        items[count] = v;
+        count++;
+    }
+}
+
+class Program {
+    int empty = 0;
+
+    void Report(string name, int n, int start) {
+        int us = Debug.Micros() - start;
+        int tenths = us / (n / 10000) - empty;
+        if (name == "loop") {
+            empty = tenths;
+            tenths = us / (n / 10000);
+        }
+        Debug.Log(name.PadRight(14, ' ') + (tenths / 10) + "." + Int.Abs(tenths % 10) + " ns");
+    }
+
+    void Main() {
+        int n = 1000000;
+        int x = 0;
+        int t;
+
+        t = Debug.Micros();
+        for (int i = 0; i < n; i++) { }
+        Report("loop", n, t);
+
+        // get and set
+        int[] arr = new int[1024];
+        IntList il = new IntList();
+        List<int> li = new List<int>();
+        for (int i = 0; i < 1024; i++) { il.Add(i); li.Add(i); }
+        t = Debug.Micros();
+        for (int i = 0; i < n; i++) { arr[i & 1023] += i; }
+        Report("int[] +=", n, t);
+        t = Debug.Micros();
+        for (int i = 0; i < n; i++) { int k = i & 1023; il.Set(k, il.Get(k) + i); }
+        Report("IntList +=", n, t);
+        t = Debug.Micros();
+        for (int i = 0; i < n; i++) { li[i & 1023] += i; }
+        Report("List<int> +=", n, t);
+
+        // reading references
+        Node[] na = new Node[1024];
+        NodeList nl = new NodeList();
+        List<Node> ln = new List<Node>();
+        for (int i = 0; i < 1024; i++) { Node d = new Node(i); na[i] = d; nl.Add(d); ln.Add(d); }
+        t = Debug.Micros();
+        for (int i = 0; i < n; i++) { x += na[i & 1023].value; }
+        Report("Node[] get", n, t);
+        t = Debug.Micros();
+        for (int i = 0; i < n; i++) { x += nl.Get(i & 1023).value; }
+        Report("NodeList get", n, t);
+        t = Debug.Micros();
+        for (int i = 0; i < n; i++) { x += ln[i & 1023].value; }
+        Report("List<Node> get", n, t);
+
+        // adding (cleared every 1024)
+        t = Debug.Micros();
+        for (int i = 0; i < n; i++) { if ((i & 1023) == 0) { il.Clear(); } il.Add(i); }
+        Report("IntList add", n, t);
+        t = Debug.Micros();
+        for (int i = 0; i < n; i++) { if ((i & 1023) == 0) { li.Clear(); } li.Add(i); }
+        Report("List<int> add", n, t);
+
+        // going over them
+        t = Debug.Micros();
+        for (int r = 0; r < n / 1024; r++) { for (int i = 0; i < 1024; i++) { x += arr[i]; } }
+        Report("for int[]", n / 1024 * 1024 / 10000 * 10000, t);
+        t = Debug.Micros();
+        for (int r = 0; r < n / 1024; r++) { foreach (int v in li) { x += v; } }
+        Report("foreach List", n / 1024 * 1024 / 10000 * 10000, t);
+
+        // a dictionary
+        Dictionary<int, int> di = new Dictionary<int, int>();
+        for (int i = 0; i < 1024; i++) { di[i * 7] = i; }
+        t = Debug.Micros();
+        for (int i = 0; i < n; i++) { x += di[(i & 1023) * 7]; }
+        Report("Dict<int> get", n, t);
+        Dictionary<string, int> ds = new Dictionary<string, int>();
+        string[] keys = new string[1024];
+        for (int i = 0; i < 1024; i++) { keys[i] = "key" + i; ds[keys[i]] = i; }
+        int m = 100000;
+        t = Debug.Micros();
+        for (int i = 0; i < m; i++) { x += ds[keys[i & 1023]]; }
+        Report("Dict<str> get", m, t);
+
+        // objects and tests
+        t = Debug.Micros();
+        for (int i = 0; i < n; i++) { Node g = new Node(i); }
+        Report("new Node", n, t);
+        t = Debug.Micros();
+        for (int i = 0; i < n; i++) { Bag<Node> g = new Bag<Node>(); }
+        Report("new Bag<Node>", n, t);
+        Bag<Node> bag = new Bag<Node>();
+        Node nd = na[3];
+        t = Debug.Micros();
+        for (int i = 0; i < n; i++) { if (nd is Node) { x++; } }
+        Report("is Node", n, t);
+        t = Debug.Micros();
+        for (int i = 0; i < n; i++) { if (bag is Bag<Node>) { x++; } }
+        Report("is Bag<Node>", n, t);
+
+        Debug.Print(x + arr[5] + il.Count + li.Count);
+    }
+}

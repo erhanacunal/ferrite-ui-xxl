@@ -197,7 +197,10 @@ pub fn kind(o: u8) -> Kind {
         | op::CONCAT
         | op::I2S
         | op::B2S
-        | op::C2S => Kind::Helper,
+        | op::C2S
+        | op::IS..=op::CAST
+        | op::HASH
+        | op::TYPE..=op::CASTT => Kind::Helper,
         _ => Kind::Step,
     }
 }
@@ -273,10 +276,21 @@ pub fn compile(
             c.start(pc, joins[pc]);
             c.instruction(pc);
         }
+        // (a block the code there doesn't use isn't assumed: another way in may not have
+        // it, a register it never wrote, and would leave for `step` at every instruction
+        // on, each resume checking it again)
         let next: Vec<Option<State>> = (0..code.len())
             .map(|t| {
                 joins[t].then(|| {
-                    c.last[t].clone().map(|(_, s)| s).unwrap_or_default()
+                    let mut s = c.last[t].clone().map(|(_, s)| s).unwrap_or_default();
+                    for f in &mut s.facts {
+                        if let Some(b @ Fact::Block(..)) = *f
+                            && c.scan(t, b, 1, 3) == FAR
+                        {
+                            *f = None;
+                        }
+                    }
+                    s
                 })
             })
             .collect();

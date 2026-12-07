@@ -69,12 +69,16 @@ enum RType {
 pub struct Types {
     list: Vec<RType>,
     ids: BTreeMap<RType, u32>,
-    /// (description, context): its type
+    /// (description, context): its type; a description's without one by
+    /// its number (0: not yet), as `newt` and a test ask for it
     resolved: BTreeMap<(u32, u32), u32>,
+    fixed: Vec<u32>,
     /// (type, generic class): the type as an instance of it
     views: BTreeMap<(u32, u32), u32>,
-    /// per class: the slot of its type field (NONE: none)
-    slots: BTreeMap<u32, u32>,
+    /// per class: the slot of its type field + 2 (1: none; 0: not yet
+    /// looked for), its type (0: not yet)
+    slots: Vec<u32>,
+    classes: Vec<u32>,
 }
 
 impl Default for Types {
@@ -89,8 +93,10 @@ impl Types {
             list: alloc::vec![RType::None],
             ids: BTreeMap::new(),
             resolved: BTreeMap::new(),
+            fixed: Vec::new(),
             views: BTreeMap::new(),
-            slots: BTreeMap::new(),
+            slots: Vec::new(),
+            classes: Vec::new(),
         }
     }
 
@@ -154,13 +160,43 @@ impl Types {
 
     /// Description number `d` of the program with context `ctx` (kept).
     pub(crate) fn resolve_at(&mut self, p: &Program, d: u32, ctx: u32) -> u32 {
-        if let Some(&t) = self.resolved.get(&(d, ctx)) {
+        if ctx == 0 {
+            if let Some(&t) = self.fixed.get(d as usize)
+                && t != 0
+            {
+                return t;
+            }
+        } else if let Some(&t) = self.resolved.get(&(d, ctx)) {
             return t;
         }
         let Some(desc) = p.desc(d) else { return 0 };
         let t = self.resolve(desc, ctx);
         if t != 0 {
-            self.resolved.insert((d, ctx), t);
+            if ctx == 0 {
+                if self.fixed.len() <= d as usize {
+                    self.fixed.resize(d as usize + 1, 0);
+                }
+                self.fixed[d as usize] = t;
+            } else {
+                self.resolved.insert((d, ctx), t);
+            }
+        }
+        t
+    }
+
+    /// The type of plain class `c`.
+    fn class_type(&mut self, c: u32) -> u32 {
+        if let Some(&t) = self.classes.get(c as usize)
+            && t != 0
+        {
+            return t;
+        }
+        let t = self.intern(RType::Class(c));
+        if t != 0 {
+            if self.classes.len() <= c as usize {
+                self.classes.resize(c as usize + 1, 0);
+            }
+            self.classes[c as usize] = t;
         }
         t
     }
@@ -194,11 +230,19 @@ impl Types {
 
     /// The slot of class `c`'s type field, if it has one.
     fn slot(&mut self, p: &Program, c: u32) -> Option<u16> {
-        let s = *self
-            .slots
-            .entry(c)
-            .or_insert_with(|| p.find_field(c, TYPE_FIELD).map_or(NONE, |s| s as u32));
-        (s != NONE).then_some(s as u16)
+        let k = c as usize;
+        let s = match self.slots.get(k) {
+            Some(&s) if s != 0 => s,
+            _ => {
+                let s = p.find_field(c, TYPE_FIELD).map_or(1, |s| s as u32 + 2);
+                if self.slots.len() <= k {
+                    self.slots.resize(k + 1, 0);
+                }
+                self.slots[k] = s;
+                s
+            }
+        };
+        (s > 1).then(|| (s - 2) as u16)
     }
 
     /// The slot of class `c`'s type field (for `newt`).
@@ -223,7 +267,7 @@ impl Types {
         {
             return t;
         }
-        self.intern(RType::Class(c))
+        self.class_type(c)
     }
 
     /// Type `t` as an instance of generic class `g` (through its
@@ -280,7 +324,7 @@ impl Types {
     /// Is object `h` of type `t`? (null is of none)
     pub(crate) fn is(&mut self, p: &Program, heap: &Heap, h: u32, t: u32) -> bool {
         let Some(c) = heap.class_of(h) else { return false };
-        match self.get(t).clone() {
+        match *self.get(t) {
             RType::Class(x) => p.is_instance(c, x),
             RType::Inst(g, _) => {
                 let ot = self.type_of(p, heap, h);

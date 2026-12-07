@@ -130,8 +130,11 @@ them (an exit, a call, a helper).
 - `ret`: pop the frame, write `ret_to`, continue in the caller: its
   resume point for its pc (below), or exit `Done` at `Vm::depth`, or the
   caller isn't compiled: exit.
-- Strings, `concat`, casts, natives, `throw`: exit to `step` and resume
-  after it (first version); hot ones get helpers later.
+- Strings, `concat`, `is` / `as` / `cast`, `hash`, the run-time types'
+  (`type`, `newt`, `view`, `typeof`, `ctx`, `ist`, `ast`, `castt`): a
+  helper each, the `Vm` method `step` calls too (`class_test`,
+  `hash_of`, `type_op`, `type_test`), so the two can't differ. Natives,
+  `throw`: exit to `step` and resume after it.
 
 ### Entering and leaving
 
@@ -414,3 +417,16 @@ Because nothing moves under compiled code, these need no new GC support:
   caller is has its address in the code (no `ENTRIES` read nor check).
   Phone, cycles a call: static 56.7 -> 37, instance 57 -> 40, virtual
   65 -> 43 (bench: `frame` 46 -> 29 ns, `virtual` 53 -> 30).
+- 2026-12-07: a method whose loop sits inside an `if` (`List.Add`'s
+  growth, written in place) ran in `step`, every instruction from the
+  join on, at every call: the code at the join assumed the block of a
+  register the loop had read (r5, `items`) that the common way in never
+  wrote, so its fix-up's check failed, and so did every resume's after
+  it. A join now keeps only the blocks the code there uses (`scan`):
+  phone 1850 -> 82 ns a call (`examples/genbench`, lang test
+  `compiled_calls_stay_compiled`). A method that fails to compile (no
+  room) isn't tried again at every call (`State::failed`). `is` / `as` /
+  `cast`, `hash` and the types' instructions became helpers: phone `is`
+  177 -> 54 ns, a `Dictionary<int, int>` lookup 1143 -> 205 ns. Lang test
+  `every_method_compiles`: the framework's methods, as linked, all
+  compile.

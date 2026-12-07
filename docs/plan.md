@@ -2815,4 +2815,7 @@ phone follows once the tablet runs it (step 9).
    (step 3), `Ferrite.Collections` with indexers and `foreach` over
    enumerators (step 4), types at run time (`x is Bag<View>`, `o is T`,
    `(T)o`: a generic object's hidden `<type>`, generic code's hidden
-   context, the VM's `types.rs`); next the measurements (step 5).
+   context, the VM's `types.rs`), measured (step 5, `examples/genbench`:
+   a `List<T>` costs what the same class by hand does; docs/generics.md,
+   Progress), which found compiled code running a method with a loop
+   inside an `if` in `step` (docs/aot.md, 2026-12-07).

@@ -378,5 +378,38 @@ A design of its own once generics are in.
   descriptions, `newt`'s classes and plain classes' generic parents (in
   the base image too, its version 3); the compiler's `<type>` field,
   hidden parameters, `emit_new`, `type_test`. Lang tests
-  `types_at_run_time`, `types_at_run_time_of_a_library`. Next: the
-  measurements (step 5).
+  `types_at_run_time`, `types_at_run_time_of_a_library`.
+- 2026-12-07, step 5, measured (`examples/genbench`, ns a pass, phone
+  at 1100 MHz / tablet, compiled):
+
+  | | phone | tablet |
+  |---|---|---|
+  | `int[]` `+=` | 4.5 | 14.1 |
+  | `IntList` (by hand) `+=` | 110.9 | 187.5 |
+  | `List<int>` `+=` | 113.5 | 186.4 |
+  | `Node[]` get | 18.5 | 24.7 |
+  | `NodeList` (by hand) get | 64.5 | 108.6 |
+  | `List<Node>` get | 69.1 | 114.9 |
+  | `IntList` add | 82.1 | 135.8 |
+  | `List<int>` add | 86.6 | 149.9 |
+  | `Dictionary<int, int>` get | 205.0 | 344.4 |
+  | `Dictionary<string, int>` get | 333.1 | 597.7 |
+  | `new Node` | 116.0 | 194.8 |
+  | `new Bag<Node>` (`newt`) | 157.3 | 266.4 |
+  | `is Node` | 53.8 | 93.5 |
+  | `is Bag<Node>` | 211.5 | 369.3 |
+
+  A generic collection costs what the same class by hand does: the
+  shared body is the same code. Both cost a call against an array's
+  element: the indexer's range check throws, so it isn't inlined (the
+  inliner takes no `throw`). An app's load with `List<int>`,
+  `List<Node>`, two dictionaries and `Bag<Node>`: 17 ms on the phone
+  (`examples/bench`'s: 9.5). Found on the way: a method with a loop
+  inside an `if` ran in `step` when compiled code called it
+  (docs/aot.md, 2026-12-07); `newt`, the type tests, `hash` and `is`
+  made compiled code's helpers; the types' lookups by number
+  (`Types::fixed`, `slots`, `classes`: `new Bag<Node>` 245 -> 157,
+  `is Bag<Node>` 660 -> 211 on the phone). The framework's own arrays
+  (`ViewGroup`'s children, `Delegate`'s list) stay arrays: their loops
+  read elements, which a `List` would make calls until its indexer is
+  inlined.

@@ -39,6 +39,8 @@ pub(crate) struct State {
     entries: Vec<u32>,
     resumes: Vec<u32>,
     method_regs: Vec<u32>,
+    /// per method: compiling it failed (no room): not tried again at every call
+    failed: Vec<bool>,
     /// the resume tables (`resumes`' addresses are theirs), the calls' caches
     tables: Vec<Box<[u32]>>,
     /// methods compiled, their code's bytes
@@ -113,6 +115,7 @@ impl crate::Vm {
         s.entries = alloc::vec![0; n];
         s.resumes = alloc::vec![0; n];
         s.method_regs = self.rt.iter().map(|r| r.regs as u32).collect();
+        s.failed = alloc::vec![false; n];
         for (i, p) in pick.into_iter().enumerate() {
             if p {
                 self.rt[i].flags |= crate::COMPILED;
@@ -136,6 +139,9 @@ impl crate::Vm {
         let (Some(mem), Some(opts)) = (self.aot.mem, self.aot.opts) else {
             return false;
         };
+        if self.aot.failed[m] {
+            return false;
+        }
         // SAFETY: a method index
         let code = &unsafe { self.prog.methods.sealed(m) }.code;
         if self.rt[m].is(ferrite_format::module::flags::NATIVE) || !compile::takes_all(code) {
@@ -161,6 +167,7 @@ impl crate::Vm {
             .and_then(|c| Some((mem.place(&c.bytes)?, c)));
         let Some((at, c)) = placed else {
             self.rt[m].flags &= !crate::COMPILED;
+            self.aot.failed[m] = true;
             return false;
         };
         let s = &mut self.aot;
@@ -322,6 +329,37 @@ unsafe fn helper(vm: &mut crate::Vm, pc: *const u8, r: *mut u32) -> bool {
         o @ (op::I2S | op::B2S | op::C2S) => match vm.prim_text(o, get(2), false) {
             Ok(Some(h)) => set(1, h),
             _ => return false,
+        },
+        o @ (op::IS | op::AS | op::CAST) => {
+            let class = u16::from_le_bytes([b(3) as u8, b(4) as u8]) as u32;
+            match vm.class_test(o, get(2), class) {
+                Ok(v) => set(1, v),
+                Err(_) => return false,
+            }
+        }
+        op::HASH => match vm.hash_of(b(3) as u8, get(2)) {
+            Ok(v) => set(1, v),
+            Err(_) => return false,
+        },
+        o @ (op::TYPE | op::NEWT | op::VIEW) => {
+            let i = u16::from_le_bytes([b(3) as u8, b(4) as u8]) as u32;
+            let ctx = if b(2) == op::NO_REG as usize { 0 } else { get(2) };
+            match vm.type_op(o, i, ctx, false) {
+                Ok(v) => set(1, v),
+                Err(_) => return false,
+            }
+        }
+        op::TYPEOF => {
+            let t = vm.types.type_of(&vm.prog, &vm.heap, get(2));
+            set(1, t);
+        }
+        op::CTX => {
+            let t = vm.types.ctx(get(2), get(3));
+            set(1, t);
+        }
+        o @ (op::IST | op::AST | op::CASTT) => match vm.type_test(o, get(2), get(3)) {
+            Ok(v) => set(1, v),
+            Err(_) => return false,
         },
         _ => return false,
     }

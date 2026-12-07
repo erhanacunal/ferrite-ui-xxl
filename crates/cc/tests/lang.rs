@@ -8528,3 +8528,91 @@ mod generics {
         );
     }
 }
+
+/// Every method compiles to ARM (`aot::compile`): one that doesn't runs
+/// in `step`, an instruction at a time, and is tried again at every call
+/// from compiled code.
+#[test]
+fn every_method_compiles() {
+    use ferrite_vm::aot::compile::{Options as Aot, compile as aot};
+    let fw = framework();
+    let app = build(
+        "class A {
+            int[] items = new int[4];
+            int count;
+            public void Add(int v) {
+                if (count == items.Length) {
+                    int[] more = new int[count * 2];
+                    for (int i = 0; i < count; i++) { more[i] = items[i]; }
+                    items = more;
+                }
+                items[count] = v;
+                count++;
+            }
+        }
+        class Program { void Main() { A a = new A(); for (int i = 0; i < 100; i++) { a.Add(i); } } }",
+    )
+    .unwrap();
+    // as linked: inlined, calls made direct (what the board compiles)
+    let mut prog = Program::new();
+    for m in [fw, app] {
+        prog.load(Module::read(&m.write()).unwrap(), &mut Rec::default()).unwrap();
+    }
+    let vm = Vm::new(prog, Limits::default());
+    let ms = &vm.prog().methods;
+    let callee = |i: usize| match ms.get(i) {
+        Some(m) => (m.def.flags & ferrite_format::module::flags::STATIC != 0, m.def.regs as u32, m.def.params.len() as u32, 0),
+        None => (false, 0, 0, 0),
+    };
+    let mut failed = vec![];
+    for (i, m) in ms.iter().enumerate() {
+        if m.def.code.is_empty() {
+            continue;
+        }
+        for (count, sdiv) in [(true, true), (false, false)] {
+            if aot(&m.def.code, i, Aot { count, sdiv }, &callee, 0).is_none() {
+                failed.push(m.name.clone());
+                break;
+            }
+        }
+    }
+    assert!(failed.is_empty(), "not compiled: {failed:?}");
+}
+
+/// Compiled code calling a method with a loop runs it compiled: `step`
+/// runs next to nothing (uncounted, `steps` is only `step`'s).
+#[cfg(all(target_arch = "arm", feature = "aot"))]
+#[test]
+fn compiled_calls_stay_compiled() {
+    let src = "class A {
+            int[] items = new int[4];
+            int count;
+            public void Add(int v) {
+                if (count == items.Length) {
+                    int[] more = new int[count * 2];
+                    for (int i = 0; i < count; i++) { more[i] = items[i]; }
+                    items = more;
+                }
+                items[count] = v;
+                count++;
+            }
+            public void Clear() { count = 0; }
+        }
+        class Program { void Main() {
+            A a = new A();
+            for (int i = 0; i < 1024; i++) { a.Add(i); }
+            for (int i = 0; i < 100000; i++) { if ((i & 1023) == 0) { a.Clear(); } a.Add(i); }
+        } }";
+    let fw = framework();
+    let app = build(src).unwrap();
+    let mut prog = Program::new();
+    for m in [fw, app] {
+        prog.load(Module::read(&m.write()).unwrap(), &mut Rec::default()).unwrap();
+    }
+    let mut vm = Vm::new(prog, Limits::default());
+    vm.threaded = true;
+    vm.compile(&code_mem::Mem, true);
+    vm.uncounted();
+    vm.run_main(&mut Rec::default()).unwrap();
+    assert!(vm.steps < 5000, "{} instructions in step; compiled {:?}", vm.steps, vm.compiled());
+}

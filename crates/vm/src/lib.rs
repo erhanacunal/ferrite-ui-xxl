@@ -2115,6 +2115,66 @@ impl Vm {
     }
 
     /// String `h`'s hash code (`op::hash::STR`).
+    /// `hash`'s value of `v` by `how` (`op::hash`; `step`'s and compiled code's).
+    pub(crate) fn hash_of(&self, how: u8, v: u32) -> Result<u32, Fault> {
+        Ok(match how {
+            op::hash::FLOAT if v == 0x8000_0000 => 0,
+            op::hash::STR if v != 0 => self.str_hash(v)?,
+            _ => v,
+        })
+    }
+
+    /// `is` / `as` / `cast`'s result for `obj` and `class` (`step`'s and compiled code's).
+    pub(crate) fn class_test(&self, o: u8, obj: u32, class: u32) -> Result<u32, Fault> {
+        let yes = obj != 0 && {
+            let c = self.heap.class_of(obj).ok_or(Fault::BadAccess)?;
+            self.prog.is_instance(c, class)
+        };
+        Ok(match o {
+            op::IS => yes as u32,
+            op::AS if yes => obj,
+            op::AS => 0,
+            _ if yes || obj == 0 => obj,
+            _ => return Err(Fault::InvalidCast),
+        })
+    }
+
+    /// `ist` / `ast` / `castt`'s result for `obj` and type `t`.
+    pub(crate) fn type_test(&mut self, o: u8, obj: u32, t: u32) -> Result<u32, Fault> {
+        let yes = obj != 0 && self.types.is(&self.prog, &self.heap, obj, t);
+        Ok(match o {
+            op::IST => yes as u32,
+            op::AST if yes => obj,
+            op::AST => 0,
+            _ if yes || obj == 0 && self.types.is_ref(t) => obj,
+            _ => return Err(Fault::InvalidCast),
+        })
+    }
+
+    /// `type` / `view` / `newt`'s result for operand `i` in context `ctx`. `collect`: a
+    /// `newt` may make room (`step`'s; compiled code's leaves for it instead).
+    pub(crate) fn type_op(&mut self, o: u8, i: u32, ctx: u32, collect: bool) -> Result<u32, Fault> {
+        Ok(match o {
+            op::TYPE => self.types.resolve_at(&self.prog, i, ctx),
+            op::VIEW => self.types.view(&self.prog, ctx, i),
+            _ => {
+                // (checked at load)
+                let (class, desc) = self.prog.newt(i).ok_or(Fault::BadAccess)?;
+                let t = self.types.resolve_at(&self.prog, desc, ctx);
+                let h = if collect {
+                    self.new_object(class)?
+                } else {
+                    let slots = self.slots[class as usize] as usize;
+                    self.heap.alloc(class, slots).ok_or(Fault::OutOfMemory)?
+                };
+                if let Some(s) = self.types.type_slot(&self.prog, class) {
+                    self.heap.set(h, s as usize, t);
+                }
+                h
+            }
+        })
+    }
+
     fn str_hash(&self, h: u32) -> Result<u32, Fault> {
         const TEXT: usize = builtin::STRING_HEADER * 4;
         let (len, _) = self.str_header(h)?;
@@ -2529,20 +2589,7 @@ impl Vm {
                     op::NO_REG => 0,
                     r => self.regs[r as usize + base],
                 };
-                match o {
-                    op::TYPE => self.regs[d] = self.types.resolve_at(&self.prog, i, ctx),
-                    op::VIEW => self.regs[d] = self.types.view(&self.prog, ctx, i),
-                    _ => {
-                        // (checked at load)
-                        let (class, desc) = self.prog.newt(i).ok_or(Fault::BadAccess)?;
-                        let t = self.types.resolve_at(&self.prog, desc, ctx);
-                        let h = self.new_object(class)?;
-                        if let Some(s) = self.types.type_slot(&self.prog, class) {
-                            self.heap.set(h, s as usize, t);
-                        }
-                        self.regs[d] = h;
-                    }
-                }
+                self.regs[d] = self.type_op(o, i, ctx, true)?;
             }
             op::TYPEOF => {
                 let h = self.regs[b()];
@@ -2554,38 +2601,11 @@ impl Vm {
             }
             op::IST | op::AST | op::CASTT => {
                 let (d, obj, t) = (a(), self.regs[b()], self.regs[c()]);
-                let yes = obj != 0 && self.types.is(&self.prog, &self.heap, obj, t);
-                self.regs[d] = match o {
-                    op::IST => yes as u32,
-                    op::AST => {
-                        if yes {
-                            obj
-                        } else {
-                            0
-                        }
-                    }
-                    _ if yes || obj == 0 && self.types.is_ref(t) => obj,
-                    _ => return Err(Fault::InvalidCast),
-                };
+                self.regs[d] = self.type_test(o, obj, t)?;
             }
             op::IS | op::AS | op::CAST => {
                 let (d, obj, class) = (a(), self.regs[b()], u16_at(3) as u32);
-                let yes = obj != 0 && {
-                    let c = self.heap.class_of(obj).ok_or(Fault::BadAccess)?;
-                    self.prog.is_instance(c, class)
-                };
-                self.regs[d] = match o {
-                    op::IS => yes as u32,
-                    op::AS => {
-                        if yes {
-                            obj
-                        } else {
-                            0
-                        }
-                    }
-                    _ if yes || obj == 0 => obj,
-                    _ => return Err(Fault::InvalidCast),
-                };
+                self.regs[d] = self.class_test(o, obj, class)?;
             }
             op::FADD => fbin!(|x: f32, y: f32| (x + y).to_bits()),
             op::FSUB => fbin!(|x: f32, y: f32| (x - y).to_bits()),
@@ -2603,11 +2623,7 @@ impl Vm {
             op::F2I => self.regs[a()] = f32::from_bits(self.regs[b()]) as i32 as u32,
             op::HASH => {
                 let v = self.regs[b()];
-                self.regs[a()] = match code[pc + 3] {
-                    op::hash::FLOAT if v == 0x8000_0000 => 0,
-                    op::hash::STR if v != 0 => self.str_hash(v)?,
-                    _ => v,
-                };
+                self.regs[a()] = self.hash_of(code[pc + 3], v)?;
             }
             op::NEWARR => {
                 let n = self.regs[b()] as i32;
