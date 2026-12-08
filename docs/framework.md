@@ -87,6 +87,32 @@ work's exception as an `ExecutionException` (`Cause`), a
 (`Wait(ms)`, `Release(n)`, `CurrentCount`), `BlockingQueue<T>(capacity =
 0)` (`Add(x, ms)`, `Take(ms)`, `Poll(fallback)`, `Count`).
 
+`Isolate.fr` (Dart's isolates, web workers; docs/threads.md, steps
+12-13): `Isolate.Start(name, onMessage = null)` runs class `name` of the
+app (its full name; a constructor of no arguments and `void Main()`, as
+`Program`; else `ArgumentException`; 8 at once) in a VM of its own: its
+own objects, looper and threads, the program shared. On the board it is
+a kernel thread of the process, on the other process core: code that
+runs at the same time as the app's (on the tablet two isolates count
+primes 1.77 times as fast as the looper alone). Nothing is shared but
+messages, copied: `Send(what, arg = 0, text = null)` to the handler it
+sets (`Looper.SetHandler`; false once it has ended, or 1024 waiting),
+`SendShared(what, arg, text, memory, writable = true)` with a
+`SharedMemory` (the same bytes on both sides; `Isolate.Received()` in
+the handler), and back `Isolate.SendToParent(what, arg, text)` /
+`SendSharedToParent` (false outside an isolate) to `OnMessage` on the
+app's looper. It ends as an app does (nothing left that may come,
+`Looper.Quit()`), by a fault or an exception it doesn't catch, or by
+`Stop()` (where it is, a loop too): `OnExit(error)` on the looper (null:
+by itself; else the fault, or "stopped"), `HasExited`, `Error`;
+`IsAlive`. The app lives while an isolate of its runs; one that ends
+stops its isolates. `Isolate.Inside()`. In an isolate: no drawing,
+views, HTTP or Binder (`InvalidOperationException`), nor the app's
+native libraries (on the board); its own threads switch only where they
+wait. Without a thread for it (the sim, `fr run`, the tests) the app's
+looper runs it in turns of 20 000 instructions. Lang tests
+`isolates_*`, `examples/isolates`.
+
 ## Messages from outside
 
 `Looper.SetHandler(handler)` (a `MessageHandler`: `void (int what, int

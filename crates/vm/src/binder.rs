@@ -181,7 +181,7 @@ impl Vm {
             .0;
         match self.messages.remove(i).work {
             Work::Transaction(t) => Some(t),
-            Work::Action(_) | Work::External { .. } => None,
+            Work::Action(_) | Work::External { .. } | Work::Isolate(..) => None,
         }
     }
 

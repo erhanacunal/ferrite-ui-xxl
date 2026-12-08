@@ -50,6 +50,12 @@ pub(crate) enum Op {
     IsLower,
     CharToUpper,
     CharToLower,
+    IsolateStart,
+    IsolateSend,
+    IsolateStop,
+    IsolateAlive,
+    IsolateUp,
+    IsolateInside,
     ThreadStart,
     ThreadSleep,
     ThreadYield,
@@ -262,6 +268,7 @@ const VIEW: &str = "Ferrite.View";
 const SOUND: &str = "Ferrite.Sound";
 const VIBRATOR: &str = "Ferrite.Vibrator";
 const HTTP: &str = "Ferrite.HttpCall";
+const ISOLATE: &str = crate::isolate::ISOLATE;
 const SQL_DB: &str = "Ferrite.SqliteDatabase";
 const SQL_ST: &str = "Ferrite.SqliteStatement";
 
@@ -345,6 +352,12 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     ("Ferrite.Math", "Sqrt", Op::Sqrt, &[F], F),
     ("Ferrite.Math", "Sin", Op::Sin, &[F], F),
     ("Ferrite.Math", "Cos", Op::Cos, &[F], F),
+    (ISOLATE, "StartOf", Op::IsolateStart, &[R, S], I),
+    (ISOLATE, "SendOf", Op::IsolateSend, &[I, I, I, S, R, B], B),
+    (ISOLATE, "StopOf", Op::IsolateStop, &[I], V),
+    (ISOLATE, "AliveOf", Op::IsolateAlive, &[I], B),
+    (ISOLATE, "ToParentOf", Op::IsolateUp, &[I, I, S, R, B], B),
+    (ISOLATE, "Inside", Op::IsolateInside, &[], B),
     (PROCESS, "Id", Op::ProcessId, &[], I),
     (PROCESS, "Send", Op::Send, &[I, I, I, S], B),
     (PROCESS, "SendSharedOf", Op::SendShared, &[I, I, I, S, R, B], B),
@@ -551,6 +564,17 @@ fn looper_only(class: &str, op: Op) -> bool {
     }
 }
 
+/// Whether intrinsic `class.op` is refused in an isolate: what the looper's thread alone may
+/// do (an isolate has no window), HTTP and Binder (the process's: its calls come back to its
+/// main VM).
+fn not_in_isolate(class: &str, op: Op) -> bool {
+    looper_only(class, op)
+        || matches!(
+            class,
+            HTTP | "Ferrite.ServiceManager" | "Ferrite.BinderProxy" | "Ferrite.Binder"
+        )
+}
+
 /// Char index of byte offset `b` in `s`.
 fn char_index(s: &str, b: usize) -> u32 {
     s[..b].chars().count() as u32
@@ -563,6 +587,9 @@ impl Vm {
         // (drawing and views are the looper's thread's, as Android's)
         if self.threads.cur != 0 && looper_only(class, op) {
             return Err(Fault::WrongThread);
+        }
+        if self.in_isolate() && not_in_isolate(class, op) {
+            return Err(Fault::InIsolate);
         }
         let a = |i: usize| args[i];
         // what is recorded is in pixels: units times the density
@@ -1672,6 +1699,37 @@ impl Vm {
                 };
                 self.send_to(a(0), a(1) as i32, a(2) as i32, text.as_deref()) as u32
             }
+            Op::IsolateStart => {
+                if a(0) == 0 || a(1) == 0 {
+                    return Err(Fault::NullReference);
+                }
+                let name = self.text(a(1))?;
+                self.isolate_start(a(0), &name)
+            }
+            Op::IsolateSend | Op::IsolateUp => {
+                let up = matches!(op, Op::IsolateUp);
+                let o = if up { 0 } else { 1 };
+                let text = match a(o + 2) {
+                    0 => None,
+                    h => Some(self.text(h)?),
+                };
+                // (what it may only read, it gives only to read)
+                let region = match a(o + 3) {
+                    0 => None,
+                    m => {
+                        let r = self.region(m)?;
+                        Some(crate::memory::Region { memory: r.memory.clone(), writable: r.writable && a(o + 4) != 0 })
+                    }
+                };
+                let note = crate::isolate::Note { what: a(o) as i32, arg: a(o + 1) as i32, text, region };
+                (if up { self.send_to_parent(note) } else { self.isolate_send(a(0), note) }) as u32
+            }
+            Op::IsolateStop => {
+                self.isolate_stop(a(0));
+                0
+            }
+            Op::IsolateAlive => self.isolate_alive(a(0)) as u32,
+            Op::IsolateInside => self.in_isolate() as u32,
             Op::SendShared => {
                 let text = match a(3) {
                     0 => None,

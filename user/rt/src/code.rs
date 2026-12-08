@@ -3,24 +3,79 @@
 //! is written with its pages writable (the last one's code can't run meanwhile: nothing
 //! compiled runs while the VM compiles, on the looper's thread), then they are made runnable
 //! again (the kernel makes the caches agree, `PROTECT`): written or run, never both.
+//! So each VM has pages of its own: the main one's [`CODE`], the first half of the region;
+//! an isolate's a slice of the other half ([`take`], given back when it ends): a page made
+//! writable for one VM's piece is never one another VM's code runs on.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use ferrite_abi::{CODE_END, CODE_START, PAGE_SIZE, prot};
 
 pub struct Code {
+    start: usize,
+    end: usize,
     /// where the next piece goes
     next: AtomicUsize,
     /// the end of the pages mapped
     mapped: AtomicUsize,
 }
 
-pub static CODE: Code = Code { next: AtomicUsize::new(CODE_START), mapped: AtomicUsize::new(CODE_START) };
+impl Code {
+    const fn new(start: usize, end: usize) -> Code {
+        Code { start, end, next: AtomicUsize::new(start), mapped: AtomicUsize::new(start) }
+    }
+}
+
+const HALF: usize = CODE_START + (CODE_END - CODE_START) / 2;
+/// An isolate's slice.
+const SLICE: usize = (CODE_END - HALF) / SLOTS.len();
+
+/// The main VM's.
+pub static CODE: Code = Code::new(CODE_START, HALF);
+
+static SLOTS: [Code; 8] = {
+    let mut s = [const { Code::new(0, 0) }; 8];
+    let mut i = 0;
+    while i < s.len() {
+        s[i] = Code::new(HALF + i * SLICE, HALF + (i + 1) * SLICE);
+        i += 1;
+    }
+    s
+};
+
+/// The slots taken, a bit each.
+static TAKEN: AtomicU32 = AtomicU32::new(0);
+
+/// A slice for an isolate's VM (none: all taken; it stays interpreted): its pieces from its
+/// start again (the code there was a VM's that has ended).
+pub fn take() -> Option<&'static Code> {
+    let mut taken = TAKEN.load(Ordering::Acquire);
+    loop {
+        let i = (!taken).trailing_zeros() as usize;
+        if i >= SLOTS.len() {
+            return None;
+        }
+        match TAKEN.compare_exchange_weak(taken, taken | 1 << i, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                SLOTS[i].next.store(SLOTS[i].start, Ordering::Relaxed);
+                return Some(&SLOTS[i]);
+            }
+            Err(t) => taken = t,
+        }
+    }
+}
+
+/// `take`'s slice back, its VM gone.
+pub fn give_back(code: &'static Code) {
+    if let Some(i) = SLOTS.iter().position(|s| core::ptr::eq(s, code)) {
+        TAKEN.fetch_and(!(1 << i), Ordering::Release);
+    }
+}
 
 impl ferrite_vm::aot::CodeMem for Code {
     fn place(&self, code: &[u8]) -> Option<*const u8> {
         let at = self.next.load(Ordering::Relaxed);
         let end = at + code.len();
-        if code.is_empty() || end > CODE_END {
+        if code.is_empty() || end > self.end {
             return None;
         }
         let first = at & !(PAGE_SIZE - 1);

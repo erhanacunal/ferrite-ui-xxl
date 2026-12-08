@@ -12,6 +12,7 @@ extern crate alloc;
 
 pub mod heap;
 pub mod hosted;
+pub mod isolate;
 mod binder;
 pub mod aot;
 pub mod memory;
@@ -259,6 +260,9 @@ pub enum Fault {
     /// drawing, or a view's node, on a thread but the looper's (an
     /// `InvalidOperationException`: Android's `CalledFromWrongThreadException`)
     WrongThread,
+    /// what an isolate can't do: draw, touch views, HTTP, Binder (an
+    /// `InvalidOperationException`)
+    InIsolate,
 }
 
 /// The framework's delegate posted to the looper.
@@ -601,6 +605,8 @@ enum Work {
     },
     /// a Binder transaction come in (`binder.rs`)
     Transaction(alloc::boxed::Box<binder::Incoming>),
+    /// from isolate `.0` (its `Ferrite.Isolate`): a message, its end (`isolate.rs`)
+    Isolate(u32, alloc::boxed::Box<isolate::Came>),
 }
 
 /// A loaded `Ferrite.Sound` (`Vm::sounds`).
@@ -640,6 +646,7 @@ enum Entry {
         region: Option<memory::Region>,
     },
     Transaction(alloc::boxed::Box<binder::Incoming>),
+    Isolate(u32, alloc::boxed::Box<isolate::Came>),
 }
 
 /// How `Vm::resume` came back.
@@ -743,7 +750,8 @@ impl Rt {
 }
 
 pub struct Vm {
-    prog: Program,
+    /// read only after `new`: shared with the isolates it starts (`isolate.rs`)
+    prog: alloc::sync::Arc<Program>,
     /// per method, what the interpreter's calls read (`Rt`)
     rt: Vec<Rt>,
     /// per class, its objects' slots (`tc`'s `new`: one read)
@@ -921,7 +929,30 @@ pub struct Vm {
     /// per-opcode counts and time, when a clock is set
     #[cfg(feature = "prof")]
     pub prof: Prof,
+    /// who runs the isolates it starts on threads of their own (None: its `resume` runs
+    /// them in turn)
+    pub runner: Option<&'static dyn isolate::Runner>,
+    /// told something came from an isolate (its looper may sleep: the board's `POKE`)
+    pub wake: Option<fn()>,
+    /// the isolates it started, running or with their end not told yet
+    kids: Vec<isolate::Kid>,
+    kids_last: u32,
+    /// when one it runs in turn wants to run next (`isolate.rs`, `Vm::isolates_turn`)
+    isolates_next: u64,
+    /// an isolate's: to the VM that started it
+    parent: Option<alloc::sync::Arc<isolate::Link>>,
+    /// its preemption word (`threads::Switch`): `threads::SWITCH`, an isolate's its link's
+    /// (in the `Arc` it holds, `parent`)
+    switch: *const threads::Switch,
 }
+
+// SAFETY: a VM is moved to another thread only whole, before it runs there (an isolate to its
+// `Runner`'s thread); nothing of it is used by two threads at once. Its raw pointers point
+// into what it owns or keeps alive (its `Arc<Program>`'s code, its own vectors); its hosts'
+// references (`system`, `files`, `shares`, `runner`, ...) are to statics, whose impls are
+// reached from any thread (a static is `Sync`); SQLite's objects are behind SQLite's own lock
+// (any core, `ferrite_sqlite::with`).
+unsafe impl Send for Vm {}
 
 /// The opcode profile: each instruction's time is the clock's advance until
 /// the next one starts (a call's includes a native's work, a `new` the
@@ -1002,6 +1033,11 @@ impl Vm {
         // whole now: calls that reach one method become direct
         prog.finish();
         prog.methods.seal();
+        Vm::on(alloc::sync::Arc::new(prog), limits)
+    }
+
+    /// A VM of `prog`, finished and sealed (`new`'s, or another VM's: an isolate's).
+    fn on(prog: alloc::sync::Arc<Program>, limits: Limits) -> Vm {
         let rt = prog
             .methods
             .iter()
@@ -1091,18 +1127,29 @@ impl Vm {
             aot: aot::State::default(),
             #[cfg(feature = "prof")]
             prof: Prof::new(),
+            runner: None,
+            wake: None,
+            kids: Vec::new(),
+            kids_last: 0,
+            isolates_next: u64::MAX,
+            parent: None,
+            switch: &threads::SWITCH,
         }
     }
 
     /// Set up the program: the entry class's instance created, its
     /// constructor then `void Main()` to run (`resume`).
     pub fn start(&mut self) -> Result<(), FaultAt> {
+        self.start_class(self.prog.entry)
+    }
+
+    /// As [`start`](Self::start), with class `entry` the program's (an isolate's).
+    pub(crate) fn start_class(&mut self, entry: u32) -> Result<(), FaultAt> {
         let at0 = |fault| FaultAt {
             fault,
             method: NONE,
             pc: 0,
         };
-        let entry = self.prog.entry;
         if entry == NONE {
             return Err(at0(Fault::NoEntry));
         }
@@ -1382,6 +1429,7 @@ impl Vm {
         self.quit = true;
         self.handler = 0;
         self.messages.clear();
+        self.stop_isolates();
         for c in core::mem::take(&mut self.http) {
             if c.outcome.is_none()
                 && let Some(s) = self.system
@@ -1486,6 +1534,7 @@ impl Vm {
                 Entry::Call(self.method_in_slot(action, self.invoke_slot), action)
             }
             Work::External { what, arg, text, at, region } => Entry::External { what, arg, text, at, region },
+            Work::Isolate(obj, came) => Entry::Isolate(obj, came),
             Work::Transaction(t) => Entry::Transaction(t),
         })
     }
@@ -1512,7 +1561,9 @@ impl Vm {
         }
         match self.next_message() {
             Some((_, due)) => Next::At(due),
-            None if self.handler != 0 || self.http_waiting() || self.binder.keeps_alive() => Next::At(u64::MAX),
+            None if self.handler != 0 || self.http_waiting() || self.binder.keeps_alive() || self.has_isolates() => {
+                Next::At(u64::MAX)
+            }
             None => Next::Done,
         }
     }
@@ -1528,6 +1579,7 @@ impl Vm {
     /// message without a handler, dropped.
     fn enter_entry(&mut self, entry: Entry) -> Result<bool, Fault> {
         let (mi, args) = match entry {
+            Entry::Isolate(obj, came) => return self.enter_isolate(obj, *came),
             Entry::Transaction(t) => {
                 self.event = None;
                 self.received = None;
@@ -1582,6 +1634,14 @@ impl Vm {
     /// (frames and messages gone).
     pub fn resume<H: Host>(&mut self, host: &mut H, budget: u64) -> Result<Slice, FaultAt> {
         let host_end = self.steps.saturating_add(budget);
+        // an isolate's messages in, its own isolates' turns (`isolate.rs`)
+        match self.isolates_turn(host) {
+            Ok(next) => self.isolates_next = next,
+            Err(fault) => {
+                self.end();
+                return Err(FaultAt { fault, method: NONE, pc: 0 });
+            }
+        }
         loop {
             // several threads, or the one blocked: who runs now (`threads.rs`)
             if self.threads.busy()
@@ -1590,7 +1650,7 @@ impl Vm {
                 if s == Slice::Done {
                     self.end_threads();
                 }
-                return Ok(self.idle(s));
+                return Ok({ let s = self.idle(s); self.with_isolates(s) });
             }
             self.slice_end = host_end.min(self.threads.switch_at);
             if self.threads.cur != 0 {
@@ -1609,7 +1669,7 @@ impl Vm {
             if self.frames.is_empty() {
                 let entry = match self.next_entry() {
                     Ok(e) => e,
-                    Err(s) => return Ok(self.idle(s)),
+                    Err(s) => return Ok({ let s = self.idle(s); self.with_isolates(s) }),
                 };
                 self.worked_at = self.now;
                 self.idle_owed = true;
@@ -1806,6 +1866,7 @@ impl Vm {
         let message = match fault {
             Fault::CantWait => "A thread can't wait in a native's call into the VM.",
             Fault::WrongThread => "Only the looper's thread may draw and touch views.",
+            Fault::InIsolate => "An isolate can't draw, touch views, use HTTP or Binder.",
             _ => return self.new_object(class),
         };
         let slot = self.prog.class("Ferrite.Exception").and_then(|e| self.prog.find_field(e, "message"));
@@ -1831,7 +1892,7 @@ impl Vm {
             Fault::IndexOutOfRange => "Ferrite.IndexOutOfRangeException",
             Fault::NegativeSize => "Ferrite.OverflowException",
             Fault::Format => "Ferrite.FormatException",
-            Fault::CantWait | Fault::WrongThread => "Ferrite.InvalidOperationException",
+            Fault::CantWait | Fault::WrongThread | Fault::InIsolate => "Ferrite.InvalidOperationException",
             _ => return None,
         };
         self.prog.class(name)
@@ -2424,6 +2485,7 @@ impl Vm {
             pid,
             binder,
             threads,
+            kids,
             ..
         } = self;
         let methods = &prog.methods;
@@ -2438,7 +2500,7 @@ impl Vm {
         let literals = literals.iter().copied();
         let posted = messages.iter().filter_map(|m| match m.work {
             Work::Action(a) => Some(a),
-            Work::External { .. } | Work::Transaction(_) => None,
+            Work::External { .. } | Work::Transaction(_) | Work::Isolate(..) => None,
         });
         heap.collect(
             pinned
@@ -2450,9 +2512,10 @@ impl Vm {
                 .chain(posted)
                 .chain(http.iter().map(|c| c.action))
                 .chain(binder.roots())
+                .chain(Vm::isolate_roots(kids))
                 .chain(threads.roots(methods))
                 .chain(frame_refs),
-            &*prog,
+            &**prog,
         );
         // freed handles are reused only by later allocations
         images.retain(|&h, _| heap.is_live(h));
@@ -2510,7 +2573,7 @@ impl Vm {
                 let exit = tc::run(self, budget);
                 match exit {
                     tc::Exit::Done => return Ok(true),
-                    tc::Exit::Budget if self.stop.is_some_and(|f| f()) => {
+                    tc::Exit::Budget if self.stopped() => {
                         return Err(Fault::Stopped);
                     }
                     // (a `preempted` build's: the host's word, `threads::SWITCH`)
@@ -2525,7 +2588,7 @@ impl Vm {
                 Err(Fault::Blocked) => return Ok(false),
                 Err(fault) => self.catch(fault, depth)?,
             }
-            if self.steps & STOP_CHECK == 0 && self.stop.is_some_and(|f| f()) {
+            if self.steps & STOP_CHECK == 0 && self.stopped() {
                 return Err(Fault::Stopped);
             }
         }

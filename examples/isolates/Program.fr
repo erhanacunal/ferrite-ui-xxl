@@ -1,0 +1,128 @@
+// Isolates (docs/threads.md, steps 12-13): the primes below 600000 counted
+// by the looper alone, then by two isolates, half the range each. On the
+// board each isolate is a kernel thread of the process, so the two count on
+// both process cores at once; the looper meanwhile ticks every 100 ms and
+// notes how late each tick came. A message's round trip to an isolate and
+// back is timed too, and a SharedMemory both sides write.
+class Counter {
+    void Main() {
+        Looper.SetHandler((what, arg, text) => {
+            if (what == 1) {
+                // count the primes in [arg, arg + range)
+                int from = arg;
+                int to = arg + int.Parse(text);
+                Isolate.SendToParent(1, Primes.Count(from, to), null);
+            } else if (what == 2) {
+                // an echo
+                Isolate.SendToParent(2, arg, null);
+            } else if (what == 3) {
+                SharedMemory m = Isolate.Received();
+                for (int i = 0; i < 1024; i++) {
+                    m.SetInt(i * 4, m.GetInt(i * 4) + i);
+                }
+                Isolate.SendToParent(3, 0, null);
+            } else {
+                Looper.Quit();
+            }
+        });
+    }
+}
+
+class Primes {
+    public static int Count(int from, int to) {
+        int count = 0;
+        for (int n = from < 2 ? 2 : from; n < to; n++) {
+            bool prime = true;
+            for (int d = 2; d * d <= n; d++) {
+                if (n % d == 0) {
+                    prime = false;
+                    break;
+                }
+            }
+            if (prime) {
+                count++;
+            }
+        }
+        return count;
+    }
+}
+
+class Program {
+    const int N = 600000;
+    Isolate a;
+    Isolate b;
+    int t0;
+    int got;
+    int sum;
+    int echoes;
+    int last;
+    int worst;
+    int ticks;
+    SharedMemory shared;
+    bool done;
+
+    void Main() {
+        t0 = Looper.Millis();
+        int alone = Primes.Count(0, N);
+        int t1 = Looper.Millis();
+        Debug.Log($"alone: {alone} primes below {N} in {t1 - t0} ms");
+        a = Isolate.Start("Counter", OnMessage);
+        b = Isolate.Start("Counter", OnMessage);
+        a.OnExit += e => Debug.Log("a ended: " + (e == null ? "fine" : e));
+        b.OnExit += e => Debug.Log("b ended: " + (e == null ? "fine" : e));
+        t0 = Looper.Millis();
+        last = t0;
+        // (the halves aren't the same work: the upper's numbers have more divisors to try)
+        int split = N * 55 / 100;
+        a.Send(1, 0, "" + split);
+        b.Send(1, split, "" + (N - split));
+        Looper.PostDelayed(100, Tick);
+    }
+
+    void OnMessage(int what, int arg, string text) {
+        if (what == 1) {
+            sum += arg;
+            got++;
+            if (got == 2) {
+                Debug.Log($"two isolates: {sum} primes below {N} in {Looper.Millis() - t0} ms");
+                t0 = Looper.Millis();
+                a.Send(2, 0);
+            }
+        } else if (what == 2) {
+            echoes++;
+            if (echoes < 1000) {
+                a.Send(2, echoes);
+            } else {
+                Debug.Log($"a round trip to an isolate: {(Looper.Millis() - t0) * 1000 / echoes} us");
+                shared = SharedMemory.Create(4096);
+                for (int i = 0; i < 1024; i++) {
+                    shared.SetInt(i * 4, i);
+                }
+                b.SendShared(3, 0, null, shared);
+            }
+        } else if (what == 3) {
+            bool ok = true;
+            for (int i = 0; i < 1024; i++) {
+                ok = ok && shared.GetInt(i * 4) == 2 * i;
+            }
+            Debug.Log("shared memory written by the isolate: " + (ok ? "ok" : "wrong"));
+            Debug.Log($"looper: {ticks} ticks meanwhile, the latest {worst} ms late");
+            done = true;
+            a.Send(0);
+            b.Send(0);
+        }
+    }
+
+    void Tick() {
+        int now = Looper.Millis();
+        int late = now - last - 100;
+        if (late > worst) {
+            worst = late;
+        }
+        last = now;
+        ticks++;
+        if (!done) {
+            Looper.PostDelayed(100, Tick);
+        }
+    }
+}

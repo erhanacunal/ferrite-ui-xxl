@@ -23,43 +23,77 @@ use crate::{Fault, Frame, NO_RET, Slice, Vm};
 /// ([`SWITCH`]).
 const PREEMPTED: bool = cfg!(feature = "preempted");
 
-/// Set (non-zero) by the host when the running thread's slice is over: a `preempted`
-/// build counts no instructions, so its runtime's ticker sets it every ~10 ms while there
-/// are threads (`Vm::on_threads`). Read where `tc` branches back or calls and where
-/// compiled code enters a loop's head or a method (ART's suspend check): they leave as at
-/// a budget's end. Cleared when a thread gets its slice. One VM per process reads it (the
-/// runtime's); a counting build never does.
-pub static SWITCH: AtomicU32 = AtomicU32::new(0);
+/// A preemption word (`Vm::switch`): set (non-zero) when the running thread's slice is over,
+/// or its VM is to stop. A `preempted` build counts no instructions, so its runtime's ticker
+/// sets the main VM's ([`SWITCH`]) every ~10 ms while there are threads (`Vm::on_threads`);
+/// an isolate's is its `Link`'s, set by `Isolate.Stop()`. Read where `tc` branches back or
+/// calls and where compiled code enters a loop's head or a method (ART's suspend check): they
+/// leave as at a budget's end. Cleared when a thread gets its slice. A counting build never
+/// reads it.
+pub struct Switch {
+    pub(crate) word: AtomicU32,
+    /// the word compiled code reads instead (`aot::compile::Ctx::switch`, the VM's; null:
+    /// none), so a loop's head reads it with one load
+    in_code: AtomicPtr<AtomicU32>,
+}
 
-/// The word compiled code reads instead (`aot::compile::Ctx::switch`, the running VM's;
-/// null: none), so a loop's head reads it with one load.
-static IN_CODE: AtomicPtr<AtomicU32> = AtomicPtr::new(core::ptr::null_mut());
+impl Switch {
+    pub const fn new() -> Switch {
+        Switch {
+            word: AtomicU32::new(0),
+            in_code: AtomicPtr::new(core::ptr::null_mut()),
+        }
+    }
+
+    /// Set it, from any thread: seen where the running thread branches back or calls.
+    pub fn raise(&self) {
+        self.word.store(1, Ordering::Relaxed);
+        let word = self.in_code.load(Ordering::Relaxed);
+        if !word.is_null() {
+            // SAFETY: a VM's compiled code's word (`code_reads`), the VM alive while it is
+            // set (`forget_code` before an isolate's VM goes)
+            unsafe { (*word).store(1, Ordering::Relaxed) };
+        }
+    }
+
+    /// Its VM's compiled code is gone (an isolate's VM, ending): nothing written there.
+    pub(crate) fn forget_code(&self) {
+        self.in_code.store(core::ptr::null_mut(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn clear(&self) {
+        self.word.store(0, Ordering::Relaxed);
+    }
+}
+
+impl Default for Switch {
+    fn default() -> Switch {
+        Switch::new()
+    }
+}
+
+/// The main VM's word (the runtime's: its ticker sets it, `request_switch`).
+pub static SWITCH: Switch = Switch::new();
 
 /// The host asks for a switch: the running thread's slice is over (the runtime's ticker,
-/// from its own thread). Seen where the running thread branches back or calls.
+/// from its own thread).
 pub fn request_switch() {
-    SWITCH.store(1, Ordering::Relaxed);
-    let word = IN_CODE.load(Ordering::Relaxed);
-    if !word.is_null() {
-        // SAFETY: a VM's compiled code's word (`code_reads`), the VM alive while it runs
-        // (one VM a process reads it: the runtime's, alive till the process ends)
-        unsafe { (*word).store(1, Ordering::Relaxed) };
-    }
+    SWITCH.raise();
 }
 
-/// Compiled code is entered with `word` its copy of [`SWITCH`].
+/// Compiled code is entered with `word` its copy of the VM's `switch`.
 #[cfg_attr(not(all(feature = "aot", target_arch = "arm")), allow(dead_code))]
-pub(crate) fn code_reads(word: &AtomicU32) {
-    word.store(SWITCH.load(Ordering::Relaxed), Ordering::Relaxed);
+pub(crate) fn code_reads(word: &AtomicU32, switch: &Switch) {
+    word.store(switch.word.load(Ordering::Relaxed), Ordering::Relaxed);
     if PREEMPTED {
-        IN_CODE.store(word as *const AtomicU32 as *mut AtomicU32, Ordering::Relaxed);
+        switch.in_code.store(word as *const AtomicU32 as *mut AtomicU32, Ordering::Relaxed);
     }
 }
 
-/// Whether the host asked for a switch (a `preempted` build's).
+/// Whether `vm` is asked to leave its slice (a `preempted` build's).
 #[inline(always)]
-pub(crate) fn switch_wanted() -> bool {
-    PREEMPTED && SWITCH.load(Ordering::Relaxed) != 0
+pub(crate) fn switch_wanted(vm: &Vm) -> bool {
+    PREEMPTED && vm.switch().word.load(Ordering::Relaxed) != 0
 }
 
 /// The main thread's id (`Thread.CurrentId()` on the looper).
@@ -308,7 +342,7 @@ impl Vm {
         // (a job back already: its thread goes on with its turn)
         if matches!(self.threads.list[cur].block, Block::None | Block::Job)
             && self.steps < self.threads.switch_at
-            && !switch_wanted()
+            && !switch_wanted(self)
             && self.ready_at(cur) <= self.now
         {
             return Ok(());
@@ -320,7 +354,7 @@ impl Vm {
                 // (a yield's block is the intrinsic's to clear: it runs again)
                 self.switch_to(i);
                 self.threads.switch_at = if n > 1 { self.steps.saturating_add(SLICE) } else { u64::MAX };
-                SWITCH.store(0, Ordering::Relaxed);
+                self.switch().clear();
                 return Ok(());
             }
         }
@@ -365,13 +399,13 @@ impl Vm {
     /// gives up the core now. Not where it can't (a native's call into the VM), nor with no
     /// other thread: the word cleared, it goes on.
     pub(crate) fn switch_now(&self, yields: bool) -> bool {
-        if !switch_wanted() {
+        if !switch_wanted(self) {
             return false;
         }
         if yields && self.threads.list.len() > 1 {
             return true;
         }
-        SWITCH.store(0, Ordering::Relaxed);
+        self.switch().clear();
         false
     }
 

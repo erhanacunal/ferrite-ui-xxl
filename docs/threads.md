@@ -234,19 +234,40 @@ beside the VM's):
     map no longer explains (another core changed it meanwhile) is
     retried. Tests: `user/tests` `threads`, threads counting on two
     cores.
-12. The VM split: what is shared (`prog` and the base are read only
-    already, the heap) and what is a thread's; `nodes`, `images`,
-    `http`, `messages`, ... the looper's or under a lock.
-13. The heap: an allocation buffer per thread, the handle table given
-    out in pieces, the collector stopping every thread at step 7's
-    checks (compaction only then, so a checked handle stays good).
-14. Races: `Dispatch`'s inline caches and compiled code's `sites`
-    written as one word or per thread; compiling into `CodeMem` under a
-    lock, the other cores' instruction caches cleaned.
-15. The memory model: a word's store is whole; `volatile` /
-    `Interlocked` become `dmb` / `ldrex` / `strex`; a `Lock` a futex.
-16. The language's threads as kernel threads (M:N, or 1:1), the green
-    scheduler kept for the sim and the tests.
+
+Steps 12-16 as first written (the VM split, a heap shared across
+cores, its collector stopping every thread, the caches made race-safe,
+the memory model) were measured on 2026-12-08 as weeks of work across
+the VM's core with nothing faster until all of them were done, and no
+need measured for them: replaced by isolates (Dart's; web workers),
+parallel code of the language with nothing shared but messages and
+`SharedMemory`:
+
+12. **Isolates in the VM.** `Ferrite.Isolate` (`lib/Isolate.fr`):
+    `Isolate.Start(name)` runs a class of the app (a constructor of no
+    arguments and `void Main()`, as `Program`) in a VM of its own: its
+    own heap, looper, green threads; the program shared (`Vm::prog` an
+    `Arc<Program>`: read only after `Vm::new`). Messages both ways as a
+    process's (`what`, `arg`, `text`, a `SharedMemory`): `Send` /
+    `SendShared` to it, its `MessageHandler` (`Looper.SetHandler`);
+    `Isolate.SendToParent` back, the parent's `OnMessage`; `OnExit`
+    (its error) once it ends; `Stop()`. A running isolate keeps its
+    parent alive (as a thread that isn't a daemon). Refused in an
+    isolate: drawing and views, HTTP, Binder
+    (`InvalidOperationException`). `crates/vm/src/isolate.rs`: a
+    `Link` between the two (queues behind a spin lock, a word the
+    child's host waits on, the parent's wake), `Runner` (the host's:
+    an isolate on a thread of its own); without one (the sim, `fr run`,
+    the tests) the parent's `resume` runs its isolates in turn, by
+    the same budget: deterministic. The preemption word
+    (`threads::SWITCH`) stays the main VM's; an isolate's green threads
+    switch where they wait. Lang tests `isolates_*`.
+13. **Isolates on the board.** `user/rt`'s `Runner`: a kernel thread an
+    isolate (on the other process core: step 11), waiting on its
+    `Link`'s word, the parent woken by `POKE`; its compiled code in a
+    slice of the code region of its own (`code.rs`); not the app's
+    native libraries yet. `examples/isolates`: work split between
+    isolates, timed against one.
 
 ## Progress
 
@@ -306,3 +327,24 @@ beside the VM's):
   Fixed on the way: `Space::unmap` gave a page back to the pool before
   it left the table, and a write to a writable page that faulted for
   another reason (an alignment fault) was retried for ever.
+- 2026-12-08: steps 12-16 replaced by isolates; steps 12 and 13.
+  `crates/vm/src/isolate.rs`, `lib/Isolate.fr`, lang tests
+  `isolates_exchange_messages`, `isolates_refusals_faults_and_stop`;
+  `Vm::prog` an `Arc<Program>`; the preemption word a VM's own
+  (`threads::Switch`: the main VM's `SWITCH`, an isolate's its link's,
+  which `Stop()` raises, compiled code's copy too, under the link's lock
+  so never once the isolate's VM is gone). `user/rt`'s `isolate.rs`: a
+  kernel thread each, waiting on its link's word (the runner's `wake`:
+  a futex `WAKE`; the first try only bumped it, and an isolate asleep
+  never saw its second message), its code in an eighth of the code
+  region's second half (`code::take`). `examples/isolates` on the
+  tablet: the primes below 600 000 by the looper alone 11 619 ms, by two
+  isolates 6563 ms (1.77x; the halves aren't quite the same work); a
+  round trip to an isolate 41 us; the looper's ticks meanwhile at most
+  5 ms late. The phone (hardware division): alone 397 ms, two isolates
+  237-241 ms run from the board (`POST /api/run`), 3 888 -> 2 224 ms for
+  the primes below 3 000 000; a round trip 97-179 us. Run by `fr run`
+  it is 366-396 ms: the install has the launcher refresh on CPU2, the
+  helper's core, with the calls step 11 left answered there (above), so
+  the two isolates mostly take turns on CPU1 meanwhile. An isolate
+  starts in ~6 ms (both boards), its first message answered then.

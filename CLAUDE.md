@@ -153,7 +153,9 @@ Working branch: `main`.
   run `Vm::invoke` with this runtime, 16 deep at most; handles kept,
   `Vm::keep`)), the runtime's heap under a futex lock, its HTTP and TLS its own
   (`http.rs`: the VM's `HttpStart` answered there, a thread a request
-  running `ferrite_net`'s fetch over the kernel's connections), threads for C
+  running `ferrite_net`'s fetch over the kernel's connections), its
+  isolates (`isolate.rs`: a kernel thread each, its compiled code in a
+  slice of the code region of its own, `code::take`), threads for C
   (`ferrite_thread_create`, ...; an `Env` only on the thread it was
   given on), `ndk` (`ferrite-ndk`, Android's NDK:
   `armv7a-ferrite-ndk.json`, the target a library is built for; `Env`'s
@@ -207,6 +209,11 @@ Working branch: `main`.
   `preempted` build's slices by the host's word, `SWITCH` /
   `request_switch`: `tc`'s `branch!` and calls, compiled code's loop
   heads and method starts read it; `user/rt`'s `ticker.rs` sets it),
+  `isolate.rs`: isolates (docs/threads.md, steps 12-13; `Ferrite.Isolate`:
+  a class of the app run by a VM of its own on the program's `Arc`,
+  messages copied both ways through a `Link`, its preemption word its
+  own, `threads::Switch`; a host's `Runner` runs one on a thread of its
+  own, `Job::run`, else the parent's `resume` runs it in turns),
   `offload.rs`: an intrinsic's slow work (an image decoded, SQLite's
   steps) on the host's thread (`Vm::offload`, `user/rt`'s `offload.rs`)
   while its green thread waits, `Block::Job`,
@@ -236,7 +243,8 @@ Working branch: `main`.
   past the arguments zeroed); every uncommon case an exit to
   `step`; the loops compiled as
   they first run, what compiled code calls as it first calls it, into a
-  host's `CodeMem` (`user/rt`'s `code.rs`, setting `vm.aot`); feature
+  host's `CodeMem` (`user/rt`'s `code.rs`, setting `vm.aot`; each VM
+  its own pages: a page is written or run, never both); feature
   `aot`, ARM only; a call from `tc` into a loop leaves for `step`,
   `COMPILED`). `no_std` +
   alloc; must build for `armv7a-none-eabihf`. Feature `prof`: per-opcode

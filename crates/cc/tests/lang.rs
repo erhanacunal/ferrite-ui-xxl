@@ -9009,3 +9009,126 @@ fn threads_work_off_the_vm() {
     assert_eq!(log[4], "done");
     assert!(JOBS.load(std::sync::atomic::Ordering::Relaxed) > before, "jobs run off the VM's");
 }
+
+/// Isolates (docs/threads.md, step 12): a class of the app run by a VM of its own, messages
+/// both ways, its end told; run in turn by the parent here (no runner), so in order.
+#[test]
+fn isolates_exchange_messages() {
+    let log = logs(
+        r#"
+        class Worker {
+            int handled;
+            void Main() {
+                Looper.SetHandler((what, arg, text) => {
+                    if (what == 0) {
+                        Looper.Quit();
+                        return;
+                    }
+                    handled++;
+                    int sum = 0;
+                    for (int i = 1; i <= arg; i++) {
+                        sum += i;
+                    }
+                    Isolate.SendToParent(what, sum, text + " " + Isolate.Inside() + " " + handled);
+                });
+            }
+        }
+        class Program {
+            Isolate w;
+            void Main() {
+                Debug.Log("inside " + Isolate.Inside() + ", sending");
+                w = Isolate.Start("Worker", (what, arg, text) => {
+                    Debug.Log("got " + what + ": " + arg + " " + text);
+                    if (what == 2) {
+                        w.Send(0);
+                    }
+                });
+                w.OnExit += e => Debug.Log("exit " + (e == null ? "fine" : e) + ", alive " + w.IsAlive + " " + w.HasExited);
+                Debug.Log("alive " + w.IsAlive + " " + w.HasExited);
+                w.Send(1, 10, "a");
+                w.Send(2, 100, "b");
+            }
+        }
+        "#,
+    );
+    assert_eq!(
+        log,
+        [
+            "inside false, sending",
+            "alive true false",
+            "got 1: 55 a true 1",
+            "got 2: 5050 b true 2",
+            "exit fine, alive false true",
+        ]
+    );
+}
+
+/// What an isolate can't do, its faults and exceptions told as its end, `Stop()` on one in
+/// a loop, a class that can't be one, `SharedMemory` both ways.
+#[test]
+fn isolates_refusals_faults_and_stop() {
+    let log = logs(
+        r#"
+        class Drawer {
+            void Main() {
+                try {
+                    Screen.FillRect(0, 0, 10, 10, 0);
+                } catch (InvalidOperationException e) {
+                    Isolate.SendToParent(1, Screen.Width() > 0 ? 1 : 0, e.Message);
+                }
+                while (true) {
+                }
+            }
+        }
+        class Thrower {
+            void Main() {
+                throw new FormatException("bad");
+            }
+        }
+        class Sharer {
+            void Main() {
+                Looper.SetHandler((what, arg, text) => {
+                    SharedMemory m = Isolate.Received();
+                    m.SetInt(4, m.GetInt(0) * 2);
+                    Isolate.SendSharedToParent(what, m.GetInt(4), "doubled", m);
+                });
+            }
+        }
+        class Program {
+            Isolate d;
+            void Main() {
+                try {
+                    Isolate.Start("Nope");
+                } catch (ArgumentException e) {
+                    Debug.Log(e.Message);
+                }
+                d = Isolate.Start("Drawer", (what, arg, text) => {
+                    Debug.Log("drawer: " + arg + " " + text);
+                    d.Stop();
+                });
+                d.OnExit += e => Debug.Log("drawer ended: " + e + ", sent " + d.Send(5));
+                var t = Isolate.Start("Thrower");
+                t.OnExit += e => Debug.Log("thrower ended: " + e.Substring(0, 37));
+                SharedMemory m = SharedMemory.Create(16);
+                m.SetInt(0, 21);
+                var s = Isolate.Start("Sharer", (what, arg, text) => {
+                    Debug.Log("sharer: " + arg + " " + text + ", here " + m.GetInt(4) + ", came back " + (Isolate.Received() != null));
+                });
+                s.SendShared(1, 0, null, m);
+            }
+        }
+        "#,
+    );
+    let mut log = log;
+    log.sort();
+    assert_eq!(
+        log,
+        [
+            "Can't start an isolate of Nope.",
+            "drawer ended: stopped, sent false",
+            "drawer: 1 An isolate can't draw, touch views, use HTTP or Binder.",
+            "sharer: 42 doubled, here 42, came back true",
+            "thrower ended: uncaught Ferrite.FormatException: bad",
+        ]
+    );
+}

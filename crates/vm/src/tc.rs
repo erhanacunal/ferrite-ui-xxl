@@ -105,7 +105,7 @@ macro_rules! next {
 macro_rules! branch {
     ($vm:ident, $pc:ident, $to:expr, $r:expr, $n:ident) => {{
         let to: *const u8 = $to;
-        if PREEMPTED && to <= $pc && crate::threads::switch_wanted() {
+        if PREEMPTED && to <= $pc && crate::threads::switch_wanted($vm) {
             become out_budget($vm, to, $r, $n)
         }
         next!($vm, to, $r, $n)
@@ -782,7 +782,7 @@ fn call<const KIND: u8>(vm: &mut Vm, pc: *const u8, r: *mut u32, n: u32) {
     }
     // (a `preempted` build: another thread's turn, if the host asked, from the callee's
     // start; recursion has no loop to branch back in)
-    if PREEMPTED && crate::threads::switch_wanted() {
+    if PREEMPTED && crate::threads::switch_wanted(vm) {
         become out_budget(vm, code, to, n)
     }
     next!(vm, code, to, n)

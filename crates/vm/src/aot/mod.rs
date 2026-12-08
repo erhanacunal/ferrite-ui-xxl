@@ -382,6 +382,8 @@ pub(crate) fn run(vm: &mut crate::Vm, budget: u32) -> Option<crate::tc::Exit> {
     let at = entry + off as usize;
     let (table, table_len, arena) = vm.heap.raw();
     let vmp: *mut crate::Vm = vm;
+    // SAFETY: `threads::SWITCH`, or the isolate's link's the VM holds (`Vm::switch`)
+    let switch = unsafe { &*vm.switch };
     let c = &mut vm.aot.ctx;
     (c.table, c.table_len, c.arena, c.left) = (table, table_len, arena, budget);
     (c.regs, c.regs_len) = (vm.regs.as_mut_ptr() as usize, vm.regs.len() as u32);
@@ -393,7 +395,7 @@ pub(crate) fn run(vm: &mut crate::Vm, budget: u32) -> Option<crate::tc::Exit> {
     (c.vm, c.dispatch) = (vmp as usize, dispatch as *const () as usize);
     c.op = op as *const () as usize;
     c.compile = compile_for as *const () as usize;
-    crate::threads::code_reads(&c.switch);
+    crate::threads::code_reads(&c.switch, switch);
     let ctx: *mut compile::Ctx = c;
     let regs = c.regs as *mut u32;
     type Stub = extern "C" fn(*mut compile::Ctx, usize, *mut u32, u32) -> u32;

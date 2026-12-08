@@ -1,0 +1,116 @@
+namespace Ferrite;
+
+// An isolate (Dart's; a web worker): a class of the app run beside it by a
+// VM of its own, with its own objects, looper and threads, on another core
+// where the board has one (docs/threads.md). Nothing is shared with the
+// app's other objects: they talk by messages (`what`, `arg`, `text`,
+// copied), a SharedMemory given with one the same bytes on both sides.
+//
+// The class is run as the app's Program is: an instance made by its
+// constructor without arguments, then its `void Main()`, then its looper's
+// messages; the messages sent to it go to the MessageHandler it sets
+// (Looper.SetHandler), and it answers with Isolate.SendToParent. It ends
+// when its looper has nothing left that may come (as an app's: Main done,
+// no handler, nothing posted), on Looper.Quit(), when it faults, or when
+// stopped. An isolate can't draw, touch views, use HTTP or Binder
+// (InvalidOperationException). The app lives on while an isolate of its
+// runs; at most 8 at once.
+public class Isolate {
+    private int id;
+
+    // what it sent (OnMessage), on the looper's thread
+    public MessageHandler OnMessage;
+    // it ended: `error` null when it ended by itself, else how it failed
+    // ("fault: ...", "uncaught ...") or "stopped"
+    public event Action<string> OnExit;
+
+    private bool exited;
+    private string error;
+
+    // whether its end has been told (OnExit), and how (null: fine)
+    public bool HasExited => exited;
+    public string Error => error;
+
+    private Isolate() {
+    }
+
+    // class `name` (its full name: "MyApp.Worker") run by a new isolate;
+    // ArgumentException when it can't be (no such class, without a
+    // constructor of no arguments and `void Main()`), InvalidOperation
+    // with too many
+    public static Isolate Start(string name, MessageHandler onMessage = null) {
+        Isolate i = new Isolate();
+        i.OnMessage = onMessage;
+        i.id = StartOf(i, name);
+        if (i.id == 0) {
+            throw new ArgumentException($"Can't start an isolate of {name}.");
+        }
+        return i;
+    }
+
+    public bool IsAlive => AliveOf(id);
+
+    // a message to its handler: whether it was taken (false: it has ended,
+    // or its queue is full: 1024)
+    public bool Send(int what, int arg = 0, string text = null) {
+        return SendOf(id, what, arg, text, null, false);
+    }
+
+    // as Send, with `memory` (its handler takes it by Isolate.Received()):
+    // to write too unless `writable` is false
+    public bool SendShared(int what, int arg, string text, SharedMemory memory, bool writable = true) {
+        if (memory == null) {
+            throw new ArgumentNullException("memory");
+        }
+        return SendOf(id, what, arg, text, memory, writable);
+    }
+
+    // it stops where it is (its OnExit then says "stopped")
+    public void Stop() {
+        StopOf(id);
+    }
+
+    // inside an isolate: a message to the one that started it (its
+    // OnMessage); false outside one, or with its queue full
+    public static bool SendToParent(int what, int arg = 0, string text = null) {
+        return ToParentOf(what, arg, text, null, false);
+    }
+
+    public static bool SendSharedToParent(int what, int arg, string text, SharedMemory memory, bool writable = true) {
+        if (memory == null) {
+            throw new ArgumentNullException("memory");
+        }
+        return ToParentOf(what, arg, text, memory, writable);
+    }
+
+    // the SharedMemory the message being handled came with (null: none, or
+    // taken already), here or in the isolate
+    public static SharedMemory Received() {
+        return SharedMemory.Received();
+    }
+
+    // whether the code runs in an isolate
+    public static extern bool Inside();
+
+    // (the VM's: what it sent)
+    private void Receive(int what, int arg, string text) {
+        if (OnMessage != null) {
+            OnMessage(what, arg, text);
+        }
+    }
+
+    // (the VM's: it ended)
+    private void Exited(string error) {
+        exited = true;
+        this.error = error;
+        if (OnExit != null) {
+            OnExit(error);
+        }
+    }
+
+    private static extern int StartOf(Isolate isolate, string name);
+    private static extern bool SendOf(int id, int what, int arg, string text, SharedMemory memory, bool writable);
+    private static extern void StopOf(int id);
+    private static extern bool AliveOf(int id);
+    private static extern bool ToParentOf(int what, int arg, string text, SharedMemory memory, bool writable);
+}

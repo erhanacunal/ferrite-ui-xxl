@@ -14,6 +14,7 @@ extern crate alloc;
 mod code;
 mod heap;
 mod http;
+mod isolate;
 mod native;
 mod offload;
 mod shares;
@@ -96,16 +97,21 @@ impl Natives for Runtime {
     }
 }
 
+/// The runtime's `Ferrite.Debug` (its isolates' too, `isolate.rs`).
+fn debug(id: u32, args: &[u32], heap: &mut Heap) -> Result<u32, Fault> {
+    match id {
+        PRINT => CLIENT.log(0, &(args[0] as i32).to_string()),
+        LOG if args[0] == 0 => CLIENT.log(0, ""),
+        LOG => CLIENT.log(0, &ferrite_vm::read_str(heap, args[0]).ok_or(Fault::BadAccess)?),
+        MICROS => return Ok(ferrite_sys::time_us() as u32),
+        _ => return Err(Fault::Native(id)),
+    }
+    Ok(0)
+}
+
 impl Host for Runtime {
     fn call(&mut self, id: u32, args: &[u32], heap: &mut Heap) -> Result<u32, Fault> {
-        match id {
-            PRINT => CLIENT.log(0, &(args[0] as i32).to_string()),
-            LOG if args[0] == 0 => CLIENT.log(0, ""),
-            LOG => CLIENT.log(0, &ferrite_vm::read_str(heap, args[0]).ok_or(Fault::BadAccess)?),
-            MICROS => return Ok(ferrite_sys::time_us() as u32),
-            _ => return Err(Fault::Native(id)),
-        }
-        Ok(0)
+        debug(id, args, heap)
     }
 
     fn call_vm(&mut self, id: u32, args: &[u32], vm: &mut Vm) -> Result<u32, Fault> {
@@ -265,10 +271,14 @@ fn main() -> i32 {
     vm.now = ferrite_sys::time_us();
     vm.time_us = Some(ferrite_sys::time_us);
     vm.on_threads = Some(ticker::threads);
+    // its isolates on threads of their own, what they send waking the looper
+    vm.runner = Some(&isolate::RUNNER);
+    vm.wake = Some(ferrite_sys::net::poke);
     // its loops compiled (`vm.aot`, docs/aot.md): `sdiv` on the A15 (whose virtualization
     // extensions bring it), not on the A9
     if CLIENT.setting("vm.aot").as_deref() == Some("on") {
         let n = vm.compile(&code::CODE, cfg!(target_feature = "virtualization"));
+        isolate::COMPILED.store(true, core::sync::atomic::Ordering::Relaxed);
         println!("{}: {n} methods to compile as they run", boot.app);
     }
     if let Err(f) = vm.start() {

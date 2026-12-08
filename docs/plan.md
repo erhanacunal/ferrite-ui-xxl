@@ -2828,5 +2828,9 @@ phone follows once the tablet runs it (step 9).
    the runtime's ticker, a check where loops turn; `examples/threads`);
    drawing the looper's alone (step 8), `Ferrite.Concurrent`
    (step 9: handlers, an executor, futures, ...), slow work off the
-   VM's thread (Phase 1.5, part A: images, SQLite); next the kernel's
-   file calls off the process's task (part B).
+   VM's thread (Phase 1.5, part A: images, SQLite), the kernel's file
+   calls off the process's task (part B); a process's threads on both
+   process cores (step 11); code of the language on several cores as
+   isolates (Dart's: a VM each, messages between them; steps 12-13,
+   `Ferrite.Isolate`, 2026-12-08), in place of one heap shared across
+   cores.
