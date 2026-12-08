@@ -348,3 +348,22 @@ parallel code of the language with nothing shared but messages and
   helper's core, with the calls step 11 left answered there (above), so
   the two isolates mostly take turns on CPU1 meanwhile. An isolate
   starts in ~6 ms (both boards), its first message answered then.
+- 2026-12-08: what step 11 left, the calls a process's core answers
+  while its threads wait. Measured by a probe (each `serve_call` over 2
+  ms logged): the launcher's `Package(id)` for each of ~25 packages
+  after any install, 12-16 ms each (`apps::info` read the package's file
+  and waited for the storage's task on CPU0), and every `Debug.Log`,
+  2.5-4.5 ms (the console's UART, 87 us a byte, on the printing core).
+  Now what `PackageManager` asks is kept (`apps::known`, dropped when a
+  package changes; a read begun before a change isn't kept), and what
+  isn't known, like Settings' `storage.*` facts, is a job of the
+  storage's as a file call is (only the asking thread parked); the
+  console is buffered on both boards (the tablet's HAL had it,
+  `buffer_console`; the phone's HAL got it: its UART's transmit
+  interrupt). After: no call over 2 ms; the launcher's work at boot
+  2118 -> 119 ms (tablet); `examples/threads` on the tablet the latest
+  tick 8-23 -> 4-6 ms late, the inserts 590-625 -> 516-530 ms, the
+  SQLite step 3078 -> ~2700 ms, primes 5277-5512 -> 4638 ms; on the
+  phone the latest tick 19-30 -> 1 ms late, the inserts 431-437 -> 395
+  ms; `examples/isolates` by `fr run` on the phone 366-396 -> 231-233
+  ms, as when started from the board.

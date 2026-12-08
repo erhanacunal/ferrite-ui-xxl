@@ -121,20 +121,57 @@ pub fn apps() -> Vec<(String, String)> {
     out
 }
 
-/// The installed packages' ids (`storage::PACKAGES`).
-fn installed_ids() -> Vec<String> {
-    let files = storage::list(storage::PACKAGES).wait().unwrap_or_default();
+/// The installed packages' ids (`storage::PACKAGES`), from its files.
+fn installed_from(files: Vec<(String, u64)>) -> Vec<String> {
     (files.into_iter())
         .filter_map(|(name, _)| name.strip_suffix(".frx").map(String::from))
         .filter(|id| valid_id(id))
         .collect()
 }
 
-/// Every package's id (`Ferrite.PackageManager`): the image's, then the
-/// installed ones not in it.
-pub fn ids() -> Vec<String> {
+fn installed_ids() -> Vec<String> {
+    installed_from(storage::list(storage::PACKAGES).wait().unwrap_or_default())
+}
+
+/// What `ids` and `info` read from USERDATA (a module's facts, not its processes), kept:
+/// the launcher asks of every package after any install, and each read of its file holds
+/// the asking core ~12 ms. Dropped when a package changes (`forget`); `changes` counts the
+/// changes, so a read that began before one isn't kept.
+struct Known {
+    changes: u32,
+    ids: Option<Vec<String>>,
+    infos: alloc::collections::BTreeMap<String, Option<PackageInfo>>,
+}
+
+static KNOWN: SpinLock<Known> = SpinLock::new(Known { changes: 0, ids: None, infos: alloc::collections::BTreeMap::new() });
+
+/// Package `id` installed or removed: what was known of it (and the list) read again.
+pub fn forget(id: &str) {
+    let mut k = KNOWN.lock();
+    k.changes = k.changes.wrapping_add(1);
+    k.ids = None;
+    k.infos.remove(id);
+}
+
+fn known_changes() -> u32 {
+    KNOWN.lock().changes
+}
+
+/// Whether `Packages` / `Package(id)` are answered from what is known (else a job of the
+/// storage's: `ids_in`, `info_in`).
+pub fn known(call: &ferrite_abi::msg::Call) -> bool {
+    use ferrite_abi::msg::Call as C;
+    let k = KNOWN.lock();
+    match call {
+        C::Packages => k.ids.is_some(),
+        C::Package(id) => k.infos.contains_key(id.as_str()),
+        _ => true,
+    }
+}
+
+fn ids_from(installed: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = bundled().into_iter().map(|(id, _)| id).collect();
-    for id in installed_ids() {
+    for id in installed {
         if !out.contains(&id) {
             out.push(id);
         }
@@ -142,14 +179,40 @@ pub fn ids() -> Vec<String> {
     out
 }
 
-/// Package `id` as `Ferrite.PackageManager` tells of it (its module: the
-/// installed one if it reads, else the image's).
-pub fn info(id: &str) -> Option<PackageInfo> {
-    if !valid_id(id) {
-        return None;
+fn keep_ids(changes: u32, ids: &[String]) {
+    let mut k = KNOWN.lock();
+    if k.changes == changes {
+        k.ids = Some(ids.to_vec());
     }
+}
+
+/// Every package's id (`Ferrite.PackageManager`): the image's, then the
+/// installed ones not in it.
+pub fn ids() -> Vec<String> {
+    if let Some(ids) = KNOWN.lock().ids.clone() {
+        return ids;
+    }
+    let changes = known_changes();
+    let ids = ids_from(installed_ids());
+    keep_ids(changes, &ids);
+    ids
+}
+
+/// [`ids`] in a job of the storage's.
+pub async fn ids_in(fs: &mut storage::Slot) -> Vec<String> {
+    if let Some(ids) = KNOWN.lock().ids.clone() {
+        return ids;
+    }
+    let changes = known_changes();
+    let at = format!("/{}", storage::PACKAGES).to_ascii_lowercase();
+    let ids = ids_from(installed_from(storage::list_in(fs, at).await.unwrap_or_default()));
+    keep_ids(changes, &ids);
+    ids
+}
+
+/// What package `id`'s module says, `installed` the installed one's bytes (if any).
+fn info_from(id: &str, installed: Option<Vec<u8>>) -> Option<PackageInfo> {
     let image = bundled().into_iter().find(|(x, _)| x == id).map(|(_, b)| b);
-    let installed = storage::read(storage::PACKAGES, &file_name(id), MODULE_MAX).wait();
     let (m, size) = match (&installed, image) {
         (Some(b), _) if Module::read(b).is_ok() => (Module::read(b).ok()?, b.len()),
         (_, Some(b)) => (Module::read(b).ok()?, b.len()),
@@ -158,11 +221,57 @@ pub fn info(id: &str) -> Option<PackageInfo> {
     let mut p = PackageInfo::of(&m, size as u64);
     p.system = image.is_some();
     p.installed = installed.is_some();
+    Some(p)
+}
+
+/// `info` kept (`changes` the changes when its read began), then its processes added.
+fn keep_info(changes: u32, id: &str, info: Option<PackageInfo>) -> Option<PackageInfo> {
+    let mut k = KNOWN.lock();
+    if k.changes == changes {
+        k.infos.insert(id.into(), info.clone());
+    }
+    drop(k);
+    with_pids(id, info)
+}
+
+fn with_pids(id: &str, info: Option<PackageInfo>) -> Option<PackageInfo> {
+    let mut p = info?;
     p.pids = (crate::procs::list().into_iter())
         .filter(|x| x.running && x.app == id)
         .map(|x| x.pid)
         .collect();
     Some(p)
+}
+
+fn known_info(id: &str) -> Option<Option<PackageInfo>> {
+    KNOWN.lock().infos.get(id).cloned()
+}
+
+/// Package `id` as `Ferrite.PackageManager` tells of it (its module: the
+/// installed one if it reads, else the image's).
+pub fn info(id: &str) -> Option<PackageInfo> {
+    if !valid_id(id) {
+        return None;
+    }
+    if let Some(info) = known_info(id) {
+        return with_pids(id, info);
+    }
+    let changes = known_changes();
+    let installed = storage::read(storage::PACKAGES, &file_name(id), MODULE_MAX).wait();
+    keep_info(changes, id, info_from(id, installed))
+}
+
+/// [`info`] in a job of the storage's.
+pub async fn info_in(fs: &mut storage::Slot, id: &str) -> Option<PackageInfo> {
+    if !valid_id(id) {
+        return None;
+    }
+    if let Some(info) = known_info(id) {
+        return with_pids(id, info);
+    }
+    let changes = known_changes();
+    let installed = storage::read_in(fs, storage::path(storage::PACKAGES, &file_name(id)), MODULE_MAX).await;
+    keep_info(changes, id, info_from(id, installed))
 }
 
 /// Stops package `id`'s processes: how many.

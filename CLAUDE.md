@@ -454,7 +454,12 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   the HAL's `wifi::port`), `apps.rs` (package
   resolution: installed, else the image's; the image's when an installed
   framework lacks what they import, `modules_to_run` / `program`; the framework's base and its
-  image, `BaseImage`, `prepare_base` after an install), `out.rs` (console + log ring),
+  image, `BaseImage`, `prepare_base` after an install; what `PackageManager`
+  asks of them kept, `apps::known`, dropped when a package changes; what
+  isn't known read by the storage's task, as a file call, `info_in`),
+  `out.rs` (console + log ring; the console the HAL's buffered one on both
+  boards, `buffer_console`: sent by the UART's interrupt on CPU0, so a line
+  costs its core a copy, not 87 us a byte),
   `sampler.rs` (CPU0 sampled by its MCT local timer: PC and SVC's LR,
   `POST /api/sample?us=N`, `GET /api/samples`; `python tools/samples.py
   --seconds S` runs it and names the samples by function from the ELF).

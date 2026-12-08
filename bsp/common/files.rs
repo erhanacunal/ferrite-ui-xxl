@@ -471,18 +471,39 @@ pub async fn remove_in(fs: &mut Slot, at: String) -> Result<bool, String> {
 
 /// USERDATA's size and what is free of it, in bytes.
 pub fn usage() -> Op<Option<(u64, u64)>> {
-    op(|fs| {
-        work(async move {
-            let s = mounted(fs).ok()?.stats();
-            let block = ext4_rs::BLOCK_SIZE as u64;
-            Some((s.blocks * block, s.free_blocks * block))
-        })
-    })
+    op(|fs| work(async move { usage_in(fs) }))
+}
+
+fn usage_in(fs: &mut Slot) -> Option<(u64, u64)> {
+    let s = mounted(fs).ok()?.stats();
+    let block = ext4_rs::BLOCK_SIZE as u64;
+    Some((s.blocks * block, s.free_blocks * block))
+}
+
+/// `Device`'s facts of the storage (`System::info`'s `storage.*` keys, KiB): USERDATA's
+/// size, what is free, the system's files (WiFi's, the saved firmware). A job of the
+/// storage's: a process's call parks only its thread (`process::is_file`).
+pub async fn info_in(fs: &mut Slot, key: &str) -> Option<String> {
+    match key {
+        "storage.total" => usage_in(fs).map(|u| (u.0 / 1024).to_string()),
+        "storage.free" => usage_in(fs).map(|u| (u.1 / 1024).to_string()),
+        "storage.system" => {
+            let bytes = tree_size_in(fs, SYSTEM_DIR).await + tree_size_in(fs, "ferrite").await;
+            Some((bytes / 1024).to_string())
+        }
+        _ => None,
+    }
+}
+
+/// [`info_in`] waited for (the kernel's VM's calls).
+pub fn info(key: &str) -> Option<String> {
+    let key = String::from(key);
+    op(move |fs| work(async move { info_in(fs, &key).await })).wait()
 }
 
 /// The bytes of the files under `dir`, its directories' too (0 when it
 /// isn't there).
-pub fn tree_size(dir: &str) -> Op<u64> {
+async fn tree_size_in(fs: &mut Slot, dir: &str) -> u64 {
     fn walk(fs: &mut Fs, ino: u32, depth: u32) -> Work<'_, Result<u64, E>> {
         work(async move {
             let mut found = Vec::new();
@@ -505,15 +526,11 @@ pub fn tree_size(dir: &str) -> Op<u64> {
         })
     }
     let at = format!("/{dir}").to_ascii_lowercase();
-    op(move |fs| {
-        work(async move {
-            let Ok(fs) = mounted(fs) else { return 0 };
-            match fs.lookup(&at).await {
-                Ok(Some(ino)) => walk(fs, ino, 0).await.unwrap_or(0),
-                _ => 0,
-            }
-        })
-    })
+    let Ok(fs) = mounted(fs) else { return 0 };
+    match fs.lookup(&at).await {
+        Ok(Some(ino)) => walk(fs, ino, 0).await.unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// The files in `dir`: (name, size). Empty when it isn't there.

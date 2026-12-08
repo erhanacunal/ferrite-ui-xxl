@@ -450,7 +450,8 @@ impl ferrite_vm::Files for BoardFiles {
 
 pub(crate) static FILES: BoardFiles = BoardFiles;
 
-/// Whether `call` is one of the files' (a job of the storage's: [`file_op`]).
+/// Whether `call` is one of the files' (a job of the storage's: [`file_op`]), or asks of the
+/// packages what isn't known yet (`apps::known`: their files read there too).
 pub(crate) fn is_file(call: &ferrite_abi::msg::Call) -> bool {
     use ferrite_abi::msg::Call as C;
     matches!(
@@ -474,7 +475,8 @@ pub(crate) fn is_file(call: &ferrite_abi::msg::Call) -> bool {
             | C::StorageRemove(..)
             | C::StorageRename(..)
             | C::StorageApps
-    )
+    ) || (matches!(call, C::Packages | C::Package(_)) && !crate::apps::known(call))
+        || matches!(call, C::Info(k) if k.starts_with("storage."))
 }
 
 /// A process's file call (permitted: `sys::permit`) as a job of the storage's, its answer's
@@ -494,6 +496,10 @@ async fn serve_file(fs: &mut storage::Slot, call: ferrite_abi::msg::Call) -> fer
     let dir = BoardFiles::dir;
     let at = BoardFiles::at;
     match call {
+        // (what isn't known yet of the packages: read here, not on the asking core)
+        C::Packages => A::Strs(crate::apps::ids_in(fs).await),
+        C::Package(id) => A::Package(crate::apps::info_in(fs, &id).await),
+        C::Info(key) => A::OptStr(storage::info_in(fs, &key).await),
         C::FileRead(app, name) => A::OptBytes(storage::read_in(fs, storage::path(&dir(&app), &name), FILE_MAX).await),
         C::FileWrite(app, name, data) => A::Bool(storage::write_in(fs, &dir(&app), &name, &data).await.is_ok()),
         C::FileDelete(app, name) => {

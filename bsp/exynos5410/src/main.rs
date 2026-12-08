@@ -164,6 +164,10 @@ fn main(_args: BootArgs) -> ! {
     embassy::init();
     // the eMMC's transfers awaited on its interrupt (`files::storage_task`)
     irq::register(exynos_5410_rs::drivers::mmc::IRQ, exynos_5410_rs::drivers::mmc::on_interrupt);
+    // the console buffered: a line printed is copied into the HAL's ring and the UART's
+    // interrupt (CPU0) sends it, instead of the printing core waiting 87 us a byte (a
+    // process's `Debug.Log` held its core ~3 ms); the keys still read polled (`keys_task`)
+    exynos_5410_rs::console::buffer_console();
     let panel = screen::init().inspect_err(|e| say!("display: {e}")).ok();
     if panel.is_some() {
         input::init();
@@ -268,12 +272,7 @@ impl ferrite_vm::System for BoardSystem {
             "memory.heap" => Some((heap::stats().size / 1024).to_string()),
             "memory.used" => Some((heap::stats().used / 1024).to_string()),
             // KiB: USERDATA's size, free, the system's files
-            "storage.total" => storage::usage().wait().map(|u| (u.0 / 1024).to_string()),
-            "storage.free" => storage::usage().wait().map(|u| (u.1 / 1024).to_string()),
-            "storage.system" => {
-                let bytes = storage::tree_size(storage::SYSTEM_DIR).wait() + storage::tree_size("ferrite").wait();
-                Some((bytes / 1024).to_string())
-            }
+            k if k.starts_with("storage.") => storage::info(k),
             _ => net::info(key),
         }
     }

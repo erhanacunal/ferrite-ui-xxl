@@ -153,6 +153,7 @@ pub fn broadcast(what: i32, arg: i32, text: Option<&str>) {
 /// Tells every running process that package `id` was installed
 /// (`removed`: removed).
 pub fn packages_changed(id: &str, removed: bool) {
+    crate::apps::forget(id);
     let pids: Vec<u32> = (list().into_iter())
         .filter(|p| p.running)
         .map(|p| p.pid)
