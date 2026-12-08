@@ -15,29 +15,6 @@ public interface IWork {
     void Run();
 }
 
-// Work done on the looper's thread when another thread has finished
-// something (generic code can't make an Action yet: docs/generics.md).
-public interface IDelivery {
-    void Deliver();
-}
-
-// A delivery posted to the looper.
-class LooperPost {
-    private IDelivery delivery;
-
-    public LooperPost(IDelivery delivery) {
-        this.delivery = delivery;
-    }
-
-    public void Post() {
-        Looper.Post(Go);
-    }
-
-    private void Go() {
-        delivery.Deliver();
-    }
-}
-
 // The time left of a wait of `ms` begun at `start` (Looper.Millis()): -1
 // for one without an end, else 0 or more.
 class Waits {
@@ -250,7 +227,7 @@ public class Handler {
 
 // The result of work given to an Executor (Java's Future, C#'s Task<T>):
 // Get() waits for it; ContinueWith has it delivered on the looper's thread.
-public class Future<T> : IWork, IDelivery {
+public class Future<T> : IWork {
     private Func<T> func;
     private Lock l;
     // 0 waiting, 1 running, 2 done, 3 cancelled
@@ -304,7 +281,7 @@ public class Future<T> : IWork, IDelivery {
             deliver = done != null || failed != null;
         }
         if (deliver) {
-            new LooperPost(this).Post();
+            Looper.Post(Deliver);
         }
     }
 
@@ -340,11 +317,13 @@ public class Future<T> : IWork, IDelivery {
             now = state == 2;
         }
         if (now) {
-            new LooperPost(this).Post();
+            Looper.Post(Deliver);
         }
     }
 
-    public void Deliver() {
+    // on the looper's thread: the result to `done`, or the exception to
+    // `failed`
+    private void Deliver() {
         if (error != null) {
             if (failed != null) {
                 failed(error);

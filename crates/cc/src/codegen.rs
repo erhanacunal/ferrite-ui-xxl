@@ -20,6 +20,9 @@ use ferrite_format::{
 /// The hidden field of a generic class's objects that keeps their type
 /// (the VM's `types::TYPE_FIELD`; docs/generics.md "Types at run time").
 const TYPE_FIELD: &str = "<type>";
+/// With `PARAM_METHOD`: a type argument of a generic method's call not
+/// inferred yet (`Gen::open_m`), never in code.
+const PARAM_OPEN: u8 = 0x40;
 
 use crate::ast::*;
 use crate::{Diag, Pos};
@@ -309,10 +312,10 @@ pub struct Gen<'a> {
     /// synthetic classes made so far (for unique names)
     synth: usize,
     /// a delegate type's multicast class in this module (`+=`), by type
-    multis: HashMap<Ty, usize>,
+    multis: HashMap<(Ty, Option<usize>), usize>,
     /// a method group's class, by (delegate type, method): one per pair, so
     /// `-= obj.M` finds what `+= obj.M` added
-    groups: HashMap<(Ty, usize), usize>,
+    groups: HashMap<(Ty, usize, Option<usize>), usize>,
     /// the target of a `+=` / `-=` being compiled: an event of another
     /// class may be named there
     event_ok: Option<Pos>,
@@ -342,6 +345,8 @@ pub struct Gen<'a> {
     /// constraints are checked after (instantiation, class in scope, where)
     checks: Vec<(usize, Option<usize>, Pos)>,
     declared: bool,
+    /// the method whose code is being made (a lambda's own)
+    in_method: Option<usize>,
 }
 
 pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
@@ -384,6 +389,7 @@ pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
         minsts: HashMap::new(),
         checks: vec![],
         declared: false,
+        in_method: None,
     };
     for u in units {
         let s = g.scopes.len();
@@ -957,14 +963,145 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Does `t` name a method's type parameter?
-    fn mentions_m(&self, t: Ty) -> bool {
+    /// Does `t` name a type argument of a generic method's call still to
+    /// be inferred (`PARAM_OPEN`)?
+    fn mentions_open(&self, t: Ty) -> bool {
         match t {
-            Ty::Param(p, _) => p & PARAM_METHOD != 0,
-            Ty::Inst(i) => self.insts.borrow()[i].1.iter().any(|&a| self.mentions_m(a)),
-            Ty::Array(_) => self.mentions_m(self.elem_of(t).unwrap()),
+            Ty::Param(p, _) => p & PARAM_METHOD != 0 && p & PARAM_OPEN != 0,
+            Ty::Inst(i) => self.insts.borrow()[i].1.iter().any(|&a| self.mentions_open(a)),
+            Ty::Array(_) => self.mentions_open(self.elem_of(t).unwrap()),
             _ => false,
         }
+    }
+
+    /// Generic method `mi`'s parameter type `t` with what `bind` knows
+    /// of its type arguments put in, the others open (`PARAM_OPEN`: not
+    /// the method in scope's own, which may be among those put in).
+    fn open_m(&self, mi: usize, t: Ty, bind: &[Option<Ty>]) -> Ty {
+        let args: Vec<Option<Ty>> = bind
+            .iter()
+            .enumerate()
+            .map(|(j, b)| {
+                b.or(Some(Ty::Param(
+                    PARAM_METHOD | PARAM_OPEN | j as u8,
+                    self.methods[mi].tparams[j].is_ref,
+                )))
+            })
+            .collect();
+        self.subst_m(t, &args)
+    }
+
+    // --- the type parameters in scope, for synthetic classes ---
+    //
+    // A lambda, a method group, a multicast delegate or a lambda's
+    // environment made in generic code is a generic class whose type
+    // parameters are those in scope: the class's, then the method's. Its
+    // own code sees them all as the class's (`lift`), its context its
+    // object's type (`Fx::ctx_obj`).
+
+    /// The type parameters in scope: the class's, then the method's (as
+    /// a synthetic class's, `lift`ed).
+    fn scope_tparams(&self) -> Vec<TParam> {
+        let mut out = self.cur.map_or(vec![], |c| self.classes[c].tparams.clone());
+        for p in &self.mparams {
+            let mut p = p.clone();
+            p.bounds = p.bounds.iter().map(|&b| self.lift(b)).collect();
+            out.push(p);
+        }
+        out
+    }
+
+    /// The type parameters in scope as types, in the code's own terms.
+    fn scope_args(&self) -> Vec<Ty> {
+        let class = self
+            .cur
+            .map_or(vec![], |c| (0..self.classes[c].tparams.len()).map(|k| self.param_of(c, k)).collect());
+        let method = self
+            .mparams
+            .iter()
+            .enumerate()
+            .map(|(j, p)| Ty::Param(PARAM_METHOD | j as u8, p.is_ref));
+        class.into_iter().chain(method).collect()
+    }
+
+    /// The number of the class's type parameters in scope.
+    fn scope_class_params(&self) -> usize {
+        self.cur.map_or(0, |c| self.classes[c].tparams.len())
+    }
+
+    /// `t` (the code's own terms) as a synthetic class made here sees it:
+    /// the method's type parameters after the class's.
+    fn lift(&self, t: Ty) -> Ty {
+        if self.mparams.is_empty() {
+            return t;
+        }
+        let n = self.scope_class_params();
+        let args: Vec<Option<Ty>> = self
+            .mparams
+            .iter()
+            .enumerate()
+            .map(|(j, p)| Some(Ty::Param((n + j) as u8, p.is_ref)))
+            .collect();
+        self.subst_m(t, &args)
+    }
+
+    /// `lift`'s inverse: `t` as a synthetic class made here saw it, in the
+    /// code's own terms.
+    fn unlift(&self, t: Ty) -> Ty {
+        let n = self.scope_class_params();
+        match t {
+            Ty::Param(p, r) if p & PARAM_METHOD == 0 && p as usize >= n => {
+                Ty::Param(PARAM_METHOD | (p - n as u8), r)
+            }
+            Ty::Inst(i) => {
+                let (g, a) = self.insts.borrow()[i].clone();
+                let a = a.iter().map(|&x| self.unlift(x)).collect();
+                self.inst_of(g, a)
+            }
+            Ty::Array(_) => {
+                let e = self.elem_of(t).unwrap();
+                self.array_of(self.unlift(e))
+            }
+            t => t,
+        }
+    }
+
+    /// Synthetic class `c` made in this scope, as a type in the code's
+    /// own terms.
+    fn synth_ty(&self, c: usize) -> Ty {
+        if self.classes[c].tparams.is_empty() {
+            Ty::Class(c)
+        } else {
+            self.inst_of(c, self.scope_args())
+        }
+    }
+
+    /// Field `name` of synthetic class `c` made in this scope (through
+    /// its instantiation when it is generic).
+    fn synth_field(&mut self, c: usize, name: &str) -> R<u16> {
+        if self.classes[c].tparams.is_empty() {
+            return self.field_ref(c, name);
+        }
+        let t = self.synth_ty(c);
+        let cls = self.class_ref(t);
+        self.field_ref_in(cls, name)
+    }
+
+    /// Into synthetic class `c`'s code: its type parameters in scope.
+    fn enter_synth(&mut self, c: usize) -> (Option<usize>, Vec<TParam>) {
+        let saved = (self.cur, std::mem::take(&mut self.mparams));
+        self.cur = Some(c);
+        saved
+    }
+
+    fn leave_synth(&mut self, saved: (Option<usize>, Vec<TParam>)) {
+        (self.cur, self.mparams) = saved;
+    }
+
+    /// What a synthetic class made here is shared by (`groups`,
+    /// `multis`): in generic code, its method.
+    fn synth_key(&self) -> Option<usize> {
+        if self.scope_tparams().is_empty() { None } else { self.in_method }
     }
 
     /// What a parameter of type `p` (in a generic method's own
@@ -1442,6 +1579,17 @@ impl<'a> Gen<'a> {
     /// The code's type context (its class's type arguments, its method's)
     /// in a register; None outside generic code.
     fn ctx_val(&mut self, fx: &mut Fx, pos: Pos) -> R<Option<Val>> {
+        if let Some((o, c)) = fx.ctx_obj {
+            if self.classes[c].tparams.is_empty() {
+                return Ok(None);
+            }
+            // the object's type as an instance of its synthetic class
+            let r = fx.temp(false, pos)?;
+            fx.emit(&[op::TYPEOF, r, o]);
+            let g = self.class_operand(c, pos)?;
+            fx.emit_rrf(op::VIEW, r, r, g);
+            return Ok(Some(Val::temp(Ty::Int, r)));
+        }
         let cls = if self.classes[fx.class].tparams.is_empty() {
             None
         } else if fx.is_static {
@@ -3330,8 +3478,10 @@ impl<'a> Gen<'a> {
         self.scope = scope;
         self.cur = Some(class);
         self.mparams = self.methods[mi].tparams.clone();
+        self.in_method = Some(mi);
         let r = self.method_code(mi, def_base, decl, k);
         self.mparams = vec![];
+        self.in_method = None;
         r
     }
 
@@ -3688,19 +3838,20 @@ impl<'a> Gen<'a> {
             ));
             return Ok(());
         }
-        self.no_lambdas(fx.class, pos)?;
         let (env, class) = match fx.scopes.last().unwrap().env {
             Some(e) => e,
             None => {
                 let c = self.synthetic_class("env", fx.class, None);
                 let r = fx.alloc(true, pos)?;
-                self.emit_new(fx, r, Ty::Class(c), pos)?;
+                let t = self.synth_ty(c);
+                self.emit_new(fx, r, t, pos)?;
                 fx.scopes.last_mut().unwrap().env = Some((r, c));
                 (r, c)
             }
         };
-        self.add_field(class, name, ty);
-        let slot = self.field_ref(class, name)?;
+        let lifted = self.lift(ty);
+        self.add_field(class, name, lifted);
+        let slot = self.synth_field(class, name)?;
         fx.emit_rrf(op::PUTF, reg, env, slot);
         fx.free(reg);
         fx.scopes.last_mut().unwrap().locals.push((
@@ -3735,11 +3886,22 @@ impl<'a> Gen<'a> {
             is_delegate: false,
             lib: None,
             consts: HashMap::new(),
-            tparams: vec![],
+            tparams: self.scope_tparams(),
             base_ty: None,
             iface_tys: vec![],
         });
         self.own_classes.push(id);
+        // generic (made in generic code): its objects keep their type,
+        // which its code's context is
+        if !self.classes[id].tparams.is_empty() && !self.has_type_field(id) {
+            self.classes[id].fields.push(FieldInfo {
+                name: TYPE_FIELD.to_string(),
+                ty: Ty::Int,
+                owner: id,
+                private: true,
+                event: false,
+            });
+        }
         id
     }
 
@@ -5282,24 +5444,6 @@ impl<'a> Gen<'a> {
         Ok(Val::temp(Ty::Int, r))
     }
 
-    /// Lambdas and method groups (and what they capture) aren't made in
-    /// or of a generic class yet (docs/generics.md, step 3).
-    fn no_lambdas(&self, c: usize, pos: Pos) -> R<()> {
-        if !self.mparams.is_empty() {
-            return Err(Diag::new(pos, "not yet: a lambda or a method group in a generic method"));
-        }
-        if self.classes[c].tparams.is_empty() {
-            return Ok(());
-        }
-        Err(Diag::new(
-            pos,
-            format!(
-                "not yet: a lambda or a method group in or of generic class `{}`",
-                self.classes[c].name
-            ),
-        ))
-    }
-
     /// Class `c` named alone (`C.M()`): not a generic one.
     fn no_args(&self, c: usize, pos: Pos) -> R<()> {
         let n = self.classes[c].tparams.len();
@@ -5488,13 +5632,13 @@ impl<'a> Gen<'a> {
                     *v = fx.copy_to_temp(*v, a.pos)?;
                 }
             }
-            let open = self.subst_m(params[k], &bind);
-            if matches!(a.kind, ExprKind::Lambda(_)) && self.mentions_m(open) {
+            let open = self.open_m(mi, params[k], &bind);
+            if matches!(a.kind, ExprKind::Lambda(_)) && self.mentions_open(open) {
                 vals.push(None);
                 later.push(k);
                 continue;
             }
-            let v = if self.mentions_m(open) {
+            let v = if self.mentions_open(open) {
                 self.expr(fx, a)?
             } else {
                 let v = self.expr_as(fx, a, open)?;
@@ -5507,7 +5651,7 @@ impl<'a> Gen<'a> {
             let ExprKind::Lambda(l) = &given[k].kind else {
                 unreachable!()
             };
-            let open = self.subst_m(params[k], &bind);
+            let open = self.open_m(mi, params[k], &bind);
             let Some(d) = self.delegate_of(open) else {
                 return Err(Diag::new(
                     given[k].pos,
@@ -6047,7 +6191,8 @@ impl<'a> Gen<'a> {
                         } else {
                             Some(Val::fixed(self.this_ty(fx.class), fx.this_reg))
                         };
-                        return self.method_group(fx, want, m, target, e.pos);
+                        let recv = self.this_ty(fx.class);
+                        return self.method_group(fx, want, m, Some(recv), target, e.pos);
                     }
                 }
                 ExprKind::Field(obj, n) if !matches!(obj.kind, ExprKind::Base) => {
@@ -6056,11 +6201,16 @@ impl<'a> Gen<'a> {
                             .lookup_method(c, n)
                             .filter(|&m| self.methods[m].is_static)
                         {
-                            return self.method_group(fx, want, m, None, e.pos);
+                            self.no_args(c, e.pos)?;
+                            return self.method_group(fx, want, m, None, None, e.pos);
                         }
                     } else {
                         let o = self.expr(fx, obj)?;
-                        if let Ty::Class(c) = o.ty
+                        let oc = match o.ty {
+                            Ty::Class(_) | Ty::Inst(_) | Ty::Param(..) => self.classes_of(o.ty).first().copied(),
+                            _ => None,
+                        };
+                        if let Some(c) = oc
                             && !self.has_field(c, n)
                             && self.property(c, n).is_none()
                             && let Some(m) = self.lookup_method(c, n)
@@ -6071,7 +6221,7 @@ impl<'a> Gen<'a> {
                                     format!("`{n}` is static: use `{}.{n}`", self.classes[c].name),
                                 ));
                             }
-                            return self.method_group(fx, want, m, Some(o), e.pos);
+                            return self.method_group(fx, want, m, Some(o.ty), Some(o), e.pos);
                         }
                         let v = self.field_read(fx, o, n, e.pos)?;
                         return self.coerce(fx, v, want, e.pos);
@@ -6111,18 +6261,17 @@ impl<'a> Gen<'a> {
     /// A lambda as a delegate `d`: a class deriving from `d` whose `Invoke`
     /// is the body, holding `this` and the environments in scope.
     fn lambda(&mut self, fx: &mut Fx, lam: &Lambda, dt: Ty, d: usize, pos: Pos) -> R<Val> {
-        self.no_lambdas(fx.class, pos)?;
         let inv = self.invoke_of(d);
         let inv = self.through(inv, dt);
         let (pt, rt) = (self.methods[inv].params.clone(), self.methods[inv].ret);
-        if pt.iter().any(|&t| self.mentions_m(t)) {
+        if pt.iter().any(|&t| self.mentions_open(t)) {
             return Err(Diag::new(
                 pos,
                 "the lambda's parameters' types can't be told here: write the type arguments",
             ));
         }
         // a generic method's call infers it from an expression body
-        let infer = self.mentions_m(rt);
+        let infer = self.mentions_open(rt);
         if infer && !matches!(lam.body, LambdaBody::Expr(_)) {
             return Err(Diag::new(
                 pos,
@@ -6152,38 +6301,43 @@ impl<'a> Gen<'a> {
         }
         let lc = self.synthetic_class("lambda", fx.class, Some(d));
         if !fx.is_static {
-            self.add_field(lc, "this", Ty::Class(fx.class));
+            let this = self.this_ty(fx.class);
+            self.add_field(lc, "this", this);
         }
         let envs: Vec<(u8, usize)> = fx.scopes.iter().filter_map(|s| s.env).collect();
         for (k, &(_, ec)) in envs.iter().enumerate() {
-            self.add_field(lc, &format!("env{k}"), Ty::Class(ec));
+            let t = self.lift(self.synth_ty(ec));
+            self.add_field(lc, &format!("env{k}"), t);
         }
-        let mi = self.synthetic_invoke(lc, &pt, rt, pos);
+        let (lpt, lrt): (Vec<Ty>, Ty) = (pt.iter().map(|&t| self.lift(t)).collect(), self.lift(rt));
+        let mi = self.synthetic_invoke(lc, &lpt, lrt, pos);
         let def = self.lambda_method(fx, lc, mi, lam, infer, pos)?;
         self.pending.insert(mi, def);
         // the delegate type, its result now known
         let dt = if infer {
-            let got = self.methods[mi].ret;
+            let got = self.unlift(self.methods[mi].ret);
             let mut bind = vec![None; PARAM_METHOD as usize];
             self.unify(rt, got, &mut bind, "the lambda", pos)?;
             let t = self.subst_m(dt, &bind);
-            if self.mentions_m(t) {
+            if self.mentions_open(t) {
                 return Err(Diag::new(pos, "the lambda's result type can't be told: write the type arguments"));
             }
             t
         } else {
             dt
         };
-        self.set_base(lc, dt);
+        let base = self.lift(dt);
+        self.set_base(lc, base);
         // the object
         let r = fx.temp(true, pos)?;
-        self.emit_new(fx, r, Ty::Class(lc), pos)?;
+        let t = self.synth_ty(lc);
+        self.emit_new(fx, r, t, pos)?;
         if !fx.is_static {
-            let f = self.field_ref(lc, "this")?;
+            let f = self.synth_field(lc, "this")?;
             fx.emit_rrf(op::PUTF, fx.this_reg, r, f);
         }
         for (k, &(reg, _)) in envs.iter().enumerate() {
-            let f = self.field_ref(lc, &format!("env{k}"))?;
+            let f = self.synth_field(lc, &format!("env{k}"))?;
             fx.emit_rrf(op::PUTF, reg, r, f);
         }
         Ok(Val::temp(dt, r))
@@ -6246,16 +6400,51 @@ impl<'a> Gen<'a> {
         infer: bool,
         pos: Pos,
     ) -> R<MethodDef> {
+        // the outer code's types as the lambda's class sees them
+        let lifted: Vec<Vec<(String, Ty)>> = outer
+            .scopes
+            .iter()
+            .filter(|f| f.env.is_some())
+            .map(|f| {
+                f.locals
+                    .iter()
+                    .filter(|(_, l)| l.field.is_some())
+                    .map(|(n, l)| (n.clone(), self.lift(l.ty)))
+                    .collect()
+            })
+            .collect();
+        let saved = self.enter_synth(lc);
+        let in_method = self.in_method.replace(mi);
+        let r = self.lambda_code(outer, lc, mi, lam, infer, lifted, pos);
+        self.in_method = in_method;
+        self.leave_synth(saved);
+        r
+    }
+
+    /// `lambda_method`'s code, the lambda class's type parameters in
+    /// scope.
+    #[allow(clippy::too_many_arguments)]
+    fn lambda_code(
+        &mut self,
+        outer: &Fx,
+        lc: usize,
+        mi: usize,
+        lam: &Lambda,
+        infer: bool,
+        lifted: Vec<Vec<(String, Ty)>>,
+        pos: Pos,
+    ) -> R<MethodDef> {
         let (pt, rt) = (self.methods[mi].params.clone(), self.methods[mi].ret);
         let mut fx = Fx::new(outer.class, outer.is_static, rt);
         fx.alloc(true, pos)?; // r0: the lambda object
+        fx.ctx_obj = Some((0, lc));
         let regs: Vec<u8> = pt
             .iter()
             .map(|t| fx.alloc(t.rk(), pos))
             .collect::<R<_>>()?;
         if !outer.is_static {
             let r = fx.alloc(true, pos)?;
-            let f = self.field_ref(lc, "this")?;
+            let f = self.synth_field(lc, "this")?;
             fx.emit_rrf(op::GETF, r, 0, f);
             fx.this_reg = r;
         }
@@ -6263,15 +6452,21 @@ impl<'a> Gen<'a> {
         for frame in &outer.scopes {
             let Some((_, ec)) = frame.env else { continue };
             let r = fx.alloc(true, pos)?;
-            let f = self.field_ref(lc, &format!("env{k}"))?;
+            let f = self.synth_field(lc, &format!("env{k}"))?;
             fx.emit_rrf(op::GETF, r, 0, f);
+            let mut locals = vec![];
+            for (n, ty) in &lifted[k] {
+                let slot = self.synth_field(ec, n)?;
+                locals.push((
+                    n.clone(),
+                    Local {
+                        reg: r,
+                        ty: *ty,
+                        field: Some(slot),
+                    },
+                ));
+            }
             k += 1;
-            let locals = frame
-                .locals
-                .iter()
-                .filter(|(_, l)| l.field.is_some())
-                .map(|(n, l)| (n.clone(), Local { reg: r, ..*l }))
-                .collect();
             fx.scopes.push(ScopeFrame {
                 locals,
                 env: Some((r, ec)),
@@ -6319,28 +6514,45 @@ impl<'a> Gen<'a> {
         self.finish(fx, def_base)
     }
 
-    /// Method `m` as a delegate `d` (`obj.M`, `M`, `Class.M`): a class
-    /// deriving from `d` whose `Invoke` calls `m` on the stored target.
+    /// Method `raw` (as declared; `recv`: the type it is a member of, for
+    /// a generic class's) as a delegate `dt` (`obj.M`, `M`, `Class.M`): a
+    /// class deriving from it whose `Invoke` calls the method on the
+    /// stored target. A generic method's type arguments are the
+    /// delegate's.
     fn method_group(
         &mut self,
         fx: &mut Fx,
         dt: Ty,
-        m: usize,
+        raw: usize,
+        recv: Option<Ty>,
         target: Option<Val>,
         pos: Pos,
     ) -> R<Val> {
-        self.no_lambdas(fx.class, pos)?;
-        self.no_lambdas(self.methods[m].class, pos)?;
-        if !self.methods[m].tparams.is_empty() {
-            return Err(Diag::new(
-                pos,
-                format!("not yet: generic method `{}` as a delegate (wrap it in a lambda)", self.methods[m].name),
-            ));
-        }
         let d = self.delegate_of(dt).unwrap();
         let inv = self.invoke_of(d);
         let inv = self.through(inv, dt);
         let (pt, rt) = (self.methods[inv].params.clone(), self.methods[inv].ret);
+        let mut m = recv.map_or(raw, |t| self.through(raw, t));
+        let mut targs = None;
+        if !self.methods[m].tparams.is_empty() {
+            let name = self.methods[m].name.clone();
+            let mut bind = vec![None; self.methods[m].tparams.len()];
+            if self.methods[m].params.len() == pt.len() {
+                for (&p, &a) in self.methods[m].params.clone().iter().zip(&pt) {
+                    self.unify(p, a, &mut bind, &name, pos)?;
+                }
+                let r = self.methods[m].ret;
+                self.unify(r, rt, &mut bind, &name, pos)?;
+            }
+            let Some(args) = bind.into_iter().collect::<Option<Vec<Ty>>>() else {
+                return Err(Diag::new(
+                    pos,
+                    format!("`{name}`'s type arguments can't be told from the delegate `{}`", self.ty_name(dt)),
+                ));
+            };
+            m = self.instantiate(m, args.clone(), pos)?;
+            targs = Some(args);
+        }
         if self.methods[m].params != pt || self.methods[m].ret != rt {
             return Err(Diag::new(
                 pos,
@@ -6350,47 +6562,92 @@ impl<'a> Gen<'a> {
                 ),
             ));
         }
-        let lc = match self.groups.get(&(dt, m)) {
+        let key = (dt, m, self.synth_key());
+        let lc = match self.groups.get(&key) {
             Some(&lc) => lc,
             None => {
-                let lc = self.group_class(fx, dt, inv, m, pos)?;
-                self.groups.insert((dt, m), lc);
+                let lc = self.group_class(fx, dt, raw, recv, targs, pos)?;
+                self.groups.insert(key, lc);
                 lc
             }
         };
         let r = fx.temp(true, pos)?;
-        self.emit_new(fx, r, Ty::Class(lc), pos)?;
+        let t = self.synth_ty(lc);
+        self.emit_new(fx, r, t, pos)?;
         if let Some(t) = target {
-            let f = self.field_ref(lc, "target")?;
+            let f = self.synth_field(lc, "target")?;
             fx.emit_rrf(op::PUTF, t.reg, r, f);
             fx.release(t);
         }
         Ok(Val::temp(dt, r))
     }
 
-    /// The class of method group `m` as a delegate `d`: its `Invoke` calls
-    /// `m` on the stored target (an instance method's), its `Matches` is
-    /// true for another of the same class and target.
-    fn group_class(&mut self, fx: &Fx, dt: Ty, inv: usize, m: usize, pos: Pos) -> R<usize> {
+    /// The class of method group `raw` (`method_group`) as a delegate
+    /// `dt`: its `Invoke` calls the method on the stored target (an
+    /// instance method's), its `Matches` is true for another of the same
+    /// class (and type) and target.
+    fn group_class(
+        &mut self,
+        fx: &Fx,
+        dt: Ty,
+        raw: usize,
+        recv: Option<Ty>,
+        targs: Option<Vec<Ty>>,
+        pos: Pos,
+    ) -> R<usize> {
         let d = self.delegate_of(dt).unwrap();
-        let (pt, rt) = (self.methods[inv].params.clone(), self.methods[inv].ret);
         let lc = self.synthetic_class("method", fx.class, Some(d));
+        // the delegate, the method and its target as the class sees them
+        let base = self.lift(dt);
+        let recv = recv.map(|t| self.lift(t));
+        let targs: Option<Vec<Ty>> = targs.map(|a| a.iter().map(|&t| self.lift(t)).collect());
+        let has_target = !self.methods[raw].is_static;
+        let saved = self.enter_synth(lc);
+        let r = self.group_code(fx, lc, base, raw, recv, targs, has_target, pos);
+        self.leave_synth(saved);
+        r?;
+        Ok(lc)
+    }
+
+    /// `group_class`'s methods, its type parameters in scope.
+    #[allow(clippy::too_many_arguments)]
+    fn group_code(
+        &mut self,
+        fx: &Fx,
+        lc: usize,
+        dt: Ty,
+        raw: usize,
+        recv: Option<Ty>,
+        targs: Option<Vec<Ty>>,
+        has_target: bool,
+        pos: Pos,
+    ) -> R<()> {
         self.set_base(lc, dt);
-        let has_target = !self.methods[m].is_static;
-        if has_target {
-            self.add_field(lc, "target", Ty::Class(self.methods[m].class));
+        let d = self.delegate_of(dt).unwrap();
+        let inv = self.invoke_of(d);
+        let inv = self.through(inv, dt);
+        let (pt, rt) = (self.methods[inv].params.clone(), self.methods[inv].ret);
+        let mut m = recv.map_or(raw, |t| self.through(raw, t));
+        if let Some(a) = targs {
+            m = self.instantiate(m, a, pos)?;
         }
+        if has_target {
+            let t = recv.unwrap_or(Ty::Class(self.methods[raw].class));
+            self.add_field(lc, "target", t);
+        }
+        let generic = !self.classes[lc].tparams.is_empty();
         let mi = self.synthetic_invoke(lc, &pt, rt, pos);
         let def_base = self.method_header(mi);
         let mut ix = Fx::new(fx.class, true, rt);
         ix.alloc(true, pos)?;
+        ix.ctx_obj = Some((0, lc));
         let regs: Vec<u8> = pt
             .iter()
             .map(|t| ix.alloc(t.rk(), pos))
             .collect::<R<_>>()?;
         let recv = if has_target {
             let r = ix.alloc(true, pos)?;
-            let f = self.field_ref(lc, "target")?;
+            let f = self.synth_field(lc, "target")?;
             ix.emit_rrf(op::GETF, r, 0, f);
             Some(r)
         } else {
@@ -6404,7 +6661,8 @@ impl<'a> Gen<'a> {
         }
         let def = self.finish(ix, def_base)?;
         self.pending.insert(mi, def);
-        // Matches(other): `other is lc && other.target == target`
+        // Matches(other): `other is lc && other.target == target` (a
+        // generic one: of the same type, instantiation and all)
         if let Some(&base) = self.by_name.get(DELEGATE) {
             let mi = self.synthetic_method(lc, "Matches", &[Ty::Class(base)], Ty::Bool, pos);
             let def_base = self.method_header(mi);
@@ -6412,13 +6670,20 @@ impl<'a> Gen<'a> {
             ix.alloc(true, pos)?; // r0: this
             let other = ix.alloc(true, pos)?;
             let r = ix.alloc(false, pos)?;
-            let cop = self.class_operand(lc, pos)?;
-            ix.emit_rrc(op::IS, r, other, cop);
+            if generic {
+                let t = ix.alloc(false, pos)?;
+                ix.emit(&[op::TYPEOF, r, 0]);
+                ix.emit(&[op::TYPEOF, t, other]);
+                ix.emit(&[op::EQ, r, r, t]);
+            } else {
+                let cop = self.class_operand(lc, pos)?;
+                ix.emit_rrc(op::IS, r, other, cop);
+            }
             if has_target {
                 let no = ix.label();
                 ix.jump(op::JZ, Some(r), no);
                 let (a, b) = (ix.alloc(true, pos)?, ix.alloc(true, pos)?);
-                let f = self.field_ref(lc, "target")?;
+                let f = self.synth_field(lc, "target")?;
                 ix.emit_rrf(op::GETF, a, 0, f);
                 ix.emit_rrf(op::GETF, b, other, f);
                 ix.emit(&[op::EQ, r, a, b]);
@@ -6428,17 +6693,17 @@ impl<'a> Gen<'a> {
             let def = self.finish(ix, def_base)?;
             self.pending.insert(mi, def);
         }
-        Ok(lc)
+        Ok(())
     }
 
     /// This module's multicast class of delegate type `d`: its `Invoke`
     /// calls each of the invocation list (`Ferrite.Delegate`'s `list`) in
     /// order, the last one's result its own.
     fn multi_class(&mut self, fx: &Fx, dt: Ty, pos: Pos) -> R<usize> {
-        if let Some(&mc) = self.multis.get(&dt) {
+        let key = (dt, self.synth_key());
+        if let Some(&mc) = self.multis.get(&key) {
             return Ok(mc);
         }
-        self.no_lambdas(fx.class, pos)?;
         let d = self.delegate_of(dt).unwrap();
         let Some(&base) = self.by_name.get(DELEGATE) else {
             return Err(Diag::new(
@@ -6446,16 +6711,28 @@ impl<'a> Gen<'a> {
                 format!("`+=` / `-=` on a delegate need `{DELEGATE}`"),
             ));
         };
+        let mc = self.synthetic_class("multi", fx.class, Some(d));
+        self.multis.insert(key, mc);
+        let lifted = self.lift(dt);
+        let saved = self.enter_synth(mc);
+        let r = self.multi_code(fx, mc, lifted, base, pos);
+        self.leave_synth(saved);
+        r?;
+        Ok(mc)
+    }
+
+    /// `multi_class`'s `Invoke`, its type parameters in scope.
+    fn multi_code(&mut self, fx: &Fx, mc: usize, dt: Ty, base: usize, pos: Pos) -> R<()> {
+        let d = self.delegate_of(dt).unwrap();
+        self.set_base(mc, dt);
         let inv = self.invoke_of(d);
         let inv = self.through(inv, dt);
         let (pt, rt) = (self.methods[inv].params.clone(), self.methods[inv].ret);
-        let mc = self.synthetic_class("multi", fx.class, Some(d));
-        self.set_base(mc, dt);
-        self.multis.insert(dt, mc);
         let mi = self.synthetic_invoke(mc, &pt, rt, pos);
         let def_base = self.method_header(mi);
         let mut ix = Fx::new(fx.class, true, rt);
         ix.alloc(true, pos)?; // r0: this
+        ix.ctx_obj = Some((0, mc));
         let regs: Vec<u8> = pt
             .iter()
             .map(|t| ix.alloc(t.rk(), pos))
@@ -6487,7 +6764,7 @@ impl<'a> Gen<'a> {
         }
         let def = self.finish(ix, def_base)?;
         self.pending.insert(mi, def);
-        Ok(mc)
+        Ok(())
     }
 
     /// `cur += v` (`add`) / `cur -= v` on delegates of type `d`:
@@ -6500,7 +6777,8 @@ impl<'a> Gen<'a> {
             .lookup_method(base, name)
             .ok_or_else(|| Diag::new(pos, format!("`{DELEGATE}` has no `{name}`")))?;
         let multi = fx.temp(true, pos)?;
-        self.emit_new(fx, multi, Ty::Class(mc), pos)?;
+        let t = self.synth_ty(mc);
+        self.emit_new(fx, multi, t, pos)?;
         let vals = [cur, v, Val::temp(Ty::Class(base), multi)];
         let r = self.call_with(fx, op::CALL, m, &vals, pos)?;
         Ok(Val { ty: dt, ..r })
@@ -7232,6 +7510,10 @@ struct Fx {
     /// parameter, its class's type arguments; a generic method: its own's
     class_ctx: Option<u8>,
     margs: Option<u8>,
+    /// a synthetic class's code (a lambda's, a method group's): its
+    /// context is its object's type (register, class), every type
+    /// parameter in scope one of its class's
+    ctx_obj: Option<(u8, usize)>,
     /// the register holding `this`
     this_reg: u8,
     /// where the `?.` chains being compiled go when an object is null,
@@ -7262,6 +7544,7 @@ impl Fx {
             null_exits: vec![],
             class_ctx: None,
             margs: None,
+            ctx_obj: None,
         }
     }
 

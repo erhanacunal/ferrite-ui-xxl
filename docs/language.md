@@ -724,8 +724,12 @@ Func<int, int> sq = x => x * x;
   module, `Func` when written or shown): `Action`, `Action<T>` and
   `Action<A, B>` are three classes, and a name with type arguments finds
   the one with as many.
-- **Not yet:** a lambda or method group in a generic class or method (its
-  class would be generic too), a generic method as a method group.
+- **Lambdas and method groups in generic code**, as anywhere: they
+  capture `this`, locals and parameters whose types are type parameters
+  (`k => v`, `() => default(T)`, `o => o is T`), nest, and are made
+  with the code's type arguments; `+=` / `-=` too. A generic method as
+  a method group takes its type arguments from the delegate
+  (`Func<int, int> f = Util.Id;`).
 
 ---
 
@@ -1128,6 +1132,6 @@ What reads like C# but isn't quite:
 
 ## 19. Not yet
 
-- Lambdas in generic code, generic virtual methods, variance (docs/generics.md); a stack trace in an exception; `when` filters, `using`.
+- Generic virtual methods, variance (docs/generics.md); a stack trace in an exception; `when` filters, `using`.
 - Several compile errors per run, and warnings.
 - Permissions granted by the user at install, not just declared.

@@ -992,10 +992,18 @@ impl Program {
         )
     }
 
-    /// Same parameter and return kinds (and array dimensions)?
+    /// Same parameter and return kinds (and array dimensions)? An array is
+    /// a reference like any other: a type argument that is one
+    /// (`IF<T, T[]>`) reaches the base's signature as a reference, its
+    /// shape's, while an override says `T[]` (arrays are erased; their
+    /// instructions check the object at use).
     fn same_signature(&self, a: u32, b: u32) -> bool {
         let (a, b) = (&self.methods[a as usize], &self.methods[b as usize]);
-        let same = |x: &TypeRef, y: &TypeRef| x.kind == y.kind && x.dims == y.dims;
+        let erased = |t: &TypeRef| if t.dims > 0 { (Kind::Ref, 0) } else { (t.kind, 0) };
+        let same = |x: &TypeRef, y: &TypeRef| {
+            (x.kind == y.kind && x.dims == y.dims)
+                || (x.dims != y.dims && erased(x) == erased(y))
+        };
         same(&a.ret, &b.ret)
             && a.params.len() == b.params.len()
             && a.params.iter().zip(&b.params).all(|(x, y)| same(x, y))

@@ -307,8 +307,6 @@ A design of its own once generics are in.
 ## Open
 
 - Generic virtual methods; variance (`IEnumerable<out T>`).
-- Lambdas and method groups in generic code (their classes would carry
-  the context: a field of it, as the captured `this`).
 - `$"{t}"` on a `T`: a `ToString` by shape (as `hash`), or a constraint.
 
 ## Progress
@@ -413,3 +411,29 @@ A design of its own once generics are in.
   (`ViewGroup`'s children, `Delegate`'s list) stay arrays: their loops
   read elements, which a `List` would make calls until its indexer is
   inlined.
+- 2026-12-08: lambdas and method groups in generic code. What the
+  compiler makes for them (a lambda's class, a method group's, a
+  multicast delegate's, a lambda's environment) is, in generic code, a
+  generic class whose type parameters are those in scope: the class's,
+  then the method's (`Gen::scope_tparams`); made with `newt` in the
+  code's context (`synth_ty`: `Box<lambda3><T, M0>` in `Box<T>.F<M>`),
+  its fields reached through that instantiation (`synth_field`). Its own
+  code sees the method's parameters as its class's, after the class's
+  (`lift`: `M0` is `T1` there; `unlift` back for an inferred result),
+  compiled with that class's parameters in scope (`enter_synth`), its
+  context its object's type (`Fx::ctx_obj`: `typeof r0`, `view` as its
+  class) rather than `this`'s or hidden parameters. All of a method's
+  share the one list, so nested lambdas and environments line up. A
+  method group of a generic class's method goes through its receiver's
+  instantiation; a generic method as a method group takes its type
+  arguments from the delegate (`Fn<int, int> f = Util.Id;`); a generic
+  group's `Matches` compares types (`typeof`), not classes. Inference
+  in generic code: a call's type arguments not yet inferred are
+  `PARAM_OPEN` (`open_m`), apart from the method's own in scope, so a
+  lambda whose parameters are the caller's `T` is compiled at once and
+  one for an open argument waits as before. The loader's override check
+  takes an array as a reference: a type argument that is one
+  (`IF<T, T[]>`) reached the base's signature as a reference, its shape,
+  while the override said `T[]` (`SignatureMismatch`, without lambdas
+  too). `Future<T>.ContinueWith` posts its own `Deliver` now
+  (`IDelivery` gone). Lang test `lambdas_in_generic_code`.

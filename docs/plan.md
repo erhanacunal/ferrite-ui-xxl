@@ -2819,7 +2819,9 @@ phone follows once the tablet runs it (step 9).
    context, the VM's `types.rs`), measured (step 5, `examples/genbench`:
    a `List<T>` costs what the same class by hand does; docs/generics.md,
    Progress), which found compiled code running a method with a loop
-   inside an `if` in `step` (docs/aot.md, 2026-12-07).
+   inside an `if` in `step` (docs/aot.md, 2026-12-07); lambdas and method groups
+   in generic code (2026-12-08: their classes generic over the type
+   parameters in scope).
 5. Threads in the language: designed (docs/threads.md, 2026-12-07):
    green threads the VM schedules on the process's core (M:1), then
    blocking calls off it (Phase 1.5), several cores only if needed

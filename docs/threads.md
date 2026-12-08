@@ -158,12 +158,11 @@ Phase 1, green threads:
    keeps no thread, so the app ends as without it; `Execute`, `Submit`,
    `Shutdown`, `AwaitIdle`) and `Future<T>` (`Get(ms)`: the work's
    exception as an `ExecutionException`, `TimeoutException`; `Cancel`;
-   `ContinueWith` on the looper, through `IDelivery`: generic code can't
-   make an `Action` yet), `CountDownLatch`, `Semaphore`,
-   `BlockingQueue<T>`. Lang tests `threads_handlers`,
+   `ContinueWith` on the looper: its own `Deliver` posted, a method
+   group in generic code since 2026-12-08), `CountDownLatch`,
+   `Semaphore`, `BlockingQueue<T>`. Lang tests `threads_handlers`,
    `threads_executors_and_friends`. Not yet: `async` / `await` (C#'s
-   state machine in the compiler, no threads needed), a `Task.Run` with
-   lambdas in generic code (docs/generics.md).
+   state machine in the compiler, no threads needed).
 10. **Done.** An example (`examples/threads`: workers computing beside
     the looper's ticks) and a golden test, `worker` (`examples/worker`:
     the primes counted on a thread, then on an isolate, the busy bar and

@@ -8101,10 +8101,6 @@ mod generics {
         assert!(in_g("T v; bool F() { return v is Program; }").contains("not an object"));
         assert!(in_g("T v; int F(int x) { return v == x ? 1 : 0; }").contains("can't apply"));
         assert!(in_g("extern void F(T x);").contains("extern"));
-        assert!(
-            error("delegate void Act(); class G<T> { void F() { } void H() { Act a = () => F(); } } class Program { void Main() { } }")
-                .contains("not yet")
-        );
         assert!(error("class G<T, T> { } class Program { void Main() { } }").contains("twice"));
         assert!(error("class G<T> where U : class { } class Program { void Main() { } }").contains("not a type parameter"));
     }
@@ -8368,11 +8364,128 @@ mod generics {
         assert!(e("int x = U.Apply(1, x => { return x; });").contains("block"));
         assert!(e("int x = U.Apply(null, x => 1);").contains("can't be told"));
         assert!(e("Program p = this; int x = p.Main<int>();").contains("isn't a generic method"));
-        assert!(e("Fn<int, int> f = U.Id;").contains("not yet"));
+        assert!(e("Fn<int, string> f = U.Id;").contains("both `int` and `string`"));
+        assert!(e("Fn<int, int> f = U.None;").contains("can't be told from the delegate"));
         assert!(error("class G { virtual T F<T>(T x) { return x; } } class Program { void Main() { } }").contains("not virtual"));
         assert!(error("interface I { T F<T>(T x); } class Program { void Main() { } }").contains("not virtual"));
-        assert!(error("class G { int x; T F<T>(T a) { Fn<int, int> f = y => y; return a; } } delegate R Fn<A, R>(A a); class Program { void Main() { } }").contains("not yet"));
         assert!(error("class G { void F<Program>() { } } class Program { void Main() { } }").contains("name of a type"));
+    }
+
+    #[test]
+    fn lambdas_in_generic_code() {
+        // a lambda, a method group, a multicast delegate and a lambda's
+        // environment made in generic code are generic classes over the
+        // type parameters in scope (the class's, then the method's)
+        let out = logs("
+            using Ferrite.Collections;
+            delegate R Fn<A, R>(A a);
+            delegate void Act();
+            delegate void Each<T>(T x);
+            delegate T Make<T>();
+            class Box<T> {
+                T v;
+                int hits;
+                Make<T> maker = null;
+                Make<T> init;
+                public Box(T v) { this.v = v; init = () => this.v; maker = () => v; }
+                public T Get() { return v; }
+                public Fn<int, T> Getter() { return k => { hits += k; return v; }; }
+                public int Hits() { return hits; }
+                public Act Counter(T x) { int n = 0; return () => { n++; if (x == v) hits += 100; else hits += n; }; }
+                public Fn<T, bool> Same() { return y => y == v; }
+                public static Fn<T, T> Ident() { return y => y; }
+                public Each<T> Setter() { return Set; }
+                void Set(T x) { v = x; hits += 10; }
+                public event Each<T> Changed;
+                public void Fire() { Changed?.Invoke(v); }
+                public int Watch(T a, T b) {
+                    Changed += Set;
+                    Changed += x => hits++;
+                    Changed?.Invoke(a);
+                    Changed -= Set;
+                    Changed?.Invoke(b);
+                    return hits;
+                }
+                public T Made() { return maker(); }
+                public T Init() { return init(); }
+            }
+            class Tester<T> where T : class {
+                public Fn<Named, bool> IsT() { return o => o is T; }
+                public static Fn<Named, bool> SIsT() { return o => o is T; }
+            }
+            class Named { public string Name; public Named(string n) { Name = n; } }
+            class Special : Named { public Special() : base(\"sp\") { } }
+            class Util {
+                public static B[] Map<A, B>(A[] items, Fn<A, B> f) {
+                    B[] o = new B[items.Length];
+                    for (int i = 0; i < items.Length; i++) o[i] = f(items[i]);
+                    return o;
+                }
+                public static T Id<T>(T x) { return x; }
+                public static Fn<int, T> Const<T>(T c) { return k => c; }
+                public static T[] Twice<T>(T[] xs) {
+                    Fn<T, T[]> pair = x => { T[] p = new T[2]; p[0] = x; p[1] = x; return p; };
+                    T[][] ps = Map(xs, pair);
+                    T[] o = new T[xs.Length * 2];
+                    int k = 0;
+                    foreach (T[] p in ps) { foreach (T y in p) { o[k] = y; k++; } }
+                    return o;
+                }
+                public static int CountIf<T>(T[] xs, Fn<T, bool> f) {
+                    int n = 0;
+                    Act each = () => { foreach (T x in xs) { if (f(x)) n++; } };
+                    each();
+                    return n;
+                }
+                public static Fn<int, Fn<int, T>> Nest<T>(T a, T b) { return i => j => (i + j) % 2 == 0 ? a : b; }
+                public static List<T> Collect<T>(T[] xs) {
+                    var l = new List<T>();
+                    Each<T> add = x => l.Add(x);
+                    foreach (T x in xs) add(x);
+                    return l;
+                }
+                public static string[] Names<T>(T[] xs) where T : Named { return Map(xs, x => x.Name); }
+                public static Fn<T, string> NameOf<T>() where T : Named { return x => x.Name; }
+            }
+            class Program {
+                int total;
+                void Add(int x) { total += x; }
+                void L(int x) { Debug.Log($\"{x}\"); }
+                void B(bool x) { Debug.Log(x ? \"yes\" : \"no\"); }
+                void Main() {
+                    var b = new Box<int>(7);
+                    Fn<int, int> g = b.Getter();
+                    L(g(3)); L(g(4)); L(b.Hits());                       // 7 7 7
+                    Act c = b.Counter(1); c(); c(); Act c2 = b.Counter(7); c2(); L(b.Hits()); // 110
+                    B(b.Same()(7)); B(b.Same()(8));                      // yes no
+                    L(Box<int>.Ident()(42));
+                    var s = new Box<string>(\"x\");
+                    Debug.Log(s.Getter()(1)); B(s.Same()(\"x\"));
+                    var te = new Tester<Special>();
+                    B(te.IsT()(new Special())); B(te.IsT()(new Named(\"q\"))); B(Tester<Special>.SIsT()(new Special()));
+                    b.Setter()(9); L(b.Get());
+                    b.Changed += Add; b.Changed += x => total += 1000; b.Fire(); L(total); // 1009
+                    b.Changed -= Add; b.Fire(); L(total);                                 // 2009
+                    L(Util.Map(new int[] { 1, 2, 3 }, x => x * 10)[2]);
+                    L(Util.Const(5)(0)); Debug.Log(Util.Const(\"k\")(0));
+                    int[] t = Util.Twice(new int[] { 4, 5 }); L(t.Length); L(t[3]);
+                    Debug.Log(Util.Twice(new string[] { \"a\" })[1]);
+                    L(Util.CountIf(new int[] { 1, 2, 3, 4 }, x => x > 1));
+                    L(Util.Nest(10, 20)(1)(2)); Debug.Log(Util.Nest(\"e\", \"o\")(1)(1));
+                    L(Util.Collect(new int[] { 3, 4, 5 }).Count);
+                    Debug.Log(Util.Names(new Named[] { new Named(\"n1\") })[0]);
+                    Debug.Log(Util.NameOf<Named>()(new Named(\"n2\")));
+                    Fn<int, int> id = Util.Id; L(id(11));
+                    Fn<string, string> ids = Util.Id; Debug.Log(ids(\"s\"));
+                    var w = new Box<int>(1); L(w.Watch(5, 6)); L(w.Get()); L(w.Made()); L(w.Init()); // 12 5 1 5
+                    var ws = new Box<string>(\"a\"); L(ws.Watch(\"p\", \"q\")); Debug.Log(ws.Get() + ws.Made() + ws.Init());
+                }
+            }");
+        let want = [
+            "7", "7", "7", "110", "yes", "no", "42", "x", "yes", "yes", "no", "yes", "9", "1009", "2009", "30",
+            "5", "k", "4", "5", "a", "3", "20", "e", "3", "n1", "n2", "11", "s", "12", "5", "1", "5", "12", "pap",
+        ];
+        assert_eq!(out, want);
     }
 
     // --- step 4: indexers, foreach over enumerators, the collections ---
