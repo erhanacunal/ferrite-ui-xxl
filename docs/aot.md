@@ -436,3 +436,19 @@ Because nothing moves under compiled code, these need no new GC support:
   another thread's turn has come (`threads::request_switch` writes it
   there as well as `SWITCH`, `tc`'s). The tablet's bench: the empty loop
   2.0 -> 3.7 ns, the rest within noise.
+- 2026-12-08: two costs `examples/worker` showed (docs/threads.md).
+  `tc` returning from an interpreted callee into a compiled caller went
+  on with the caller itself, interpreted, up to its budget (2^20
+  instructions): a loop calling a callback that isn't compiled (one
+  that calls an intrinsic: `Isolate.SendToParent`) ran interpreted after
+  the first call. `tc`'s return now leaves (`Exit::Again`) and `run_to`
+  enters the caller's code, as after `step`'s return. On the phone the
+  primes below 300 000 with a progress callback 30 times: on an isolate
+  1296 -> 164 ms, on the looper 770 -> 149 ms. And without `sdiv` (the
+  tablet's A9) a division was an exit to `step` each time and back in by
+  the way in, slower than `tc` interpreting it; it is now the helper's
+  (`Compiler::kind`: `Kind::Helper` there, `aot::helper` divides; by 0
+  still `step`'s). The lang tests run each program compiled that way too
+  (on ARM: `compile(.., false)`). The tablet: the primes below 300 000
+  4.3 -> 1.54 s, `examples/isolates` alone 11.6 -> 4.1 s, two isolates
+  6.4 -> 2.3 s.

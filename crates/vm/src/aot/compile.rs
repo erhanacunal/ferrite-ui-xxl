@@ -121,7 +121,7 @@ const FAIL: u32 = 4;
 pub struct Options {
     /// count instructions against a budget (a build that isn't `preempted`)
     pub count: bool,
-    /// the CPU has `sdiv` (the A15; the A9 hasn't: a division leaves)
+    /// the CPU has `sdiv` (the A15; the A9 hasn't: a division the helper's, `Compiler::kind`)
     pub sdiv: bool,
 }
 
@@ -805,7 +805,7 @@ impl<'a> Compiler<'a> {
             let Some(len) = op::len(code, pc) else {
                 return FAR;
             };
-            if kind(o) != Kind::Code || matches!(o, op::CALL..=op::CALL_IFACE | op::RET | op::RET_VOID)
+            if self.kind(o) != Kind::Code || matches!(o, op::CALL..=op::CALL_IFACE | op::RET | op::RET_VOID)
             {
                 return FAR;
             }
@@ -1056,7 +1056,7 @@ impl<'a> Compiler<'a> {
             self.a.b_if(Cond::Ne, out);
         }
         let o = self.code[pc];
-        match kind(o) {
+        match self.kind(o) {
             Kind::Code => {}
             Kind::Helper => {
                 self.flush();
@@ -1241,18 +1241,23 @@ impl<'a> Compiler<'a> {
         self.a.b_if(Cond::Eq, slow);
     }
 
+    /// How this CPU's code does opcode `o`: [`kind`]'s, but a division without `sdiv` (the
+    /// A9) the helper's (an exit to `step` each time, and back in by the way in, cost more
+    /// than `tc` interpreting it).
+    fn kind(&self, o: u8) -> Kind {
+        match o {
+            op::DIV | op::REM | op::DIVI | op::REMI if !self.opts.sdiv => Kind::Helper,
+            _ => kind(o),
+        }
+    }
+
     /// `a = b op c` on ints.
     fn binary(&mut self, pc: usize, o: u8) {
         let b = self.op(pc, 2);
         let c = self.op(pc, 3);
         if matches!(o, op::DIV | op::REM) {
+            // (no `sdiv`: the helper's, `kind`)
             let slow = self.slow(pc);
-            if !self.opts.sdiv {
-                self.a.b(slow);
-                let v = self.byte(pc, 1);
-                self.forget(v);
-                return;
-            }
             self.a.cmp(c, Op2::Imm(0));
             self.a.b_if(Cond::Eq, slow);
         }
@@ -1296,7 +1301,7 @@ impl<'a> Compiler<'a> {
     /// `a = b op imm`.
     fn immediate(&mut self, pc: usize, o: u8) {
         let k = self.i16(pc, 3);
-        if matches!(o, op::DIVI | op::REMI) && (k == 0 || !self.opts.sdiv) {
+        if matches!(o, op::DIVI | op::REMI) && k == 0 {
             // (by 0 doesn't load; kept out as `tc`'s)
             let slow = self.slow(pc);
             self.a.b(slow);

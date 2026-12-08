@@ -245,6 +245,19 @@ unsafe fn helper(vm: &mut crate::Vm, pc: *const u8, r: *mut u32) -> bool {
     let get = |i: usize| unsafe { *reg(i) };
     let set = |i: usize, v: u32| unsafe { *reg(i) = v };
     match unsafe { *pc } {
+        // (a CPU without `sdiv`'s: `Compiler::kind`; by 0 `step`'s)
+        o @ (op::DIV | op::REM | op::DIVI | op::REMI) => {
+            let x = get(2) as i32;
+            let y = match o {
+                op::DIV | op::REM => get(3) as i32,
+                _ => i16::from_le_bytes([b(3) as u8, b(4) as u8]) as i32,
+            };
+            if y == 0 {
+                return false;
+            }
+            let v = if matches!(o, op::REM | op::REMI) { x.wrapping_rem(y) } else { x.wrapping_div(y) };
+            set(1, v as u32);
+        }
         op::NEW => {
             let class = u16::from_le_bytes([b(2) as u8, b(3) as u8]) as usize;
             let slots = vm.slots[class] as usize;

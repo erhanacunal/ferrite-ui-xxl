@@ -228,7 +228,8 @@ Working branch: `main`.
   `Vm::step` (`lib.rs`) for the rest and the reference semantics. `aot/`
   (docs/aot.md): an A32 assembler (`asm.rs`, checked against GNU as')
   and the template compiler (`compile.rs`: each opcode the code's own, a
-  helper's (`aot::helper`: allocations, strings, as `tc`'s handlers) or
+  helper's (`aot::helper`: allocations, strings, as `tc`'s handlers; a
+  division on the A9, no `sdiv`: `Compiler::kind`) or
   `step`'s; calls and returns in the code, frames in `Vm::frames` in
   place; frame registers' values and checked objects' blocks kept in
   registers (`POOL`, `Fact`; floats in s2-s15, `Fact::Float`; written
@@ -246,7 +247,8 @@ Working branch: `main`.
   host's `CodeMem` (`user/rt`'s `code.rs`, setting `vm.aot`; each VM
   its own pages: a page is written or run, never both); feature
   `aot`, ARM only; a call from `tc` into a loop leaves for `step`,
-  `COMPILED`). `no_std` +
+  `COMPILED`; `tc`'s return into a compiled caller leaves too,
+  `Exit::Again`). `no_std` +
   alloc; must build for `armv7a-none-eabihf`. Feature `prof`: per-opcode
   counts and time (`fr run --prof`, firmware `-Prof`); feature
   `preempted` (`user/rt`'s: the kernel's tick preempts it): no

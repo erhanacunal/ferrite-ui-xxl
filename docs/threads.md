@@ -385,7 +385,11 @@ parallel code of the language with nothing shared but messages and
   µs, its isolates' too: `Vm::isolate_steps`): a computing process no
   longer holds the clock still, the frames starved. On the boards,
   `examples/worker` counting the primes below 300 000 while the looper
-  draws: tablet, 249 frames on a thread, 124 on an isolate (the looper
-  slowed by it: a lead, why); phone 18 and 48. `fr ps` on the tablet
+  draws: tablet, 249 frames on a thread, 124 on an isolate; phone 18
+  and 48. (Not the looper slowed: ~58 frames a second each way, the
+  counts the work's times. What they showed was compiled code's: a
+  callback made the rest of its caller's loop interpreted, and the A9's
+  divisions; docs/aot.md, 2026-12-08. After: tablet 1.58 s on a thread,
+  1.54 s on an isolate; phone 171 and 166 ms.) `fr ps` on the tablet
   while it counts on an isolate: 3 kernel threads, 1 VM thread, 1
   isolate.

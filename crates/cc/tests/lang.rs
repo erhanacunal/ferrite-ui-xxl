@@ -255,7 +255,8 @@ fn run_both(modules: Vec<Module>, limits: Limits) -> (Rec, Result<(), FaultAt>, 
         base
     };
     // `compiled`: the methods `Vm::compile` takes run as ARM code (on ARM, feature `aot`);
-    // 2: not counting instructions, as a preempted build's (no budget)
+    // 2: not counting instructions, as a preempted build's (no budget); 3: for a CPU without
+    // `sdiv` (the tablet's A9: a division the helper's)
     let go_with = |base: Option<&std::sync::Arc<Base>>, threaded: bool, slice: Option<u64>, compiled: u8| {
         let (mut prog, mods) = match base {
             Some(b) => (Program::on(b), app),
@@ -270,7 +271,7 @@ fn run_both(modules: Vec<Module>, limits: Limits) -> (Rec, Result<(), FaultAt>, 
         vm.offload = Some(&AT_ONCE);
         #[cfg(all(target_arch = "arm", feature = "aot"))]
         if compiled > 0 {
-            vm.compile(&code_mem::Mem, true);
+            vm.compile(&code_mem::Mem, compiled != 3);
             if compiled == 2 {
                 vm.uncounted();
             }
@@ -308,6 +309,10 @@ fn run_both(modules: Vec<Module>, limits: Limits) -> (Rec, Result<(), FaultAt>, 
         let (h7, r7, _) = go_with(None, true, None, 2);
         assert_eq!((&h0.out, &h0.log), (&h7.out, &h7.log), "output, uncounted");
         assert_eq!(&r0, &r7, "fault, uncounted");
+        let (h8, r8, v8) = go_with(None, true, None, 3);
+        assert_eq!((&h0.out, &h0.log), (&h8.out, &h8.log), "output, no sdiv");
+        assert_eq!(&r0, &r8, "fault, no sdiv");
+        assert_eq!(v0.steps, v8.steps, "instructions, no sdiv");
     }
     for (h, r, v) in [
         (&h1, &r1, &v1),
@@ -9184,15 +9189,18 @@ fn threads_main_runs_on_after_the_last_worker() {
                 int done = 0;
                 var t = new Thread(() => { done = 1; });
                 t.Start();
-                // (no Join: the main one never blocks, so nothing schedules again)
+                // (no Join till the end: the main one doesn't block, so nothing schedules
+                // again; the spin bounded: compiled code that doesn't count switches only by
+                // the host's word, which no one sets here)
                 int spins = 0;
-                while (done == 0) {
+                while (done == 0 && spins < 1000000) {
                     spins++;
                 }
                 int sum = 0;
                 for (int i = 0; i < 300000; i++) {
                     sum += i % 7;
                 }
+                t.Join();
                 Debug.Print(done);
                 Debug.Print(sum);
             }

@@ -33,9 +33,8 @@ pub(crate) enum Exit {
     Budget,
     /// a return reached `Vm::depth`
     Done,
-    /// (compiled code's, `aot::run`) a return to a caller without code: `run_to` asks
-    /// again, `step` runs nothing
-    #[cfg_attr(not(all(feature = "aot", target_arch = "arm")), allow(dead_code))]
+    /// a return to a caller of the other kind (compiled code's to one without code, `tc`'s
+    /// to one with): `run_to` asks again, `step` runs nothing
     Again,
 }
 
@@ -302,8 +301,16 @@ macro_rules! leave {
         // SAFETY: not the `depth`'s frame: one is under it
         let c = unsafe { *$vm.frames.last().unwrap_unchecked() };
         // SAFETY: a frame's method (checked when it was called)
-        // (a compiled caller goes on here: right, if slower; `step`'s return enters its code)
-        $vm.code = unsafe { rt($vm, c.method as usize) }.code;
+        let cm = unsafe { rt($vm, c.method as usize) };
+        if cm.is(COMPILED) {
+            // a compiled caller: `run_to` enters its code at its pc (as after `step`'s
+            // return), not `tc` going on with it (up to its budget: a callback interpreted
+            // made the loop calling it interpreted, ~1M instructions a call)
+            $vm.tc_left = $n;
+            $vm.tc_exit = Exit::Again;
+            return;
+        }
+        $vm.code = cm.code;
         // SAFETY: the caller's pc is past its call, an instruction start (a
         // call isn't last); its registers are still reserved.
         let (pc, r) = unsafe {
