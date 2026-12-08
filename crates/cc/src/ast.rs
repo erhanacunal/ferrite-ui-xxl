@@ -59,6 +59,8 @@ pub struct TypeParamDecl {
     pub class: bool,
     /// a class and interfaces it must be
     pub bounds: Vec<Type>,
+    /// `out T` / `in T`: `param_flags::OUT` / `IN` (0: invariant)
+    pub variance: u8,
     pub pos: Pos,
 }
 

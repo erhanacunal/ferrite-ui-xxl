@@ -762,7 +762,7 @@ impl Program {
 
     /// Generic method template `t` of class `c` for `shapes`: the method
     /// made of it (once).
-    fn instantiate_method(&mut self, t: u32, c: u32, shapes: Vec<Shape>) -> Result<u32, LoadError> {
+    pub(crate) fn instantiate_method(&mut self, t: u32, c: u32, shapes: Vec<Shape>) -> Result<u32, LoadError> {
         if let Some(m) = self.minst(t, c, &shapes) {
             return Ok(m);
         }
@@ -777,6 +777,10 @@ impl Program {
             method: shapes.clone(),
         };
         let m = self.signature(t, c, &ctx, Some(name))?;
+        if self.methods[m as usize].is(flags::VIRTUAL) || self.classes[c as usize].is(class_flags::INTERFACE) {
+            // dispatched through the receiver's itable (`dispatch_generic`)
+            self.methods[m as usize].vslot = crate::link::GENERIC_SLOT;
+        }
         self.generics.minsts.insert((t, c, shapes), m);
         Ok(m)
     }
@@ -877,6 +881,10 @@ impl Program {
                 Fmt::Call => {
                     let m = self.resolve_method(k, local(code, pc + 1), ctx)?;
                     patch(code, pc + 1, m)?;
+                    // a generic virtual method's: through the itable
+                    if o == op::CALL_VIRT && self.methods[m as usize].vslot == crate::link::GENERIC_SLOT {
+                        code[pc] = op::CALL_IFACE;
+                    }
                 }
                 Fmt::RRF => {
                     let s = self.resolve_field(k, local(code, pc + 3), ctx)?;

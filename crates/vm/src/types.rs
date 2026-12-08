@@ -20,7 +20,7 @@
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use ferrite_format::module::NONE;
+use ferrite_format::module::{NONE, param_flags};
 use ferrite_format::{Kind, PARAM_METHOD};
 
 use crate::builtin;
@@ -281,14 +281,9 @@ impl Types {
         v
     }
 
-    fn view_uncached(&mut self, p: &Program, t: u32, g: u32, depth: u32) -> u32 {
-        // (a class's parents are earlier classes: no cycles; the depth
-        // only bounds a damaged program)
-        if depth > 64 {
-            return 0;
-        }
-        let parents: Vec<u32> = match self.get(t).clone() {
-            RType::Inst(g2, _) if g2 == g => return t,
+    /// Type `t`'s direct superclass and interfaces, as types.
+    fn parents(&mut self, p: &Program, t: u32) -> Vec<u32> {
+        match self.get(t).clone() {
             RType::Inst(g2, _) => {
                 let ds = p.generic_parents(g2);
                 ds.iter().map(|d| self.resolve(d, t)).collect()
@@ -299,7 +294,7 @@ impl Types {
                     ds.iter().map(|d| self.resolve(d, 0)).collect()
                 }
                 None => {
-                    let Some(cls) = p.classes.get(c as usize) else { return 0 };
+                    let Some(cls) = p.classes.get(c as usize) else { return Vec::new() };
                     let mut ps: Vec<u32> = cls.interfaces.iter().filter(|&&i| i != c).copied().collect();
                     if cls.super_class != NONE {
                         ps.push(cls.super_class);
@@ -307,8 +302,20 @@ impl Types {
                     ps.into_iter().map(|x| self.intern(RType::Class(x))).collect()
                 }
             },
-            _ => return 0,
-        };
+            _ => Vec::new(),
+        }
+    }
+
+    fn view_uncached(&mut self, p: &Program, t: u32, g: u32, depth: u32) -> u32 {
+        // (a class's parents are earlier classes: no cycles; the depth
+        // only bounds a damaged program)
+        if depth > 64 {
+            return 0;
+        }
+        if matches!(self.get(t), RType::Inst(g2, _) if *g2 == g) {
+            return t;
+        }
+        let parents = self.parents(p, t);
         for pt in parents {
             if pt == 0 || pt == t {
                 continue;
@@ -328,13 +335,66 @@ impl Types {
             RType::Class(x) => p.is_instance(c, x),
             RType::Inst(g, _) => {
                 let ot = self.type_of(p, heap, h);
-                self.view(p, ot, g) == t
+                let v = self.view(p, ot, g);
+                v == t || v != 0 && self.variant(p, v, t, 0)
             }
             RType::Prim(k) => k == Kind::Str as u8 && c == builtin::STRING,
             // (an array's element type isn't kept: any array)
             RType::Array(_) => matches!(c, builtin::ARRAY_PRIM | builtin::ARRAY_REF | builtin::ARRAY_BYTE),
             _ => false,
         }
+    }
+
+    /// Instantiations `from` and `to` of one generic class: is a `from` a
+    /// `to` by its parameters' variance (an `out` one's argument a
+    /// reference subtype, an `in` one's a supertype; the others the
+    /// same)?
+    fn variant(&mut self, p: &Program, from: u32, to: u32, depth: u32) -> bool {
+        let (RType::Inst(g, a), RType::Inst(g2, b)) = (self.get(from).clone(), self.get(to).clone()) else {
+            return false;
+        };
+        if g != g2 || a.len() != b.len() || depth > 16 {
+            return false;
+        }
+        let flags = p.generic(g).params.clone();
+        a.iter().zip(&b).enumerate().all(|(k, (&x, &y))| {
+            let f = flags.get(k).copied().unwrap_or(0);
+            x == y
+                || f & param_flags::OUT != 0 && self.subtype(p, x, y, depth + 1)
+                || f & param_flags::IN != 0 && self.subtype(p, y, x, depth + 1)
+        })
+    }
+
+    /// Is a value of reference type `a` one of reference type `b`
+    /// (`variant`'s question of an argument)?
+    fn subtype(&mut self, p: &Program, a: u32, b: u32, depth: u32) -> bool {
+        if a == b {
+            return true;
+        }
+        if depth > 16 || !self.is_ref(a) || !self.is_ref(b) {
+            return false;
+        }
+        match self.get(b).clone() {
+            RType::Inst(g, _) => {
+                let v = self.view(p, a, g);
+                v != 0 && (v == b || self.variant(p, v, b, depth))
+            }
+            RType::Class(x) => self.reaches(p, a, x, depth),
+            _ => false,
+        }
+    }
+
+    /// Does type `t` (a class, an instantiation) have class `x` among
+    /// its superclasses and interfaces?
+    fn reaches(&mut self, p: &Program, t: u32, x: u32, depth: u32) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        if let RType::Class(c) = *self.get(t) {
+            return p.is_instance(c, x);
+        }
+        let parents = self.parents(p, t);
+        parents.into_iter().any(|pt| pt != 0 && pt != t && self.reaches(p, pt, x, depth + 1))
     }
 
     /// Is `t` a reference type (null converts to it)?

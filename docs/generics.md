@@ -174,9 +174,9 @@ int m = Max(3, 7, (a, b) => a - b);        // T inferred: int
 ```
 
 - **Generic classes, interfaces, delegates; generic methods** (static or
-  instance; not `virtual` / `abstract` / interface members in the first
-  version: a virtual generic method is .NET's hardest case, a vtable
-  entry per instantiation).
+  instance; `virtual` / `abstract` / interface members too since
+  2026-12-08: not a vtable entry per instantiation, the receiver's
+  itable, Progress).
 - **Constraints:** `where T : class` (reference shapes only: `T` may be
   `null`, `== null`), `where T : SomeClass, IFoo` (their members on a
   `T`; implies `class`: primitives implement nothing). No `new()` (a
@@ -188,8 +188,9 @@ int m = Max(3, 7, (a, b) => a - b);        // T inferred: int
 - **Inference** of a generic method's arguments from its call's
   arguments (lambdas last: their parameters' types from what the others
   fixed), else written: `Max<int>(a, b, c)`.
-- **Invariant**: a `List<Button>` is not a `List<View>` (no `in` / `out`
-  in the first version).
+- **Invariant**: a `List<Button>` is not a `List<View>`; an interface's
+  or a delegate's `out` / `in` parameters are variant (since 2026-12-08,
+  Progress).
 - **Inheritance:** `class Names : List<string>`, `class Sorted<T> :
   List<T>`, `class IntCompare : IComparer<int>`.
 - **Names:** a generic and a plain class may not share a name in a
@@ -306,7 +307,6 @@ A design of its own once generics are in.
 
 ## Open
 
-- Generic virtual methods; variance (`IEnumerable<out T>`).
 - `$"{t}"` on a `T`: a `ToString` by shape (as `hash`), or a constraint.
 
 ## Progress
@@ -437,3 +437,39 @@ A design of its own once generics are in.
   while the override said `T[]` (`SignatureMismatch`, without lambdas
   too). `Future<T>.ContinueWith` posts its own `Deliver` now
   (`IDelivery` gone). Lang test `lambdas_in_generic_code`.
+- 2026-12-08: generic virtual and interface methods. A vtable slot per
+  instantiation would have to be added to classes already laid out,
+  their subclasses' slots after it moving (and the base's classes are
+  shared). So an instantiation of one (`F<int>` of a `virtual`,
+  `abstract`, `override` or interface generic method) has no slot
+  (`GENERIC_SLOT`): each class's implementation of it is in its itable,
+  under it, as an interface method's, and the loader writes `call.virt`
+  of one as `call.iface` (`relocate`); `tc`, compiled code, the inline
+  cache and the class hierarchy analysis then see an interface call.
+  After the bodies and the tables of a load, `dispatch_generic`: every
+  instantiation made with every class that is one of its class's (an
+  earlier load's: only new ones with every class, the new classes with
+  every one), its implementation the same shapes of the generic method
+  of that name nearest up its superclasses (made if it isn't; its body
+  may make more: again until nothing is new); none, or an abstract one,
+  in a concrete class: `Unimplemented`. A base's class gets entries for
+  an app's new shapes or classes in the app's copy (`Table::get_mut`);
+  a base call made direct because one implementation was there is
+  redone when the app's class overrides (`redo_base`, as for any
+  virtual call). The compiler: generic `virtual` / `override` /
+  `abstract` / interface methods; an override takes its base's
+  constraints (C#'s rule), an implementation must have the interface's.
+  Lang tests `generic_virtual_methods`, `..._of_a_library` (the base an
+  image, the app overriding a call the base had made direct),
+  `..._written_wrongly`.
+- 2026-12-08: variance. `out T` / `in T` on an interface's or a
+  delegate's parameters (`param_flags::OUT` / `IN` in the module):
+  the compiler's assignability lets an `out` argument be a reference
+  subtype, an `in` one a supertype (`args_fit`), and checks the
+  positions (`misplaced`: results, parameters, the argument of a
+  variant parameter by its own variance, base interfaces as results);
+  the VM's type tests compare an instantiation's arguments the same way
+  when the object's view of the generic class isn't the target itself
+  (`Types::variant`, `subtype`, `reaches`). The framework's `Func`,
+  `Action`, `Predicate`, `Comparison` are variant as .NET's. Lang tests
+  `variance`, `variance_written_wrongly`.

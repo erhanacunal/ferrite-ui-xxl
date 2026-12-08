@@ -203,6 +203,9 @@ struct TParam {
     bounds: Vec<Ty>,
     /// a reference whatever its argument (`class` or bounds)
     is_ref: bool,
+    /// `out` / `in` (`param_flags::OUT` / `IN`; 0: invariant): an
+    /// interface's or a delegate's
+    variance: u8,
 }
 
 struct ClassInfo {
@@ -1720,11 +1723,90 @@ impl<'a> Gen<'a> {
             (Ty::Null, t) => t.is_ref(),
             (Ty::Class(_) | Ty::Inst(_) | Ty::Param(..), Ty::Class(_) | Ty::Inst(_)) => {
                 let (b, args) = self.class_args(to).unwrap();
-                // invariant: the same arguments
-                self.as_class(from, b).is_some_and(|a| a == args)
+                self.as_class(from, b).is_some_and(|a| self.args_fit(b, &a, &args))
             }
             _ => from == to && from != Ty::Void,
         }
+    }
+
+    /// Generic class `g`'s arguments `from` where `to` are expected: the
+    /// same, but for a variant parameter's (an interface's or a
+    /// delegate's): `out`, a reference type assignable to it; `in`, one it
+    /// is assignable to.
+    fn args_fit(&self, g: usize, from: &[Ty], to: &[Ty]) -> bool {
+        from.len() == to.len()
+            && from.iter().zip(to).enumerate().all(|(k, (&a, &t))| {
+                let refs = a.is_ref() && t.is_ref() && a != Ty::Null && t != Ty::Null;
+                a == t
+                    || match self.classes[g].tparams.get(k).map_or(0, |p| p.variance) {
+                        param_flags::OUT => refs && self.assignable(a, t),
+                        param_flags::IN => refs && self.assignable(t, a),
+                        _ => false,
+                    }
+            })
+    }
+
+    /// The type parameter of class `c` that is out of place in `t` at an
+    /// output position (`output`: a result) or an input one (a
+    /// parameter): an `out` one in an input, an `in` one in an output,
+    /// either where an invariant parameter takes it.
+    fn misplaced(&self, c: usize, t: Ty, output: bool) -> Option<u8> {
+        match t {
+            Ty::Param(p, _) if p & PARAM_METHOD == 0 => {
+                let v = self.classes[c].tparams.get(p as usize).map_or(0, |x| x.variance);
+                ((v == param_flags::OUT && !output) || (v == param_flags::IN && output)).then_some(p)
+            }
+            Ty::Inst(i) => {
+                let (g, args) = self.insts.borrow()[i].clone();
+                args.iter().enumerate().find_map(|(k, &a)| {
+                    match self.classes[g].tparams.get(k).map_or(0, |x| x.variance) {
+                        param_flags::OUT => self.misplaced(c, a, output),
+                        param_flags::IN => self.misplaced(c, a, !output),
+                        _ => self.misplaced(c, a, output).or_else(|| self.misplaced(c, a, !output)),
+                    }
+                })
+            }
+            Ty::Array(_) => {
+                let e = self.elem_of(t).unwrap();
+                self.misplaced(c, e, output).or_else(|| self.misplaced(c, e, !output))
+            }
+            _ => None,
+        }
+    }
+
+    /// An interface or delegate with `in` / `out` parameters uses each
+    /// only where it may: an `out` one in results, an `in` one in
+    /// parameters (C#'s rule), its base interfaces as results.
+    fn check_variance(&mut self, c: usize) -> R<()> {
+        if self.classes[c].tparams.iter().all(|p| p.variance == 0) {
+            return Ok(());
+        }
+        let pos = self.decls[self.classes[c].decl.unwrap()].0.pos;
+        let what = |g: &Self, p: u8, at: &str| {
+            let tp = &g.classes[c].tparams[p as usize];
+            let v = if tp.variance == param_flags::OUT { "out" } else { "in" };
+            format!("`{v} {}` can't be used in {at}", tp.name)
+        };
+        for t in self.supers(c) {
+            if let Some(p) = self.misplaced(c, t, true) {
+                return Err(Diag::new(pos, what(self, p, "a base interface's arguments that way")));
+            }
+        }
+        let mut methods: Vec<usize> = self.classes[c].methods.values().copied().collect();
+        methods.sort_unstable();
+        for mi in methods {
+            let m = &self.methods[mi];
+            let (ret, params, mpos, name) = (m.ret, m.params.clone(), m.pos, m.name.clone());
+            if let Some(p) = self.misplaced(c, ret, true) {
+                return Err(Diag::new(mpos, what(self, p, &format!("`{name}`'s result"))));
+            }
+            for t in params {
+                if let Some(p) = self.misplaced(c, t, false) {
+                    return Err(Diag::new(mpos, what(self, p, &format!("`{name}`'s parameters"))));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `v` as a `want`: an int widens to a float, anything else must be
@@ -1828,6 +1910,7 @@ impl<'a> Gen<'a> {
                         class: p.flags & param_flags::CLASS != 0,
                         bounds: vec![],
                         is_ref: p.flags & param_flags::CLASS != 0 || !p.bounds.is_empty(),
+                        variance: p.flags & (param_flags::OUT | param_flags::IN),
                     })
                     .collect(),
                 base_ty: None,
@@ -2007,6 +2090,7 @@ impl<'a> Gen<'a> {
                     class: p.flags & param_flags::CLASS != 0,
                     bounds: vec![],
                     is_ref: p.flags & param_flags::CLASS != 0 || !p.bounds.is_empty(),
+                    variance: 0,
                 })
                 .collect();
             for (k, p) in m.type_params.iter().enumerate() {
@@ -2104,6 +2188,15 @@ impl<'a> Gen<'a> {
                     format!("class `{name}` is declared twice"),
                 ));
             }
+            if let Some(p) = decl.type_params.iter().find(|p| p.variance != 0)
+                && !decl.is_interface
+                && !decl.is_delegate
+            {
+                return Err(Diag::new(
+                    p.pos,
+                    format!("`{}`: only an interface's or a delegate's type parameters are `in` / `out`", p.name),
+                ));
+            }
             self.by_name.insert(name.clone(), self.classes.len());
             self.classes.push(ClassInfo {
                 name,
@@ -2127,6 +2220,7 @@ impl<'a> Gen<'a> {
                         class: p.class,
                         bounds: vec![],
                         is_ref: p.class || !p.bounds.is_empty(),
+                        variance: p.variance,
                     })
                     .collect(),
                 base_ty: None,
@@ -2356,6 +2450,7 @@ impl<'a> Gen<'a> {
             self.cur = Some(c);
             self.check_implemented(c)?;
             self.check_const_names(c)?;
+            self.check_variance(c)?;
         }
         self.cur = None;
         if self.library {
@@ -2463,16 +2558,34 @@ impl<'a> Gen<'a> {
             ));
         }
         if !m.type_params.is_empty() {
-            if in_iface || md.is_virtual || md.is_override || md.is_abstract || md.is_extern {
-                return err(format!(
-                    "generic method `{n}`: not virtual, override, abstract, extern or an interface's (not yet)"
-                ));
+            if md.is_extern {
+                return err(format!("generic method `{n}`: not extern (a native has one signature)"));
             }
-            if m.type_params.len() > PARAM_METHOD as usize {
+            if m.type_params.len() > PARAM_OPEN as usize {
                 return err(format!("`{n}`: too many type parameters"));
             }
         }
         self.mparams = self.declare_tparams(&m.type_params)?;
+        // an override takes its base's constraints (C#'s rule)
+        if md.is_override
+            && !m.type_params.is_empty()
+            && let Some(b) = self.classes[c].base.and_then(|b| self.lookup_method(b, n))
+        {
+            if m.type_params.iter().any(|p| p.class || !p.bounds.is_empty()) {
+                self.mparams = vec![];
+                return err(format!(
+                    "`{n}`: an override's type parameters have its base's constraints (leave out `where`)"
+                ));
+            }
+            let this = self.this_ty(c);
+            let b = self.through(b, this);
+            if self.methods[b].tparams.len() == m.type_params.len() {
+                let theirs = self.methods[b].tparams.clone();
+                for (mine, t) in self.mparams.iter_mut().zip(theirs) {
+                    *mine = TParam { name: mine.name.clone(), ..t };
+                }
+            }
+        }
         let r = self.declare_method_typed(d, c, k, m);
         self.mparams = vec![];
         r
@@ -2488,8 +2601,15 @@ impl<'a> Gen<'a> {
                 class: p.class,
                 bounds: vec![],
                 is_ref: p.class || !p.bounds.is_empty(),
+                variance: 0,
             })
             .collect();
+        if let Some(p) = ps.iter().find(|p| p.variance != 0) {
+            return Err(Diag::new(
+                p.pos,
+                format!("`{}`: only an interface's or a delegate's type parameters are `in` / `out`", p.name),
+            ));
+        }
         let class_names: Vec<String> = self
             .cur
             .map(|c| self.classes[c].tparams.iter().map(|t| t.name.clone()).collect())
@@ -2564,7 +2684,7 @@ impl<'a> Gen<'a> {
                         "`{n}` overrides a method that isn't virtual, abstract or override"
                     ));
                 }
-                if bm.params != info.params || bm.ret != info.ret {
+                if bm.params != info.params || bm.ret != info.ret || bm.tparams.len() != info.tparams.len() {
                     return err(format!("`{n}` overrides with a different signature"));
                 }
             }
@@ -2619,12 +2739,17 @@ impl<'a> Gen<'a> {
             let pos = self.decls[info.decl.unwrap()].0.pos;
             let want = &self.methods[im];
             let iname = &self.classes[want.class].name;
+            let same_tparams = |m: &MethodInfo| {
+                m.tparams.len() == want.tparams.len()
+                    && m.tparams.iter().zip(&want.tparams).all(|(a, b)| a.class == b.class && a.bounds == b.bounds)
+            };
             match found.map(|m| &self.methods[m]) {
                 Some(m)
                     if !m.is_static
                         && !m.private
                         && m.params == want.params
-                        && m.ret == want.ret =>
+                        && m.ret == want.ret
+                        && same_tparams(m) =>
                 {
                     if m.is_abstract && !info.is_abstract {
                         return Err(Diag::new(
@@ -3329,15 +3454,15 @@ impl<'a> Gen<'a> {
         let ifaces = self.supers(c);
         let skip = self.classes[c].base.is_some() as usize;
         let interfaces = ifaces[skip..].iter().map(|&t| self.class_ref(t)).collect();
-        let tparams: Vec<(bool, Vec<Ty>)> = self.classes[c]
+        let tparams: Vec<(bool, u8, Vec<Ty>)> = self.classes[c]
             .tparams
             .iter()
-            .map(|p| (p.class, p.bounds.clone()))
+            .map(|p| (p.class, p.variance, p.bounds.clone()))
             .collect();
         let type_params = tparams
             .into_iter()
-            .map(|(class, bounds)| TypeParam {
-                flags: if class { param_flags::CLASS } else { 0 },
+            .map(|(class, variance, bounds)| TypeParam {
+                flags: if class { param_flags::CLASS } else { 0 } | variance,
                 bounds: bounds.into_iter().map(|b| self.type_ref(b)).collect(),
             })
             .collect();

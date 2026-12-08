@@ -2821,7 +2821,9 @@ phone follows once the tablet runs it (step 9).
    Progress), which found compiled code running a method with a loop
    inside an `if` in `step` (docs/aot.md, 2026-12-07); lambdas and method groups
    in generic code (2026-12-08: their classes generic over the type
-   parameters in scope).
+   parameters in scope); generic virtual and interface methods (each
+   class's implementation in its itable) and variance (`in` / `out`),
+   2026-12-08.
 5. Threads in the language: designed (docs/threads.md, 2026-12-07):
    green threads the VM schedules on the process's core (M:1), then
    blocking calls off it (Phase 1.5), several cores only if needed

@@ -214,6 +214,11 @@ pub const PARAM_METHOD: u8 = 0x80;
 pub mod param_flags {
     /// `where T : class`: a reference type argument only
     pub const CLASS: u8 = 1 << 0;
+    /// `out T` (an interface's or a delegate's): covariant, a
+    /// `IEnumerable<Button>` is a `IEnumerable<View>`
+    pub const OUT: u8 = 1 << 1;
+    /// `in T`: contravariant, an `Action<View>` is an `Action<Button>`
+    pub const IN: u8 = 1 << 2;
 }
 
 /// A type parameter of a generic class or method: its constraints (the

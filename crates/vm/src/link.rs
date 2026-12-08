@@ -127,7 +127,9 @@ pub struct Method {
     pub name: String,
     /// the host's implementation of a native one
     pub native: Native,
-    /// its vtable slot (NONE when not virtual)
+    /// its vtable slot (NONE when not virtual; `GENERIC_SLOT`: a generic
+    /// virtual or interface method's instantiation, reached through the
+    /// receiver's itable)
     pub vslot: u32,
     /// rewritten by inlining: where its offsets were in the module
     /// (`Program::origin`); empty for the others
@@ -393,6 +395,10 @@ impl Layout for Program {
     }
 }
 
+/// `Method::vslot` of a generic virtual or interface method's
+/// instantiation: no vtable slot, the receiver's itable has it.
+pub(crate) const GENERIC_SLOT: u32 = NONE - 1;
+
 impl Program {
     pub fn new() -> Program {
         Program {
@@ -451,6 +457,12 @@ impl Program {
             for c in self.classes.own_mut() {
                 c.methods.retain(|&(_, m)| (m as usize) < nm);
             }
+            // (generic methods' implementations join any class's itable)
+            for c in 0..self.classes.len() {
+                if self.classes[c].itable.iter().any(|&(a, b)| a as usize >= nm || b as usize >= nm) {
+                    self.classes[c].itable.retain(|&(a, b)| (a as usize) < nm && (b as usize) < nm);
+                }
+            }
             self.entry = entry;
             self.permissions = perms;
             self.window = win;
@@ -494,6 +506,10 @@ impl Program {
         let m = self.methods.get(method as usize)?;
         let c = self.classes.get(class as usize)?;
         if self.classes.get(m.class as usize)?.is(class_flags::INTERFACE) {
+            let i = c.itable.binary_search_by_key(&method, |&(m, _)| m).ok()?;
+            return Some(c.itable[i].1);
+        }
+        if m.vslot == GENERIC_SLOT {
             let i = c.itable.binary_search_by_key(&method, |&(m, _)| m).ok()?;
             return Some(c.itable[i].1);
         }
@@ -690,10 +706,7 @@ impl Program {
             }
             let generic_method = !d.type_params.is_empty();
             let types_ok = type_ok(d.ret, true) && d.params.iter().all(|&p| type_ok(p, true));
-            if d.is(flags::NATIVE)
-                || !types_ok
-                || generic_method && (d.is(flags::VIRTUAL) || d.is(flags::ABSTRACT))
-            {
+            if d.is(flags::NATIVE) || !types_ok {
                 return Err(bad);
             }
             let name = name_of(self, d.name);
@@ -938,13 +951,22 @@ impl Program {
             def.code = code;
             def.handlers = handlers;
         }
-        // and those made of templates (which may make more)
-        self.make_bodies()?;
-        if self.classes.len() > u16::MAX as usize + 1 || self.methods.len() > u16::MAX as usize + 1 {
-            return Err(LoadError::TooBig);
-        }
-        for c in base_c..self.classes.len() as u32 {
-            self.build_tables(c)?;
+        // and those made of templates (which may make more), the classes'
+        // tables, each class's implementation of the generic virtual and
+        // interface methods made (which may make more)
+        let mut built = base_c;
+        loop {
+            self.make_bodies()?;
+            if self.classes.len() > u16::MAX as usize + 1 || self.methods.len() > u16::MAX as usize + 1 {
+                return Err(LoadError::TooBig);
+            }
+            for c in built..self.classes.len() as u32 {
+                self.build_tables(c)?;
+            }
+            built = self.classes.len() as u32;
+            if !self.dispatch_generic(base_c, base_m)? {
+                break;
+            }
         }
         for gi in base_m..self.methods.len() as u32 {
             self.check_method(gi, natives)?;
@@ -980,6 +1002,72 @@ impl Program {
                 .collect(),
         });
         Ok(())
+    }
+
+    /// Every class's implementation of each generic virtual or interface
+    /// method made (`GENERIC_SLOT`): an instantiation, for the same
+    /// shapes, of the generic method of that name nearest up its
+    /// superclasses, in its itable under the method (as an interface
+    /// method's; `call.virt` of one is `call.iface`, `relocate`). What
+    /// earlier loads did is kept: only new methods with every class, the
+    /// classes from `base_c` with every method. True if it made methods
+    /// (their bodies to make, perhaps more to do).
+    fn dispatch_generic(&mut self, base_c: u32, base_m: u32) -> Result<bool, LoadError> {
+        let mut made: Vec<(u32, u32, Vec<ferrite_format::Shape>)> = Vec::new();
+        let own = self.generics.minsts.iter();
+        let based = self.base.as_ref().map(|b| b.generics.minsts.clone()).unwrap_or_default();
+        for (&(t, _, ref shapes), &m) in own.chain(based.iter()) {
+            if self.methods.get(m as usize).is_some_and(|x| x.vslot == GENERIC_SLOT) {
+                made.push((m, t, shapes.clone()));
+            }
+        }
+        made.sort_unstable_by_key(|x| x.0);
+        let n_methods = self.methods.len();
+        for (m, t, shapes) in made {
+            let name = self.template(t).name.clone();
+            let root = self.methods[m as usize].class;
+            let from = if m >= base_m { 0 } else { base_c };
+            for c in from..self.classes.len() as u32 {
+                let cls = &self.classes[c as usize];
+                if cls.is(class_flags::INTERFACE)
+                    || !self.is_instance(c, root)
+                    || cls.itable.binary_search_by_key(&m, |&(x, _)| x).is_ok()
+                {
+                    continue;
+                }
+                let concrete = !cls.is(class_flags::ABSTRACT);
+                let mut x = c;
+                let found = loop {
+                    if let Some(tx) = self.owned(x, &name) {
+                        break Some((tx, x));
+                    }
+                    x = match self.classes.get(x as usize) {
+                        Some(k) if k.super_class != NONE => k.super_class,
+                        _ => break None,
+                    };
+                };
+                let what = alloc::format!("{}.{}", self.classes[c as usize].name, self.methods[m as usize].name);
+                let unimplemented = || LoadError::Unimplemented(what.clone());
+                let Some((tx, x)) = found else {
+                    if concrete {
+                        return Err(unimplemented());
+                    }
+                    continue;
+                };
+                let im = self.instantiate_method(tx, x, shapes.clone())?;
+                let d = &self.methods[im as usize];
+                if d.is(flags::STATIC) || !self.same_signature(im, m) {
+                    return Err(LoadError::SignatureMismatch(self.method_path(im)));
+                }
+                if concrete && d.is(flags::ABSTRACT) {
+                    return Err(unimplemented());
+                }
+                let it = &mut self.classes[c as usize].itable;
+                let at = it.partition_point(|&(x, _)| x < m);
+                it.insert(at, (m, im));
+            }
+        }
+        Ok(self.methods.len() > n_methods)
     }
 
     /// `Class.method` for errors.
@@ -1220,10 +1308,11 @@ pub(crate) fn check_code(p: &Program, mi: u32) -> Result<(), LoadError> {
                 let args = &b[4..];
                 p.methods.get(u16_at(0)).is_some_and(|c| {
                     let iface = p.classes[c.class as usize].is(class_flags::INTERFACE);
+                    let generic = c.vslot == GENERIC_SLOT;
                     let dispatch_ok = match o {
                         op::CALL => !c.is(flags::ABSTRACT) && !iface,
-                        op::CALL_VIRT => c.is(flags::VIRTUAL) && !iface,
-                        _ => iface, // CALL_IFACE
+                        op::CALL_VIRT => c.is(flags::VIRTUAL) && !iface && !generic,
+                        _ => iface || generic, // CALL_IFACE
                     };
                     dispatch_ok && c.params.len() == argc
                 }) && args.iter().all(|&r| reg_ok(r))

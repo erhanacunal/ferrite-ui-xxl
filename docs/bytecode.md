@@ -41,8 +41,11 @@ id string + minimum version). Then the tables:
   into the code of whoever uses them (docs/language.md, "Constants"); the
   loader drops them, so nothing in them reaches the VM. Then (version
   12) its type parameters: count u8, each flags (`param_flags::CLASS`:
-  a reference type argument only) and its bounds (types: for a compiler;
-  the loader keeps `CLASS`). A class with any is generic.
+  a reference type argument only; `OUT` / `IN`: an interface's or a
+  delegate's covariant / contravariant parameter, `out T` / `in T`) and
+  its bounds (types: for a compiler; the loader keeps the flags: `CLASS`
+  for instantiations, `OUT` / `IN` for type tests). A class with any is
+  generic.
 - **methods:** class, name, flags (`STATIC`, `NATIVE`, `CTOR`, `PRIVATE`,
   `VIRTUAL` = has a vtable slot, `ABSTRACT` = no code),
   return type, parameter types (an instance method's first is the receiver),
@@ -124,7 +127,7 @@ code offsets), immediates four.
 | `cast` 35 | a b class | a = b if it is one or null, else an `InvalidCast` fault |
 | `call` 38 | method dst argc r… | call `method` with the argc registers listed as arguments (5 + argc bytes); an instance method's receiver is the first (null faults); its result goes to dst on return (FF: nowhere); natives go to the host |
 | `call.virt` 39 | method dst argc r… | as `call`, the receiver's class's vtable entry at `method`'s slot |
-| `call.iface` 3A | method dst argc r… | as `call`, the receiver's class's implementation of interface method `method` (its itable, sorted, binary search) |
+| `call.iface` 3A | method dst argc r… | as `call`, the receiver's class's implementation of interface method `method` (its itable, sorted, binary search); also of a generic virtual method's instantiation (the loader writes `call.virt` of one as this: each class's implementation of it is in its itable, no vtable slot) |
 | `fadd`…`frem` 40–44 | a b c | float a = b op c (IEEE; no fault) |
 | `fneg` 45 | a b | a = -b |
 | `feq`…`fge` 46–4B | a b c | a = (b op c) as 0 / 1 (false with a NaN, but `fne`) |

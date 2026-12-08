@@ -8366,8 +8366,6 @@ mod generics {
         assert!(e("Program p = this; int x = p.Main<int>();").contains("isn't a generic method"));
         assert!(e("Fn<int, string> f = U.Id;").contains("both `int` and `string`"));
         assert!(e("Fn<int, int> f = U.None;").contains("can't be told from the delegate"));
-        assert!(error("class G { virtual T F<T>(T x) { return x; } } class Program { void Main() { } }").contains("not virtual"));
-        assert!(error("interface I { T F<T>(T x); } class Program { void Main() { } }").contains("not virtual"));
         assert!(error("class G { void F<Program>() { } } class Program { void Main() { } }").contains("name of a type"));
     }
 
@@ -8486,6 +8484,238 @@ mod generics {
             "5", "k", "4", "5", "a", "3", "20", "e", "3", "n1", "n2", "11", "s", "12", "5", "1", "5", "12", "pap",
         ];
         assert_eq!(out, want);
+    }
+
+    // --- generic virtual and interface methods ---
+
+    #[test]
+    fn generic_virtual_methods() {
+        let out = logs("
+            using Ferrite.Collections;
+            delegate R Fn<A, R>(A a);
+            abstract class Shape {
+                public abstract T Visit<T>(IVisitor<T> v);
+                public virtual string Tag<T>(T x) { return \"shape\"; }
+                public virtual int Count<T>(T[] xs) { return xs.Length; }
+            }
+            interface IVisitor<T> { T Circle(int r); T Square(int s); }
+            class Circle : Shape {
+                int r;
+                public Circle(int r) { this.r = r; }
+                public override T Visit<T>(IVisitor<T> v) { return v.Circle(r); }
+                public override string Tag<T>(T x) { return \"circle \" + base.Tag(x); }
+            }
+            class Square : Shape {
+                int s;
+                public Square(int s) { this.s = s; }
+                public override T Visit<T>(IVisitor<T> v) { return v.Square(s); }
+                public override int Count<T>(T[] xs) { return 100 + base.Count(xs); }
+            }
+            class Big : Square {
+                public Big() : base(9) { }
+                public override string Tag<T>(T x) { return \"big\"; }
+            }
+            class Area : IVisitor<int> { public int Circle(int r) { return 3 * r * r; } public int Square(int s) { return s * s; } }
+            class Name : IVisitor<string> { public string Circle(int r) { return \"c\"; } public string Square(int s) { return \"s\"; } }
+            interface IMapper { R Map<A, R>(A a, Fn<A, R> f); B Pick<B>(B a, B b) where B : class; }
+            class Plain : IMapper {
+                public R Map<A, R>(A a, Fn<A, R> f) { return f(a); }
+                public B Pick<B>(B a, B b) where B : class { return a; }
+            }
+            class Twice : IMapper {
+                public R Map<A, R>(A a, Fn<A, R> f) { f(a); return f(a); }
+                public B Pick<B>(B a, B b) where B : class { return b; }
+            }
+            class Holder<T> {
+                public virtual T Get<U>(U u, T t) { return t; }
+            }
+            class IntHolder : Holder<int> {
+                public override int Get<U>(U u, int t) { return t + 1; }
+            }
+            class G<T> {
+                public int Visit(Shape s, IVisitor<int> v) { return s.Visit(v); }
+                public string Tag(Shape s, T x) { return s.Tag(x); }
+                public R Via<R>(IMapper m, T x, Fn<T, R> f) { return m.Map(x, f); }
+            }
+            class Program {
+                int calls;
+                void Main() {
+                    var shapes = new List<Shape>();
+                    shapes.Add(new Circle(2)); shapes.Add(new Square(3)); shapes.Add(new Big());
+                    foreach (Shape s in shapes) { Debug.Log($\"{s.Visit(new Area())}\"); Debug.Log(s.Visit(new Name())); }
+                    foreach (Shape s in shapes) { Debug.Log(s.Tag(1)); Debug.Log(s.Tag(\"x\")); Debug.Log($\"{s.Count(new int[] { 1, 2 })}\"); Debug.Log($\"{s.Count(new string[] { \"a\" })}\"); }
+                    var g = new G<float>();
+                    Debug.Log($\"{g.Visit(new Big(), new Area())}\");
+                    Debug.Log(g.Tag(new Circle(1), 1.5f));
+                    IMapper a = new Plain(); IMapper b = new Twice();
+                    Debug.Log($\"{a.Map(5, x => x * 2)}\"); Debug.Log(b.Map<int, string>(5, x => { calls++; return $\"{x}\"; })); Debug.Log($\"{calls}\");
+                    Debug.Log(a.Pick(\"p\", \"q\")); Debug.Log(b.Pick(\"p\", \"q\"));
+                    Debug.Log($\"{new G<int>().Via(b, 7, x => x + 1)}\");
+                    Holder<int> h = new IntHolder(); Debug.Log($\"{h.Get(\"u\", 10)}\"); Debug.Log($\"{new Holder<int>().Get(1, 10)}\");
+                    Fn<int, string> tag = new Circle(0).Tag; Debug.Log(tag(3));
+                }
+            }");
+        let want = [
+            "12", "c", "9", "s", "81", "s", "circle shape", "circle shape", "2", "1", "shape", "shape", "102",
+            "101", "big", "big", "102", "101", "81", "circle shape", "10", "5", "2", "p", "q", "8", "11", "10",
+            "circle shape",
+        ];
+        assert_eq!(out, want);
+    }
+
+    #[test]
+    fn generic_virtual_methods_of_a_library() {
+        // the library is the base (an image): its own call reaching one
+        // method is made direct there, and redone when the app overrides
+        let fw = framework();
+        let lib = build_lib(
+            "namespace Gv;
+            public interface IFold<T> { T Leaf(int v); T Pair(T a, T b); }
+            public abstract class Node {
+                public abstract T Fold<T>(IFold<T> f);
+                public virtual int Size<T>(T x) { return 1; }
+            }
+            public class Leaf : Node {
+                int v;
+                public Leaf(int v) { this.v = v; }
+                public override T Fold<T>(IFold<T> f) { return f.Leaf(v); }
+            }
+            public class Pair : Node {
+                Node a; Node b;
+                public Pair(Node a, Node b) { this.a = a; this.b = b; }
+                public override T Fold<T>(IFold<T> f) { return f.Pair(a.Fold(f), b.Fold(f)); }
+            }
+            public class Sum : IFold<int> { public int Leaf(int v) { return v; } public int Pair(int a, int b) { return a + b; } }
+            public class Lib {
+                public static int Total(Node n) { return n.Fold(new Sum()); }
+                public static int SizeOf(Node n) { return n.Size(1); }
+            }",
+            std::slice::from_ref(&fw),
+            "test.gv",
+        );
+        let app = "using Gv;
+            class Depth : IFold<float> { public float Leaf(int v) { return 1.0f; } public float Pair(float a, float b) { return 1.0f + (a > b ? a : b); } }
+            class Triple : Node {
+                public override T Fold<T>(IFold<T> f) { return f.Pair(f.Leaf(1), f.Pair(f.Leaf(2), f.Leaf(3))); }
+                public override int Size<T>(T x) { return 3; }
+            }
+            class Program {
+                void Main() {
+                    Node n = new Pair(new Leaf(4), new Pair(new Leaf(5), new Triple()));
+                    Debug.Print(Lib.Total(n));                 // 4 + 5 + 6
+                    Debug.Print((int)n.Fold(new Depth()));      // the deepest: 5
+                    Debug.Print(Lib.SizeOf(new Leaf(1)));       // 1
+                    Debug.Print(Lib.SizeOf(new Triple()));      // 3
+                    Debug.Print(new Leaf(1).Size(\"s\"));       // 1
+                }
+            }";
+        let (out, r, _) = exec_with(vec![fw, lib], app, Limits::default());
+        r.unwrap();
+        assert_eq!(out, vec![15, 5, 1, 3, 1]);
+    }
+
+    #[test]
+    fn generic_virtual_methods_written_wrongly() {
+        let e = |src: &str| error(&format!("{src} class Program {{ void Main() {{ }} }}"));
+        assert!(e("class B { public virtual T F<T>(T x) { return x; } } class D : B { public override T F<T>(T x) where T : class { return x; } }")
+            .contains("leave out `where`"));
+        assert!(e("class B { public virtual T F<T>(T x) { return x; } } class D : B { public override T F<T, U>(T x) { return x; } }")
+            .contains("different signature"));
+        assert!(e("class B { public virtual T F<T>(T x) { return x; } } class D : B { public override int F<T>(int x) { return x; } }")
+            .contains("different signature"));
+        assert!(e("interface I { T F<T>(T x) where T : class; } class C : I { public T F<T>(T x) { return x; } }")
+            .contains("doesn't match"));
+        assert!(e("abstract class B { public abstract T F<T>(T x); } class D : B { }").contains("doesn't override abstract"));
+        assert!(e("class B { extern T F<T>(T x); }").contains("not extern"));
+    }
+
+    // --- variance ---
+
+    #[test]
+    fn variance() {
+        let out = logs("
+            class Animal { public string Name; public Animal(string n) { Name = n; } }
+            class Cat : Animal { public Cat() : base(\"cat\") { } }
+            interface ISource<out T> { T Get(); }
+            interface ISink<in T> { void Put(T x); }
+            interface IPair<out A, in B> { A Make(B b); }
+            interface IMore<out T> : ISource<T> { ISource<T> Inner(); }
+            class Box<T> : IMore<T>, ISink<T> {
+                T v;
+                public Box(T v) { this.v = v; }
+                public T Get() { return v; }
+                public void Put(T x) { v = x; }
+                public ISource<T> Inner() { return this; }
+            }
+            class Namer : IPair<string, Animal> { public string Make(Animal a) { return a.Name; } }
+            delegate R Make<out R>();
+            delegate void Use<in T>(T x);
+            class Program {
+                void B(bool b) { Debug.Log(b ? \"yes\" : \"no\"); }
+                void Main() {
+                    ISource<Cat> cats = new Box<Cat>(new Cat());
+                    ISource<Animal> animals = cats;
+                    Debug.Log(animals.Get().Name);
+                    ISink<Animal> any = new Box<Animal>(null);
+                    ISink<Cat> catSink = any;
+                    catSink.Put(new Cat());
+                    IPair<string, Cat> p = new Namer();
+                    Debug.Log(p.Make(new Cat()));
+                    Make<Cat> mc = () => new Cat();
+                    Make<Animal> ma = mc;
+                    Debug.Log(ma().Name);
+                    Use<Animal> ua = a => Debug.Log(\"use \" + a.Name);
+                    Use<Cat> uc = ua;
+                    uc(new Cat());
+                    Func<Animal, string> name = a => a.Name;
+                    Func<Cat, string> catName = name;
+                    Debug.Log(catName(new Cat()));
+                    IMore<Cat> more = new Box<Cat>(new Cat());
+                    ISource<Animal> inner = more.Inner();
+                    ISource<Animal> viaBase = more;
+                    Debug.Log(inner.Get().Name + viaBase.Get().Name);
+                    B(cats is ISource<Animal>);                 // yes
+                    B(cats is ISource<Cat>);                    // yes
+                    ISource<Animal> plain = new Box<Animal>(new Animal(\"x\"));
+                    B(plain is ISource<Cat>);                   // no
+                    B(any is ISink<Cat>);                       // yes
+                    B(any is ISource<Cat>);                     // no
+                    B(ma is Make<Animal>);                      // yes
+                    B(more is ISource<Animal>);                 // yes
+                    B(ua is Use<Cat>);                          // yes
+                    ISource<Animal> again = (ISource<Animal>)(ISource<Cat>)cats;
+                    Debug.Log(again.Get().Name);
+                    try {
+                        ISource<Cat> wrong = (ISource<Cat>)plain;
+                        Debug.Log(\"cast\");
+                    } catch (InvalidCastException) {
+                        Debug.Log(\"not a cat source\");
+                    }
+                }
+            }");
+        assert_eq!(
+            out,
+            [
+                "cat", "cat", "cat", "use cat", "cat", "catcat", "yes", "yes", "no", "yes", "no", "yes", "yes", "yes",
+                "cat", "not a cat source",
+            ]
+        );
+    }
+
+    #[test]
+    fn variance_written_wrongly() {
+        let e = |src: &str| error(&format!("class A {{ }} class C : A {{ }} {src} class Program {{ void Main() {{ }} }}"));
+        assert!(e("class Box<out T> { }").contains("only an interface's or a delegate's"));
+        assert!(e("class G { void F<out T>() { } }").contains("only an interface's or a delegate's"));
+        assert!(e("interface I<out T> { void Put(T x); }").contains("`out T` can't be used in `Put`'s parameters"));
+        assert!(e("interface I<in T> { T Get(); }").contains("`in T` can't be used in `Get`'s result"));
+        assert!(e("delegate T D<in T>();").contains("result"));
+        assert!(e("interface J<T> { } interface I<out T> { J<T> Get(); }").contains("result"));
+        assert!(e("interface S<in T> { } interface I<in T> { void Put(S<T> s); }").contains("`in T`"));
+        assert!(e("interface S<out T> { } interface I<out T> : S<T> { } interface K<in T> : S<T> { }").contains("base interface"));
+        let body = |b: &str| e(&format!("interface I<out T> {{ T Get(); }} class G {{ void F(I<C> c, I<int> n, I<A> a) {{ {b} }} }}"));
+        assert!(body("I<C> x = a;").contains("expected"));
+        assert!(body("I<float> x = n;").contains("expected"));
     }
 
     // --- step 4: indexers, foreach over enumerators, the collections ---

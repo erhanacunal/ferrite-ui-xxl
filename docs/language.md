@@ -675,7 +675,16 @@ Bag<Box<int>> nested = new Bag<Box<int>>();   // `>>` closes both
   `== null`), `where T : Shape, IFoo` (a class first, then interfaces; a
   `T` has their members and converts to them; implies a reference type).
   Checked where an instantiation is written.
-- **Invariant:** a `Bag<Button>` is not a `Bag<View>`.
+- **Invariant**, but for an interface's or a delegate's `out` / `in`
+  parameters (C#'s variance): `interface ISource<out T> { T Get(); }`
+  makes an `ISource<Cat>` an `ISource<Animal>`; `delegate void
+  Use<in T>(T x)` a `Use<Animal>` a `Use<Cat>`. Reference type arguments
+  only (an `ISource<int>` is no `ISource<float>`); an `out` parameter
+  only in results, an `in` one only in parameters (a variant argument's
+  position by its own parameter's), base interfaces as results. The
+  framework's `Func<in A, out R>`, `Action<in T>`, `Predicate<in T>`,
+  `Comparison<in T>` are. Type tests at run time follow it
+  (`cats is ISource<Animal>`). A `Bag<Button>` is not a `Bag<View>`.
 - **Tested at run time:** `x is Bag<string>`, `(Bag<string>)x`,
   `x as Bag<View>`, and in generic code `o is T`, `(T)o`, `o as T` (`as`
   needs `where T : class`): an object of a generic class keeps its type
@@ -709,9 +718,11 @@ Func<int, int> sq = x => x * x;
 ```
 
 - **Generic methods**, static or instance, in any class (a generic
-  class's too: `Box<R> Map<R>(Func<T, R> f)`), with `where` as a class's.
-  Not `virtual`, `override`, `abstract`, `extern` or an interface's (a
-  vtable entry per instantiation: not yet).
+  class's too: `Box<R> Map<R>(Func<T, R> f)`), with `where` as a class's;
+  `virtual`, `override`, `abstract` and an interface's too (`public
+  abstract T Visit<T>(IVisitor<T> v)`: a visitor's result type per
+  call). An override takes its base's constraints (no `where` of its
+  own); an interface's implementation has the same. Not `extern`.
 - **Type arguments** written (`Max<int>(...)`: a `<` after a name starts
   them when they parse as a list and a `(` or `.` follows) or inferred
   from the arguments, in order; a lambda's last: its parameters' types
@@ -1124,7 +1135,7 @@ What reads like C# but isn't quite:
 | Statements | `do`, `using`, `lock`, ... | `if`, `while`, `for`, `foreach`, `switch`, `try`, `lock` |
 | `lock` | on any object (`Monitor`), or a `Lock` | on a `Ferrite.Lock` (or what has `Enter()` / `Exit()`) |
 | `switch` | patterns, a whole switch one scope | constants only, a section a scope; an expression needs `_` |
-| Generics | classes, interfaces, methods, delegates; `is List<string>`; variance | the same without run-time tests of them, variance, generic virtual methods; `==` on a `T` allowed |
+| Generics | classes, interfaces, methods, delegates; `is List<string>`; variance | the same; `==` on a `T` allowed |
 | Threads | `Thread`, `Task`, `async`; on several cores | `Thread` and `Lock`, taking turns on one core (green threads); `Ferrite.Concurrent`'s executor and futures, no `async` yet; parallel work in another process |
 | Out of memory, stack overflow | exceptions (some) | faults: the process ends |
 
@@ -1132,6 +1143,6 @@ What reads like C# but isn't quite:
 
 ## 19. Not yet
 
-- Generic virtual methods, variance (docs/generics.md); a stack trace in an exception; `when` filters, `using`.
+- A stack trace in an exception; `when` filters, `using`.
 - Several compile errors per run, and warnings.
 - Permissions granted by the user at install, not just declared.

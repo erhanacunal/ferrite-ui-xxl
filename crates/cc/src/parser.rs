@@ -284,6 +284,17 @@ impl Parser {
         }
         loop {
             let pos = self.pos();
+            // `in T` / `out T` (variance), `out` a name otherwise
+            let variance = if self.eat("in") {
+                ferrite_format::param_flags::IN
+            } else if matches!(self.peek(), Tok::Ident(w) if w == "out")
+                && matches!(self.peek_at(1), Tok::Ident(_))
+            {
+                self.bump();
+                ferrite_format::param_flags::OUT
+            } else {
+                0
+            };
             let name = self.ident()?;
             if ps.iter().any(|p| p.name == name) {
                 return Err(Diag::new(pos, format!("type parameter `{name}` is given twice")));
@@ -292,6 +303,7 @@ impl Parser {
                 name,
                 class: false,
                 bounds: vec![],
+                variance,
                 pos,
             });
             if !self.eat(",") {

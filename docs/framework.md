@@ -516,8 +516,9 @@ until a removal. A `Dictionary`'s entry is a `KeyValuePair` object
 (made when added or replaced: `foreach` makes nothing).
 
 The delegates beside them, in `Ferrite` (`lib/Action.fr`): `Action`,
-`Action<T>`, `Action<A, B>`, `Func<R>`, `Func<A, R>`, `Func<A, B, R>`,
-`Predicate<T>`, `Comparison<T>`.
+`Action<in T>`, `Action<in A, in B>`, `Func<out R>`, `Func<in A, out R>`,
+`Func<in A, in B, out R>`, `Predicate<in T>`, `Comparison<in T>`
+(variant as .NET's: a `Func<View, Button>` is a `Func<Button, View>`).
 
 ```csharp
 using Ferrite.Collections;
