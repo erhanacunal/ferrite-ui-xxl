@@ -167,6 +167,85 @@ pub fn send(host: &str, path: &str, text: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// `fr ps`: the board's processes (`GET /api/status`) as a table: each one's threads (the
+/// kernel's, its VM's, its isolates), its time, how it ended.
+pub fn ps(host: &str) -> Result<(), String> {
+    let status = ok(request(host, "GET", "/api/status", &[])?, "status")?.text();
+    let procs = status
+        .split_once("\"processes\": [")
+        .map(|(_, rest)| rest)
+        .ok_or("no processes in the board's status")?;
+    println!(
+        "{:>4}  {:<28} {:>4}  {:<7} {:>7} {:>5} {:>8} {:>10}  RESULT",
+        "PID", "APP", "CORE", "STATE", "THREADS", "VM", "ISOLATES", "BUSY"
+    );
+    for entry in procs.split("{\"pid\": ").skip(1) {
+        let entry = format!("\"pid\": {entry}");
+        // (the processes' list ends with the last entry's `}]`)
+        let entry = entry.split("}]").next().unwrap_or(&entry);
+        let num = |key: &str| status_field(entry, key).unwrap_or_default();
+        let busy_ms = num("busy_us").parse::<u64>().unwrap_or(0) / 1000;
+        let running = num("running") == "true";
+        let threads = |key: &str| if running { num(key) } else { String::from("-") };
+        println!(
+            "{:>4}  {:<28} {:>4}  {:<7} {:>7} {:>5} {:>8} {:>7} ms  {}",
+            num("pid"),
+            unquote(&num("app")),
+            num("core"),
+            if running { "running" } else { "ended" },
+            threads("threads"),
+            threads("vm_threads"),
+            threads("isolates"),
+            busy_ms,
+            unquote(&num("result")),
+        );
+    }
+    Ok(())
+}
+
+/// A JSON string's text: its quotes off, its escapes undone (`\"`, `\\`, `\n` as a space,
+/// `\uXXXX`: the board's `json_str` writes no others).
+fn unquote(s: &str) -> String {
+    let inner = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(s);
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push(' '),
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                out.extend(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32));
+            }
+            Some(c) => out.push(c),
+            None => {}
+        }
+    }
+    out
+}
+
+/// Field `key`'s value in one entry of the board's status: up to the next field (a string
+/// with its quotes; `result`, the last, to the entry's end).
+fn status_field(entry: &str, key: &str) -> Option<String> {
+    let at = entry.find(&format!("\"{key}\": "))? + key.len() + 4;
+    let rest = &entry[at..];
+    let end = if rest.starts_with('"') {
+        // a string: to its closing quote (`\"` inside it skipped)
+        let b = rest.as_bytes();
+        let mut i = 1;
+        while i < b.len() && b[i] != b'"' {
+            i += if b[i] == b'\\' { 2 } else { 1 };
+        }
+        (i + 1).min(rest.len())
+    } else {
+        rest.find([',', '}']).unwrap_or(rest.len())
+    };
+    Some(rest[..end].to_string())
+}
+
 pub fn simple(host: &str, method: &str, path: &str) -> Result<(), String> {
     let r = ok(request(host, method, path, &[])?, path)?;
     println!("{}", r.text());

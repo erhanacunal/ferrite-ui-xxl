@@ -268,12 +268,13 @@ Working branch: `main`.
   `target/c/`) into the module's `libraries`) and the `fr` command (`lib`, `build`, `run`,
   `dis`, `sim`). Host only. `sim.rs`: the board on the host (the apps as
   processes, `ferrite_wm`, windows played and the screen composed by the
-  software player, `Ferrite.System`) by a clock of its own: the same
+  software player, `Ferrite.System`) by a clock of its own (a busy
+  turn takes its instructions' time, `STEPS_PER_US`): the same
   inputs give the same pixels. `tests/golden.rs` drives it (launcher, two
   apps, switching, the recent apps, a close) against hashes of the screen
   and the windows in `tests/golden/<test>.txt` (`switching`, `scroll`,
   `recycler`, `errors`, `dialogs`, `freecell`, `settings`, `apps`, `files`,
-  `shared_memory_between_processes`, `binder_between_processes`); a
+  `shared_memory_between_processes`, `binder_between_processes`, `worker`); a
   difference writes the pictures into `target/golden/<test>/`,
   `FERRITE_BLESS=1` takes new ones (look first).
   `fr sim` shows it in a window (`minifb`; mouse = finger, keys to the
@@ -627,7 +628,8 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   MHz). Once that firmware runs with WiFi: `fr run --host BOARD <package>`
   installs the package and what it requires (the framework too), runs it
   and prints its output (seconds instead of a firmware over UART); apps
-  run as processes side by side (`fr ps`, `fr stop [<pid>]`, `fr send
+  run as processes side by side (`fr ps`: a table, each one's threads: the
+  kernel's, the VM's, its isolates; `fr stop [<pid>]`, `fr send
   <text> [--pid N --what N --arg N]` a message to a looper, `fr front <pid>
   [--anim slide|fade|scale|none]` an app's window in front, `fr recents`
   the recent apps (again: back), `fr packages`,

@@ -37,6 +37,10 @@ pub const LAUNCHER: &str = "ferrite.launcher";
 
 /// Most instructions a process runs at one time before the others' turn.
 const SLICE: u64 = 1 << 20;
+/// A busy process's pace on the sim's clock: a turn it spent computing (`Slice::Yield`)
+/// takes its instructions' time (its isolates' too) at this many a µs (else the clock would creep a µs at a
+/// time while a worker computes, the frames starved)
+const STEPS_PER_US: u64 = 100;
 /// `Ferrite.Input.Insets`.
 const INSETS: i32 = -6;
 /// `Ferrite.Input.Notice`: for the user, the text; arg its kind.
@@ -510,7 +514,10 @@ impl Sim {
             }
         }
         let mut console = Console { now };
+        // (its isolates' too: run in turns here)
+        let before = p.vm.steps + p.vm.isolate_steps;
         let r = p.vm.resume(&mut console, SLICE);
+        let ran = p.vm.steps + p.vm.isolate_steps - before;
         let mut bad = None;
         if let Some(f) = p.vm.take_frame() {
             match p.decoder.decode(&p.encoder.encode(&f)) {
@@ -529,7 +536,7 @@ impl Sim {
         let result = match r {
             _ if let Some(b) = bad => b,
             Ok(Slice::Yield) => {
-                p.wake = now;
+                p.wake = now + ran / STEPS_PER_US;
                 return;
             }
             Ok(Slice::Wait(t)) => {

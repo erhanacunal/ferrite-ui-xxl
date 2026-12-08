@@ -2088,13 +2088,16 @@ fn status_json() -> String {
         .iter()
         .map(|p| {
             format!(
-                "{{\"pid\": {}, \"app\": {}, \"core\": {}, \"running\": {}, \"steps\": {}, \"busy_us\": {}, \"result\": {}}}",
+                "{{\"pid\": {}, \"app\": {}, \"core\": {}, \"running\": {}, \"steps\": {}, \"busy_us\": {}, \"threads\": {}, \"vm_threads\": {}, \"isolates\": {}, \"result\": {}}}",
                 p.pid,
                 json_str(&p.app),
                 p.core,
                 p.running,
                 p.steps,
                 p.busy_us,
+                p.threads[0],
+                p.threads[1],
+                p.threads[2],
                 json_str(&p.result)
             )
         })

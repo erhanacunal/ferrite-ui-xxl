@@ -292,6 +292,8 @@ fn main() -> i32 {
         heap::mapped() / 1024
     );
     let mut encoder = ferrite_gfx::wire::Encoder::default();
+    // its threads and isolates as the kernel was last told (`fr ps`)
+    let mut told = (1, 0);
     let result = loop {
         let c = ferrite_sys::clocks();
         vm.now = ferrite_sys::time_us();
@@ -328,6 +330,11 @@ fn main() -> i32 {
             vm.http_done(id, outcome);
         }
         let r = vm.resume(&mut rt, CHUNK);
+        let threads = (vm.threads() as u32, vm.isolates() as u32);
+        if threads != told {
+            told = threads;
+            let _ = transport(&Call::Threads(threads.0, threads.1).encode());
+        }
         if let Some(frame) = vm.take_frame() {
             let words = encoder.encode(&frame);
             // (a frame it refuses: the kernel ends the process)

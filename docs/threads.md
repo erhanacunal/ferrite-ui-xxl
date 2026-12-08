@@ -164,10 +164,16 @@ Phase 1, green threads:
    `threads_executors_and_friends`. Not yet: `async` / `await` (C#'s
    state machine in the compiler, no threads needed), a `Task.Run` with
    lambdas in generic code (docs/generics.md).
-10. An example (`examples/threads`: workers computing beside the
-    looper's ticks; done) and a golden test (a worker computing while the
-    UI animates); `fr ps` the threads; a fault's report naming its
-    thread.
+10. **Done.** An example (`examples/threads`: workers computing beside
+    the looper's ticks) and a golden test, `worker` (`examples/worker`:
+    the primes counted on a thread, then on an isolate, the busy bar and
+    the frames going on meanwhile; a thread that throws ends the app);
+    `fr ps` the threads (a table: the kernel's threads, the VM's, its
+    isolates: the runtime tells them when they change, `msg::Call::Threads`,
+    the kernel keeps them, `procs::set_threads`, `/api/status`'s
+    `threads` / `vm_threads` / `isolates`); a fault's report naming its
+    thread (`, on thread 2 "failing"`: its `Name`; `Vm::fault_text`; a
+    kernel thread's fault already said `in thread N`).
 
 Phase 1.5, calls that block off the VM's thread: a file read, a SQLite
 query (a statement's step), ... run on a kernel thread of the runtime's
@@ -367,3 +373,19 @@ parallel code of the language with nothing shared but messages and
   phone the latest tick 19-30 -> 1 ms late, the inserts 431-437 -> 395
   ms; `examples/isolates` by `fr run` on the phone 366-396 -> 231-233
   ms, as when started from the board.
+- 2026-12-08: step 10. The golden test found two bugs of counted
+  slices (the sim's, the tests', `fr run`'s; the boards' runtime is
+  preempted by the tick instead): `Thread.Start` ended the running
+  thread's slice (`switch_at`) but not the run going on (`slice_end`),
+  so it ran on to the host's budget (a million instructions) before the
+  new one's turn; and once the last worker ended, the main one's
+  `slice_end` kept that worker's slice's end: every later run ended at
+  once, the program stuck (lang test `threads_main_runs_on_after_the_last_worker`).
+  The sim's clock now charges a busy turn its instructions' time (100 a
+  µs, its isolates' too: `Vm::isolate_steps`): a computing process no
+  longer holds the clock still, the frames starved. On the boards,
+  `examples/worker` counting the primes below 300 000 while the looper
+  draws: tablet, 249 frames on a thread, 124 on an isolate (the looper
+  slowed by it: a lead, why); phone 18 and 48. `fr ps` on the tablet
+  while it counts on an isolate: 3 kernel threads, 1 VM thread, 1
+  isolate.

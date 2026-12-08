@@ -146,7 +146,7 @@ fn run(args: &[String]) -> Result<(), String> {
             };
             return board::simple(&host()?, "POST", &path);
         }
-        "ps" => return board::simple(&host()?, "GET", "/api/status"),
+        "ps" => return board::ps(&host()?),
         "recents" => return board::simple(&host()?, "POST", "/api/recents"),
         "front" => {
             let pid = a.inputs.first().ok_or("fr front <pid> [--anim slide|fade|scale|none]")?;

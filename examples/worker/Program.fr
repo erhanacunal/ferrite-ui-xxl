@@ -1,0 +1,162 @@
+namespace WorkerDemo;
+
+using Ferrite;
+
+// Work beside the UI (docs/threads.md): the bar at the top runs on the
+// looper every frame while the primes below 300 000 are counted on a
+// thread (its progress posted to the looper: Looper.Post) or on an isolate
+// (its progress as messages: Isolate.SendToParent). The looper never waits
+// for the work, so the bar keeps moving. "Fail on a thread" throws where no
+// one catches it: the app ends, and the report names the thread. Key q (or
+// a message 0) quits; messages 1, 2, 3 press the buttons (its arg, if any:
+// below what to count; the golden test's smaller).
+class Counter {
+    void Main() {
+        Looper.SetHandler((what, arg, text) => {
+            if (what == 0) {
+                Looper.Quit();
+                return;
+            }
+            int found = Primes.Count(arg, step => Isolate.SendToParent(1, step, null));
+            Isolate.SendToParent(2, found, null);
+        });
+    }
+}
+
+class Primes {
+    public const int Steps = 30;
+
+    // the primes below `below`, `progress` told after each of `Steps` parts
+    public static int Count(int below, Action<int> progress) {
+        int count = 0;
+        int part = below / Steps;
+        for (int s = 0; s < Steps; s++) {
+            int to = s == Steps - 1 ? below : (s + 1) * part;
+            for (int n = s * part < 2 ? 2 : s * part; n < to; n++) {
+                bool prime = true;
+                for (int d = 2; d * d <= n; d++) {
+                    if (n % d == 0) {
+                        prime = false;
+                        break;
+                    }
+                }
+                if (prime) {
+                    count++;
+                }
+            }
+            progress(s + 1);
+        }
+        return count;
+    }
+}
+
+class Program {
+    int below = 300000;
+    Window window;
+    ProgressBar busy;
+    ProgressBar done;
+    TextView status;
+    TextView frames;
+    Button onThread;
+    Button onIsolate;
+    Isolate counter;
+    int shown;
+    int t0;
+
+    void Main() {
+        busy = new ProgressBar(height: 6, color: 0xff80cbc4);
+        busy.Indeterminate = true;
+        done = new ProgressBar(height: 12);
+        status = new TextView("Pick where to count.", size: 28);
+        frames = new TextView("", size: 22, color: 0xffcfd8dc);
+        onThread = new Button("Count on a thread", onClick: b => OnThread());
+        onIsolate = new Button("Count on an isolate", onClick: b => OnIsolate());
+        window = new Window(new Container(
+            color: 0xff11171a,
+            padding: 32,
+            child: new Column(
+                crossAxis: CrossAxis.Stretch,
+                spacing: 20,
+                children: new View[] {
+                    busy,
+                    new TextView("Worker", size: 40),
+                    onThread,
+                    onIsolate,
+                    new Button("Fail on a thread", onClick: b => Fail()),
+                    done,
+                    status,
+                    frames
+                })));
+        window.Handler = On;
+        Looper.PostFrame(Frame);
+    }
+
+    // the looper's frames, counted: they go on while the work does
+    void Frame() {
+        shown++;
+        frames.Text = $"{shown} frames";
+        Looper.PostFrame(Frame);
+    }
+
+    void Begin(string where) {
+        onThread.Enabled = false;
+        onIsolate.Enabled = false;
+        done.Value = 0;
+        status.Text = $"Counting on {where}...";
+        t0 = shown;
+    }
+
+    void Progress(int step) {
+        done.Value = (float)step / Primes.Steps;
+    }
+
+    void End(string where, int found) {
+        status.Text = $"{found} primes below {below}, on {where}, over {shown - t0} frames";
+        Debug.Log(status.Text);
+        onThread.Enabled = true;
+        onIsolate.Enabled = true;
+    }
+
+    void OnThread() {
+        Begin("a thread");
+        new Thread(() => {
+            int found = Primes.Count(below, step => Looper.Post(() => Progress(step)));
+            Looper.Post(() => End("a thread", found));
+        }, "counter").Start();
+    }
+
+    void OnIsolate() {
+        Begin("an isolate");
+        if (counter == null) {
+            counter = Isolate.Start("WorkerDemo.Counter", (what, arg, text) => {
+                if (what == 1) {
+                    Progress(arg);
+                } else {
+                    End("an isolate", arg);
+                }
+            });
+        }
+        counter.Send(1, below);
+    }
+
+    void Fail() {
+        new Thread(() => {
+            throw new InvalidOperationException("The worker gave up.");
+        }, "failing").Start();
+    }
+
+    void On(int what, int arg, string text) {
+        if (what == 0 || (Input.IsKey(what) && arg == 'q')) {
+            Looper.Quit();
+        } else if (what >= 1 && what <= 3 && arg > 0) {
+            below = arg;
+        }
+        if (what == 1) {
+            OnThread();
+        } else if (what == 2) {
+            OnIsolate();
+        } else if (what == 3) {
+            Fail();
+        }
+    }
+}

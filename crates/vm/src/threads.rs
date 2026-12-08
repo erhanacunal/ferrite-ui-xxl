@@ -14,6 +14,7 @@
 //! waits for it is blocked on it, and runs again once it is free. Nothing here is atomic but
 //! the intrinsics themselves, which are: one instruction of one thread.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
@@ -378,9 +379,30 @@ impl Vm {
         if let Ok(true) = r {
             self.switch_to(0);
             self.threads.list.remove(cur);
+            if self.threads.list.len() == 1 {
+                // the main one alone: no slice to end (else its `slice_end` stays the old
+                // one's and a counted run ends at once, every turn)
+                self.threads.switch_at = u64::MAX;
+            }
             self.threads_changed();
         }
         r
+    }
+
+    /// Thread `i` of the list as a report names it: `thread 2 "primes"` (its `Name`, if set).
+    pub(crate) fn thread_label(&self, i: usize) -> String {
+        let t = &self.threads.list[i];
+        let name = self
+            .prog
+            .class("Ferrite.Thread")
+            .and_then(|c| self.prog.find_field(c, "Name"))
+            .and_then(|slot| self.heap.get(t.obj, slot as usize))
+            .filter(|&h| h != 0)
+            .and_then(|h| crate::read_str(&self.heap, h));
+        match name {
+            Some(n) => alloc::format!("thread {} \"{n}\"", t.id),
+            None => alloc::format!("thread {}", t.id),
+        }
     }
 
     /// The host told how many threads there are now (`on_threads`).
@@ -452,6 +474,8 @@ impl Vm {
         self.threads.list.push(thread);
         // the running thread's slice ends now that another can run
         self.threads.switch_at = self.threads.switch_at.min(self.steps.saturating_add(SLICE));
+        // (the run going on checks `slice_end`, set as it began)
+        self.slice_end = self.slice_end.min(self.threads.switch_at);
         self.threads_changed();
         Ok(id)
     }

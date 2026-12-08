@@ -377,7 +377,10 @@ impl Vm {
         for k in kids.iter_mut() {
             if let Some(vm) = k.here.as_mut() {
                 vm.now = vm.now.max(self.now);
-                let end = match vm.resume(host, TURN) {
+                let before = vm.steps + vm.isolate_steps;
+                let r = vm.resume(host, TURN);
+                self.isolate_steps += vm.steps + vm.isolate_steps - before;
+                let end = match r {
                     Ok(Slice::Yield) => {
                         next = 0;
                         None
@@ -424,6 +427,11 @@ impl Vm {
     /// Its isolates' objects (roots: their messages come to them).
     pub(crate) fn isolate_roots(kids: &[Kid]) -> impl Iterator<Item = u32> + '_ {
         kids.iter().map(|k| k.obj)
+    }
+
+    /// How many of its isolates run (not ended yet).
+    pub fn isolates(&self) -> usize {
+        self.kids.iter().filter(|k| !k.link.ended()).count()
     }
 
     /// Whether it has isolates (it lives on while it does).

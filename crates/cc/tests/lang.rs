@@ -9132,3 +9132,72 @@ fn isolates_refusals_faults_and_stop() {
         ]
     );
 }
+
+/// A thread's fault ends the program; its report names the thread (docs/threads.md, step 10).
+#[test]
+fn threads_fault_names_its_thread() {
+    let text = |src: &str| {
+        let fw = framework();
+        let app = build_app(src, std::slice::from_ref(&fw)).unwrap_or_else(|e| panic!("compile error: {e}"));
+        let (host, r, vm) = run_both(vec![fw, app], Limits::default());
+        (host.log, vm.fault_text(r.unwrap_err()))
+    };
+    let (log, report) = text(
+        r#"
+        class Program {
+            void Main() {
+                var t = new Thread(() => {
+                    Debug.Log("working");
+                    throw new InvalidOperationException("boom");
+                }, "primes");
+                t.Start();
+            }
+        }
+        "#,
+    );
+    assert_eq!(log, ["working"]);
+    assert!(report.starts_with("uncaught Ferrite.InvalidOperationException: boom in "), "{report}");
+    assert!(report.ends_with(", on thread 2 \"primes\""), "{report}");
+    let (_, report) = text(
+        r#"
+        class Program {
+            void Main() {
+                new Thread(() => { int[] a = null; a[0] = 1; }).Start();
+            }
+        }
+        "#,
+    );
+    assert!(report.starts_with("fault: NullReference in "), "{report}");
+    assert!(report.ends_with(", on thread 2"), "{report}");
+    let (_, report) = text("class Program { void Main() { int[] a = null; a[0] = 1; } }");
+    assert!(!report.contains(", on thread"), "{report}");
+}
+
+/// The main thread runs on, past a slice, after its only worker ended while it ran (the
+/// worker's slice's end went with it: a counted turn didn't end at once, every one).
+#[test]
+fn threads_main_runs_on_after_the_last_worker() {
+    let out = run(
+        r#"
+        class Program {
+            void Main() {
+                int done = 0;
+                var t = new Thread(() => { done = 1; });
+                t.Start();
+                // (no Join: the main one never blocks, so nothing schedules again)
+                int spins = 0;
+                while (done == 0) {
+                    spins++;
+                }
+                int sum = 0;
+                for (int i = 0; i < 300000; i++) {
+                    sum += i % 7;
+                }
+                Debug.Print(done);
+                Debug.Print(sum);
+            }
+        }
+        "#,
+    );
+    assert_eq!(out, [1, 899997]);
+}

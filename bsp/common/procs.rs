@@ -216,6 +216,9 @@ pub struct Info {
     pub steps: u64,
     /// the time it has run, µs
     pub busy_us: u64,
+    /// its threads: the kernel's, its VM's (the language's), its isolates (`set_threads`; a
+    /// VM in the kernel: one, none)
+    pub threads: [u32; 3],
     /// "" while it runs; then "ok", "killed", a fault or a load error
     pub result: String,
     /// its window's kind (an app's until it is loaded)
@@ -328,6 +331,7 @@ fn start(app: &str, program: bool) -> Option<u32> {
         running: true,
         steps: 0,
         busy_us: 0,
+        threads: [1, 1, 0],
         result: String::new(),
         kind: window::APP,
         kill: false,
@@ -672,6 +676,13 @@ pub fn restart_requested() -> Option<BootMode> {
         0 => None,
         2 => Some(LOADER),
         _ => Some(BootMode::Normal),
+    }
+}
+
+/// Process `pid`'s threads now ([`Info::threads`]).
+pub fn set_threads(pid: u32, threads: [u32; 3]) {
+    if let Some(p) = SHARED.lock().procs.iter_mut().find(|p| p.pid == pid) {
+        p.threads = threads;
     }
 }
 

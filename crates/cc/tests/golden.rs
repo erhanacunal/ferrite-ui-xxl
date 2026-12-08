@@ -933,6 +933,42 @@ fn shared_memory_between_processes() {
     assert!(log.contains("given only to read: the echo may not write it"), "{log}");
 }
 
+/// Work beside the UI (`examples/worker`, docs/threads.md step 10): the primes counted on a
+/// thread, then on an isolate, the looper's frames and the busy bar going on meanwhile; a
+/// thread's uncaught exception ends the app, its report naming the thread.
+#[test]
+fn worker() {
+    const WORKER: &str = "com.example.worker";
+    let packages = Dirs::examples(&["statusbar", "launcher", "worker"]).unwrap();
+    let mut s = Sim::new(Box::new(packages));
+    let mut g = Golden::new_in("worker");
+    s.boot(&[WORKER]).unwrap();
+    s.run_for(SECOND);
+    let pid = s.pid(WORKER).unwrap();
+    g.step(&s, "1-started", &[WORKER]);
+    assert!(s.send(Some(pid), 1, 100_000, None));
+    s.run_for(SECOND / 10);
+    g.step(&s, "2-on-a-thread", &[WORKER]);
+    s.run_for(5 * SECOND);
+    g.step(&s, "3-thread-done", &[WORKER]);
+    assert!(s.send(Some(pid), 2, 100_000, None));
+    s.run_for(SECOND / 10);
+    g.step(&s, "4-on-an-isolate", &[WORKER]);
+    s.run_for(5 * SECOND);
+    g.step(&s, "5-isolate-done", &[WORKER]);
+    assert!(s.send(Some(pid), 3, 0, None));
+    s.run_for(SECOND);
+    assert!(s.pid(WORKER).is_none(), "{:?}", s.log);
+    assert!(
+        s.log.iter().any(|l| l.contains("uncaught Ferrite.InvalidOperationException: The worker gave up.")
+            && l.contains(", on thread ")
+            && l.contains("\"failing\"")),
+        "{:?}",
+        s.log
+    );
+    g.finish();
+}
+
 /// Binder between two of the sim's processes (`examples/service`, `client`): a service by
 /// name, calls and replies, a callback served while the caller waits, an exception across,
 /// a large parcel, a binder back as itself, and the service's death.

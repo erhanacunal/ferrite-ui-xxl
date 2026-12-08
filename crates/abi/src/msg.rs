@@ -181,6 +181,9 @@ pub enum Call {
     /// Where the process's native libraries are (name, start, past the end), for the kernel
     /// to name a fault's place: [`Answer::Unit`].
     Libraries(Vec<(String, u32, u32)>),
+    /// The VM's threads now (the main one too) and its isolates, for the list of processes
+    /// (`fr ps`): sent when they change: [`Answer::Unit`].
+    Threads(u32, u32),
     /// `Process.SendShared`: as [`Call::Send`], with region handle `.4` (`call::SHARE_NEW`'s,
     /// or one received) to read and write (`.5`) or only to read: [`Answer::Bool`].
     SendShared(u32, i32, i32, Option<String>, u32, bool),
@@ -508,6 +511,7 @@ impl Call {
                     w.u32(*end);
                 });
             }
+            Call::Threads(threads, isolates) => (w.u8(60), w.u32(*threads), w.u32(*isolates)).2,
             Call::SendShared(to, what, arg, text, handle, writable) => {
                 w.u8(43);
                 w.u32(*to);
@@ -573,6 +577,7 @@ impl Call {
             40 => Call::Log(r.str()?),
             41 => Call::Ended(r.str()?, r.u64()?),
             42 => Call::Libraries(r.seq(12, |r| Some((r.str()?, r.u32()?, r.u32()?)))?),
+            60 => Call::Threads(r.u32()?, r.u32()?),
             43 => Call::SendShared(r.u32()?, r.u32()? as i32, r.u32()? as i32, r.opt(Reader::str)?, r.u32()?, r.bool()?),
             44 => Call::Binder(crate::binder::Call::read(&mut r)?),
             _ => return None,
@@ -800,6 +805,7 @@ mod tests {
             Call::Log(s("a line")),
             Call::Ended(s("uncaught X"), 12345),
             Call::Libraries(vec![(s("libplasma.so"), 0x3800_0000, 0x3801_0000), (s("libc.so"), 1, 2)]),
+            Call::Threads(3, 1),
         ]
     }
 

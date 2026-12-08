@@ -76,7 +76,7 @@ pub fn permit(call: Call, app: &str, permissions: u32) -> Result<Call, Answer> {
         | Call::StorageRemove(..)
         | Call::StorageRename(..)) => return storage_permit(c, app, permissions),
         // (the system's own, not a process's)
-        Call::Ended(..) | Call::Libraries(_) => return Err(Answer::Unit),
+        Call::Ended(..) | Call::Libraries(_) | Call::Threads(..) => return Err(Answer::Unit),
         // (a region is the board's kernel's: its userland answers it before this)
         Call::SendShared(..) => return Err(Answer::Bool(false)),
         // a service is named for its package: `id` or `id.<more>` (no app takes another's)
@@ -422,7 +422,7 @@ pub fn serve_call(system: &dyn System, files: Option<&dyn Files>, pid: u32, call
         Call::StorageApps => Answer::Strs(files.map(|f| f.apps()).unwrap_or_default()),
         Call::Log(t) => (system.log(pid, &t), Answer::Unit).1,
         // (the kernel's own, about the process: not the system's)
-        Call::Ended(..) | Call::Libraries(_) => Answer::Unit,
+        Call::Ended(..) | Call::Libraries(_) | Call::Threads(..) => Answer::Unit,
         Call::SendShared(..) => Answer::Bool(false),
         Call::Binder(c) => system.binder(pid, c),
     }

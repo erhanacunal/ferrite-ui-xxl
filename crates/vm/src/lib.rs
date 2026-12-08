@@ -775,6 +775,9 @@ pub struct Vm {
     thrown_at: (u32, u32),
     /// instructions executed
     pub steps: u64,
+    /// instructions its isolates run in turns (by its `resume`, no `Runner`) have run, not
+    /// in `steps` (the sim's clock charges them)
+    pub isolate_steps: u64,
     /// run with threaded dispatch (`tc`); off: every instruction in `step`
     pub threaded: bool,
     /// a free-running counter (cycles, ns; wraps) to time collections with
@@ -937,6 +940,8 @@ pub struct Vm {
     /// the isolates it started, running or with their end not told yet
     kids: Vec<isolate::Kid>,
     kids_last: u32,
+    /// the thread whose fault ended the program, if not the main one (`fault_text`)
+    faulted_on: Option<String>,
     /// when one it runs in turn wants to run next (`isolate.rs`, `Vm::isolates_turn`)
     isolates_next: u64,
     /// an isolate's: to the VM that started it
@@ -1066,6 +1071,7 @@ impl Vm {
             ret: 0,
             limits,
             steps: 0,
+            isolate_steps: 0,
             threaded: true,
             clock: None,
             gc_ticks: 0,
@@ -1131,6 +1137,7 @@ impl Vm {
             wake: None,
             kids: Vec::new(),
             kids_last: 0,
+            faulted_on: None,
             isolates_next: u64::MAX,
             parent: None,
             switch: &threads::SWITCH,
@@ -1661,6 +1668,8 @@ impl Vm {
                     Ok(false) => return Ok(Slice::Yield),
                     Err(fault) => {
                         let (method, pc) = self.fault_place(fault);
+                        // (the report names the thread: `fault_text`)
+                        self.faulted_on = Some(self.thread_label(self.threads.cur));
                         self.end();
                         return Err(FaultAt { fault, method, pc });
                     }
@@ -1968,9 +1977,13 @@ impl Vm {
             ),
             None => String::new(),
         };
+        let on = match &self.faulted_on {
+            Some(t) => alloc::format!(", on {t}"),
+            None => String::new(),
+        };
         match f.fault {
-            Fault::Thrown(h) => alloc::format!("uncaught {}{at}", self.exception_text(h)),
-            fault => alloc::format!("fault: {fault:?}{at}"),
+            Fault::Thrown(h) => alloc::format!("uncaught {}{at}{on}", self.exception_text(h)),
+            fault => alloc::format!("fault: {fault:?}{at}{on}"),
         }
     }
 

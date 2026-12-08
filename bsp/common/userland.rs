@@ -925,6 +925,14 @@ impl Proc {
         (self.context, self.tid, self.detached, self.running) = (context, tid, t.detached, true);
     }
 
+    /// Its threads for the list of processes (`fr ps`): the kernel's (not ended), its VM's
+    /// and its isolates (as the runtime says).
+    fn threads(&self) -> [u32; 3] {
+        let kernel = self.others.iter().filter(|t| !matches!(t.state, State::Ended(_))).count() + self.running as usize;
+        let (vm, isolates) = self.vm.as_ref().map_or((0, 0), |v| v.threads);
+        [kernel as u32, vm, isolates]
+    }
+
     /// Until when the helper waits: its threads' sleeps and waits (the first thread's, and
     /// what its mail ends, are the home runner's).
     fn helper_until(&self) -> u64 {
@@ -1035,6 +1043,8 @@ struct VmProc {
     /// where its native libraries are, as it says (`msg::Call::Libraries`): a fault's place
     /// named by them
     libraries: Vec<(String, u32, u32)>,
+    /// its VM's threads and isolates, as it says (`msg::Call::Threads`)
+    threads: (u32, u32),
 }
 
 impl VmProc {
@@ -1050,6 +1060,7 @@ impl VmProc {
             zygote,
             quiet_us: 0,
             libraries: Vec::new(),
+            threads: (1, 0),
         }
     }
 }
@@ -1278,6 +1289,7 @@ async fn task(start: Start, at: usize) {
             if zygote.is_none() && procs::progress(pid, p.vm.as_ref().map_or(0, |v| v.steps), p.busy_us) {
                 break String::from("killed");
             }
+            procs::set_threads(pid, p.threads());
             let (until, mail) = p.wait_until();
             p.home_idle = Some(until);
             kick(&p, &process);
@@ -1329,6 +1341,7 @@ async fn task(start: Start, at: usize) {
                     if zygote.is_none() && procs::progress(pid, p.vm.as_ref().map_or(0, |v| v.steps), p.busy_us) {
                         break 'run String::from("killed");
                     }
+                    procs::set_threads(pid, p.threads());
                     // its turn over: to the back of the line (its first thread first if its
                     // mail came: picked above), after the core's other tasks
                     p.park(State::Run);
@@ -1575,6 +1588,10 @@ fn answer_vm(p: &mut Proc, n: u32) -> Option<(u32, Then)> {
                         _ => false,
                     };
                     Answer::Bool(sent)
+                }
+                Some(Call::Threads(threads, isolates)) => {
+                    vm.threads = (threads, isolates);
+                    Answer::Unit
                 }
                 Some(Call::Libraries(mut libs)) => {
                     libs.truncate(64);
