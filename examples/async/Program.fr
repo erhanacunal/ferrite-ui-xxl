@@ -1,0 +1,96 @@
+namespace AsyncDemo;
+
+using Ferrite;
+
+// async / await on a board (`fr run --host BOARD examples/async`): the
+// order things run in, a frame kept through collections, a task run on a
+// thread, an HTTP request awaited, and what an await costs. Each line is
+// logged and shown.
+class Program {
+    TextView text;
+    string shown = "";
+
+    void Say(string line) {
+        Debug.Log(line);
+        shown = shown + line + "\n";
+        text.Text = shown;
+    }
+
+    async Task<int> Twice(int x) {
+        await Task.Delay(10);
+        return x * 2;
+    }
+
+    async Task Fail() {
+        await Task.Yield();
+        throw new InvalidOperationException("boom");
+    }
+
+    async Task<int> Garbage(int rounds) {
+        int[] kept = new int[100];
+        for (int i = 0; i < 100; i++) { kept[i] = i; }
+        string s = "k";
+        for (int r = 0; r < rounds; r++) {
+            for (int j = 0; j < 2000; j++) { int[] junk = new int[64]; junk[0] = j; }
+            await Task.Yield();
+            s = s + r % 10;
+        }
+        int sum = 0;
+        for (int i = 0; i < 100; i++) { sum = sum + kept[i]; }
+        return sum + s.Length;
+    }
+
+    async Task Run() {
+        int a = 1 + await Twice(20);
+        Say($"twice: {a} (41)");
+        try {
+            await Fail();
+            Say("never");
+        } catch (InvalidOperationException e) {
+            Say("caught " + e.Message);
+        } finally {
+            await Task.Yield();
+            Say("finally");
+        }
+        Say($"through collections: {await Garbage(50)} (5001)");
+        int far = await Task.Run<int>(() => {
+            int n = 0;
+            for (int i = 0; i < 1000000; i++) { n = n + i % 7; }
+            return n;
+        });
+        Say($"on a thread: {far} (2999997)");
+
+        int t0 = Looper.Millis();
+        for (int i = 0; i < 10000; i++) { await Task.Yield(); }
+        int t1 = Looper.Millis();
+        Say($"10000 awaits suspended: {t1 - t0} ms");
+        Task<int> done = Task.FromResult(1);
+        int total = 0;
+        for (int i = 0; i < 100000; i++) { total = total + await done; }
+        Say($"100000 awaits completed: {Looper.Millis() - t1} ms ({total})");
+
+        int t2 = Looper.Millis();
+        Task[] all = new Task[] { Task.Delay(100), Task.Delay(200), Task.Delay(150) };
+        await Task.WhenAll(all);
+        Say($"WhenAll of 100/200/150 ms: {Looper.Millis() - t2} ms");
+
+        try {
+            HttpResponse r = await Http.GetAsync("http://example.com/");
+            Say($"http: {r.Status}, {r.Body.Length} bytes");
+        } catch (HttpException e) {
+            Say("http failed: " + e.Message);
+        }
+        Say("all done");
+    }
+
+    void Main() {
+        text = new TextView("", size: 20, color: 0xffe0e0e0);
+        new Window(new Container(color: 0xff11171a, padding: 24, child: text));
+        Say("main");
+        Task t = Run();
+        t.ContinueWith(x => {
+            if (x.IsFaulted) { Say("Run failed: " + x.Error.Message); }
+        });
+        Say("main ends");
+    }
+}

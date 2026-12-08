@@ -40,6 +40,30 @@ while it waits, the app takes no CPU (`Vm::resume` returns `Slice::Wait`).
 itself drifts by its own lateness (as Android's `postDelayed`).
 `examples/clock`.
 
+`Looper.PostMicrotask(action)` (Dart's `scheduleMicrotask`): once the
+running method returns, before the looper's next message, in order (one
+posted by a microtask too); what an `await` goes on with.
+
+## Tasks: `async` and `await`
+
+`lib/Task.fr` (docs/language.md, "`async` and `await`"). `Task` (C#'s,
+Dart's `Future`): `IsCompleted`, `IsCompletedSuccessfully`, `IsFaulted`,
+`Error`, `GetResult()` (its exception thrown), `ContinueWith(Action<Task>)`
+(a microtask once it completes); `Task<T>`: `Result`. Completed once, by
+hand too: `Complete()`, `SetResult(value)`, `SetException(e)` (C#'s
+TaskCompletionSource, Dart's Completer; a second time an
+`InvalidOperationException`). A task is the looper's thread's: complete
+it there (another thread: `Looper.Post`). `Task.Delay(ms)`,
+`Task.Yield()` (done after what is due now), `Task.Completed()`,
+`Task.FromResult(v)`, `Task.FromException(e)`, `Task.WhenAll(tasks)` (the
+first failure its), `Task.WhenAny(tasks)` (a `Task<Task>`),
+`Task.Run<T>(func)` (on a `Thread`, its outcome posted to the looper).
+`await` saves the method's frame in a `Continuation` (the VM's `suspend`)
+and gives it to the task (`OnCompleted`); `Continuation.Resume()` makes it
+a microtask, once. The VM keeps a continuation's method and pc by its
+handle (`Vm::suspended`, gone with the object), its registers in its own
+arrays. Lang tests `async_*`.
+
 ## Threads
 
 `Thread.fr` (docs/threads.md): `new Thread(action, name)` (or a subclass
@@ -309,7 +333,10 @@ give an `HttpCall` (`Cancel()`, `Done`); one callback runs on the looper:
 an `HttpResponse` (`Status`, `Ok`, `Url` after the redirects, `Body`,
 `Text`, `Header(name)`) or the error's text (no network, a host not found,
 a refused certificate, `Timed out`). The app doesn't end while a request
-is on its way. The VM keeps each call (`Vm::http`: its action a root) and
+is on its way. For `await`: `Http.GetAsync(url)`, `PostAsync(url,
+contentType, body)`, `SendAsync(request)` give a `Task<HttpResponse>`
+(no answer: an `HttpException`, its message the error's text).
+The VM keeps each call (`Vm::http`: its action a root) and
 asks the system (`System::http_start` / `http_cancel`; `Vm::http_done`
 brings the outcome); `crates/net` is the client (the board's `net.rs`, the
 host's `crates/cc/src/net.rs`). Lang test `http_requests`,

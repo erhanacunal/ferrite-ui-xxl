@@ -161,8 +161,9 @@ Phase 1, green threads:
    `ContinueWith` on the looper: its own `Deliver` posted, a method
    group in generic code since 2026-12-08), `CountDownLatch`,
    `Semaphore`, `BlockingQueue<T>`. Lang tests `threads_handlers`,
-   `threads_executors_and_friends`. Not yet: `async` / `await` (C#'s
-   state machine in the compiler, no threads needed).
+   `threads_executors_and_friends`. `async` / `await` came after, without
+   threads and without a state machine: the method's frame saved at an
+   `await`, Dart's way (docs/language.md, "`async` and `await`").
 10. **Done.** An example (`examples/threads`: workers computing beside
     the looper's ticks) and a golden test, `worker` (`examples/worker`:
     the primes counted on a thread, then on an isolate, the busy bar and

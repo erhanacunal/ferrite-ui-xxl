@@ -1,0 +1,257 @@
+namespace Ferrite;
+
+// Work that completes later, once (C#'s Task, Dart's Future): done, or
+// failed with an exception. An `async` method returns one and `await`
+// waits for it (docs/language.md, "async and await"):
+//
+//     async Task<string> Title(string url) {
+//         HttpResponse r = await Http.GetAsync(url);
+//         return r.Text;
+//     }
+//
+// A `new Task()` / `new Task<T>()` is completed by hand: `Complete`,
+// `SetResult`, `SetException` (C#'s TaskCompletionSource, Dart's
+// Completer). A task is the looper's thread's: complete it there (from
+// another thread, `Looper.Post` it). What waits for one goes on as
+// microtasks (Dart's): on the looper's thread, once the running method
+// returns, before the looper's next message.
+public class Task {
+    // 0 running, 1 done, 2 failed
+    private int state;
+    private Exception error;
+    // what waits for it, in the order it came
+    private TaskWaiter first;
+    private TaskWaiter last;
+
+    public Task() { }
+
+    // done or failed
+    public bool IsCompleted => state != 0;
+    public bool IsCompletedSuccessfully => state == 1;
+    public bool IsFaulted => state == 2;
+    // the exception it failed with (null: none)
+    public Exception Error => error;
+
+    // done (an `async Task` method's end); a task completes once: again is
+    // an InvalidOperationException
+    public void Complete() {
+        Finish(1, null);
+    }
+
+    // failed with `e` (an `async` method's exception no `catch` took)
+    public void SetException(Exception e) {
+        if (e == null) {
+            throw new ArgumentNullException("e");
+        }
+        Finish(2, e);
+    }
+
+    protected void Finish(int how, Exception e) {
+        if (state != 0) {
+            throw new InvalidOperationException("The task has completed already.");
+        }
+        state = how;
+        error = e;
+        TaskWaiter w = first;
+        first = null;
+        last = null;
+        while (w != null) {
+            w.Run(this);
+            w = w.next;
+        }
+    }
+
+    // what `await` gives: done, nothing; failed, its exception thrown; not
+    // yet, an InvalidOperationException
+    public void GetResult() {
+        if (state == 0) {
+            throw new InvalidOperationException("The task hasn't completed.");
+        }
+        if (state == 2) {
+            throw error;
+        }
+    }
+
+    // `await`'s: the suspended method goes on once it completes
+    public void OnCompleted(Continuation k) {
+        Add(new TaskWaiter(k, null));
+    }
+
+    // `then(this)` once it completes, as a microtask (C#'s ContinueWith,
+    // Dart's `then`): at once (a microtask too) if it has
+    public void ContinueWith(Action<Task> then) {
+        Add(new TaskWaiter(null, then));
+    }
+
+    private void Add(TaskWaiter w) {
+        if (state != 0) {
+            w.Run(this);
+            return;
+        }
+        if (last == null) {
+            first = w;
+        } else {
+            last.next = w;
+        }
+        last = w;
+    }
+
+    // a task done `ms` milliseconds from now
+    public static Task Delay(int ms) {
+        Task t = new Task();
+        Looper.PostDelayed(ms, t.Complete);
+        return t;
+    }
+
+    // a task done once the looper has run what is due now (C#'s
+    // Task.Yield: the rest of an `async` method as a message of its own)
+    public static Task Yield() {
+        Task t = new Task();
+        Looper.Post(t.Complete);
+        return t;
+    }
+
+    // a task done already
+    public static Task Completed() {
+        Task t = new Task();
+        t.Complete();
+        return t;
+    }
+
+    public static Task<T> FromResult<T>(T value) {
+        Task<T> t = new Task<T>();
+        t.SetResult(value);
+        return t;
+    }
+
+    public static Task FromException(Exception e) {
+        Task t = new Task();
+        t.SetException(e);
+        return t;
+    }
+
+    // done once all of them are; failed as the first of them to fail
+    public static Task WhenAll(Task[] tasks) {
+        Task all = new Task();
+        int left = tasks.Length;
+        if (left == 0) {
+            all.Complete();
+            return all;
+        }
+        foreach (Task t in tasks) {
+            t.ContinueWith(done => {
+                if (all.IsCompleted) {
+                    return;
+                }
+                if (done.IsFaulted) {
+                    all.SetException(done.Error);
+                    return;
+                }
+                left--;
+                if (left == 0) {
+                    all.Complete();
+                }
+            });
+        }
+        return all;
+    }
+
+    // done once one of them completes: with it
+    public static Task<Task> WhenAny(Task[] tasks) {
+        Task<Task> any = new Task<Task>();
+        foreach (Task t in tasks) {
+            t.ContinueWith(done => {
+                if (!any.IsCompleted) {
+                    any.SetResult(done);
+                }
+            });
+        }
+        return any;
+    }
+
+    // `work` on a thread of its own (taking turns with the looper's), its
+    // result or its exception the task's, on the looper's thread
+    public static Task<T> Run<T>(Func<T> work) {
+        Task<T> t = new Task<T>();
+        Thread thread = new Thread(() => {
+            T v = default(T);
+            Exception e = null;
+            try {
+                v = work();
+            } catch (Exception x) {
+                e = x;
+            }
+            Looper.Post(() => {
+                if (e != null) {
+                    t.SetException(e);
+                } else {
+                    t.SetResult(v);
+                }
+            });
+        }, "Task.Run");
+        thread.Start();
+        return t;
+    }
+}
+
+// A task with a value (C#'s Task<TResult>, Dart's Future<T>).
+public class Task<T> : Task {
+    private T value;
+
+    public Task() { }
+
+    // its value; failed, its exception thrown; not yet, an
+    // InvalidOperationException (what `await` gives)
+    public T Result => Value();
+
+    private T Value() {
+        GetResult();
+        return value;
+    }
+
+    // done with `value` (an `async Task<T>` method's `return value;`)
+    public void SetResult(T value) {
+        this.value = value;
+        Finish(1, null);
+    }
+}
+
+// What waits for a task: a suspended method, or a callback.
+class TaskWaiter {
+    private Continuation k;
+    private Action<Task> then;
+    public TaskWaiter next;
+
+    public TaskWaiter(Continuation k, Action<Task> then) {
+        this.k = k;
+        this.then = then;
+    }
+
+    public void Run(Task t) {
+        if (k != null) {
+            k.Resume();
+        } else {
+            Action<Task> f = then;
+            Looper.PostMicrotask(() => f(t));
+        }
+    }
+}
+
+// An `async` method's frame suspended at an `await` (the VM's: what
+// `await` makes; Dart's _SuspendState): its registers as they were.
+// Resume() has it go on from there, once, as a microtask.
+public class Continuation {
+    // its reference registers and the others (the VM's)
+    private Continuation[] refs;
+    private int[] words;
+
+    private Continuation() { }
+
+    // goes on as a microtask; again, or one not suspended: an
+    // InvalidOperationException
+    public void Resume() {
+        ResumeOf(this);
+    }
+
+    private static extern void ResumeOf(Continuation k);
+}

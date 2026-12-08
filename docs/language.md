@@ -1107,6 +1107,57 @@ parallel is a second process (`Process.Send`, Binder, shared memory) or a
 native library's threads. The looper and the rest are described in
 [framework.md](framework.md).
 
+### `async` and `await`
+
+An `async` method may `await` a `Ferrite.Task` (C#'s, Dart's `Future`):
+until the task completes the method stands still, and the looper goes on
+with other work; then the method goes on where it was, its locals as they
+were, on the looper's thread.
+
+```csharp
+async Task<string> Title(string url) {
+    HttpResponse r = await Http.GetAsync(url);   // the looper runs meanwhile
+    return r.Text;
+}
+
+async void Refresh() {
+    label.Text = "...";
+    try {
+        label.Text = await Title("https://example.org/");
+    } catch (HttpException e) {
+        label.Text = e.Message;
+    }
+}
+```
+
+- An `async` method returns `void`, `Task` or `Task<T>`. It runs as a
+  call does until its first `await` of a task not completed yet; then it
+  returns its task (not completed), and the caller goes on. `return x;` in
+  an `async Task<T>` method completes its task with `x`; an exception no
+  `catch` in it takes fails its task (`await` throws it again). An
+  `async void` method has no task: an exception after its first `await`
+  ends the app, as one in any looper message does.
+- `await t` gives a `Task<T>`'s value (a `Task`'s nothing). A task
+  completed already: at once, without stopping. `await` is anywhere in the
+  method's expressions and statements (a loop, a `try`, a `catch`, a
+  `finally`, `1 + await f()`), but not in a `lock`'s body.
+- Lambdas too: `async () => { ... }`, `async x => await F(x) + 1`. Its
+  result type comes from the delegate (`Func<int, Task<int>>`), not from
+  its body.
+- Where it goes on: the method's frame (its registers) was copied at the
+  `await` into a `Ferrite.Continuation` (the VM's `suspend`, Dart's way:
+  [bytecode.md](bytecode.md)), given to the task. Once the task
+  completes, the continuation goes on as a **microtask**: after the
+  running method returns, before the looper's next message (Dart's
+  microtasks; `Looper.PostMicrotask` posts one). So an `async` method is
+  always the looper thread's after its first `await`, wherever it began.
+- Tasks: `Task.Delay(ms)`, `Task.Yield()`, `Task.WhenAll`, `Task.WhenAny`,
+  `Task.FromResult`, `Task.Run<T>(func)` (work on a thread, its result on
+  the looper), `ContinueWith`; a `new Task<T>()` completed by hand
+  (`SetResult`, `SetException`: C#'s TaskCompletionSource);
+  `Http.GetAsync` / `PostAsync` / `SendAsync`
+  ([framework.md](framework.md)).
+
 ---
 
 ## 18. Differences from C#
@@ -1136,7 +1187,8 @@ What reads like C# but isn't quite:
 | `lock` | on any object (`Monitor`), or a `Lock` | on a `Ferrite.Lock` (or what has `Enter()` / `Exit()`) |
 | `switch` | patterns, a whole switch one scope | constants only, a section a scope; an expression needs `_` |
 | Generics | classes, interfaces, methods, delegates; `is List<string>`; variance | the same; `==` on a `T` allowed |
-| Threads | `Thread`, `Task`, `async`; on several cores | `Thread` and `Lock`, taking turns on one core (green threads); `Ferrite.Concurrent`'s executor and futures, no `async` yet; parallel work in another process |
+| Threads | `Thread`, `Task`, `async`; on several cores | `Thread` and `Lock`, taking turns on one core (green threads); `Ferrite.Concurrent`'s executor and futures; parallel work in another process |
+| `async` / `await` | any awaitable; goes on in the caller's `SynchronizationContext`, else on the thread pool; a state machine | `Task` / `Task<T>` only; goes on as a microtask on the looper's thread (Dart's); the method's frame saved, no state machine; no `ConfigureAwait`, no `async` streams, no cancellation tokens |
 | Out of memory, stack overflow | exceptions (some) | faults: the process ends |
 
 ---

@@ -264,6 +264,8 @@ fn make_body(p: &Program, bodies: &mut [State], mi: u32, depth: u32) -> Option<B
         let len = op::len(code, pc)?;
         let c = &code[pc..pc + len];
         match o {
+            // (its frame is the method's own: an `async` method's never inlined)
+            op::SUSPEND => return None,
             op::RET | op::RET_VOID => {
                 let ret = (o == op::RET).then(|| c[1]);
                 if ret.is_some_and(|r| !read(r, w)) {

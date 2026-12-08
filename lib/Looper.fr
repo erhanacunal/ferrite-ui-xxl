@@ -21,6 +21,9 @@ public class Looper {
     // the last such turn (at once when that has passed), before the
     // window draws; an animation's step posts itself again from there
     public static extern void PostFrame(Action action);
+    // runs once the running method returns, before the looper's next
+    // message (Dart's scheduleMicrotask): what an `await` goes on with
+    public static extern void PostMicrotask(Action action);
     // ends the app once the running method returns; what's posted is dropped
     public static extern void Quit();
     // milliseconds on the system's clock, now: it moves inside a turn of

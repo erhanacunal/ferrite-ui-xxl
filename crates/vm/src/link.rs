@@ -1257,6 +1257,8 @@ pub(crate) fn check_code(p: &Program, mi: u32) -> Result<(), LoadError> {
         let reg_ok = |r: u8| (r as usize) < regs;
         let ok = match fmt {
             Fmt::None | Fmt::L => true,
+            // (a continuation is a reference)
+            Fmt::RL if o == op::SUSPEND => reg_ok(b[0]) && m.is_ref_reg(b[0] as usize),
             Fmt::R | Fmt::RI | Fmt::RL => reg_ok(b[0]),
             Fmt::RR | Fmt::RRF => reg_ok(b[0]) && reg_ok(b[1]),
             // never past the loader

@@ -9,13 +9,15 @@ pub struct Parser {
     at: usize,
     /// `lock` statements so far: each one's hidden local is its own
     locks: u32,
+    /// inside a `lock`'s body (a lambda's body is outside): no `await` there
+    in_lock: u32,
 }
 
 type R<T> = Result<T, Diag>;
 
 impl Parser {
     pub fn new(toks: Vec<Token>) -> Parser {
-        Parser { toks, at: 0, locks: 0 }
+        Parser { toks, at: 0, locks: 0, in_lock: 0 }
     }
 
     fn peek(&self) -> &Tok {
@@ -143,6 +145,8 @@ impl Parser {
                 m.is_event = true;
             } else if self.eat("const") {
                 m.is_const = true;
+            } else if self.eat("async") {
+                m.is_async = true;
             } else {
                 return Ok(m);
             }
@@ -466,12 +470,15 @@ impl Parser {
     /// A lambda after its parameters: `=> expr` or `=> { ... }`.
     fn lambda_body(&mut self, params: Vec<LambdaParam>) -> R<ExprKind> {
         self.expect("=>")?;
+        // (a lambda's body isn't its `lock`'s)
+        let in_lock = core::mem::replace(&mut self.in_lock, 0);
         let body = if self.is("{") {
-            LambdaBody::Block(self.block()?)
+            self.block().map(LambdaBody::Block)
         } else {
-            LambdaBody::Expr(Box::new(self.expr()?))
+            self.expr().map(|e| LambdaBody::Expr(Box::new(e)))
         };
-        Ok(ExprKind::Lambda(Box::new(Lambda { params, body })))
+        self.in_lock = in_lock;
+        Ok(ExprKind::Lambda(Box::new(Lambda { params, body: body?, is_async: false })))
     }
 
     /// A property: its accessors become methods `get_X` / `set_X(value)`; an
@@ -975,7 +982,10 @@ impl Parser {
             self.expect("(")?;
             let value = self.expr()?;
             self.expect(")")?;
-            let body = self.body()?;
+            self.in_lock += 1;
+            let body = self.body();
+            self.in_lock -= 1;
+            let body = body?;
             self.locks += 1;
             let name = format!("lock#{}", self.locks);
             let call = |method: &str| {
@@ -1204,6 +1214,16 @@ impl Parser {
 
     fn unary(&mut self) -> R<Expr> {
         let pos = self.pos();
+        if self.eat("await") {
+            if self.in_lock > 0 {
+                return Err(Diag::new(pos, "`await` can't be in a `lock`'s body (its lock would be held while the method waits)"));
+            }
+            let e = self.unary()?;
+            return Ok(Expr {
+                kind: ExprKind::Await(Box::new(e)),
+                pos,
+            });
+        }
         let op = match self.peek() {
             Tok::Sym("-") => Some(UnOp::Neg),
             Tok::Sym("!") => Some(UnOp::Not),
@@ -1448,6 +1468,15 @@ impl Parser {
                     }
                 }
                 self.lambda_body(params)?
+            }
+            // `async x => ...`, `async (x) => ...`
+            Tok::Sym("async") => {
+                let mut e = self.primary()?;
+                match &mut e.kind {
+                    ExprKind::Lambda(l) => l.is_async = true,
+                    _ => return Err(Diag::new(pos, "`async` here makes a lambda: `async (x) => ...`")),
+                }
+                return Ok(Expr { kind: e.kind, pos });
             }
             Tok::Sym("true") => ExprKind::Bool(true),
             Tok::Sym("false") => ExprKind::Bool(false),

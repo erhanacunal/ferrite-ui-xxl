@@ -1,0 +1,4 @@
+id = "com.example.async"
+version = 1
+label = "Async"
+permissions = ["internet"]

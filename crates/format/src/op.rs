@@ -109,6 +109,11 @@ ops! {
     /// first of the method's handlers that covers this instruction and
     /// takes its class, else the caller's, and so on
     THROW    = 0x09, R,    "throw";
+    /// `a =` a new `Ferrite.Continuation` holding a copy of this frame's
+    /// registers as they are now, to resume at `target` (an `async`
+    /// method's `await`: Dart's suspend; the frame itself goes on at the
+    /// next instruction). `a` holds a reference
+    SUSPEND  = 0x0A, RL,   "suspend";
 
     // int arithmetic: `a = b op c` (wrapping; DIV/REM fault on 0)
     ADD      = 0x10, RRR,  "add";

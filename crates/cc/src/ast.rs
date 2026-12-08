@@ -31,6 +31,8 @@ pub struct Mods {
     pub is_event: bool,
     /// `const`: a field that is a value the compiler knows
     pub is_const: bool,
+    /// `async`: a method that may `await` (returns `void`, `Task` or `Task<T>`)
+    pub is_async: bool,
 }
 
 #[derive(Debug)]
@@ -113,6 +115,8 @@ pub type Block = Vec<Stmt>;
 pub struct Lambda {
     pub params: Vec<LambdaParam>,
     pub body: LambdaBody,
+    /// `async (x) => ...`
+    pub is_async: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -301,6 +305,8 @@ pub enum ExprKind {
     Index(Box<Expr>, Box<Expr>),
     /// `(a, b) => e`, `x => { ... }`
     Lambda(Box<Lambda>),
+    /// `await e` (in an `async` method or lambda)
+    Await(Box<Expr>),
     /// a postfix chain with a `?.` in it (`a?.b.C()`): null as soon as an
     /// object checked in it (`NullCheck`) is null, the rest not evaluated
     NullCond(Box<Expr>),

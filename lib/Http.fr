@@ -31,6 +31,26 @@ public class Http {
     public static HttpCall Send(HttpRequest request, HttpCallback onResponse, HttpErrorCallback onError = null) {
         return HttpCall.Start(request, onResponse, onError);
     }
+
+    // the same for `await`: the answer, or an HttpException
+    public static Task<HttpResponse> GetAsync(string url) {
+        return SendAsync(new HttpRequest("GET", url));
+    }
+
+    public static Task<HttpResponse> PostAsync(string url, string contentType, string body) {
+        return SendAsync(new HttpRequest("POST", url).Text(body, contentType));
+    }
+
+    public static Task<HttpResponse> SendAsync(HttpRequest request) {
+        Task<HttpResponse> t = new Task<HttpResponse>();
+        HttpCall.Start(request, r => t.SetResult(r), e => t.SetException(new HttpException(e)));
+        return t;
+    }
+}
+
+// A request that got no answer (`Http.GetAsync`, ...): its message why.
+public class HttpException : Exception {
+    public HttpException(string message = null) : base(message) { }
 }
 
 // A request to send (Http.Send).

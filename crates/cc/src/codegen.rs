@@ -2415,6 +2415,9 @@ impl<'a> Gen<'a> {
                 if f.mods.is_event && self.delegate_of(ty).is_none() {
                     return Err(Diag::new(f.pos, "an event's type is a delegate"));
                 }
+                if f.mods.is_async {
+                    return Err(Diag::new(f.pos, "`async` is a method's"));
+                }
                 fields.push(FieldInfo {
                     name: f.name.clone(),
                     ty,
@@ -2480,6 +2483,9 @@ impl<'a> Gen<'a> {
                 ));
             }
             let (params, pos, private) = match decl.ctors.first() {
+                Some(k) if k.mods.is_async => {
+                    return Err(Diag::new(k.pos, "a constructor can't be `async`"));
+                }
                 Some(k) => (self.params(&k.params)?, k.pos, k.mods.is_private),
                 None => (vec![], decl.pos, false),
             };
@@ -2541,6 +2547,9 @@ impl<'a> Gen<'a> {
         }
         if md.is_extern && md.is_abstract {
             return err(format!("`{n}` can't be both extern and abstract"));
+        }
+        if md.is_async && (md.is_extern || md.is_abstract || in_iface) {
+            return err(format!("`{n}`: an `async` method has a body (`async` isn't part of a signature)"));
         }
         if md.is_abstract && !decl.is_abstract {
             return err(format!(
@@ -3685,9 +3694,148 @@ impl<'a> Gen<'a> {
         if self.methods[mi].is_ctor {
             self.ctor_prologue(&mut fx, class)?;
         }
-        self.block(&mut fx, body)?;
-        self.body_tail(&mut fx, body, ret, self.methods[mi].pos)?;
+        let pos = self.methods[mi].pos;
+        if k.is_some_and(|k| decl.methods[k].mods.is_async) {
+            self.async_begin(&mut fx, ret, pos)?;
+            self.block(&mut fx, body)?;
+            self.async_end(&mut fx, !always_returns(body), pos)?;
+        } else {
+            self.block(&mut fx, body)?;
+            self.body_tail(&mut fx, body, ret, pos)?;
+        }
         self.finish(fx, def_base)
+    }
+
+    /// What an `async` method returning `ret` gives back: a task (its value: a
+    /// `Task<T>`'s `T`, a `Task`'s `Void`), or nothing (`async void`).
+    fn async_kind(&self, ret: Ty, pos: Pos) -> R<(bool, Ty)> {
+        if ret == Ty::Void {
+            return Ok((false, Ty::Void));
+        }
+        let plain = self.by_name.get("Ferrite.Task").copied();
+        let generic = self.by_name.get("Ferrite.Task`1").copied();
+        match self.class_args(ret) {
+            Some((c, _)) if Some(c) == plain => Ok((true, Ty::Void)),
+            Some((c, args)) if Some(c) == generic => Ok((true, args[0])),
+            _ => Err(Diag::new(
+                pos,
+                format!(
+                    "an `async` method returns `void`, `Task` or `Task<T>`, not `{}`",
+                    self.ty_name(ret)
+                ),
+            )),
+        }
+    }
+
+    /// An `async` method's (or lambda's) start: the task it returns made (`new Task<T>()`),
+    /// in a register of its own for the whole method.
+    fn async_begin(&mut self, fx: &mut Fx, ret: Ty, pos: Pos) -> R<()> {
+        let (has_task, value) = self.async_kind(ret, pos)?;
+        let task = if has_task {
+            // (never released: the method's)
+            let v = self.new_of(fx, ret, &[], pos)?;
+            fx.ctor = None;
+            Some((v.reg, ret))
+        } else {
+            None
+        };
+        fx.async_ = Some(Async {
+            task,
+            value,
+            start: fx.code.len(),
+        });
+        Ok(())
+    }
+
+    /// An `async` method's end (`falls_off`: its code may run off its body): `async void`
+    /// returns; a task is completed (a `Task`'s by running off the end, a `Task<T>`'s must
+    /// return), and an exception no `catch` takes is the task's (a catch-all around the
+    /// body: `SetException`, the task returned).
+    fn async_end(&mut self, fx: &mut Fx, falls_off: bool, pos: Pos) -> R<()> {
+        let a = fx.async_.expect("an async method");
+        let Some((t, tty)) = a.task else {
+            fx.emit(&[op::RET_VOID]);
+            return Ok(());
+        };
+        if a.value == Ty::Void {
+            if falls_off || fx.needs_tail() {
+                self.task_call(fx, t, tty, "Complete", &[], pos)?;
+                fx.emit(&[op::RET, t]);
+            }
+        } else if falls_off {
+            return Err(Diag::new(pos, "not all code paths return a value"));
+        } else if fx.needs_tail() {
+            // only reachable by the verifier's eyes
+            fx.emit(&[op::RET, t]);
+        }
+        let end = fx.code.len();
+        let x = fx.alloc(true, pos)?;
+        self.task_call(fx, t, tty, "SetException", &[x], pos)?;
+        fx.emit(&[op::RET, t]);
+        if a.start < end {
+            fx.handlers.push(Handler {
+                start: a.start as u16,
+                end: end as u16,
+                target: end as u16,
+                class: NONE,
+                reg: x,
+            });
+        }
+        Ok(())
+    }
+
+    /// A call of the framework `Task`'s method `name` on the task (or awaited value) in
+    /// register `recv`, of type `ty`, with the values in `args`.
+    fn task_call(&mut self, fx: &mut Fx, recv: u8, ty: Ty, name: &str, args: &[u8], pos: Pos) -> R<Val> {
+        let Some(mi) = self.method_in(ty, name) else {
+            return Err(Diag::new(
+                pos,
+                format!("`{}` has no `{name}`: `async` needs the framework's `Task`", self.ty_name(ty)),
+            ));
+        };
+        self.invoke(fx, mi, Some(recv), args, false, pos)
+    }
+
+    /// `await e`: the task's value once it completes. Not completed yet, the method's frame
+    /// is saved (`suspend`: Dart's way, the registers copied into a continuation), the
+    /// continuation given to the task (`OnCompleted`) and the method's own task returned;
+    /// the continuation goes on from after it, as a microtask, once the task completes.
+    fn await_expr(&mut self, fx: &mut Fx, e: &Expr, pos: Pos) -> R<Val> {
+        let Some(a) = fx.async_ else {
+            return Err(Diag::new(pos, "`await` is only in an `async` method or lambda"));
+        };
+        let v = self.expr(fx, e)?;
+        let plain = self.by_name.get("Ferrite.Task").copied();
+        let generic = self.by_name.get("Ferrite.Task`1").copied();
+        let value = match generic.and_then(|g| self.as_class(v.ty, g)) {
+            Some(args) => Some(args[0]),
+            None if plain.is_some_and(|p| self.as_class(v.ty, p).is_some()) => None,
+            None => {
+                return Err(Diag::new(
+                    pos,
+                    format!("`await` takes a `Task` or a `Task<T>`, not `{}`", self.ty_name(v.ty)),
+                ));
+            }
+        };
+        let done = fx.label();
+        let c = self.task_call(fx, v.reg, v.ty, "get_IsCompleted", &[], pos)?;
+        fx.jump(op::JNZ, Some(c.reg), done);
+        fx.release(c);
+        let k = fx.temp(true, pos)?;
+        fx.jump(op::SUSPEND, Some(k), done);
+        self.task_call(fx, v.reg, v.ty, "OnCompleted", &[k], pos)?;
+        fx.free(k);
+        match a.task {
+            Some((t, _)) => fx.emit(&[op::RET, t]),
+            None => fx.emit(&[op::RET_VOID]),
+        }
+        fx.bind(done);
+        let r = match value {
+            Some(_) => self.task_call(fx, v.reg, v.ty, "get_Result", &[], pos)?,
+            None => self.task_call(fx, v.reg, v.ty, "GetResult", &[], pos)?,
+        };
+        fx.release(v);
+        Ok(r)
     }
 
     /// After a method's (or lambda's) block: the implicit `return;`, or the
@@ -4106,10 +4254,11 @@ impl<'a> Gen<'a> {
                         | ExprKind::Call(..)
                         | ExprKind::IncDec(..)
                         | ExprKind::New(..)
+                        | ExprKind::Await(..)
                 ) {
                     return Err(Diag::new(
                         e.pos,
-                        "only assignments, calls, `++`/`--` and `new` can be statements",
+                        "only assignments, calls, `++`/`--`, `new` and `await` can be statements",
                     ));
                 }
                 let v = self.discarded(fx, e)?;
@@ -4194,6 +4343,43 @@ impl<'a> Gen<'a> {
                 }
                 fx.bind(end);
                 fx.pop_scope();
+            }
+            Stmt::Return { value, pos } if fx.async_.is_some() => {
+                if !fx.finally_loops.is_empty() {
+                    return Err(Diag::new(*pos, "a `finally` can't `return`"));
+                }
+                let a = fx.async_.unwrap();
+                let n = fx.trys.len();
+                match (value, a.value, a.task) {
+                    (None, Ty::Void, None) => {
+                        let left = self.leave(fx, n)?;
+                        fx.emit(&[op::RET_VOID]);
+                        fx.reenter(left);
+                    }
+                    (None, Ty::Void, Some((t, tty))) => {
+                        let left = self.leave(fx, n)?;
+                        self.task_call(fx, t, tty, "Complete", &[], *pos)?;
+                        fx.emit(&[op::RET, t]);
+                        fx.reenter(left);
+                    }
+                    (None, ..) => return Err(Diag::new(*pos, "this method must return a value")),
+                    (Some(e), Ty::Void, task) => {
+                        let what = if task.is_some() { "an `async Task`" } else { "a `void`" };
+                        return Err(Diag::new(e.pos, format!("{what} method returns no value")));
+                    }
+                    (Some(e), want, task) => {
+                        let (t, tty) = task.expect("a Task<T>");
+                        let mut v = self.expr_as(fx, e, want)?;
+                        if fx.trys.iter().any(|t| t.finally.is_some()) {
+                            v = fx.copy_to_temp(v, *pos)?;
+                        }
+                        let left = self.leave(fx, n)?;
+                        self.task_call(fx, t, tty, "SetResult", &[v.reg], *pos)?;
+                        fx.emit(&[op::RET, t]);
+                        fx.reenter(left);
+                        fx.release(v);
+                    }
+                }
             }
             Stmt::Return { value, pos } => {
                 if !fx.finally_loops.is_empty() {
@@ -4947,50 +5133,9 @@ impl<'a> Gen<'a> {
             }
             ExprKind::New(t, args) => {
                 let ty = self.resolve(t, pos)?;
-                let Some((c, _)) = self.class_args(ty) else {
-                    return Err(Diag::new(
-                        pos,
-                        format!("`new {}(...)`: not a class", self.ty_name(ty)),
-                    ));
-                };
-                let cn = self.ty_name(ty);
-                if self.classes[c].is_abstract {
-                    let what = if self.classes[c].is_interface {
-                        "an interface"
-                    } else {
-                        "an abstract class"
-                    };
-                    return Err(Diag::new(
-                        pos,
-                        format!("`{cn}` is {what}: it can't be created"),
-                    ));
-                }
-                let Some(ctor) = self.classes[c].ctor else {
-                    return Err(Diag::new(pos, format!("`{cn}` has no constructor")));
-                };
-                let ctor = self.through(ctor, ty);
-                if self.methods[ctor].private && fx.class != c {
-                    return Err(Diag::new(pos, format!("`{cn}`'s constructor is private")));
-                }
-                // the arguments, then the instance (as C#'s `newobj`)
-                let slots = self.arrange(ctor, 0, args, pos)?;
-                let args = &given(&slots);
-                let params = self.methods[ctor].params.clone();
-                let vals = self.arg_vals(fx, None, args, &params)?;
-                let ctor_op = self.method_local(ctor)?;
-                let r = fx.temp(true, pos)?;
-                self.emit_new(fx, r, ty, pos)?;
-                let new_at = fx.last;
-                let regs: Vec<u8> = core::iter::once(r)
-                    .chain(vals.iter().map(|v| v.reg))
-                    .collect();
-                fx.emit_call(op::CALL, ctor_op, &regs);
-                fx.ctor = Some((fx.last, new_at));
-                for &v in vals.iter().rev() {
-                    fx.release(v);
-                }
-                Ok(Val::temp(ty, r))
+                self.new_of(fx, ty, args, pos)
             }
+            ExprKind::Await(a) => self.await_expr(fx, a, pos),
             ExprKind::Binary(op_, a, b) => self.binary(fx, *op_, a, b, pos),
             ExprKind::Unary(u, a) => {
                 let v = self.expr(fx, a)?;
@@ -5221,6 +5366,53 @@ impl<'a> Gen<'a> {
 
     /// Could a `from` be a `to` at run time? Classes must be related (one a
     /// base of the other); an interface may be implemented by a subclass.
+    /// `new T(args)` of class type `ty`.
+    fn new_of(&mut self, fx: &mut Fx, ty: Ty, args: &[Expr], pos: Pos) -> R<Val> {
+        let Some((c, _)) = self.class_args(ty) else {
+            return Err(Diag::new(
+                pos,
+                format!("`new {}(...)`: not a class", self.ty_name(ty)),
+            ));
+        };
+        let cn = self.ty_name(ty);
+        if self.classes[c].is_abstract {
+            let what = if self.classes[c].is_interface {
+                "an interface"
+            } else {
+                "an abstract class"
+            };
+            return Err(Diag::new(
+                pos,
+                format!("`{cn}` is {what}: it can't be created"),
+            ));
+        }
+        let Some(ctor) = self.classes[c].ctor else {
+            return Err(Diag::new(pos, format!("`{cn}` has no constructor")));
+        };
+        let ctor = self.through(ctor, ty);
+        if self.methods[ctor].private && fx.class != c {
+            return Err(Diag::new(pos, format!("`{cn}`'s constructor is private")));
+        }
+        // the arguments, then the instance (as C#'s `newobj`)
+        let slots = self.arrange(ctor, 0, args, pos)?;
+        let args = &given(&slots);
+        let params = self.methods[ctor].params.clone();
+        let vals = self.arg_vals(fx, None, args, &params)?;
+        let ctor_op = self.method_local(ctor)?;
+        let r = fx.temp(true, pos)?;
+        self.emit_new(fx, r, ty, pos)?;
+        let new_at = fx.last;
+        let regs: Vec<u8> = core::iter::once(r)
+            .chain(vals.iter().map(|v| v.reg))
+            .collect();
+        fx.emit_call(op::CALL, ctor_op, &regs);
+        fx.ctor = Some((fx.last, new_at));
+        for &v in vals.iter().rev() {
+            fx.release(v);
+        }
+        Ok(Val::temp(ty, r))
+    }
+
     fn check_convertible(&self, from: Ty, to: Ty, pos: Pos) -> R<()> {
         let related = |a: usize, b: usize| {
             self.classes[a].is_interface
@@ -6397,6 +6589,12 @@ impl<'a> Gen<'a> {
         }
         // a generic method's call infers it from an expression body
         let infer = self.mentions_open(rt);
+        if infer && lam.is_async {
+            return Err(Diag::new(
+                pos,
+                "an `async` lambda's result type can't be told here: write the type arguments",
+            ));
+        }
         if infer && !matches!(lam.body, LambdaBody::Expr(_)) {
             return Err(Diag::new(
                 pos,
@@ -6607,6 +6805,33 @@ impl<'a> Gen<'a> {
                 ));
             }
             self.bind_local(&mut fx, &p.name, t, r, p.pos)?;
+        }
+        if lam.is_async {
+            self.async_begin(&mut fx, rt, pos)?;
+            let falls_off = match &lam.body {
+                LambdaBody::Expr(e) => match fx.async_.unwrap() {
+                    Async { value: Ty::Void, .. } => {
+                        let v = self.discarded(&mut fx, e)?;
+                        fx.release(v);
+                        true
+                    }
+                    Async { value, task, .. } => {
+                        let (t, tty) = task.expect("a Task<T>");
+                        let v = self.expr_as(&mut fx, e, value)?;
+                        self.task_call(&mut fx, t, tty, "SetResult", &[v.reg], pos)?;
+                        fx.emit(&[op::RET, t]);
+                        fx.release(v);
+                        false
+                    }
+                },
+                LambdaBody::Block(b) => {
+                    self.block(&mut fx, b)?;
+                    !always_returns(b)
+                }
+            };
+            self.async_end(&mut fx, falls_off, pos)?;
+            let def_base = self.method_header(mi);
+            return self.finish(fx, def_base);
         }
         match &lam.body {
             LambdaBody::Expr(e) if infer => {
@@ -7644,6 +7869,20 @@ struct Fx {
     /// where the `?.` chains being compiled go when an object is null,
     /// innermost last
     null_exits: Vec<usize>,
+    /// an `async` method's (or lambda's): what it returns (`async_begin`)
+    async_: Option<Async>,
+}
+
+/// An `async` method's or lambda's code (docs/language.md, "async and await").
+#[derive(Clone, Copy)]
+struct Async {
+    /// the register of the task it returns, made as it starts, and the task's type (None:
+    /// `async void`)
+    task: Option<(u8, Ty)>,
+    /// what its `return` gives: a `Task<T>`'s `T`, else `Void`
+    value: Ty,
+    /// where the code its catch-all covers starts (an exception into the task)
+    start: usize,
 }
 
 impl Fx {
@@ -7670,6 +7909,7 @@ impl Fx {
             class_ctx: None,
             margs: None,
             ctx_obj: None,
+            async_: None,
         }
     }
 
@@ -7972,6 +8212,7 @@ fn writes_locals(e: &Expr) -> bool {
         | ExprKind::Named(_, a)
         | ExprKind::NullCond(a)
         | ExprKind::NullCheck(a)
+        | ExprKind::Await(a)
         | ExprKind::Cast(_, a) => writes_locals(a),
         ExprKind::Index(a, b) | ExprKind::Coalesce(a, b) => writes_locals(a) || writes_locals(b),
         ExprKind::NewArray { len, init, .. } => {
@@ -8131,6 +8372,7 @@ impl Capture {
             | ExprKind::Named(_, a)
             | ExprKind::NullCond(a)
             | ExprKind::NullCheck(a)
+            | ExprKind::Await(a)
             | ExprKind::IncDec(a, _, _) => self.expr(a),
             ExprKind::Index(a, b)
             | ExprKind::Binary(_, a, b)

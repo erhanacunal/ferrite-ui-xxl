@@ -515,7 +515,12 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   `Thread.fr` (`Thread`, `Lock`: `threads.rs`; `lock (x)` the
   parser's), `Concurrent.fr` (`Ferrite.Concurrent`, in the language on
   `Lock`: `Handler`, `HandlerThread`, `Executor`, `Future<T>`,
-  `CountDownLatch`, `Semaphore`, `BlockingQueue<T>`), `Delegate.fr` (every delegate type's base: the invocation list of a
+  `CountDownLatch`, `Semaphore`, `BlockingQueue<T>`), `Task.fr`
+  (`async` / `await`, Dart's way: `Task`, `Task<T>`, `Continuation`: an
+  `await` copies the method's frame into one, opcode `suspend`,
+  `Vm::suspended`; it goes on as a microtask, `Vm::micro`,
+  `Looper.PostMicrotask`, before the looper's next message; the
+  compiler's `async_begin` / `async_end` / `await_expr`), `Delegate.fr` (every delegate type's base: the invocation list of a
   multicast one, `+=` / `-=`; `event` fields), `Exception.fr`
   (exceptions: a method's `handlers` and `throw`; `Vm::catch` unwinds, the
   VM's faults thrown as these classes; the compiler's `try_stmt`, `leave`

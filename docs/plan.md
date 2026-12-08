@@ -2768,6 +2768,25 @@ phone follows once the tablet runs it (step 9).
   images): `Image.Frame` / `FrameCount` / `FrameDelay` / `LoopCount` /
   `Duration`; `ImageView` plays it while drawn (`Animating`). Files shows
   `.gif`; `examples/gif`; lang test `images_animated`.
+- 2026-12-08: `async` / `await`, as the Dart VM does them since 2.19
+  (suspend / resume stubs, not the state machine of C#'s compiler, nor
+  Dart 1's): an `await` of a task not completed copies the method's
+  frame into a `Ferrite.Continuation` (opcode `suspend`: the registers
+  into a reference array and a word array by the method's map, the
+  method and the pc to go on at the VM's, `Vm::suspended`, by handle),
+  gives it to the task and returns the method's own task; the frame
+  goes on as a microtask (`Vm::micro`, Dart's: before the looper's next
+  message) as frame 0 of the looper's thread, its registers back. So
+  `await` is anywhere (loops, `try` / `catch` / `finally`, `1 + await`)
+  with nothing hoisted, a `try`'s handlers cover the frame that goes on
+  as they did, and the collector traces a waiting frame through its
+  arrays. The compiler's part: a task made at the start, `return` its
+  `SetResult`, a catch-all its `SetException`; `await` a test of
+  `IsCompleted`, `suspend`, `OnCompleted`, `ret`, then `Result`. `tc`
+  and compiled code leave `suspend` to `step`; a method with it is
+  never inlined. `lib/Task.fr` (`Task`, `Task<T>`, `Delay`, `Yield`,
+  `WhenAll`, `WhenAny`, `Run`, ...), `Looper.PostMicrotask`,
+  `Http.GetAsync`; async lambdas. Lang tests `async_*`.
 - 2026-12-06: past an end a `Scroller` bounces instead of stretching
   (the user: the stretch looked bad): the content goes on along the axis
   by its `TranslationY` / `TranslationX`, UIScrollView's rubber band
@@ -2837,4 +2856,5 @@ phone follows once the tablet runs it (step 9).
    process cores (step 11); code of the language on several cores as
    isolates (Dart's: a VM each, messages between them; steps 12-13,
    `Ferrite.Isolate`, 2026-12-08), in place of one heap shared across
-   cores.
+   cores. `async` / `await` (2026-12-08), Dart's way: the frame saved at
+   an `await`, gone on as a microtask.

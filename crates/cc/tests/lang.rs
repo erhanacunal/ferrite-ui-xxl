@@ -9552,3 +9552,279 @@ fn threads_main_runs_on_after_the_last_worker() {
     );
     assert_eq!(out, [1, 899997]);
 }
+
+/// `async` / `await`: a method suspended at an `await` (its frame copied, Dart's way) and
+/// going on as a microtask; a value through `1 + await`, an exception into the task and out
+/// at the `await`, `finally`, awaits in a loop, an async lambda, an awaited task completed
+/// already (no suspension), `async void`.
+#[test]
+fn async_await() {
+    let log = logs(
+        r#"
+        class Program {
+            async Task<int> Twice(int x) {
+                Debug.Log($"twice {x}: before");
+                await Task.Delay(10);
+                Debug.Log($"twice {x}: after");
+                return x * 2;
+            }
+            async Task Fail() {
+                await Task.Delay(1);
+                throw new InvalidOperationException("boom");
+            }
+            async Task Run() {
+                int a = 1 + await Twice(20);
+                Debug.Log($"a = {a}");
+                try {
+                    await Fail();
+                    Debug.Log("never");
+                } catch (InvalidOperationException e) {
+                    Debug.Log("caught " + e.Message);
+                } finally {
+                    await Task.Yield();
+                    Debug.Log("finally");
+                }
+                string s = "";
+                for (int i = 0; i < 3; i++) {
+                    await Task.Yield();
+                    s = s + i;
+                }
+                Debug.Log("loop " + s);
+                Func<int, Task<int>> f = async n => (await Twice(n)) + 1;
+                Debug.Log($"lambda {await f(5)}");
+                int now = await Task.FromResult(7);
+                Debug.Log($"completed already: {now}");
+                Fire();
+                Debug.Log("fired");
+            }
+            async void Fire() {
+                Debug.Log("fire: before");
+                await Task.Yield();
+                Debug.Log("fire: after");
+            }
+            void Main() {
+                Debug.Log("main");
+                Task t = Run();
+                t.ContinueWith(x => Debug.Log($"done {x.IsCompletedSuccessfully}"));
+                Task failed = Fail();
+                failed.ContinueWith(x => Debug.Log($"failed: {x.Error.Message}"));
+                Debug.Log("main ends");
+            }
+        }
+        "#,
+    );
+    assert_eq!(
+        log,
+        [
+            "main",
+            "twice 20: before",
+            "main ends",
+            "failed: boom",
+            "twice 20: after",
+            "a = 41",
+            "caught boom",
+            "finally",
+            "loop 012",
+            "twice 5: before",
+            "twice 5: after",
+            "lambda 11",
+            "completed already: 7",
+            "fire: before",
+            "fired",
+            "done true",
+            "fire: after",
+        ]
+    );
+}
+
+/// Generic `async` methods and a generic class's (a `T` a word or a reference: the saved
+/// frame's registers by the instantiation's map); `WhenAll`, `WhenAny`, `Task.Run` on a
+/// thread; a task completed by hand from a posted message.
+#[test]
+fn async_await_generics_and_tasks() {
+    let log = logs(
+        r#"
+        class Box<T> {
+            T v;
+            public Box(T v) { this.v = v; }
+            public async Task<T> Get(int ms) {
+                await Task.Delay(ms);
+                return v;
+            }
+        }
+        class Program {
+            async Task<T> Echo<T>(T x) {
+                await Task.Yield();
+                return x;
+            }
+            Task<string> Later(string s, int ms) {
+                var t = new Task<string>();
+                Looper.PostDelayed(ms, () => t.SetResult(s));
+                return t;
+            }
+            async Task Go() {
+                Debug.Log($"{await Echo(3)} {await Echo("three")}");
+                Debug.Log($"{await new Box<int>(4).Get(5)} {await new Box<string>("four").Get(1)}");
+                Task<int> a = new Box<int>(1).Get(30);
+                Task<int> b = new Box<int>(2).Get(10);
+                Task first = await Task.WhenAny(new Task[] { a, b });
+                Debug.Log($"first: {(first == b ? "b" : "a")}");
+                await Task.WhenAll(new Task[] { a, b });
+                Debug.Log($"all: {a.Result + b.Result}");
+                int sum = await Task.Run<int>(() => {
+                    int s = 0;
+                    for (int i = 1; i <= 1000; i++) { s += i; }
+                    return s;
+                });
+                Debug.Log($"run: {sum}");
+                Debug.Log(await Later("by hand", 20));
+                try {
+                    await Task.WhenAll(new Task[] { Task.Delay(1), Task.FromException(new FormatException("bad")) });
+                } catch (FormatException e) {
+                    Debug.Log("all failed: " + e.Message);
+                }
+            }
+            void Main() {
+                Go().ContinueWith(t => Debug.Log($"go: {t.IsCompletedSuccessfully}"));
+            }
+        }
+        "#,
+    );
+    assert_eq!(
+        log,
+        [
+            "3 three",
+            "4 four",
+            "first: b",
+            "all: 3",
+            "run: 500500",
+            "by hand",
+            "all failed: bad",
+            "go: true",
+        ]
+    );
+}
+
+/// A suspended frame's objects live only in its continuation (a copy of its registers):
+/// collections while it waits keep them; the continuations themselves are let go.
+#[test]
+fn async_await_keeps_a_suspended_frame_through_collections() {
+    let (host, r, vm) = run_src(
+        r#"
+        class Node { public int v; public Node next; public Node(int v, Node next) { this.v = v; this.next = next; } }
+        class Program {
+            async Task<int> Hold(int n) {
+                Node list = null;
+                for (int i = 1; i <= n; i++) { list = new Node(i, list); }
+                string name = "list";
+                await Task.Delay(50);
+                int sum = 0;
+                for (Node x = list; x != null; x = x.next) { sum += x.v; }
+                Debug.Log(name + " " + sum);
+                return sum;
+            }
+            void Churn() {
+                for (int i = 0; i < 2000; i++) { int[] a = new int[100]; a[0] = i; }
+            }
+            async Task Go() {
+                int total = 0;
+                for (int round = 0; round < 20; round++) {
+                    Task<int> t = Hold(100);
+                    Looper.PostDelayed(10, Churn);
+                    total += await t;
+                }
+                Debug.Log("total " + total);
+            }
+            void Main() { Go(); }
+        }
+        "#,
+    );
+    r.unwrap();
+    assert_eq!(host.log.len(), 21);
+    assert!(host.log.iter().take(20).all(|l| l == "list 5050"), "{:?}", host.log);
+    assert_eq!(host.log[20], "total 101000");
+    assert!(vm.heap.stats().collections > 0, "it collected while frames waited");
+}
+
+/// Microtasks (Dart's): after the running method returns, before the looper's next message,
+/// in order; one posted by a microtask runs before that message too.
+#[test]
+fn async_await_microtasks() {
+    let log = main_logs(
+        r#"
+        Looper.Post(() => Debug.Log("message"));
+        Looper.PostMicrotask(() => {
+            Debug.Log("micro 1");
+            Looper.PostMicrotask(() => Debug.Log("micro 3"));
+        });
+        Looper.PostMicrotask(() => Debug.Log("micro 2"));
+        Debug.Log("main");
+        "#,
+    );
+    assert_eq!(log, ["main", "micro 1", "micro 2", "micro 3", "message"]);
+}
+
+/// An `async void` method's exception after its `await` has no task to go into: it ends the
+/// app, as one thrown by a looper's message.
+#[test]
+fn async_void_throws_after_await() {
+    let (host, r, vm) = run_src(
+        r#"
+        class Program {
+            async void Go() {
+                Debug.Log("before");
+                await Task.Delay(5);
+                throw new InvalidOperationException("late");
+            }
+            void Main() { Go(); Debug.Log("main"); }
+        }
+        "#,
+    );
+    assert_eq!(host.log, ["before", "main"]);
+    let Err(FaultAt { fault: Fault::Thrown(h), .. }) = r else { panic!("{r:?}") };
+    assert!(vm.exception_text(h).contains("late"), "{}", vm.exception_text(h));
+}
+
+#[test]
+fn async_await_compile_errors() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "class Program { void Main() { await Task.Delay(1); } }",
+            "`await` is only in an `async` method or lambda",
+        ),
+        (
+            "class Program { async int F() { return 1; } void Main() {} }",
+            "an `async` method returns `void`, `Task` or `Task<T>`, not `int`",
+        ),
+        (
+            "class Program { async Task F() { await 3; } void Main() {} }",
+            "`await` takes a `Task` or a `Task<T>`, not `int`",
+        ),
+        (
+            "class Program { async Task F() { return 1; } void Main() {} }",
+            "an `async Task` method returns no value",
+        ),
+        (
+            "class Program { async Task<int> F() { await Task.Yield(); } void Main() {} }",
+            "not all code paths return a value",
+        ),
+        (
+            "class Program { Lock l = new Lock(); async Task F() { lock (l) { await Task.Yield(); } } void Main() {} }",
+            "`await` can't be in a `lock`'s body",
+        ),
+        (
+            "abstract class A { public abstract async Task F(); } class Program { void Main() {} }",
+            "an `async` method has a body",
+        ),
+        (
+            "class Program { void Main() { Action a = () => { await Task.Yield(); }; } }",
+            "`await` is only in an `async` method or lambda",
+        ),
+        ("class Program { async Program() { } void Main() {} }", "a constructor can't be `async`"),
+        ("class Program { async int x; void Main() {} }", "`async` is a method's"),
+    ];
+    for (src, want) in cases {
+        let e = error(src);
+        assert!(e.contains(want), "{src}: {e}");
+    }
+}

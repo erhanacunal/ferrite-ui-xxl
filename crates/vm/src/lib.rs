@@ -263,6 +263,9 @@ pub enum Fault {
     /// what an isolate can't do: draw, touch views, HTTP, Binder (an
     /// `InvalidOperationException`)
     InIsolate,
+    /// `Continuation.Resume` of one that isn't suspended, or is already to go on (an
+    /// `InvalidOperationException`)
+    NotSuspended,
 }
 
 /// The framework's delegate posted to the looper.
@@ -275,6 +278,8 @@ const RECORDING_DEPTH: usize = 64;
 
 /// The framework's delegate receiving messages from outside the app.
 const HANDLER: &str = "Ferrite.MessageHandler";
+/// What `suspend` makes: an `async` method's frame, saved at an `await`.
+const CONTINUATION: &str = "Ferrite.Continuation";
 
 /// The looper idle this long (µs) after it last ran something: a time to
 /// collect (Flutter's engine: a little more than three frames at 60 Hz
@@ -647,6 +652,17 @@ enum Entry {
     },
     Transaction(alloc::boxed::Box<binder::Incoming>),
     Isolate(u32, alloc::boxed::Box<isolate::Came>),
+    /// a suspended `async` method's frame, to go on (its `Ferrite.Continuation`)
+    Resume(u32),
+}
+
+/// A microtask (Dart's): run once the frames are empty, before the looper's next message.
+#[derive(Clone, Copy)]
+enum Micro {
+    /// `Looper.PostMicrotask`: an `Action`
+    Action(u32),
+    /// `Continuation.Resume`: a suspended frame to go on
+    Resume(u32),
 }
 
 /// How `Vm::resume` came back.
@@ -840,6 +856,14 @@ pub struct Vm {
     quit: bool,
     /// `Ferrite.Action.Invoke`'s vtable slot (`start`), NONE without one
     invoke_slot: u32,
+    /// the microtasks (Dart's): before the looper's next message, in order; roots
+    micro: alloc::collections::VecDeque<Micro>,
+    /// the frames `suspend` (an `await`) saved, by their `Ferrite.Continuation`'s handle:
+    /// method, pc to go on at, scheduled; their registers in its `refs` / `words`, an entry
+    /// gone with its object or when resumed
+    suspended: alloc::collections::BTreeMap<u32, (u32, u32, bool)>,
+    /// `Ferrite.Continuation`: its class, its `refs` and `words` slots (`start`)
+    cont: Option<(u32, u32, u32)>,
     /// `Looper.SetHandler`'s `MessageHandler` (0: none), a root
     handler: u32,
     /// HTTP requests (`Ferrite.HttpCall`): waiting for their outcome, or
@@ -1098,6 +1122,9 @@ impl Vm {
             insets: [0; 4],
             quit: false,
             invoke_slot: NONE,
+            micro: alloc::collections::VecDeque::new(),
+            suspended: alloc::collections::BTreeMap::new(),
+            cont: None,
             handler: 0,
             handler_slot: NONE,
             http: Vec::new(),
@@ -1186,6 +1213,10 @@ impl Vm {
         };
         self.invoke_slot = slot(ACTION);
         self.handler_slot = slot(HANDLER);
+        self.cont = self.prog.class(CONTINUATION).and_then(|c| {
+            let field = |n| self.prog.find_field(c, n);
+            Some((c, field("refs")? as u32, field("words")? as u32))
+        });
         Ok(())
     }
 
@@ -1431,11 +1462,94 @@ impl Vm {
         Ok(())
     }
 
+    /// `Looper.PostMicrotask`: `action` to run once the frames are empty, before the
+    /// looper's next message (Dart's `scheduleMicrotask`).
+    pub(crate) fn post_micro(&mut self, action: u32) -> Result<(), Fault> {
+        let class = self.heap.class_of(action).ok_or(Fault::NullReference)?;
+        let action_class = self.prog.class(ACTION).ok_or(Fault::BadAccess)?;
+        if !self.prog.is_instance(class, action_class) || self.invoke_slot == NONE {
+            return Err(Fault::InvalidCast);
+        }
+        if !self.quit {
+            self.micro.push_back(Micro::Action(action));
+        }
+        Ok(())
+    }
+
+    /// `suspend`: a `Ferrite.Continuation` holding a copy of the top frame's registers
+    /// (method `mi`, at `base`), to go on at `pc` (Dart's `_SuspendState`). The frame
+    /// itself goes on.
+    fn suspend(&mut self, mi: u32, pc: u32, base: usize) -> Result<u32, Fault> {
+        let (class, refs_slot, words_slot) = self.cont.ok_or(Fault::BadAccess)?;
+        let n = self.prog.methods[mi as usize].regs as usize;
+        let mark = self.kept();
+        let r = (|| {
+            let refs = self.alloc(builtin::ARRAY_REF, n)?;
+            self.keep(refs);
+            let words = self.alloc(builtin::ARRAY_PRIM, n)?;
+            self.keep(words);
+            let k = self.new_object(class)?;
+            // (after the allocations: a collection doesn't change a handle)
+            let m = &self.prog.methods[mi as usize];
+            for r in 0..n {
+                let to = if m.is_ref_reg(r) { refs } else { words };
+                self.heap.set(to, r, self.regs[base + r]);
+            }
+            self.heap.set(k, refs_slot as usize, refs);
+            self.heap.set(k, words_slot as usize, words);
+            Ok(k)
+        })();
+        self.release(mark);
+        let k = r?;
+        self.suspended.insert(k, (mi, pc, false));
+        Ok(k)
+    }
+
+    /// `Continuation.Resume`: `k`'s frame to go on as a microtask. Once: a continuation
+    /// that isn't suspended, or is already to go on, is an `InvalidOperationException`.
+    pub(crate) fn schedule_resume(&mut self, k: u32) -> Result<(), Fault> {
+        match self.suspended.get_mut(&k) {
+            Some((_, _, scheduled)) if !*scheduled => *scheduled = true,
+            _ => return Err(Fault::NotSuspended),
+        }
+        if !self.quit {
+            self.micro.push_back(Micro::Resume(k));
+        }
+        Ok(())
+    }
+
+    /// Frame 0 for a continuation `k` going on: its method at the pc it was saved for, its
+    /// registers as they were (each from its kind's array: whatever is there, a register
+    /// is only a word of its kind).
+    fn enter_resumed(&mut self, k: u32) -> Result<bool, Fault> {
+        let Some((mi, pc, _)) = self.suspended.remove(&k) else {
+            return Ok(false);
+        };
+        let (_, refs_slot, words_slot) = self.cont.ok_or(Fault::BadAccess)?;
+        let refs = self.heap.get(k, refs_slot as usize).ok_or(Fault::BadAccess)?;
+        let words = self.heap.get(k, words_slot as usize).ok_or(Fault::BadAccess)?;
+        let n = self.prog.methods[mi as usize].regs as usize;
+        let fits = |h: u32, class: u32| self.heap.class_of(h) == Some(class) && self.heap.slots_of(h) == Some(n);
+        if !fits(refs, builtin::ARRAY_REF) || !fits(words, builtin::ARRAY_PRIM) {
+            return Err(Fault::BadAccess);
+        }
+        self.reserve(0, mi)?;
+        self.enter(mi, 0, 0, NO_RET);
+        let m = &self.prog.methods[mi as usize];
+        for r in 0..n {
+            let from = if m.is_ref_reg(r) { refs } else { words };
+            self.regs[r] = self.heap.get(from, r).unwrap_or(0);
+        }
+        self.frames.last_mut().unwrap().pc = pc;
+        Ok(true)
+    }
+
     /// `Looper.Quit`: nothing more runs once the running method returns.
     pub(crate) fn quit(&mut self) {
         self.quit = true;
         self.handler = 0;
         self.messages.clear();
+        self.micro.clear();
         self.stop_isolates();
         for c in core::mem::take(&mut self.http) {
             if c.outcome.is_none()
@@ -1529,6 +1643,15 @@ impl Vm {
         if let (Some(mi), Some(&obj)) = (self.queued.pop(), self.pinned.first()) {
             return Ok(Entry::Call(mi, obj));
         }
+        if !self.quit
+            && let Some(m) = self.micro.pop_front()
+        {
+            return Ok(match m {
+                // checked at `post_micro`: an Action
+                Micro::Action(a) => Entry::Call(self.method_in_slot(a, self.invoke_slot), a),
+                Micro::Resume(k) => Entry::Resume(k),
+            });
+        }
         match self.main_next() {
             Next::Done => return Err(Slice::Done),
             Next::At(due) if due > self.now || due == u64::MAX => return Err(Slice::Wait(due)),
@@ -1566,6 +1689,9 @@ impl Vm {
         if self.quit {
             return Next::Done;
         }
+        if !self.micro.is_empty() {
+            return Next::At(0);
+        }
         match self.next_message() {
             Some((_, due)) => Next::At(due),
             None if self.handler != 0 || self.http_waiting() || self.binder.keeps_alive() || self.has_isolates() => {
@@ -1587,6 +1713,11 @@ impl Vm {
     fn enter_entry(&mut self, entry: Entry) -> Result<bool, Fault> {
         let (mi, args) = match entry {
             Entry::Isolate(obj, came) => return self.enter_isolate(obj, *came),
+            Entry::Resume(k) => {
+                self.event = None;
+                self.received = None;
+                return self.enter_resumed(k);
+            }
             Entry::Transaction(t) => {
                 self.event = None;
                 self.received = None;
@@ -1876,6 +2007,7 @@ impl Vm {
             Fault::CantWait => "A thread can't wait in a native's call into the VM.",
             Fault::WrongThread => "Only the looper's thread may draw and touch views.",
             Fault::InIsolate => "An isolate can't draw, touch views, use HTTP or Binder.",
+            Fault::NotSuspended => "The continuation isn't suspended, or goes on already.",
             _ => return self.new_object(class),
         };
         let slot = self.prog.class("Ferrite.Exception").and_then(|e| self.prog.find_field(e, "message"));
@@ -1901,7 +2033,9 @@ impl Vm {
             Fault::IndexOutOfRange => "Ferrite.IndexOutOfRangeException",
             Fault::NegativeSize => "Ferrite.OverflowException",
             Fault::Format => "Ferrite.FormatException",
-            Fault::CantWait | Fault::WrongThread | Fault::InIsolate => "Ferrite.InvalidOperationException",
+            Fault::CantWait | Fault::WrongThread | Fault::InIsolate | Fault::NotSuspended => {
+                "Ferrite.InvalidOperationException"
+            }
             _ => return None,
         };
         self.prog.class(name)
@@ -2486,6 +2620,8 @@ impl Vm {
             locals,
             literals,
             messages,
+            micro,
+            suspended,
             handler,
             http,
             images,
@@ -2515,6 +2651,9 @@ impl Vm {
             Work::Action(a) => Some(a),
             Work::External { .. } | Work::Transaction(_) | Work::Isolate(..) => None,
         });
+        let micro = micro.iter().map(|m| match *m {
+            Micro::Action(h) | Micro::Resume(h) => h,
+        });
         heap.collect(
             pinned
                 .iter()
@@ -2523,6 +2662,7 @@ impl Vm {
                 .chain(core::iter::once(*handler))
                 .chain(literals)
                 .chain(posted)
+                .chain(micro)
                 .chain(http.iter().map(|c| c.action))
                 .chain(binder.roots())
                 .chain(Vm::isolate_roots(kids))
@@ -2532,6 +2672,7 @@ impl Vm {
         );
         // freed handles are reused only by later allocations
         images.retain(|&h, _| heap.is_live(h));
+        suspended.retain(|&h, _| heap.is_live(h));
         gifs.retain(|&h, _| heap.is_live(h));
         regions.retain(|&h, _| heap.is_live(h));
         sql.swept(|h| heap.is_live(h));
@@ -2677,6 +2818,10 @@ impl Vm {
                 }
                 self.thrown_at = (f.method, pc as u32);
                 return Err(Fault::Thrown(e));
+            }
+            op::SUSPEND => {
+                let (d, target) = (a(), u16_at(2) as u32);
+                self.regs[d] = self.suspend(f.method, target, base)?;
             }
             op::JZ | op::JNZ => {
                 if (self.regs[a()] == 0) == (o == op::JZ) {

@@ -70,6 +70,8 @@ pub(crate) enum Op {
     Post,
     PostDelayed,
     PostFrame,
+    PostMicrotask,
+    Resume,
     Quit,
     SetHandler,
     Millis,
@@ -253,6 +255,7 @@ const RS: T = (Kind::Ref, 1);
 const STR: &str = "Ferrite.String";
 const CHR: &str = "Ferrite.Char";
 const LOOPER: &str = "Ferrite.Looper";
+const CONTINUATION: &str = crate::CONTINUATION;
 const THREAD: &str = "Ferrite.Thread";
 const LOCK: &str = "Ferrite.Lock";
 const PROCESS: &str = "Ferrite.Process";
@@ -345,6 +348,8 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (LOOPER, "Post", Op::Post, &[R], V),
     (LOOPER, "PostDelayed", Op::PostDelayed, &[I, R], V),
     (LOOPER, "PostFrame", Op::PostFrame, &[R], V),
+    (LOOPER, "PostMicrotask", Op::PostMicrotask, &[R], V),
+    (CONTINUATION, "ResumeOf", Op::Resume, &[R], V),
     (LOOPER, "Quit", Op::Quit, &[], V),
     (LOOPER, "SetHandler", Op::SetHandler, &[R], V),
     (LOOPER, "Millis", Op::Millis, &[], I),
@@ -807,6 +812,14 @@ impl Vm {
             }
             Op::PostFrame => {
                 self.post_frame(a(0))?;
+                0
+            }
+            Op::PostMicrotask => {
+                self.post_micro(a(0))?;
+                0
+            }
+            Op::Resume => {
+                self.schedule_resume(a(0))?;
                 0
             }
             Op::Quit => {

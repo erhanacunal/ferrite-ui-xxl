@@ -82,6 +82,8 @@ const KEYWORDS: &[&str] = &[
     "finally",
     "throw",
     "lock",
+    "async",
+    "await",
 ];
 
 // Longest first.
