@@ -99,8 +99,9 @@ pub mod call {
     /// (docs/plan.md, step 7), returns from it with 0 and asks its own `BOOT`.
     pub const ZYGOTE: u32 = 14;
 
-    // Threads (docs/plan.md, step 11): a process's threads take turns on its core (one runs
-    // at a time; a call that waits lets the next run). Its first thread is 0; it ends the
+    // Threads (docs/plan.md, step 11): a process's threads run on both process cores, two at
+    // a time (docs/threads.md, step 11; its first only on its own core), taking turns there;
+    // a call that waits lets the next run. Its first thread is 0; it ends the
     // process when it ends, as `EXIT` from any thread does. A fault in any ends the process.
 
     /// A new thread: r0 where it starts, r3 its stack's size (whole pages, at most

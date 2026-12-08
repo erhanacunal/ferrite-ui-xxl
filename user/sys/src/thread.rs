@@ -1,6 +1,6 @@
 //! A process's threads (docs/plan.md, step 11; `ferrite_abi::call::THREAD` and the calls
-//! after it): they take turns on the process's core. A [`Lock`] on the kernel's `WAIT` /
-//! `WAKE` (a futex's: no call while nobody waits).
+//! after it): on both process cores, two at a time (docs/threads.md, step 11). A [`Lock`] on
+//! the kernel's `WAIT` / `WAKE` (a futex's: no call while nobody waits).
 
 use core::sync::atomic::{AtomicU32, Ordering};
 

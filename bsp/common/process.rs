@@ -115,6 +115,9 @@ pub async fn control_task(spawner: Spawner, core: usize) {
     const _: () = assert!(procs::CORES.len() == 2);
     let at = procs::CORES.iter().position(|&c| c == core).unwrap();
     spawner.spawn(standby::park_task(core).unwrap());
+    // (where a process of the other core runs its threads here: `userland::helper`)
+    #[cfg(feature = "user")]
+    crate::userland::set_spawner(at, spawner.make_send());
     let mct = Mct::new();
     loop {
         let procs::Run { pid, app, program } = procs::RUNS[at].receive().await;

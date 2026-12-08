@@ -280,9 +280,12 @@ Working branch: `main`.
   empty), `Space`, the ELF loader, the calls, the clocks' shared page,
   CPU1-2's tick while user code runs (the BSP's `hal::tick_irq` /
   `tick_enable`); `POST /api/exec?name=`;
-  a process's threads (`THREAD` ... `THREAD_ID`: taking turns on its
-  core, a futex's `WAIT` / `WAKE`; the first thread's the looper, the
-  ANR's, the mail's), its connections (`CONNECT` / `SEND` / `RECV` /
+  a process's threads (`THREAD` ... `THREAD_ID`: on both process cores,
+  its task's on its own and, from its second thread, a `helper`'s on the
+  other (docs/threads.md, step 11: `Process`, its `Proc` behind an async
+  lock while an exit is answered, `State::Running`, `kick`); a futex's
+  `WAIT` / `WAKE`; the first thread's the looper, the ANR's, the mail's,
+  only on its own core), its connections (`CONNECT` / `SEND` / `RECV` /
   `CLOSE`: `net.rs`'s `conn_task`s on CPU3, the thread parked till
   `procs::poke`; `RANDOM`; `POKE`), shared regions (`SHARE_NEW` /
   `SHARE_MAP` / `SHARE_CLOSE`: `Region`'s pages in every process that

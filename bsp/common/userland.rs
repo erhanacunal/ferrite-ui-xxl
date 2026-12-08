@@ -26,8 +26,12 @@ use core::alloc::Layout;
 use core::num::NonZeroU8;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use embassy_executor::Spawner;
-use embassy_time::{Duration, Instant, Timer};
+use embassy_executor::{SendSpawner, Spawner};
+use embassy_futures::select::select;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::mutex::Mutex;
+use embassy_sync::signal::Signal;
+use embassy_time::{Duration, Instant, Timer, with_deadline};
 use ferrite_abi::msg::{Answer, Boot, Call, Event};
 use ferrite_abi::{self as abi, Clocks, Error, Shared, call, elf, prot};
 
@@ -324,8 +328,11 @@ impl Space {
 
     fn unmap(&mut self, range: core::ops::Range<usize>) {
         for va in range.step_by(PAGE) {
-            if self.pages.remove(&va).is_some() {
+            // (out of the table, and so of every core's TLB, before the page goes back to the
+            // pool: another of its threads may run on another core)
+            if self.pages.contains_key(&va) {
                 self.table.unmap(va);
+                self.pages.remove(&va);
             }
         }
     }
@@ -708,21 +715,60 @@ async fn launch(l: Launch, key: u64) -> Result<Box<Proc>, String> {
     }
 }
 
+/// A process: what its runners share (docs/threads.md, step 11). Its home runner, [`task`],
+/// on its core; once it has a second thread a [`helper`] on the other process core, so two
+/// of its threads run at once. The lock is held while a thread's exit is answered, never while
+/// user code runs; a runner waits for it without spinning (an answer may take milliseconds: a
+/// frame decoded).
+struct Process {
+    p: Mutex<CriticalSectionRawMutex, Proc>,
+    /// the home runner, idle, to look again ([`Proc::kick`])
+    wake_home: Signal<CriticalSectionRawMutex, ()>,
+    /// the helper, idle, to look again
+    wake_helper: Signal<CriticalSectionRawMutex, ()>,
+}
+
+/// A process's helper: a runner on the other process core.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Helper {
+    /// none yet: one thread so far
+    None,
+    /// a second thread came: to be spawned
+    Wanted,
+    On,
+    /// none could be (its tasks all in use): its threads take turns on its core
+    Off,
+}
+
 struct Proc {
     pid: u32,
     name: String,
     space: Space,
-    /// the thread that runs (`tid`)'s registers; none while `running` is false
+    /// the current thread (`tid`)'s registers while a runner answers its exit (under the
+    /// lock); none while `running` is false. A thread in user mode has its registers in its
+    /// runner, its place in `others` (`State::Running`).
     context: Context,
     tid: u32,
-    /// the running thread is detached
+    /// the current thread is detached
     detached: bool,
     /// `POKE`d while its first thread wasn't asleep: its next `SLEEP` returns at once
     poked: bool,
-    /// whether a thread runs (`context`, `tid`): false while all wait
+    /// whether there is a current thread (`context`, `tid`)
     running: bool,
     /// its other threads, in the order they take turns
     others: VecDeque<Thread>,
+    helper: Helper,
+    /// the home runner waits (none of its threads it may run): until then (MAX: no time)
+    home_idle: Option<u64>,
+    /// the helper waits: until then
+    helper_idle: Option<u64>,
+    /// the helper's end of the process (a fault, an `EXIT`): why; the home runner ends it
+    end: Option<String>,
+    /// the process ends: the helper leaves
+    ending: bool,
+    /// lines its `LOG` calls asked for, printed once the lock is let go (the console may
+    /// take milliseconds)
+    log: Vec<String>,
     /// its handles to shared regions (`SHARE_NEW`, received): each with whether it may write
     regions: Vec<Option<(Arc<Region>, bool)>>,
     /// its time in user mode and in the kernel's answers to its calls
@@ -752,6 +798,8 @@ struct Thread {
 enum State {
     /// its turn
     Run,
+    /// in user mode on a core: its registers with its runner
+    Running,
     /// `SLEEP` until then (the first thread: or its mail)
     Sleep(u64),
     /// `WAIT` at a word until woken or then; since when (the first thread's: not responding)
@@ -780,6 +828,12 @@ impl Proc {
             poked: false,
             running: true,
             others: VecDeque::new(),
+            helper: Helper::None,
+            home_idle: None,
+            helper_idle: None,
+            end: None,
+            ending: false,
+            log: Vec::new(),
             regions: Vec::new(),
             busy_us: 0,
             calls: [(0, 0); CALLS],
@@ -839,10 +893,11 @@ impl Proc {
         }
     }
 
-    /// The first thread that may run, running; whether there was one.
-    fn pick(&mut self) -> bool {
+    /// The first thread that may run (`first`: its first thread too, the home runner's),
+    /// current; whether there was one.
+    fn pick(&mut self, first: bool) -> bool {
         debug_assert!(!self.running);
-        let Some(i) = self.others.iter().position(|t| t.state == State::Run) else {
+        let Some(i) = self.others.iter().position(|t| t.state == State::Run && (first || t.tid != 0)) else {
             return false;
         };
         let t = self.others.remove(i).expect("found");
@@ -850,12 +905,48 @@ impl Proc {
         true
     }
 
-    /// Its turn over: the next that may run runs, if another may.
-    fn rotate(&mut self) {
-        if self.others.iter().any(|t| t.state == State::Run) {
-            self.park(State::Run);
-            self.pick();
+    /// The current thread to user mode: its registers to its runner, its place `Running`.
+    fn take_out(&mut self) -> (Context, u32) {
+        debug_assert!(self.running);
+        let context = core::mem::replace(&mut self.context, Context::new(0, 0));
+        let t = Thread { tid: self.tid, context: Context::new(0, 0), state: State::Running, detached: self.detached };
+        self.others.push_back(t);
+        self.running = false;
+        (context, self.tid)
+    }
+
+    /// Thread `tid` back from user mode with `context`: current (detached meanwhile, maybe).
+    fn put_back(&mut self, context: Context, tid: u32) {
+        debug_assert!(!self.running);
+        let i = (self.others.iter())
+            .position(|t| t.tid == tid && t.state == State::Running)
+            .expect("a running thread has its place");
+        let t = self.others.remove(i).expect("found");
+        (self.context, self.tid, self.detached, self.running) = (context, tid, t.detached, true);
+    }
+
+    /// Until when the helper waits: its threads' sleeps and waits (the first thread's, and
+    /// what its mail ends, are the home runner's).
+    fn helper_until(&self) -> u64 {
+        let ends = self.others.iter().filter(|t| t.tid != 0).filter_map(|t| match t.state {
+            State::Sleep(at) => Some(at),
+            State::Wait { until, .. } => Some(until),
+            _ => None,
+        });
+        ends.min().unwrap_or(u64::MAX)
+    }
+
+    /// After its threads changed: which idle runner is to look again (the home's, the
+    /// helper's): one with a thread it may run now, or one waiting longer than a wait that
+    /// is its to end.
+    fn kick(&self) -> (bool, bool) {
+        if self.home_idle.is_none() && self.helper_idle.is_none() {
+            return (false, false);
         }
+        let ready = |first: bool| self.others.iter().any(|t| t.state == State::Run && (first || t.tid != 0));
+        let home = self.home_idle.is_some_and(|u| ready(true) || self.wait_until().0 < u);
+        let helper = self.helper_idle.is_some_and(|u| ready(false) || self.helper_until() < u);
+        (home, helper)
     }
 
     /// While none runs: until when it waits (MAX: no time), and whether its mail wakes it (its
@@ -972,7 +1063,7 @@ fn in_library(p: &Proc, pc: u32) -> String {
     }
 }
 
-/// What a call leaves the task to do.
+/// What a call leaves the runner to do.
 enum Then {
     Go,
     Yield,
@@ -986,9 +1077,152 @@ enum Then {
     Block,
 }
 
+/// What a runner does after its thread's exit is answered.
+enum Step {
+    /// the thread runs on
+    Go,
+    /// its turn over (its slice, another process woken here): the core to the others first
+    Yield,
+    /// it waits (parked) or ended: another thread, if one may run
+    Next,
+    /// the process ends: why
+    End(String),
+}
+
+/// The current thread of `p` came back from user mode (`exit`), entered at MCT count `t0`,
+/// back at `now`, the lock taken at `got` (a call's time counted from there), its turn
+/// begun at `turn`; its runner on core `at` (of `procs::CORES`).
+fn handle(p: &mut Proc, exit: Exit, mct: &Mct, (t0, now, got, turn): (u64, u64, u64, u64), at: usize) -> Step {
+    let us = |c: u64| c / (soc::MCT_CLOCK_HZ as u64 / 1_000_000);
+    let zygote = p.vm.as_ref().is_some_and(|v| v.zygote.is_some());
+    p.busy_us += us(now - t0);
+    // (the first thread's: the one that looks at the mail)
+    if let Some(vm) = p.vm.as_deref_mut().filter(|_| p.tid == 0) {
+        match procs::pending(p.pid) {
+            true => vm.quiet_us += us(now - t0),
+            false => vm.quiet_us = 0,
+        }
+    }
+    let then = match exit {
+        Exit::Interrupt if p.tid == 0 && p.vm.as_ref().is_some_and(|v| v.zygote.is_none() && v.quiet_us > ANR_US) => {
+            return Step::End(format!(
+                "not responding: {} s with mail it doesn't look at (at {:#010x}{})",
+                ANR_US / 1_000_000,
+                p.context.pc,
+                in_library(p, p.context.pc)
+            ));
+        }
+        Exit::Interrupt => {
+            let over = us(now - turn) >= SLICE_US || procs::woken(at, us(now));
+            return if over || !zygote && procs::frozen(p.pid) { Step::Yield } else { Step::Go };
+        }
+        Exit::Call => {
+            let n = (p.context.r[7] as usize).min(CALLS - 1);
+            let then = answer(p);
+            let t = mct.count() - got;
+            p.busy_us += us(t);
+            p.calls[n].0 += 1;
+            p.calls[n].1 += t;
+            then
+        }
+        Exit::Fault(f) if retry(p, &f) => return Step::Go,
+        Exit::Fault(f) => {
+            let kind = match f.kind {
+                FaultKind::Undefined => "undefined instruction",
+                FaultKind::Prefetch => "prefetch abort",
+                FaultKind::Data if f.write() => "data abort (write)",
+                FaultKind::Data => "data abort (read)",
+            };
+            let thread = if p.tid == 0 { String::new() } else { format!(" in thread {}", p.tid) };
+            return Step::End(format!(
+                "{kind}{thread} at {:#010x}{}, address {:#010x}, status {:#x}",
+                f.pc,
+                in_library(p, f.pc),
+                f.address,
+                f.fault_status()
+            ));
+        }
+    };
+    match then {
+        Then::Go => Step::Go,
+        Then::Exit(code) => Step::End(format!("exit {code}")),
+        Then::Fail(why) => Step::End(why),
+        Then::Zygote => Step::End(String::from("zygote")),
+        Then::Block => Step::Next,
+        Then::Sleep(_) if p.tid == 0 && p.poked => {
+            p.poked = false;
+            Step::Go
+        }
+        Then::Sleep(t) => {
+            p.park(State::Sleep(t));
+            Step::Next
+        }
+        Then::Yield => Step::Yield,
+    }
+}
+
+/// A fault the process's map as it is now doesn't explain (another of its threads, on the
+/// other core, changed it meanwhile: a page being copied at its first write, mapped), or a
+/// write to a page it shares (made its own: [`Space::write_fault`]): the instruction is to
+/// run again. Only a translation or permission fault (not an alignment's, a domain's).
+fn retry(p: &mut Proc, f: &user::Fault) -> bool {
+    let status = f.fault_status();
+    if !matches!(status, 0x05 | 0x07 | 0x0D | 0x0F) {
+        return false;
+    }
+    let va = f.address as usize;
+    let now = p.space.table.translate(va).map(|(_, a)| a);
+    match f.kind {
+        FaultKind::Data if f.write() => now.is_some_and(|a| a.write) || p.space.write_fault(va),
+        FaultKind::Data => now.is_some(),
+        FaultKind::Prefetch => now.is_some_and(|a| a.exec),
+        FaultKind::Undefined => false,
+    }
+}
+
+/// Per core of `procs::CORES`: its executor, where a process's helper is spawned.
+static SPAWNERS: SpinLock<[Option<SendSpawner>; 2]> = SpinLock::new([None; 2]);
+const _: () = assert!(procs::CORES.len() == 2);
+
+/// Core `at`'s (of `procs::CORES`) executor: its control task's, at its start.
+pub fn set_spawner(at: usize, spawner: SendSpawner) {
+    SPAWNERS.lock()[at] = Some(spawner);
+}
+
+/// The helper of the process, wanted ([`Helper::Wanted`]), spawned on the core other than
+/// `at`, else none.
+fn start_helper(p: &mut Proc, process: &Arc<Process>, at: usize) {
+    let other = 1 - at;
+    let spawner = SPAWNERS.lock()[other];
+    let spawned = spawner.is_some_and(|s| match helper(process.clone(), other) {
+        Ok(token) => {
+            s.spawn(token);
+            true
+        }
+        Err(_) => false,
+    });
+    p.helper = if spawned { Helper::On } else { Helper::Off };
+    if !spawned {
+        say!("[{}] no helper on CPU{}: its threads take turns on its core", p.pid, procs::CORES[other]);
+    }
+}
+
+/// The idle runners [`Proc::kick`] names, woken.
+fn kick(p: &Proc, process: &Process) {
+    let (home, helper) = p.kick();
+    if home {
+        process.wake_home.signal(());
+    }
+    if helper {
+        process.wake_helper.signal(());
+    }
+}
+
+/// A process's home runner, on its core `at` (of `procs::CORES`): its threads in turn (the
+/// first only here), what waits ripened, its mail, its end.
 #[embassy_executor::task(pool_size = 17)]
 async fn task(start: Start, at: usize) {
-    let mut p = match start {
+    let p = match start {
         Start::Run(p) => p,
         Start::Launch(l, key) => {
             let pid = l.pid;
@@ -1006,147 +1240,119 @@ async fn task(start: Start, at: usize) {
     if zygote.is_none() && p.vm.is_some() {
         crate::process::RUNNING.fetch_add(1, Ordering::Relaxed);
     }
+    let pid = p.pid;
+    let process = Arc::new(Process { p: Mutex::new(*p), wake_home: Signal::new(), wake_helper: Signal::new() });
     let born = Instant::now();
     let mct = Mct::new();
-    let us = |c: u64| c / (soc::MCT_CLOCK_HZ as u64 / 1_000_000);
     let mut turn = mct.count();
-    let result = loop {
-        if zygote.is_none() && procs::frozen(p.pid) {
+    let result = 'run: loop {
+        if zygote.is_none() && procs::frozen(pid) {
             tick_off();
-            procs::wait(p.pid, Some(u64::MAX));
-            wake(p.pid, u64::MAX).await;
-            procs::wait(p.pid, None);
+            procs::wait(pid, Some(u64::MAX));
+            wake(pid, u64::MAX).await;
+            procs::wait(pid, None);
             turn = mct.count();
             continue;
         }
-        // its threads all wait: until one may run (its time, its mail, another's call can't:
-        // none runs)
-        if !p.running {
-            let now = Instant::now().as_micros();
-            p.ripen(now);
-            if procs::pending(p.pid) {
-                p.mail_came();
-            }
-            if !p.pick() {
-                if let Some(why) = p.stuck(now) {
-                    break why;
-                }
-                if p.others.iter().all(|t| matches!(t.state, State::Ended(_))) {
-                    break String::from("its threads all ended");
-                }
-                tick_off();
-                if zygote.is_none() && procs::progress(p.pid, p.vm.as_ref().map_or(0, |v| v.steps), p.busy_us) {
-                    break String::from("killed");
-                }
-                let (until, mail) = p.wait_until();
-                if mail {
-                    // (its mail, the first thread woken above, or a connection's op done:
-                    // `ripen`)
-                    procs::wait(p.pid, Some(until));
-                    wake(p.pid, until).await;
-                    procs::wait(p.pid, None);
-                } else {
-                    // (a kill seen within 100 ms: `progress` above)
-                    let t = until.min(now + 100_000);
-                    Timer::at(Instant::from_micros(t)).await;
-                }
-                turn = mct.count();
-                continue;
-            }
+        let mut p = process.p.lock().await;
+        p.home_idle = None;
+        if let Some(why) = p.end.take() {
+            break why;
         }
-        tick_on();
-        p.space.table.activate();
-        let t0 = mct.count();
-        let exit = user::enter(&mut p.context);
-        let now = mct.count();
-        p.busy_us += us(now - t0);
-        // (the first thread's: the one that looks at the mail)
-        if let Some(vm) = p.vm.as_deref_mut().filter(|_| p.tid == 0) {
-            match procs::pending(p.pid) {
-                true => vm.quiet_us += us(now - t0),
-                false => vm.quiet_us = 0,
-            }
+        // (no thread is current while the lock is free, but the first at the start)
+        let now = Instant::now().as_micros();
+        p.ripen(now);
+        if procs::pending(pid) {
+            p.mail_came();
         }
-        let then = match exit {
-            Exit::Interrupt if p.tid == 0 && p.vm.as_ref().is_some_and(|v| v.zygote.is_none() && v.quiet_us > ANR_US) => {
-                Then::Fail(format!(
-                    "not responding: {} s with mail it doesn't look at (at {:#010x}{})",
-                    ANR_US / 1_000_000,
-                    p.context.pc,
-                    in_library(&p, p.context.pc)
-                ))
+        if !p.running && !p.pick(true) {
+            // its threads all wait, or run on the helper: until one may run here (its time,
+            // its mail, the helper's kick)
+            if let Some(why) = p.stuck(now) {
+                break why;
             }
-            Exit::Interrupt => {
-                if us(now - turn) >= SLICE_US || procs::woken(at, us(now)) {
-                    Then::Yield
-                } else {
-                    Then::Go
+            if p.others.iter().all(|t| matches!(t.state, State::Ended(_))) {
+                break String::from("its threads all ended");
+            }
+            tick_off();
+            if zygote.is_none() && procs::progress(pid, p.vm.as_ref().map_or(0, |v| v.steps), p.busy_us) {
+                break String::from("killed");
+            }
+            let (until, mail) = p.wait_until();
+            p.home_idle = Some(until);
+            kick(&p, &process);
+            drop(p);
+            if mail {
+                // (its mail, the first thread woken above, or a connection's op done:
+                // `ripen`)
+                procs::wait(pid, Some(until));
+                select(wake(pid, until), process.wake_home.wait()).await;
+                procs::wait(pid, None);
+            } else {
+                // (a kill seen within 100 ms: `progress` above)
+                let t = until.min(now + 100_000);
+                let _ = with_deadline(Instant::from_micros(t), process.wake_home.wait()).await;
+            }
+            turn = mct.count();
+            continue;
+        }
+        // the current thread runs until it waits, its turn is over or the process ends
+        loop {
+            tick_on();
+            p.space.table.activate();
+            let (mut context, tid) = p.take_out();
+            let log = core::mem::take(&mut p.log);
+            drop(p);
+            log.iter().for_each(|l| say!("{l}"));
+            let t0 = mct.count();
+            let exit = user::enter(&mut context);
+            let now = mct.count();
+            p = process.p.lock().await;
+            let got = mct.count();
+            p.put_back(context, tid);
+            if let Some(why) = p.end.take() {
+                break 'run why;
+            }
+            let step = handle(&mut p, exit, &mct, (t0, now, got, turn), at);
+            if p.helper == Helper::Wanted {
+                start_helper(&mut p, &process, at);
+            }
+            match step {
+                Step::Go => {}
+                Step::End(why) => break 'run why,
+                Step::Next => {
+                    kick(&p, &process);
+                    break;
+                }
+                Step::Yield => {
+                    tick_off();
+                    if zygote.is_none() && procs::progress(pid, p.vm.as_ref().map_or(0, |v| v.steps), p.busy_us) {
+                        break 'run String::from("killed");
+                    }
+                    // its turn over: to the back of the line (its first thread first if its
+                    // mail came: picked above), after the core's other tasks
+                    p.park(State::Run);
+                    kick(&p, &process);
+                    drop(p);
+                    yield_now().await;
+                    turn = mct.count();
+                    break;
                 }
             }
-            Exit::Call => {
-                let n = (p.context.r[7] as usize).min(CALLS - 1);
-                let then = answer(&mut p);
-                let t = mct.count() - now;
-                p.busy_us += us(t);
-                p.calls[n].0 += 1;
-                p.calls[n].1 += t;
-                then
-            }
-            // a page it shares, written: its own now
-            Exit::Fault(f) if f.kind == FaultKind::Data && f.write() && p.space.write_fault(f.address as usize) => {
-                Then::Go
-            }
-            Exit::Fault(f) => {
-                let kind = match f.kind {
-                    FaultKind::Undefined => "undefined instruction",
-                    FaultKind::Prefetch => "prefetch abort",
-                    FaultKind::Data if f.write() => "data abort (write)",
-                    FaultKind::Data => "data abort (read)",
-                };
-                let thread = if p.tid == 0 { String::new() } else { format!(" in thread {}", p.tid) };
-                break format!(
-                    "{kind}{thread} at {:#010x}{}, address {:#010x}, status {:#x}",
-                    f.pc,
-                    in_library(&p, f.pc),
-                    f.address,
-                    f.fault_status()
-                );
-            }
-        };
-        match then {
-            Then::Go => continue,
-            Then::Exit(code) => break format!("exit {code}"),
-            Then::Fail(why) => break why,
-            Then::Zygote => break String::from("zygote"),
-            // (another of its threads runs, if one may, else it waits above)
-            Then::Block => continue,
-            Then::Sleep(_) if p.tid == 0 && p.poked => {
-                p.poked = false;
-                continue;
-            }
-            Then::Sleep(t) => {
-                p.park(State::Sleep(t));
-                continue;
-            }
-            Then::Yield => {}
+            kick(&p, &process);
         }
-        tick_off();
-        if zygote.is_none() && procs::progress(p.pid, p.vm.as_ref().map_or(0, |v| v.steps), p.busy_us) {
-            break String::from("killed");
-        }
-        // its turn over: the next of its threads (its first if its mail came), after the
-        // core's other tasks
-        if !p.others.is_empty() {
-            p.ripen(Instant::now().as_micros());
-            if procs::pending(p.pid) {
-                p.mail_came();
-            }
-            p.rotate();
-        }
-        yield_now().await;
-        turn = mct.count();
     };
     tick_off();
+    // the helper gone (it leaves at its thread's next exit: its tick), then the process is
+    // this runner's alone
+    process.p.lock().await.ending = true;
+    process.wake_helper.signal(());
+    while Arc::strong_count(&process) > 1 {
+        Timer::after(Duration::from_millis(1)).await;
+    }
+    let Ok(process) = Arc::try_unwrap(process) else { unreachable!("the helper is gone") };
+    let mut p = process.p.into_inner();
+    p.log.drain(..).for_each(|l| say!("{l}"));
     // the zygote: frozen where it is, for copies (or apps start without it)
     if let Some(key) = zygote {
         let mut z = ZYGOTE.lock();
@@ -1208,6 +1414,103 @@ async fn task(start: Start, at: usize) {
     if let Some(n) = notice {
         procs::notice(n);
     }
+}
+
+/// A process's helper, on core `at` (of `procs::CORES`), the other than its home runner's:
+/// its threads but the first, while they may run; until the process ends.
+#[embassy_executor::task(pool_size = 16)]
+async fn helper(process: Arc<Process>, at: usize) {
+    let mct = Mct::new();
+    let pid = process.p.lock().await.pid;
+    let mut turn = mct.count();
+    'run: loop {
+        let mut p = process.p.lock().await;
+        p.helper_idle = None;
+        if p.ending {
+            break;
+        }
+        if procs::frozen(pid) {
+            drop(p);
+            leave_core();
+            Timer::after(Duration::from_millis(20)).await;
+            continue;
+        }
+        p.ripen(Instant::now().as_micros());
+        if !p.pick(false) {
+            let until = p.helper_until();
+            p.helper_idle = Some(until);
+            kick(&p, &process);
+            drop(p);
+            leave_core();
+            match until {
+                u64::MAX => process.wake_helper.wait().await,
+                t => {
+                    let _ = with_deadline(Instant::from_micros(t), process.wake_helper.wait()).await;
+                }
+            }
+            turn = mct.count();
+            continue;
+        }
+        loop {
+            tick_on();
+            p.space.table.activate();
+            let (mut context, tid) = p.take_out();
+            let log = core::mem::take(&mut p.log);
+            drop(p);
+            log.iter().for_each(|l| say!("{l}"));
+            let t0 = mct.count();
+            let exit = user::enter(&mut context);
+            let now = mct.count();
+            p = process.p.lock().await;
+            let got = mct.count();
+            p.put_back(context, tid);
+            if p.ending {
+                p.running = false;
+                break 'run;
+            }
+            match handle(&mut p, exit, &mct, (t0, now, got, turn), at) {
+                Step::Go => {}
+                Step::End(why) => {
+                    // (the home runner ends it)
+                    p.running = false;
+                    if p.end.is_none() {
+                        p.end = Some(why);
+                    }
+                    process.wake_home.signal(());
+                    drop(p);
+                    leave_core();
+                    // (until it is told to leave: the process's end)
+                    while !process.p.lock().await.ending {
+                        process.wake_helper.wait().await;
+                    }
+                    break 'run;
+                }
+                Step::Next => {
+                    kick(&p, &process);
+                    break;
+                }
+                Step::Yield => {
+                    p.ripen(Instant::now().as_micros());
+                    p.park(State::Run);
+                    kick(&p, &process);
+                    drop(p);
+                    leave_core();
+                    yield_now().await;
+                    turn = mct.count();
+                    break;
+                }
+            }
+            kick(&p, &process);
+        }
+    }
+    leave_core();
+}
+
+/// This core leaves the process it ran (a helper's, before it waits: its table not this
+/// core's, so the home runner may drop it).
+fn leave_core() {
+    tick_off();
+    user::deactivate();
 }
 
 /// An answer of bytes: copied to `at` if it fits in `cap` bytes, else kept for `TAKE`; its
@@ -1371,6 +1674,10 @@ fn answer_thread(p: &mut Proc, n: u32) -> Option<Then> {
                             let mut context = Context::new(entry, top as u32);
                             (context.r[0], context.r[1]) = (r[1], r[2]);
                             p.others.push_back(Thread { tid, context, state: State::Run, detached: false });
+                            // (a second thread: a runner on the other core too)
+                            if p.helper == Helper::None {
+                                p.helper = Helper::Wanted;
+                            }
                             tid
                         }
                     }
@@ -1665,7 +1972,7 @@ fn answer(p: &mut Proc) -> Then {
                 let bytes = p.space.copy_in(a0, a1)?;
                 let text = String::from_utf8_lossy(&bytes);
                 for line in text.lines() {
-                    say!("[{}] {line}", p.pid);
+                    p.log.push(format!("[{}] {line}", p.pid));
                 }
                 Ok(())
             })());

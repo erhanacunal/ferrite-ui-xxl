@@ -1,7 +1,9 @@
 //! A process's threads (docs/plan.md, step 11): four that count under a lock, yielding while
 //! they hold it (so the others wait for it), joined with their codes; one that sleeps; a wait
 //! that times out, one refused, one woken by another thread; a detached one; slots used again;
-//! the time a turn takes from one thread to another and back.
+//! the time a turn takes from one thread to another and back. On two cores (docs/threads.md,
+//! step 11): two threads' work at once in the time of one's, counting by atomics and under a
+//! lock fought over, pages mapped and unmapped by two threads at once.
 
 #![no_std]
 #![no_main]
@@ -9,7 +11,7 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use ferrite_sys::abi::Error;
+use ferrite_sys::abi::{Error, prot};
 use ferrite_sys::thread::{self, Lock, STACK};
 use ferrite_sys::{println, time_us};
 
@@ -26,6 +28,57 @@ static WORD: AtomicU32 = AtomicU32::new(0);
 static PING: AtomicU32 = AtomicU32::new(0);
 
 const ROUNDS: u32 = 10_000;
+
+static ADDED: AtomicU32 = AtomicU32::new(0);
+static FOUGHT: Lock = Lock::new();
+static FOUGHT_COUNT: Counted = Counted(UnsafeCell::new(0));
+
+/// `n` rounds of a computation: its low bits the code.
+extern "C" fn work(n: u32, _: u32) -> ! {
+    let mut x = 1u32;
+    for _ in 0..n {
+        x = core::hint::black_box(x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223));
+    }
+    thread::exit((x & 0x7F) as i32)
+}
+
+extern "C" fn adder(n: u32, _: u32) -> ! {
+    for _ in 0..n {
+        ADDED.fetch_add(1, Ordering::Relaxed);
+    }
+    thread::exit(0)
+}
+
+/// `n` counts under `FOUGHT`, never yielding: the other core's thread waits for it in the
+/// kernel, or spins past it.
+extern "C" fn fighter(n: u32, _: u32) -> ! {
+    for _ in 0..n {
+        FOUGHT.lock();
+        // SAFETY: under the lock.
+        unsafe { *FOUGHT_COUNT.0.get() += 1 };
+        FOUGHT.unlock();
+    }
+    thread::exit(0)
+}
+
+/// A page at `at` mapped, written, read back and unmapped `n` times: how many went wrong.
+extern "C" fn mapper(n: u32, at: u32) -> ! {
+    let mut wrong = 0;
+    for i in 0..n {
+        if ferrite_sys::map(at as usize, 4096, prot::WRITE).is_err() {
+            wrong += 1;
+            continue;
+        }
+        let w = at as *mut u32;
+        // SAFETY: the page just mapped, this thread's alone.
+        unsafe {
+            w.write_volatile(i);
+            wrong += (w.read_volatile() != i) as i32;
+        }
+        wrong += ferrite_sys::unmap(at as usize, 4096).is_err() as i32;
+    }
+    thread::exit(wrong)
+}
 
 extern "C" fn counter(n: u32, id: u32) -> ! {
     for i in 0..n {
@@ -123,6 +176,30 @@ fn main() -> i32 {
     println!("threads: {n} at once");
     ok &= check("the most at once", (30..=31).contains(&n) && joined);
     ok &= check("a stack too large refused", thread::spawn_raw(sleeper, 0, 0, 1 << 20).is_err());
+    // two at once: in about the time of one, on two cores
+    const WORK: u32 = 20_000_000;
+    let t0 = time_us();
+    let one = thread::spawn_raw(work, WORK, 0, STACK).and_then(thread::join);
+    let alone = time_us() - t0;
+    let t0 = time_us();
+    let pair = [0, 1].map(|_| thread::spawn_raw(work, WORK, 0, STACK).unwrap_or(0));
+    let codes = pair.map(|t| thread::join(t));
+    let both = time_us() - t0;
+    println!("threads: work alone {alone} us, two at once {both} us");
+    ok &= check("two at once", one.is_ok() && codes == [one, one] && both * 2 < alone * 3);
+    let tids = [0; 4].map(|_| thread::spawn_raw(adder, 250_000, 0, STACK).unwrap_or(0));
+    let joined = tids.iter().all(|&t| thread::join(t) == Ok(0));
+    ok &= check("counted by atomics", joined && ADDED.load(Ordering::Relaxed) == 1_000_000);
+    let t0 = time_us();
+    let tids = [0; 2].map(|_| thread::spawn_raw(fighter, 100_000, 0, STACK).unwrap_or(0));
+    let joined = tids.iter().all(|&t| thread::join(t) == Ok(0));
+    // SAFETY: the fighters have ended.
+    let count = unsafe { *FOUGHT_COUNT.0.get() };
+    println!("threads: a lock fought over: {count} in {} us", time_us() - t0);
+    ok &= check("counted under a lock fought over", joined && count == 200_000);
+    let tids = [0x3000_0000, 0x3000_1000].map(|at| thread::spawn_raw(mapper, 2_000, at, STACK).unwrap_or(0));
+    let codes = tids.map(|t| thread::join(t));
+    ok &= check("mapped and unmapped by two at once", codes == [Ok(0), Ok(0)]);
     // a turn from one to the other and back
     let p = thread::spawn_raw(ponger, 0, 0, STACK).unwrap_or(0);
     let t0 = time_us();

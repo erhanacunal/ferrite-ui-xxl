@@ -712,8 +712,8 @@ phone follows once the tablet runs it (step 9).
     build`.
 11. **Later:** threads in a process (several contexts on one address
     space: natives will want them; done first, taking turns on the
-    process's core: concurrency, not parallelism, so no TLB shot down
-    across cores; on several cores later), TLS and HTTP in the process over
+    process's core: concurrency, not parallelism; on both process cores
+    since docs/threads.md's step 11), TLS and HTTP in the process over
     the kernel's sockets, IPC between processes with shared pages
     (Binder's), the instruction budget gone from the board's VM (all
     done).

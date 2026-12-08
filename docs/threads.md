@@ -10,7 +10,8 @@ end.
 One thread of the language per process: the looper's. Parallel work is
 another process (`Process.Send`, Binder, shared memory) or a native
 library's threads. The kernel has threads (`THREAD`, futexes, joins:
-docs/plan.md, step 11), but a process's take turns on its one core.
+docs/plan.md, step 11), a process's on both process cores since step 11
+below.
 
 What the VM has for it:
 
@@ -210,21 +211,42 @@ without sharing the heap. In two parts:
   `ripen` writes the answer), as `CONNECT` / `RECV` are: its other
   threads, the looper too, go on.
 
-Phase 2, threads on several cores sharing the heap (big; only if needed):
+Phase 2, threads on several cores sharing the heap (big; begun
+2026-12-07 by the kernel's part, which is worth having alone: a native
+library's threads and the runtime's own, offload's and HTTP's, run
+beside the VM's):
 
-- The kernel: a process's threads on several cores (a TLB shot down
-  across cores, the zygote's fork with it).
-- The VM split: what is shared (`prog` and the base are read only
-  already, the heap) and what is a thread's; `nodes`, `images`, `http`,
-  `messages`, ... the looper's or under a lock.
-- The heap: an allocation buffer per thread, the handle table given out
-  in pieces, the collector stopping every thread at step 7's checks
-  (compaction only then, so a checked handle stays good).
-- Races: `Dispatch`'s inline caches and compiled code's `sites` written
-  as one word or per thread; compiling into `CodeMem` under a lock, the
-  other cores' instruction caches cleaned.
-- The memory model: a word's store is whole; `volatile` / `Interlocked`
-  become `dmb` / `ldrex` / `strex`; a `Lock` a futex.
+11. **The kernel: a process's threads on both process cores.** A process
+    has a runner on its core (its task, as before) and, from its second
+    thread, a helper on the other (`helper`, spawned there through that
+    core's `SendSpawner`). Its `Proc` is behind an async lock
+    (`Process`: a runner waits for it without spinning, as a call's
+    answer can take milliseconds: a frame decoded), held while a
+    thread's exit is answered, never while user code runs. A running
+    thread's registers are its runner's, its place in the list a
+    `State::Running`; the call handlers act on the thread put back as
+    the current one (`put_back` / `take_out`), as before. The first
+    thread (the looper's: the mail, not responding) only on the
+    process's core. An idle runner is woken when a thread it may run is
+    ready or a wait it didn't count ends sooner (`kick`). The TLB: the
+    HAL's maintenance is already broadcast (`TLBIMVAIS`, `TLBIASIDIS`);
+    a page leaves the table before it goes back to the pool; a fault the
+    map no longer explains (another core changed it meanwhile) is
+    retried. Tests: `user/tests` `threads`, threads counting on two
+    cores.
+12. The VM split: what is shared (`prog` and the base are read only
+    already, the heap) and what is a thread's; `nodes`, `images`,
+    `http`, `messages`, ... the looper's or under a lock.
+13. The heap: an allocation buffer per thread, the handle table given
+    out in pieces, the collector stopping every thread at step 7's
+    checks (compaction only then, so a checked handle stays good).
+14. Races: `Dispatch`'s inline caches and compiled code's `sites`
+    written as one word or per thread; compiling into `CodeMem` under a
+    lock, the other cores' instruction caches cleaned.
+15. The memory model: a word's store is whole; `volatile` /
+    `Interlocked` become `dmb` / `ldrex` / `strex`; a `Lock` a futex.
+16. The language's threads as kernel threads (M:N, or 1:1), the green
+    scheduler kept for the sim and the tests.
 
 ## Progress
 
@@ -265,3 +287,22 @@ Phase 2, threads on several cores sharing the heap (big; only if needed):
   (10112 for the run, 136 ms in the kernel alone). Kept a second
   (`Sql::clock`): 102 calls, the inserts 237-245 ms (the tablet: 301 ->
   199-208 ms).
+- 2026-12-08: Phase 2, step 11, on both boards. `user/tests` `threads`
+  all ok: two threads' work 200.9 ms, one's alone 200.8 (tablet); a
+  lock fought over without yields, 200 000 counts in 19 ms; a round trip
+  between two threads 9.1 us (14.7 when they took turns on one core).
+  `examples/threads` on the tablet: the 3 s SQLite step (the runtime's
+  offload thread) 5427 -> 3078-3086 ms, primes (the VM's thread)
+  7625 -> 5277-5512 ms, the inserts 641 -> 590-625 ms, the looper's
+  latest tick 11-12 -> 8-23 ms late; on the phone the inserts 652 ->
+  431-437 ms, the latest tick 19-30 ms late (18 before). Found on the
+  board: a `LOG`'s lines printed under the process's lock held it 5-12
+  ms (the console), the helper's threads waiting (the ticker too: the
+  looper's ticks 33 ms late): now printed once it is let go
+  (`Proc::log`); a call's kernel time counted from the lock taken. Left:
+  a helper shares its core with that core's processes, whose calls are
+  answered there synchronously (the launcher's after an install: 18-33
+  ms each), so a thread it holds may wait meanwhile (the 23 ms tick).
+  Fixed on the way: `Space::unmap` gave a page back to the pool before
+  it left the table, and a write to a writable page that faulted for
+  another reason (an alignment fault) was retried for ever.
