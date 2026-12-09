@@ -82,6 +82,11 @@ fn find(id: &str, extra: Option<(&str, &[u8])>, image: bool) -> Result<Module, S
             (Ok(m), Some(_)) if m.reasons.len() != m.permissions.count_ones() as usize => {
                 crate::out::say!("{id}: installed without its permissions' reasons: the image's instead");
             }
+            (Ok(m), None) if m.reasons.len() != m.permissions.count_ones() as usize => {
+                return Err(format!(
+                    "{id} was built before permissions had reasons: build and install it again"
+                ));
+            }
             (r, _) => return r,
         }
     }
