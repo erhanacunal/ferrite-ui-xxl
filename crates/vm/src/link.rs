@@ -947,9 +947,11 @@ impl Program {
                         .map_err(|_| LoadError::BadMethod { method: gi })?;
                 }
             }
+            let source = self.source_of(k, d.source).ok_or(LoadError::BadMethod { method: gi })?;
             let def = &mut self.methods[gi as usize].def;
             def.code = code;
             def.handlers = handlers;
+            def.source = source;
         }
         // and those made of templates (which may make more), the classes'
         // tables, each class's implementation of the generic virtual and

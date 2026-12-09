@@ -11,6 +11,10 @@ The framework is a library module like any other, linked to every app at
 load. A few of its methods are `extern`: the VM or the host implements them
 (resolved by the class's full name and the method's).
 
+The exceptions (`lib/Exception.fr`: `Message`, `StackTrace`) and
+`IDisposable` (`lib/Disposable.fr`, what `using` disposes) are the
+language's: [language.md](language.md), "Exceptions and faults".
+
 - [The looper](#the-looper), [Messages from outside](#messages-from-outside),
   [Shared memory](#shared-memory), [Binder](#binder)
 - [The system's services](#the-systems-services), [Packages](#packages),
@@ -495,7 +499,8 @@ column. `Changes`, `LastInsertRowId`, `Version` (PRAGMA user_version),
 `SetTransactionSuccessful()` and `EndTransaction()` in a `finally`
 (committed only if marked successful; nested ones are the outermost's),
 `InTransaction`; `Close()` (its statements with it; a database the
-collector frees is closed too).
+collector frees is closed too); an `IDisposable`: `Dispose()` closes it,
+so `using (var db = new SqliteDatabase("notes.db")) { ... }`.
 
 `SqliteStatement`: parameters from 1 (`?`, `?N`; `:name` / `@name` /
 `$name` by `ParameterIndex`), `BindInt` / `BindFloat` / `BindBool` /
@@ -506,7 +511,8 @@ columns from 0: `ColumnCount`, `ColumnName(i)`, `ColumnIndex(name)`,
 `ColumnType(i)` (`SqliteType.Integer`, `Float`, `Text`, `Blob`, `Null`),
 `IsNull`, `GetInt` (an integer past an int's range: an
 `OverflowException`; `GetString` gives it as text), `GetFloat` (SQLite's
-double as a float), `GetBool`, `GetString`, `GetBlob`; `Close()`. What
+double as a float), `GetBool`, `GetString`, `GetBlob`; `Close()` (and
+`Dispose()`, `using`). What
 SQLite refuses: a `SqliteException`, `Code` SQLite's extended result code
 (`Code & 255` the primary one: 19 a constraint, 1 the SQL, 26 not a
 database) and its message. 'now' and 'localtime' are the system's clock

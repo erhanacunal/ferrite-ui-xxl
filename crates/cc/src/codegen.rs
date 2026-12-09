@@ -285,6 +285,8 @@ pub const CORE_NAMESPACE: &str = "Ferrite";
 const DELEGATE: &str = "Ferrite.Delegate";
 
 pub struct Gen<'a> {
+    /// the source files' names, by `Pos::file` (a method's `source`)
+    files: Vec<String>,
     /// own class declarations and the scope (file) of each
     decls: Vec<(&'a ClassDecl, usize)>,
     scopes: Vec<Scope>,
@@ -352,8 +354,9 @@ pub struct Gen<'a> {
     in_method: Option<usize>,
 }
 
-pub fn generate(units: &[Unit], libs: &[Module], opts: &Options) -> R<Module> {
+pub fn generate(units: &[Unit], files: &[&str], libs: &[Module], opts: &Options) -> R<Module> {
     let mut g = Gen {
+        files: files.iter().map(|f| String::from(*f)).collect(),
         decls: vec![],
         scopes: vec![],
         classes: vec![],
@@ -3584,6 +3587,8 @@ impl<'a> Gen<'a> {
             handlers: vec![],
             type_params,
             param_regs: vec![],
+            source: NONE,
+            lines: vec![],
         }
     }
 
@@ -3630,6 +3635,7 @@ impl<'a> Gen<'a> {
         let info = &self.methods[mi];
         let (class, is_static, ret) = (info.class, info.is_static, info.ret);
         let mut fx = Fx::new(class, is_static, ret);
+        fx.mark(info.pos);
         if !is_static {
             fx.alloc(true, Pos::default())?; // this = r0
         }
@@ -3867,12 +3873,32 @@ impl<'a> Gen<'a> {
                 Rk::Prim => {}
             }
         }
+        // (in order of their offsets, those past the end gone: `drop_last`)
+        let mut lines: Vec<(u32, u32)> = Vec::with_capacity(fx.lines.len());
+        let mut marks = fx.lines;
+        marks.sort_by_key(|&(pc, _)| pc);
+        for (pc, line) in marks {
+            if pc as usize >= fx.code.len() {
+                break;
+            }
+            match lines.last_mut() {
+                Some(last) if last.0 == pc => last.1 = line,
+                Some(&mut (_, l)) if l == line => {}
+                _ => lines.push((pc, line)),
+            }
+        }
+        let source = match fx.file.and_then(|f| self.files.get(f as usize)).cloned() {
+            Some(f) if !lines.is_empty() => self.intern(&f),
+            _ => NONE,
+        };
         Ok(MethodDef {
             regs: regs as u16,
             ref_regs,
             param_regs,
             code: fx.code,
             handlers: fx.handlers,
+            source,
+            lines: if source == NONE { vec![] } else { ferrite_format::module::lines::encode(&lines) },
             ..def_base
         })
     }
@@ -3939,6 +3965,7 @@ impl<'a> Gen<'a> {
                 let this = self.this_ty(class);
                 let (fty, cls, _) = self.field_in(this, &fd.name).unwrap();
                 let fr = self.field_ref_in(cls, &fd.name)?;
+                fx.mark(init.pos);
                 let v = self.expr_as(fx, init, fty)?;
                 fx.emit_rrf(op::PUTF, v.reg, 0, fr);
                 fx.release(v);
@@ -3962,6 +3989,10 @@ impl<'a> Gen<'a> {
     /// it and the catches' code by one that runs the `finally` and throws
     /// the exception again; the `finally` is copied after the body and
     /// each `catch` (and before a `return` / `break` / `continue` out).
+    /// A `catch`'s filter (`when (cond)`) is its code's first: false, the
+    /// exception is thrown again from a `throw` the later `catch`es (and
+    /// the `finally`'s) cover too; an exception in the filter is taken as
+    /// false (C#'s rule).
     fn try_stmt(
         &mut self,
         fx: &mut Fx,
@@ -3986,6 +4017,8 @@ impl<'a> Gen<'a> {
         }
         let mut covered = body_ranges.clone();
         let mut entries = vec![];
+        // the filters' `throw`s, when they say no: the later `catch`es' too
+        let mut rethrows: Vec<(usize, usize)> = vec![];
         for c in catches {
             let class = match &c.ty {
                 None => None,
@@ -4006,7 +4039,7 @@ impl<'a> Gen<'a> {
                 Some(k) => self.class_local(k),
                 None => NONE,
             };
-            for &(s, e) in &body_ranges {
+            for &(s, e) in body_ranges.iter().chain(&rethrows) {
                 entries.push(Handler {
                     start: s as u16,
                     end: e as u16,
@@ -4018,6 +4051,16 @@ impl<'a> Gen<'a> {
             if let (Some(n), Some(k)) = (&c.name, class) {
                 self.bind_local(fx, n, Ty::Class(k), r, c.pos)?;
             }
+            // (the filter's code, where it goes when it says no)
+            let filter = match &c.filter {
+                Some(f) => {
+                    let (no, start) = (fx.label(), fx.code.len());
+                    fx.mark(f.pos);
+                    self.cond_jump(fx, f, no)?;
+                    Some((start, fx.code.len(), no))
+                }
+                None => None,
+            };
             if fin.is_some() {
                 fx.trys.push(Try::new(fx.code.len(), fin.clone()));
             }
@@ -4034,6 +4077,25 @@ impl<'a> Gen<'a> {
                     self.finally_block(fx, f)?;
                 }
                 fx.jump(op::JMP, None, after);
+            }
+            if let Some((start, end, no)) = filter {
+                // no: the exception on to the later `catch`es; one thrown in
+                // the filter (into `x`) is a no as well
+                fx.bind(no);
+                let at = fx.code.len();
+                fx.emit(&[op::THROW, r]);
+                let x = fx.alloc(true, c.pos)?;
+                if start < end {
+                    entries.push(Handler {
+                        start: start as u16,
+                        end: end as u16,
+                        target: at as u16,
+                        class: NONE,
+                        reg: x,
+                    });
+                }
+                rethrows.push((at, fx.code.len()));
+                covered.push((at, fx.code.len()));
             }
             fx.pop_scope();
         }
@@ -4055,6 +4117,32 @@ impl<'a> Gen<'a> {
             fx.emit(&[op::THROW, r]);
         }
         fx.bind(after);
+        Ok(())
+    }
+
+    /// `using (T x = init) body` (C#'s): `{ T x = init; try { body }
+    /// finally { if (x != null) x.Dispose(); } }`, `x` an `IDisposable`.
+    fn using(&mut self, fx: &mut Fx, name: &str, ty: Option<&Type>, init: &Expr, body: &Block, pos: Pos) -> R<()> {
+        let Some(&disposable) = self.by_name.get("Ferrite.IDisposable") else {
+            return Err(Diag::new(pos, "`using` needs the framework (`Ferrite.IDisposable`)"));
+        };
+        fx.push_scope();
+        let local = Stmt::Local { name: name.into(), ty: ty.cloned(), init: Some(init.clone()), pos };
+        self.stmt(fx, &local)?;
+        let t = fx.find(name).expect("declared").ty;
+        if !self.assignable(t, Ty::Class(disposable)) {
+            return Err(Diag::new(
+                init.pos,
+                format!("`using` takes an `IDisposable`, not `{}`", self.ty_name(t)),
+            ));
+        }
+        let e = |kind| Expr { kind, pos };
+        let x = || e(ExprKind::Name(name.into()));
+        let not_null = e(ExprKind::Binary(BinOp::Ne, Box::new(x()), Box::new(e(ExprKind::Null))));
+        let dispose = e(ExprKind::Call(Box::new(e(ExprKind::Field(Box::new(x()), "Dispose".into()))), vec![]));
+        let fin = vec![Stmt::If { cond: not_null, then: vec![Stmt::Expr(dispose)], els: None }];
+        self.try_stmt(fx, body, &[], Some(&fin), pos)?;
+        fx.pop_scope();
         Ok(())
     }
 
@@ -4189,6 +4277,9 @@ impl<'a> Gen<'a> {
     }
 
     fn stmt(&mut self, fx: &mut Fx, s: &Stmt) -> R<()> {
+        if let Some(p) = stmt_pos(s) {
+            fx.mark(p);
+        }
         match s {
             Stmt::Local {
                 name,
@@ -4301,6 +4392,7 @@ impl<'a> Gen<'a> {
                 if always {
                     fx.jump(op::JMP, None, top);
                 } else {
+                    fx.mark(cond.pos);
                     self.cond_jump_true(fx, cond, top)?;
                 }
                 fx.bind(end);
@@ -4333,12 +4425,16 @@ impl<'a> Gen<'a> {
                 fx.loops.pop();
                 fx.bind(cont);
                 if let Some(s) = step {
+                    fx.mark(s.pos);
                     let v = self.discarded(fx, s)?;
                     fx.release(v);
                 }
                 fx.bind(test);
                 match cond {
-                    Some(c) => self.cond_jump_true(fx, c, top)?,
+                    Some(c) => {
+                        fx.mark(c.pos);
+                        self.cond_jump_true(fx, c, top)?
+                    }
                     None => fx.jump(op::JMP, None, top),
                 }
                 fx.bind(end);
@@ -4460,6 +4556,7 @@ impl<'a> Gen<'a> {
                 pos,
             } => self.try_stmt(fx, body, catches, finally.as_ref(), *pos)?,
             Stmt::Block(b) => self.block(fx, b)?,
+            Stmt::Using { name, ty, init, body, pos } => self.using(fx, name, ty.as_ref(), init, body, *pos)?,
             Stmt::Foreach {
                 ty,
                 name,
@@ -6759,6 +6856,7 @@ impl<'a> Gen<'a> {
     ) -> R<MethodDef> {
         let (pt, rt) = (self.methods[mi].params.clone(), self.methods[mi].ret);
         let mut fx = Fx::new(outer.class, outer.is_static, rt);
+        fx.mark(pos);
         fx.alloc(true, pos)?; // r0: the lambda object
         fx.ctx_obj = Some((0, lc));
         let regs: Vec<u8> = pt
@@ -7663,6 +7761,24 @@ fn arith(o: BinOp) -> (u8, Ty) {
     }
 }
 
+/// Where statement `s` is, for its code's line (`Fx::mark`).
+fn stmt_pos(s: &Stmt) -> Option<Pos> {
+    match s {
+        Stmt::Local { pos, .. }
+        | Stmt::Return { pos, .. }
+        | Stmt::Foreach { pos, .. }
+        | Stmt::Throw { pos, .. }
+        | Stmt::Try { pos, .. }
+        | Stmt::Switch { pos, .. }
+        | Stmt::Using { pos, .. }
+        | Stmt::Break(pos)
+        | Stmt::Continue(pos) => Some(*pos),
+        Stmt::Expr(e) | Stmt::If { cond: e, .. } | Stmt::While { cond: e, .. } => Some(e.pos),
+        Stmt::For { init, cond, .. } => init.as_deref().and_then(stmt_pos).or(cond.as_ref().map(|c| c.pos)),
+        Stmt::Block(_) => None,
+    }
+}
+
 /// Does every path through `b` end in `return`?
 fn always_returns(b: &Block) -> bool {
     b.iter().any(|s| match s {
@@ -7671,6 +7787,7 @@ fn always_returns(b: &Block) -> bool {
         Stmt::Try { body, catches, .. } => {
             always_returns(body) && catches.iter().all(|c| always_returns(&c.body))
         }
+        Stmt::Using { body, .. } => always_returns(body),
         Stmt::If {
             then,
             els: Some(els),
@@ -7708,6 +7825,7 @@ fn completes(b: &Block) -> bool {
         Stmt::Try { body, catches, .. } => {
             !completes(body) && catches.iter().all(|c| !completes(&c.body))
         }
+        Stmt::Using { body, .. } => !completes(body),
         Stmt::While { cond, body } => is_true(cond) && !breaks(body),
         Stmt::For {
             cond: None, body, ..
@@ -7746,6 +7864,7 @@ fn breaks(b: &Block) -> bool {
         Stmt::Try { body, catches, .. } => {
             breaks(body) || catches.iter().any(|c| breaks(&c.body))
         }
+        Stmt::Using { body, .. } => breaks(body),
         _ => false, // nested loops own their breaks
     })
 }
@@ -7869,6 +7988,9 @@ struct Fx {
     /// where the `?.` chains being compiled go when an object is null,
     /// innermost last
     null_exits: Vec<usize>,
+    /// where each line's code starts (`mark`), of source file `file`
+    lines: Vec<(u32, u32)>,
+    file: Option<u16>,
     /// an `async` method's (or lambda's): what it returns (`async_begin`)
     async_: Option<Async>,
 }
@@ -7910,6 +8032,23 @@ impl Fx {
             margs: None,
             ctx_obj: None,
             async_: None,
+            lines: vec![],
+            file: None,
+        }
+    }
+
+    /// The code from here on is line `pos.line`'s (a method's lines, its
+    /// `MethodDef::lines`): a pair when the line changes.
+    fn mark(&mut self, pos: Pos) {
+        if pos.line == 0 || self.file.is_some_and(|f| f != pos.file) {
+            return;
+        }
+        self.file = Some(pos.file);
+        let pc = self.code.len() as u32;
+        match self.lines.last_mut() {
+            Some(&mut (_, l)) if l == pos.line => {}
+            Some(last) if last.0 == pc => last.1 = pos.line,
+            _ => self.lines.push((pc, pos.line)),
         }
     }
 
@@ -8329,6 +8468,9 @@ impl Capture {
                     if let Some(n) = &c.name {
                         self.declare(n, c.pos);
                     }
+                    if let Some(f) = &c.filter {
+                        self.expr(f);
+                    }
                     self.block(&c.body);
                     self.scopes.pop();
                 }
@@ -8337,6 +8479,13 @@ impl Capture {
                 }
             }
             Stmt::Block(b) => self.block(b),
+            Stmt::Using { name, init, body, pos, .. } => {
+                self.expr(init);
+                self.scopes.push(vec![]);
+                self.declare(name, *pos);
+                self.block(body);
+                self.scopes.pop();
+            }
             Stmt::Foreach {
                 name,
                 iter,

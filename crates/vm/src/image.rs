@@ -25,7 +25,7 @@ use crate::types::Desc;
 const MAGIC: [u8; 8] = *b"FRBASE\0\0";
 /// The layout below; a change to it, or to what the VM makes of a base
 /// (inlining, analysis) that a stamp wouldn't show, takes a new one.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 struct W(Vec<u8>);
 
@@ -218,12 +218,14 @@ impl Enc for Method {
         (d.class, d.name, d.flags).put(w);
         (d.ret, d.params.clone(), d.regs).put(w);
         (d.ref_regs.clone(), d.code.clone(), d.handlers.clone()).put(w);
+        (d.source, d.lines.clone()).put(w);
         (self.name.clone(), self.vslot, self.origins.clone()).put(w);
     }
     fn get(r: &mut R) -> Option<Self> {
         let (class, name, flags) = Enc::get(r)?;
         let (ret, params, regs) = Enc::get(r)?;
         let (ref_regs, code, handlers) = Enc::get(r)?;
+        let (source, lines) = Enc::get(r)?;
         let (mname, vslot, origins) = Enc::get(r)?;
         Some(Method {
             def: MethodDef {
@@ -239,6 +241,8 @@ impl Enc for Method {
                 handlers,
                 type_params: Vec::new(),
                 param_regs: Vec::new(),
+                source,
+                lines,
             },
             name: mname,
             // resolved again (`read`)
@@ -450,6 +454,7 @@ impl Enc for Template {
         (d.flags, d.ret, d.params.clone()).put(w);
         (d.regs, d.ref_regs.clone(), d.code.clone()).put(w);
         (d.handlers.clone(), d.param_regs.clone()).put(w);
+        (d.source, d.lines.clone()).put(w);
     }
     fn get(r: &mut R) -> Option<Self> {
         let (syms, name, params) = Enc::get(r)?;
@@ -457,6 +462,7 @@ impl Enc for Template {
         let (flags, ret, dparams) = Enc::get(r)?;
         let (regs, ref_regs, code) = Enc::get(r)?;
         let (handlers, param_regs) = Enc::get(r)?;
+        let (source, lines) = Enc::get(r)?;
         Some(Template {
             syms,
             name,
@@ -476,6 +482,8 @@ impl Enc for Template {
                 // (the flags kept in `params`)
                 type_params: Vec::new(),
                 param_regs,
+                source,
+                lines,
             },
         })
     }

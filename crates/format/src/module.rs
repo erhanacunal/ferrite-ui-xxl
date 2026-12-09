@@ -47,7 +47,10 @@
 //!                 handlers: count u16, each: start u16, end u16, target
 //!                 u16, class u32 (NONE: any), reg u8,
 //!                 type params (version 12), param regs (version 12):
-//!                 count u8, each: reg u8, param u8
+//!                 count u8, each: reg u8, param u8,
+//!                 source (version 14): file u32 (a string; NONE: none),
+//!                 lines: len u16 + bytes ([`lines`]: where each line's code
+//!                 starts)
 //! resources:      count u32, each: name len u16 + UTF-8, data len u32 + bytes
 //! libraries:      count u32, each: name len u16 + UTF-8, data len u32 + bytes
 //!                 (version 10; a version 9 module has none)
@@ -59,14 +62,16 @@
 //! a primitive type).
 //!
 //! A module is written as version 10 unless a class has consts (11) or it
-//! has generics (13; 12 had no `types`): the ones written before them read
-//! it as they did.
+//! has generics (13; 12 had no `types`) or its methods' lines (14): the
+//! ones written before them read it as they did.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const MAGIC: [u8; 4] = *b"FRX\0";
-pub const VERSION: u16 = 13;
+pub const VERSION: u16 = 14;
+/// The version written for a module without its methods' lines.
+pub const VERSION_NO_LINES: u16 = 13;
 /// The version written for a module without generics.
 pub const VERSION_NO_GENERICS: u16 = 11;
 /// The version written for a module without consts (what a firmware before
@@ -495,6 +500,10 @@ pub struct MethodDef {
     /// parameter's (`PARAM_METHOD` for the method's own); the loader marks
     /// them as references in the instantiations of reference shapes
     pub param_regs: Vec<(u8, u8)>,
+    /// the source file its code came from (a string; `NONE`: not said)
+    pub source: u32,
+    /// where each line's code starts ([`lines`]; empty: not said)
+    pub lines: Vec<u8>,
 }
 
 /// A `catch`: an exception thrown by an instruction in `start..end` (code
@@ -510,6 +519,11 @@ pub struct Handler {
 }
 
 impl MethodDef {
+    /// The source line of the instruction at `pc` (the module's offset), if the module says.
+    pub fn line_at(&self, pc: u32) -> Option<u32> {
+        lines::at(&self.lines, pc)
+    }
+
     pub fn is(&self, flag: u16) -> bool {
         self.flags & flag != 0
     }
@@ -518,6 +532,78 @@ impl MethodDef {
         self.ref_regs
             .get(r / 8)
             .is_some_and(|b| b & (1 << (r % 8)) != 0)
+    }
+}
+
+/// A method's lines: where the code of each source line starts, as pairs
+/// (code offset, line) in the order of their offsets, each one the
+/// difference from the one before (the first's from (0, 0)): the offset's
+/// unsigned, the line's signed (zigzag), both LEB128.
+pub mod lines {
+    use alloc::vec::Vec;
+
+    /// `pairs` (offset, line), offsets in order, written.
+    pub fn encode(pairs: &[(u32, u32)]) -> Vec<u8> {
+        let mut w = Vec::new();
+        let (mut pc, mut line) = (0u32, 0u32);
+        for &(p, l) in pairs {
+            put(&mut w, p.wrapping_sub(pc));
+            let d = l.wrapping_sub(line) as i32;
+            put(&mut w, ((d << 1) ^ (d >> 31)) as u32);
+            (pc, line) = (p, l);
+        }
+        w
+    }
+
+    /// The pairs back (None: malformed).
+    pub fn decode(b: &[u8]) -> Option<Vec<(u32, u32)>> {
+        let mut out = Vec::new();
+        let (mut at, mut pc, mut line) = (0, 0u32, 0u32);
+        while at < b.len() {
+            pc = pc.checked_add(get(b, &mut at)?)?;
+            let z = get(b, &mut at)?;
+            let d = ((z >> 1) as i32) ^ -((z & 1) as i32);
+            line = line.wrapping_add(d as u32);
+            out.push((pc, line));
+        }
+        Some(out)
+    }
+
+    /// The line of the code at `pc`: the last pair's at or before it.
+    pub fn at(b: &[u8], pc: u32) -> Option<u32> {
+        let mut found = None;
+        let (mut at, mut p, mut line) = (0, 0u32, 0u32);
+        while at < b.len() {
+            p = p.checked_add(get(b, &mut at)?)?;
+            let z = get(b, &mut at)?;
+            line = line.wrapping_add((((z >> 1) as i32) ^ -((z & 1) as i32)) as u32);
+            if p > pc {
+                break;
+            }
+            found = Some(line);
+        }
+        found
+    }
+
+    fn put(w: &mut Vec<u8>, mut v: u32) {
+        while v >= 0x80 {
+            w.push(v as u8 | 0x80);
+            v >>= 7;
+        }
+        w.push(v as u8);
+    }
+
+    fn get(b: &[u8], at: &mut usize) -> Option<u32> {
+        let mut v = 0u32;
+        for shift in (0..35).step_by(7) {
+            let byte = *b.get(*at)?;
+            *at += 1;
+            v |= ((byte & 0x7f) as u32).checked_shl(shift)?;
+            if byte & 0x80 == 0 {
+                return Some(v);
+            }
+        }
+        None
     }
 }
 
@@ -629,13 +715,15 @@ impl Module {
     pub fn write(&self) -> Vec<u8> {
         let mut w = Vec::new();
         w.extend_from_slice(&MAGIC);
-        let generics = self.has_generics();
+        let lines = self.methods.iter().any(|m| m.source != NONE || !m.lines.is_empty());
+        let generics = lines || self.has_generics();
         let consts = generics || self.classes.iter().any(|c| !c.consts.is_empty());
         put16(
             &mut w,
-            match (generics, consts) {
-                (true, _) => VERSION,
-                (false, true) => VERSION_NO_GENERICS,
+            match (lines, generics, consts) {
+                (true, _, _) => VERSION,
+                (false, true, _) => VERSION_NO_LINES,
+                (false, false, true) => VERSION_NO_GENERICS,
                 _ => VERSION_NO_CONSTS,
             },
         );
@@ -752,6 +840,11 @@ impl Module {
                     w.push(r);
                     w.push(p);
                 }
+            }
+            if lines {
+                put32(&mut w, m.source);
+                put16(&mut w, m.lines.len() as u16);
+                w.extend_from_slice(&m.lines);
             }
         }
         for files in [&self.resources, &self.libraries] {
@@ -929,6 +1022,12 @@ impl Module {
                     param_regs.push((r.u8()?, r.u8()?));
                 }
             }
+            let (mut source, mut lines) = (NONE, Vec::new());
+            if version >= 14 {
+                source = r.u32()?;
+                let n = r.u16()? as usize;
+                lines = r.bytes(n)?.to_vec();
+            }
             m.methods.push(MethodDef {
                 class,
                 name,
@@ -942,6 +1041,8 @@ impl Module {
                 handlers,
                 type_params,
                 param_regs,
+                source,
+                lines,
             });
         }
         m.resources = r.files()?;
@@ -1118,6 +1219,8 @@ mod tests {
                 code: vec![crate::op::RET_VOID],
                 type_params: vec![],
                 param_regs: vec![],
+                source: NONE,
+                lines: vec![],
             }],
             insts: vec![],
             method_insts: vec![],
@@ -1171,8 +1274,22 @@ mod tests {
         g.methods[0].type_params = vec![TypeParam::default()];
         g.methods[0].param_regs = vec![(3, 0), (4, PARAM_METHOD)];
         let bytes = g.write();
-        assert_eq!(bytes[4..6], VERSION.to_le_bytes());
+        assert_eq!(bytes[4..6], VERSION_NO_LINES.to_le_bytes());
         assert_eq!(Module::read(&bytes), Ok(g.clone()));
+        // lines: version 14
+        let mut l = g.clone();
+        l.methods[0].source = 2;
+        let pairs = [(0, 3), (6, 4), (6, 2), (300, 1_000), (301, 7)];
+        l.methods[0].lines = lines::encode(&pairs);
+        assert_eq!(lines::decode(&l.methods[0].lines).as_deref(), Some(&pairs[..]));
+        assert_eq!(l.methods[0].line_at(5), Some(3));
+        assert_eq!(l.methods[0].line_at(6), Some(2));
+        assert_eq!(l.methods[0].line_at(299), Some(2));
+        assert_eq!(l.methods[0].line_at(5_000), Some(7));
+        assert_eq!(lines::at(&[0x80], 0), None);
+        let bytes = l.write();
+        assert_eq!(bytes[4..6], VERSION.to_le_bytes());
+        assert_eq!(Module::read(&bytes), Ok(l.clone()));
         assert_eq!(g.class_name(2), "App.Program");
         assert_eq!(g.method_ref(2), Some(MemberRef { class: 1, name: 1 }));
         // no consts: version 10, as a firmware before them reads it

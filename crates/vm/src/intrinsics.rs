@@ -232,6 +232,7 @@ pub(crate) enum Op {
     SqlColFloat,
     SqlColString,
     SqlColBlob,
+    ExceptionTrace,
 }
 
 /// A parameter / return type: kind and array dimensions.
@@ -401,6 +402,7 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (PACKAGES, "UninstallPackage", Op::PackageUninstall, &[S], S),
     (PACKAGES, "ClearPackageData", Op::PackageClear, &[S], B),
     (PACKAGES, "StopPackage", Op::PackageStop, &[S], I),
+    ("Ferrite.Exception", "TraceOf", Op::ExceptionTrace, &[IS], S),
     ("Ferrite.Clock", "Seconds", Op::ClockSeconds, &[], I),
     ("Ferrite.Clock", "Fraction", Op::ClockFraction, &[], I),
     (SETTINGS, "Get", Op::SettingGet, &[S], S),
@@ -1400,6 +1402,17 @@ impl Vm {
             }
             // the wall clock: seconds since 2000 UTC (an int lasts till
             // 2068), the ms into the second
+            Op::ExceptionTrace => {
+                let words = match a(0) {
+                    0 => Vec::new(),
+                    h if self.heap.class_of(h) == Some(crate::builtin::ARRAY_PRIM) => {
+                        self.heap.words(h).ok_or(Fault::BadAccess)?.to_vec()
+                    }
+                    _ => return Err(Fault::BadAccess),
+                };
+                let text = self.trace_text(&words);
+                self.new_string(text.as_bytes())?
+            }
             Op::ClockSeconds => self.wall_us().div_euclid(1_000_000).clamp(0, i32::MAX as i64) as u32,
             Op::ClockFraction => self.wall_us().div_euclid(1000).rem_euclid(1000) as u32,
             Op::DeviceInfo => {

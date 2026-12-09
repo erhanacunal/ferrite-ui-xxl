@@ -524,7 +524,12 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   multicast one, `+=` / `-=`; `event` fields), `Exception.fr`
   (exceptions: a method's `handlers` and `throw`; `Vm::catch` unwinds, the
   VM's faults thrown as these classes; the compiler's `try_stmt`, `leave`
-  copies a `finally` onto `return` / `break` / `continue`); `$"..."` is the compiler's (lexer:
+  copies a `finally` onto `return` / `break` / `continue`; a `catch`'s
+  `when` filter its code's first, a no thrown again from where the later
+  `catch`es cover; `StackTrace`: `Vm::note_trace` at the first throw,
+  the module's lines, format 14's `MethodDef::source` / `lines`, written
+  by the compiler's `Fx::mark`; `Disposable.fr`: `IDisposable`, the
+  compiler's `using` on `try_stmt`); `$"..."` is the compiler's (lexer:
   `Tok::Interp`, parser: `interp`, codegen: `interp` into one `concat`).
   Views are here, in the language (`View.fr`, `ViewGroup.fr`, `Layout.fr`:
   Flutter's layout protocol and layouts (`Row`, `Column`, `Expanded`,

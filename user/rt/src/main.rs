@@ -345,7 +345,13 @@ fn main() -> i32 {
             // (MAX: until mail comes)
             Ok(Slice::Wait(t)) => ferrite_sys::sleep_until(t),
             Ok(Slice::Done) => break String::from("ok"),
-            Err(f) => break vm.fault_text(f),
+            Err(f) => {
+                // (an uncaught exception's stack trace)
+                for line in vm.fault_trace(f).lines() {
+                    println!("{line}");
+                }
+                break vm.fault_text(f);
+            }
         }
     };
     let st = vm.heap.stats();

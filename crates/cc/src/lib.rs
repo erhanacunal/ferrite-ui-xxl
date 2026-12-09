@@ -73,5 +73,7 @@ pub fn compile(sources: &[Source], libs: &[Module], opts: &Options) -> Result<Mo
         let toks = lexer::lex(i as u16, s.text)?;
         units.push(parser::Parser::new(toks).unit()?);
     }
-    codegen::generate(&units, libs, opts)
+    // a method's source: its file's name, without the folders
+    let files: Vec<&str> = sources.iter().map(|s| s.name.rsplit(['/', '\\']).next().unwrap_or(s.name)).collect();
+    codegen::generate(&units, &files, libs, opts)
 }

@@ -1,0 +1,8 @@
+namespace Ferrite;
+
+// What holds something to let go of, at once, not when the collector
+// finds it (C#'s System.IDisposable): `using` calls `Dispose()` however
+// its body is left.
+public interface IDisposable {
+    void Dispose();
+}

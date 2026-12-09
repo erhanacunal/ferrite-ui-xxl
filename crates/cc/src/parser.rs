@@ -766,8 +766,26 @@ impl Parser {
 
     fn block(&mut self) -> R<Block> {
         self.expect("{")?;
+        self.rest_of_block()
+    }
+
+    /// A block's statements up to its `}`; a `using` declaration's body
+    /// the rest of them.
+    fn rest_of_block(&mut self) -> R<Block> {
         let mut stmts = Vec::new();
         while !self.eat("}") {
+            if self.is("using") && *self.peek_at(1) != Tok::Sym("(") {
+                let pos = self.pos();
+                self.bump();
+                let Stmt::Local { name, ty, init, .. } = self.local()? else { unreachable!() };
+                let Some(init) = init else {
+                    return Err(Diag::new(pos, "a `using` declaration needs a value: `using var x = ...;`"));
+                };
+                self.expect(";")?;
+                let body = self.rest_of_block()?;
+                stmts.push(Stmt::Using { name, ty, init, body, pos });
+                break;
+            }
             stmts.push(self.stmt()?);
         }
         Ok(stmts)
@@ -917,9 +935,20 @@ impl Parser {
                 } else {
                     (None, None)
                 };
+                // `when (cond)`: `when` a name elsewhere
+                let filter = if matches!(self.peek(), Tok::Ident(w) if w == "when") {
+                    self.bump();
+                    self.expect("(")?;
+                    let e = self.expr()?;
+                    self.expect(")")?;
+                    Some(e)
+                } else {
+                    None
+                };
                 catches.push(Catch {
                     ty,
                     name,
+                    filter,
                     body: self.block()?,
                     pos: cpos,
                 });
@@ -975,6 +1004,25 @@ impl Parser {
                 sections,
                 pos,
             });
+        }
+        // `using (var x = e) body`, `using (e) body`
+        if self.eat("using") {
+            if !self.eat("(") {
+                return Err(Diag::new(pos, "a `using` declaration goes in a block: `{ using var x = ...; }`"));
+            }
+            let (name, ty, init) = if self.at_local() {
+                let Stmt::Local { name, ty, init, .. } = self.local()? else { unreachable!() };
+                let Some(init) = init else {
+                    return Err(Diag::new(pos, "a `using` declaration needs a value: `using (var x = ...)`"));
+                };
+                (name, ty, init)
+            } else {
+                self.locks += 1;
+                (format!("using#{}", self.locks), None, self.expr()?)
+            };
+            self.expect(")")?;
+            let body = self.body()?;
+            return Ok(Stmt::Using { name, ty, init, body, pos });
         }
         // `lock (e) body`: C#'s, on a `Ferrite.Lock` (or anything with `Enter()` and
         // `Exit()`): `{ var l = e; l.Enter(); try { body } finally { l.Exit(); } }`

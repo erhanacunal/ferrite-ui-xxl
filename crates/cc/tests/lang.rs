@@ -5085,8 +5085,13 @@ fn consts() {
     // an app is used by no one: no getters
     let plain = build("class Program { const int K = 1; void Main() { } }").unwrap();
     assert!(plain.methods.iter().all(|m| !plain.str(m.name).starts_with("get_")));
-    // a module without consts (or generics) is still written as version 10
-    let bare = build("class Program { void Main() { } }").unwrap();
+    // a module without consts, generics or its methods' lines is still
+    // written as version 10; with lines (the compiler's), 14
+    let mut bare = build("class Program { void Main() { } }").unwrap();
+    assert_eq!(bare.write()[4..6], 14u16.to_le_bytes());
+    for m in &mut bare.methods {
+        (m.source, m.lines) = (ferrite_format::module::NONE, vec![]);
+    }
     assert_eq!(bare.write()[4..6], 10u16.to_le_bytes());
 
     let lib_err = |src: &str| {
@@ -7388,6 +7393,8 @@ mod generics {
                 handlers: vec![],
                 type_params: vec![],
                 param_regs: param_regs.to_vec(),
+                source: NONE,
+                lines: vec![],
             });
             self.m.methods.len() as u32 - 1
         }
@@ -9827,4 +9834,253 @@ fn async_await_compile_errors() {
         let e = error(src);
         assert!(e.contains(want), "{src}: {e}");
     }
+}
+
+/// The line of `src` (from 1) with `mark` on it.
+fn line_of(src: &str, mark: &str) -> usize {
+    src.lines().position(|l| l.contains(mark)).expect("the mark") + 1
+}
+
+/// Stack traces: `Exception.StackTrace` from where it is first thrown,
+/// a line a frame (the module's lines: a statement's first, a loop's
+/// condition and step their own), the VM's faults too, kept when thrown
+/// again, null before; the framework's frames (its file and line, through
+/// the base's image); an uncaught one's trace (`Vm::fault_trace`).
+#[test]
+fn stack_traces() {
+    let src = r#"
+        class Program {
+            int Div(int a, int b) {
+                int s = 0;
+                for (int i = 0; i < 2; i++) { s += i; }
+                return a /
+                    b + s;                                  // never this one
+            }                                               // (Div's line above)
+            int Calls(int b) {
+                int s = 0;
+                for (int i = 0; i < 2; i++) { s += i; }
+                return Div(1, b) + s;                       // calls
+            }
+            void Throws(int n) {
+                for (int i = 0; n > i; i++) {               // the condition
+                    if (i == 1) { throw new InvalidOperationException("one"); } // throws
+                }
+            }
+            int Item(Ferrite.Collections.List<int> l) {
+                int s = 0;
+                for (int i = 0; i < 2; i++) { s += i; }
+                return l[5] + s;                            // item
+            }
+            void Main() {
+                var e = new Exception("x");
+                Debug.Log(e.StackTrace == null ? "none yet" : "wrong");
+                try { Calls(0); } catch (Exception x) { Debug.Log(x.StackTrace); } // main 1
+                try {
+                    try { Throws(3); }                      // main 2
+                    catch (Exception x) { throw; }
+                } catch (Exception x) { Debug.Log(x.StackTrace); }
+                try {
+                    try { Throws(3); }                      // main 3
+                    catch (Exception x) { throw x; }
+                } catch (Exception x) { Debug.Log(x.StackTrace); }
+                var l = new Ferrite.Collections.List<int>();
+                try { Item(l); } catch (ArgumentOutOfRangeException x) { Debug.Log(x.StackTrace); }
+                Throws(2);                                  // main 4
+            }
+        }"#;
+    let at = |m: &str| line_of(src, m);
+    let (h, r, vm) = run_src(src);
+    let line = |method: &str, mark: &str| format!("   at Program.{method} in test.fr:line {}", at(mark));
+    assert_eq!(h.log[0], "none yet");
+    assert_eq!(
+        h.log[1],
+        [line("Div", "return a /"), line("Calls", "// calls"), line("Main", "// main 1")].join("\n")
+    );
+    // `throw;` and `throw x;` keep where it was first thrown
+    for (i, main) in [(2, "// main 2"), (3, "// main 3")] {
+        assert_eq!(h.log[i], [line("Throws", "// throws"), line("Main", main)].join("\n"));
+    }
+    let item: Vec<&str> = h.log[4].lines().collect();
+    assert!(
+        item[0].starts_with("   at Ferrite.Collections.List<int>.get_Item in Collections.fr:line "),
+        "{}",
+        h.log[4]
+    );
+    assert_eq!(item[1..], [line("Item", "// item"), line("Main", "try { Item(l); }")]);
+    let f = r.unwrap_err();
+    assert_eq!(vm.fault_trace(f), [line("Throws", "// throws"), line("Main", "// main 4")].join("\n"));
+    // a fault that isn't an exception: none
+    let f = FaultAt { fault: Fault::StackOverflow, ..f };
+    assert_eq!(vm.fault_trace(f), "");
+    // a loop's condition is its own line
+    let src = r#"
+        class Program {
+            int N(int[] a) { throw new InvalidOperationException("n"); }
+            void Main() {
+                int[] a = new int[2];
+                int s = 0;
+                for (int i = 0;
+                     N(a) > i;                             // cond
+                     i++) { s += i; }
+            }
+        }"#;
+    let (_, r, vm) = run_src(src);
+    let trace = vm.fault_trace(r.unwrap_err());
+    let main = format!("   at Program.Main in test.fr:line {}", line_of(src, "// cond"));
+    assert_eq!(trace.lines().last(), Some(main.as_str()), "{trace}");
+}
+
+/// Exception filters, C#'s `catch (T e) when (cond)`: a filter that says
+/// no passes the exception on to the later `catch`es, then the `finally`
+/// and out; one that throws says no; `e` in it, locals captured in it.
+#[test]
+fn exception_filters() {
+    let log = logs(
+        r#"
+        class Program {
+            bool Boom() { int z = 0; return 1 / z == 0; }
+            void Try(int i) {
+                if (i == 0) { throw new ArgumentException("zero"); }
+                if (i == 1) { throw new ArgumentException("one"); }
+                throw new InvalidOperationException($"other {i}");
+            }
+            void Main() {
+                for (int i = 0; i < 4; i++) {
+                    try {
+                        Try(i);
+                    } catch (ArgumentException e) when (e.Message == "one") {
+                        Debug.Log("one");
+                    } catch (ArgumentException e) when (Boom()) {
+                        Debug.Log("never");
+                    } catch (Exception e) when (i == 2) {
+                        Debug.Log($"two: {e.Message}");
+                    } catch when (i == 0) {
+                        Debug.Log("zero, untyped");
+                    } catch {
+                        Debug.Log("the rest");
+                    } finally {
+                        Debug.Log($"finally {i}");
+                    }
+                }
+                int seen = 0;
+                Action count = () => seen++;
+                try {
+                    try { throw new InvalidOperationException("out"); }
+                    catch (Exception e) when (Note(count)) { Debug.Log("never"); }
+                    finally { Debug.Log("inner finally"); }
+                } catch (InvalidOperationException e) when (seen == 1) {
+                    Debug.Log($"outer: {e.Message}, seen {seen}");
+                }
+            }
+            bool Note(Action a) { a(); return false; }
+        }"#,
+    );
+    assert_eq!(
+        log,
+        [
+            "zero, untyped",
+            "finally 0",
+            "one",
+            "finally 1",
+            "two: other 2",
+            "finally 2",
+            "the rest",
+            "finally 3",
+            "inner finally",
+            "outer: out, seen 1",
+        ]
+    );
+    for (src, want) in [
+        ("try { } catch (Exception e) when (1) { }", "expected `bool`"),
+        ("try { } catch when () { }", "an expression"),
+    ] {
+        let e = error(&format!("class Program {{ void Main() {{ {src} }} }}"));
+        assert!(e.contains(want), "{src}: {e}");
+    }
+    // `when` is a name elsewhere
+    assert_eq!(main_logs("int when = 3; Debug.Log($\"{when}\");"), ["3"]);
+}
+
+/// `using`: C#'s, on an `IDisposable` (`using (var x = e)`, `using (e)`,
+/// `using var x = e;` to the block's end, disposed in reverse): `Dispose`
+/// however the body is left (its end, `return`, `break`, an exception),
+/// not when null; the framework's `SqliteDatabase` / `SqliteStatement`.
+#[test]
+fn using_statement() {
+    let log = logs(
+        r#"
+        class Res : IDisposable {
+            string name;
+            public Res(string n) { name = n; Debug.Log($"open {n}"); }
+            public void Dispose() { Debug.Log($"dispose {name}"); }
+        }
+        class Program {
+            string Ret() {
+                using (var r = new Res("ret")) { return "returned"; }
+            }
+            void Main() {
+                using (var a = new Res("a")) { Debug.Log("in a"); }
+                using (new Res("b")) Debug.Log("in b");
+                Debug.Log(Ret());
+                Res none = null;
+                using (none) { Debug.Log("null"); }
+                {
+                    using var c = new Res("c");
+                    using Res d = new Res("d");
+                    Debug.Log("in c, d");
+                }
+                for (int i = 0; i < 3; i++) {
+                    using var l = new Res($"loop {i}");
+                    if (i == 1) { break; }
+                }
+                try {
+                    using (var e = new Res("e")) { throw new InvalidOperationException("x"); }
+                } catch (Exception e) { Debug.Log($"caught {e.Message}"); }
+                using (var db = new SqliteDatabase()) {
+                    db.Execute("CREATE TABLE t (x)");
+                    using (var st = db.Prepare("SELECT 1")) { st.Read(); Debug.Log($"sql {st.GetInt(0)}"); }
+                }
+            }
+        }"#,
+    );
+    assert_eq!(
+        log,
+        [
+            "open a",
+            "in a",
+            "dispose a",
+            "open b",
+            "in b",
+            "dispose b",
+            "open ret",
+            "dispose ret",
+            "returned",
+            "null",
+            "open c",
+            "open d",
+            "in c, d",
+            "dispose d",
+            "dispose c",
+            "open loop 0",
+            "dispose loop 0",
+            "open loop 1",
+            "dispose loop 1",
+            "open e",
+            "dispose e",
+            "caught x",
+            "sql 1",
+        ]
+    );
+    for (src, want) in [
+        ("using (var s = \"x\") { }", "`using` takes an `IDisposable`, not `string`"),
+        ("using (3) { }", "`using` takes an `IDisposable`, not `int`"),
+        ("if (true) using var x = new Ferrite.Lock();", "goes in a block"),
+        ("{ using var x; }", "needs a value"),
+        ("using (Ferrite.Lock l) { }", "needs a value"),
+    ] {
+        let e = error(&format!("class Program {{ void Main() {{ {src} }} }}"));
+        assert!(e.contains(want), "{src}: {e}");
+    }
+    // a method that returns inside its `using`
+    build("class R : IDisposable { public void Dispose() { } } class Program { int F() { using (var r = new R()) { return 1; } } void Main() { } }").unwrap();
 }

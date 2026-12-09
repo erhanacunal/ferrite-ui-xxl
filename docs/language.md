@@ -1021,9 +1021,44 @@ try {
   on `return` (the value as it was before the `finally` ran), `break`,
   `continue`, or an exception going on. A `finally` may not itself be
   left by `return`, `break` or `continue`.
+- A `catch` may have a filter, `catch (T e) when (cond)` (`catch when
+  (cond)` without a type): it takes the exception only if `cond` is
+  true (`e` already set); false, the later `catch`es are tried, then the
+  `finally` and the `try`s around. An exception thrown in the filter is
+  taken as false (C#'s rule).
+- `e.StackTrace`: where it was first thrown, a line a frame, the
+  innermost first: `   at App.Program.Divide in main.fr:line 12` (the
+  file without folders; the line of the statement, of a loop's condition
+  or step). Null until it is thrown; thrown again (`throw;` or `throw
+  e;`) it keeps the first. At most 64 frames. A method inlined at load
+  (a small one, docs/bytecode.md) has no frame of its own: its caller's
+  line is the call's (as .NET's in a release build).
 - An exception nothing catches ends the process (`uncaught Class: message
-  in Method at pc`); on the device the app in front shows "*App* has
-  stopped".
+  in Method at pc`, then its stack trace in the log); on the device the
+  app in front shows "*App* has stopped".
+
+### `using`
+
+C#'s, on an `IDisposable` (`Ferrite.IDisposable`: `void Dispose()`;
+`SqliteDatabase`, `SqliteStatement`):
+
+```csharp
+using (var db = new SqliteDatabase("notes.db")) {
+    ...
+}                                   // db.Dispose(), however the block is left
+using (Open()) { ... }              // the value disposed, no name for it
+{
+    using var a = new Res("a");     // to the end of the block,
+    using var b = new Res("b");     // b disposed before a
+    ...
+}
+```
+
+- `Dispose()` runs as a `finally` does: at the end, on `return`,
+  `break`, `continue`, an exception. A null value isn't disposed.
+- The value must be an `IDisposable` (checked where it is written).
+- `using var x = ...;` goes in a block (`{ }`), not alone as an `if`'s
+  body; it needs a value.
 
 The framework's exceptions: `Exception` (`Message`: the one given, or the
 class's name), `ArgumentException` (`ArgumentNullException`,
@@ -1183,7 +1218,10 @@ What reads like C# but isn't quite:
 | Lambdas in `var` | an error before C# 10 | an error |
 | `-=` of a lambda | removes nothing | removes nothing (two lambdas are never the same) |
 | Value types | structs, enums, `int?` | none |
-| Statements | `do`, `using`, `lock`, ... | `if`, `while`, `for`, `foreach`, `switch`, `try`, `lock` |
+| Statements | `do`, `using`, `lock`, ... | `if`, `while`, `for`, `foreach`, `switch`, `try`, `lock`, `using` |
+| `catch ... when` | the filter runs before the `finally`s below it | they run first (the frames are left, then the filter asked) |
+| `throw e;` | the stack trace starts again there | the first one kept (as `throw;`) |
+| Stack traces | file, line, every frame (a release build: not the inlined) | file, line; small methods inlined at load have no frame; at most 64 |
 | `lock` | on any object (`Monitor`), or a `Lock` | on a `Ferrite.Lock` (or what has `Enter()` / `Exit()`) |
 | `switch` | patterns, a whole switch one scope | constants only, a section a scope; an expression needs `_` |
 | Generics | classes, interfaces, methods, delegates; `is List<string>`; variance | the same; `==` on a `T` allowed |
@@ -1195,6 +1233,5 @@ What reads like C# but isn't quite:
 
 ## 19. Not yet
 
-- A stack trace in an exception; `when` filters, `using`.
 - Several compile errors per run, and warnings.
 - Permissions granted by the user at install, not just declared.

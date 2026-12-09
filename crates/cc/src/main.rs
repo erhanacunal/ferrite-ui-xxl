@@ -279,7 +279,13 @@ fn run(args: &[String]) -> Result<(), String> {
                 "[{} steps, {} objects live, {} collections]",
                 vm.steps, st.live_objects, st.collections
             );
-            r.map_err(|f| vm.fault_text(f))
+            r.map_err(|f| {
+                let trace = vm.fault_trace(f);
+                match trace.is_empty() {
+                    true => vm.fault_text(f),
+                    false => format!("{}\n{trace}", vm.fault_text(f)),
+                }
+            })
         }
         c => Err(format!("unknown command `{c}`")),
     }

@@ -9,6 +9,9 @@ namespace Ferrite;
 // a stack overflow and running out of memory aren't exceptions.
 public class Exception {
     private string message;
+    // where it was first thrown: (method, offset) pairs, the innermost
+    // frame first, written by the VM (C#'s StackTrace)
+    private int[] trace;
 
     public Exception(string message = null) {
         this.message = message;
@@ -16,6 +19,13 @@ public class Exception {
 
     // what happened: the message it was given, else its class's
     public string Message => message != null ? message : DefaultMessage();
+
+    // where it was thrown: a line a frame, the innermost first
+    // (`   at App.Program.Main in main.fr:line 12`); null until it is
+    // thrown. Thrown again (`throw;`, `throw e;`), it keeps the first.
+    public string StackTrace => trace != null ? TraceOf(trace) : null;
+
+    private static extern string TraceOf(int[] trace);
 
     protected virtual string DefaultMessage() {
         return "Exception of type 'Ferrite.Exception' was thrown.";

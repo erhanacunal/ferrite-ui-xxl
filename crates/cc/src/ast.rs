@@ -185,6 +185,16 @@ pub enum Stmt {
         finally: Option<Block>,
         pos: Pos,
     },
+    /// `using (var x = e) body`, `using (e) body` (`name` a hidden one),
+    /// `using var x = e;` (the rest of its block the body): `x.Dispose()`
+    /// however the body is left, unless `x` is null
+    Using {
+        name: String,
+        ty: Option<Type>,
+        init: Expr,
+        body: Block,
+        pos: Pos,
+    },
     /// `switch (value) { case K: ... default: ... }`
     Switch {
         value: Expr,
@@ -216,11 +226,13 @@ pub struct Arm {
     pub value: Expr,
 }
 
-/// `catch (T name) { }`, `catch (T) { }`, `catch { }` (any exception).
+/// `catch (T name) { }`, `catch (T) { }`, `catch { }` (any exception),
+/// each with an optional filter: `catch (T e) when (cond) { }`.
 #[derive(Clone, Debug)]
 pub struct Catch {
     pub ty: Option<Type>,
     pub name: Option<String>,
+    pub filter: Option<Expr>,
     pub body: Block,
     pub pos: Pos,
 }

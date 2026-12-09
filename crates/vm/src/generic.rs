@@ -492,6 +492,11 @@ impl Program {
             .copied()
     }
 
+    /// A method's source file, string `s` of `Syms` `k` (`NONE`: none), as a literal.
+    pub(crate) fn source_of(&mut self, k: u32, s: u32) -> Option<u32> {
+        if s == NONE { Some(NONE) } else { self.literal_of(k, s) }
+    }
+
     /// String `s` of `Syms` `k` as a literal.
     fn literal_of(&mut self, k: u32, s: u32) -> Option<u32> {
         let key = (k, s);
@@ -957,10 +962,12 @@ impl Program {
                     h.class = self.resolve_class(tm.syms, h.class, &b.ctx)?;
                 }
             }
+            let source = self.source_of(tm.syms, d.source).ok_or(bad_m)?;
             let m = &mut self.methods[b.method as usize];
             m.def.code = code;
             m.def.ref_regs = ref_regs;
             m.def.handlers = handlers;
+            m.def.source = source;
         }
         Ok(())
     }

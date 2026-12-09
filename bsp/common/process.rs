@@ -615,7 +615,11 @@ fn spawn(pid: u32, app: &str, mct: Mct) -> Result<Proc, String> {
     })
 }
 
+/// How the VM ended by `f`; an uncaught exception's stack trace logged.
 fn fault_text(vm: &Vm, f: FaultAt) -> String {
+    for line in vm.fault_trace(f).lines() {
+        say!("[{}] {line}", vm.pid);
+    }
     vm.fault_text(f)
 }
 

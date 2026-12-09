@@ -23,7 +23,7 @@ namespace Ferrite;
 // as text (a column's type converts them: "5" in an INTEGER column is 5);
 // a statement's `Bind...` give each its type. What SQLite refuses (bad
 // SQL, a constraint, a full database) is a SqliteException.
-public class SqliteDatabase {
+public class SqliteDatabase : IDisposable {
     private string name;
     private bool open;
     private int transaction;
@@ -176,6 +176,11 @@ public class SqliteDatabase {
         return QueryInt("SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = ?", new string[] { table }) > 0;
     }
 
+    // Close() (`using`)
+    public void Dispose() {
+        Close();
+    }
+
     // closed, its statements with it; a transaction not committed is
     // rolled back (what was committed is in the file already)
     public void Close() {
@@ -194,7 +199,7 @@ public class SqliteDatabase {
 // parameters bound by index from 1 (`?`, `?N`) or by name (`:name`,
 // `@name`, `$name`: ParameterIndex), `Read()` to the next row, columns
 // read by index from 0. Reset to run it again (the bindings stay).
-public class SqliteStatement {
+public class SqliteStatement : IDisposable {
     private SqliteDatabase db;
     private bool open;
     private bool row;
@@ -380,6 +385,11 @@ public class SqliteStatement {
     public byte[] GetBlob(int i) {
         CheckRow(i);
         return ColumnBlobOf(this, i);
+    }
+
+    // Close() (`using`)
+    public void Dispose() {
+        Close();
     }
 
     // finalized (also when its database closes)

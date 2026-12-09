@@ -533,6 +533,7 @@ impl Sim {
             self.say(format!("[{pid}] {line}"));
         }
         let p = &mut self.procs[i];
+        let mut trace = String::new();
         let result = match r {
             _ if let Some(b) = bad => b,
             Ok(Slice::Yield) => {
@@ -544,9 +545,16 @@ impl Sim {
                 return;
             }
             Ok(Slice::Done) => "ok".to_string(),
-            Err(f) => fault_text(&p.vm, f),
+            Err(f) => {
+                trace = p.vm.fault_trace(f);
+                fault_text(&p.vm, f)
+            }
         };
         self.end(i, result);
+        // (an uncaught exception's stack trace)
+        for line in trace.lines() {
+            self.say(format!("[{pid}] {line}"));
+        }
     }
 
     fn end(&mut self, i: usize, result: String) {

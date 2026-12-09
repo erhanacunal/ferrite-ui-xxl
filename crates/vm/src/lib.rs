@@ -275,6 +275,8 @@ const ACTION: &str = "Ferrite.Action";
 const FRAME_WORDS: usize = 1 << 20;
 /// How deep `View.Record` may nest.
 const RECORDING_DEPTH: usize = 64;
+/// How many frames an exception's stack trace keeps (the innermost).
+const TRACE_FRAMES: usize = 64;
 
 /// The framework's delegate receiving messages from outside the app.
 const HANDLER: &str = "Ferrite.MessageHandler";
@@ -2062,6 +2064,7 @@ impl Vm {
         // the top frame's instruction is `at`; a caller's, its call (its
         // pc is past it)
         let mut at = self.at;
+        self.note_trace(exc, at);
         while self.frames.len() > depth {
             let f = *self.frames.last().unwrap();
             let class = self.heap.class_of(exc).ok_or(Fault::BadAccess)?;
@@ -2081,6 +2084,90 @@ impl Vm {
             at = self.frames.last().map_or(0, |f| f.pc.wrapping_sub(1));
         }
         Err(Fault::Thrown(exc))
+    }
+
+    /// Exception `exc`'s stack trace, where it is first thrown (one thrown
+    /// again keeps its own): the frames' methods and places, the innermost
+    /// first (its instruction `at`, each caller's call), at most
+    /// [`TRACE_FRAMES`], as pairs (method, the module's offset) in its
+    /// hidden `trace` (`Exception.StackTrace`). Without room for it, none.
+    fn note_trace(&mut self, exc: u32, at: u32) {
+        let Some(slot) = self.trace_slot(exc) else {
+            return;
+        };
+        if self.heap.get(exc, slot) != Some(0) {
+            return;
+        }
+        let mut words = Vec::new();
+        for (i, f) in self.frames.iter().rev().take(TRACE_FRAMES).enumerate() {
+            let pc = if i == 0 { at } else { f.pc.wrapping_sub(1) };
+            words.push(f.method);
+            words.push(self.prog.origin(f.method, pc));
+        }
+        let mark = self.kept();
+        self.keep(exc);
+        let a = self.alloc(builtin::ARRAY_PRIM, words.len());
+        self.release(mark);
+        let Ok(a) = a else {
+            return;
+        };
+        if let Some(w) = self.heap.words_mut(a) {
+            w.copy_from_slice(&words);
+            self.heap.set(exc, slot, a);
+        }
+    }
+
+    /// The slot of `Exception`'s hidden `trace` in object `exc`, if it is an exception.
+    fn trace_slot(&self, exc: u32) -> Option<usize> {
+        let e = self.prog.class("Ferrite.Exception")?;
+        let class = self.heap.class_of(exc)?;
+        if !self.prog.is_instance(class, e) {
+            return None;
+        }
+        self.prog.find_field(e, "trace").map(|s| s as usize)
+    }
+
+    /// A stack trace (`Exception.StackTrace`) of the pairs (method, the
+    /// module's offset) in `words`: a line a frame, `   at App.Program.Main
+    /// in main.fr:line 12` (a module without lines: `(at 12)`, its offset).
+    pub(crate) fn trace_text(&self, words: &[u32]) -> String {
+        let mut out = String::new();
+        for pair in words.chunks_exact(2) {
+            let (m, pc) = (pair[0], pair[1]);
+            let Some(d) = self.prog.methods.get(m as usize) else {
+                continue;
+            };
+            let class = self.prog.classes.get(d.def.class as usize).map_or("?", |c| c.name.as_str());
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&alloc::format!("   at {class}.{}", d.name));
+            let file = (self.prog.literals.get(d.def.source as usize))
+                .map(|f| String::from_utf8_lossy(f).into_owned());
+            match (file, d.def.line_at(pc)) {
+                (Some(f), Some(l)) => out.push_str(&alloc::format!(" in {f}:line {l}")),
+                (None, Some(l)) => out.push_str(&alloc::format!(" line {l}")),
+                _ => out.push_str(&alloc::format!(" (at {pc})")),
+            }
+        }
+        out
+    }
+
+    /// The stack trace of the exception that ended this program by `f`
+    /// (empty for a fault, or one without), to log after
+    /// [`fault_text`](Self::fault_text).
+    pub fn fault_trace(&self, f: FaultAt) -> String {
+        let Fault::Thrown(h) = f.fault else {
+            return String::new();
+        };
+        let words = (self.trace_slot(h))
+            .and_then(|slot| self.heap.get(h, slot))
+            .filter(|&a| a != 0 && self.heap.class_of(a) == Some(builtin::ARRAY_PRIM))
+            .and_then(|a| self.heap.words(a));
+        match words {
+            Some(w) => self.trace_text(w),
+            None => String::new(),
+        }
     }
 
     /// What the user is told when this program stops by a fault or an

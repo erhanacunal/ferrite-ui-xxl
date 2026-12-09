@@ -5,7 +5,8 @@ it, the VM reads it. This page explains; the code is the reference.
 
 ## Module (`.frx`)
 
-Little-endian. Header `FRX\0`, version (13; 12 is still read, without
+Little-endian. Header `FRX\0`, version (14; 13 is still read, without
+the methods' lines, and written for a module that has none; 12 without
 run-time types; 11 too, without generics, and written for a module that
 has none; 10 without consts,
 written for a module that has neither, so a firmware before them reads
@@ -61,7 +62,19 @@ id string + minimum version). Then the tables:
   `try`s' first). Then (version 12) its type parameters (as a class's: a
   generic method) and its param registers: count u8, each a register and
   the type parameter its kind is (`PARAM_METHOD` 0x80 set: the method's
-  own). A constructor is named `.ctor`.
+  own). Then (version 14) its source: the file (a string, its name
+  without folders; `NONE`: not said) and its lines (length u16 +
+  bytes): where each line's code starts, pairs (code offset, line) in
+  the order of their offsets, each the difference from the one before
+  (the first's from (0, 0)), the offset's unsigned, the line's signed
+  (zigzag), both LEB128 (`module::lines`). An instruction's line is the
+  last pair's at or before it. The compiler writes a pair where a
+  statement, a loop's condition or step, a field's initializer or a
+  method's start changes the line; the loader keeps them (the file a
+  literal, `MethodDef::source`; the base's image too), only for stack
+  traces (`Exception.StackTrace`, docs/language.md): nothing checks or
+  runs by them, so bad ones give a wrong line, never a fault. A
+  constructor is named `.ctor`.
 - **resources:** the package's files under `res/` (images and the like):
   name (its path there, `/`-separated; length u16 + UTF-8), data (length
   u32 + bytes), as they are.

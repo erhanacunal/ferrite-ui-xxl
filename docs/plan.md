@@ -2787,6 +2787,31 @@ phone follows once the tablet runs it (step 9).
   never inlined. `lib/Task.fr` (`Task`, `Task<T>`, `Delay`, `Yield`,
   `WhenAll`, `WhenAny`, `Run`, ...), `Looper.PostMicrotask`,
   `Http.GetAsync`; async lambdas. Lang tests `async_*`.
+- 2026-12-09: stack traces, `catch ... when`, `using` (language.md's
+  "Not yet"). A module (format 14) carries each method's source file
+  (its name, no folders) and lines: pairs (offset, line) where the line
+  changes, LEB128 differences (`module::lines`), written by the
+  compiler (`Fx::mark`: a statement's start, a loop's condition and
+  step, a field's initializer, a method's or lambda's start), kept by
+  the loader (the file a literal) and the base's image (version 4).
+  At an exception's first throw `Vm::catch` writes the frames into its
+  hidden `trace` (`int[]` of (method, the module's offset), at most 64:
+  `note_trace`); `Exception.StackTrace` makes the text when asked
+  (`   at App.Program.Main in main.fr:line 12`, an intrinsic), and a
+  host logs an uncaught one's after its `fault_text` (`Vm::fault_trace`:
+  `fr run`, the sim, both kinds of processes on the board). A method
+  inlined at load has no frame (its caller's line is the call's), as in
+  a .NET release build. Modules grow by the lines: the framework 272 ->
+  302 KB, Settings 70 -> 75 KB (golden `apps` shows the sizes).
+  A filter is its `catch`'s first code: false, a `throw` of the
+  exception from where the later `catch`es and the `finally` cover it
+  (an exception in the filter: a catch-all to that `throw`), so the VM
+  is unchanged; unlike C# the frames above are left (their `finally`s
+  run) before it is asked. `using` (both forms, `using var` to the
+  block's end) is a `try` / `finally` calling `Dispose()` unless null,
+  checked to be an `IDisposable` (`lib/Disposable.fr`;
+  `SqliteDatabase` / `SqliteStatement` are). Lang tests `stack_traces`,
+  `exception_filters`, `using_statement`.
 - 2026-12-06: past an end a `Scroller` bounces instead of stretching
   (the user: the stretch looked bad): the content goes on along the axis
   by its `TranslationY` / `TranslationX`, UIScrollView's rubber band
