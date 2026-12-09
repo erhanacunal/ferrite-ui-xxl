@@ -1198,7 +1198,7 @@ class Program {
         StorageEntry e;
         try {
             e = Storage.Info(p);
-        } catch (ArgumentException x) {
+        } catch (ArgumentException) {
             return;
         }
         if (e == null) { return; }

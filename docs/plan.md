@@ -2812,6 +2812,23 @@ phone follows once the tablet runs it (step 9).
   checked to be an `IDisposable` (`lib/Disposable.fr`;
   `SqliteDatabase` / `SqliteStatement` are). Lang tests `stack_traces`,
   `exception_filters`, `using_statement`.
+- 2026-12-09: several compile errors a run, and warnings (language.md's
+  "Not yet"; language.md, "Errors and warnings"). The parser notes an
+  error and goes on at the next statement or member (`Parser::failed`,
+  `skip`: from where it began to its `;` or its `{ }`, an `else` /
+  `catch` / `finally` after it); with syntax errors nothing else is
+  told. The compiler goes on at the next statement (`Gen::block`: the
+  `Fx`'s stacks back to where the statement began, `checkpoint`), with
+  every method; a failed `T x = ...` declares `x` anyway, a failed `var`
+  poisons the name (errors in statements naming it aren't told); the
+  same error twice (a `finally`'s copies) once; 100 at most. Warnings
+  (`Fx::warnings`, through `Gen::finish`): locals never read (`watch` /
+  `note_use`; not captured ones, not `_...`), unreachable code, a
+  `catch` shadowed by one before, `x = x`, `async` without `await`.
+  `compile_all` gives them all (`Compiled`); `compile` the first error,
+  as before; `fr` prints them. The framework's and the examples' warnings
+  fixed (unreachable `return`s after endless loops, unused `catch`
+  names, a local). Lang tests `several_errors`, `warnings`.
 - 2026-12-06: past an end a `Scroller` bounces instead of stretching
   (the user: the stretch looked bad): the content goes on along the axis
   by its `TranslationY` / `TranslationX`, UIScrollView's rubber band

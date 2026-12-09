@@ -1,7 +1,7 @@
 //! Language tests: compile a program, run it on the VM, check what it
 //! printed (`Debug.Print`), the fault it raised, or the compile error.
 
-use ferrite_cc::{Options, Source, compile};
+use ferrite_cc::{Options, Source, compile, compile_all};
 use ferrite_format::Module;
 use ferrite_format::op;
 use ferrite_format::permissions;
@@ -10083,4 +10083,136 @@ fn using_statement() {
     }
     // a method that returns inside its `using`
     build("class R : IDisposable { public void Dispose() { } } class Program { int F() { using (var r = new R()) { return 1; } } void Main() { } }").unwrap();
+}
+
+/// What `compile_all` says of `src` (an app on the framework): the errors'
+/// and the warnings' `line:col: message`.
+fn diagnostics(src: &str) -> (Vec<String>, Vec<String>) {
+    let opts = Options::new("test.app", 1, true);
+    let c = compile_all(&[Source { name: "test.fr", text: src }], &[framework()], &opts);
+    let text = |d: &[ferrite_cc::Diag]| d.iter().map(|d| d.to_string()).collect::<Vec<_>>();
+    assert_eq!(c.module.is_some(), c.errors.is_empty());
+    (text(&c.errors), text(&c.warnings))
+}
+
+/// Several errors a run: after a syntax error the parser goes on at the
+/// next statement or member (only syntax errors then); after an error in
+/// a statement the compiler goes on at the next, a local it declares
+/// declared anyway (`var`: what names it isn't told again); every method.
+#[test]
+fn several_errors() {
+    let (errors, _) = diagnostics(
+        "class Program {
+            void Main() {
+                int x = ;
+                Debug.Log(\"a\")
+                Debug.Log(\"b\");
+                if (true) { int y = 1 + ; }
+            }
+            void B( { }
+            int C() { return 1 + ; }
+            int D() { return 1; }
+        }",
+    );
+    assert_eq!(
+        errors,
+        [
+            "3:25: expected an expression, found `;`",
+            "5:17: expected `;`, found `Debug`",
+            "6:41: expected an expression, found `;`",
+            "8:21: expected a type, found `{`",
+            "9:34: expected an expression, found `;`",
+        ]
+    );
+    let (errors, warnings) = diagnostics(
+        "class Program {
+            void Main() {
+                var bad = Nope();
+                Debug.Log(bad.Length);
+                int n = \"x\";
+                Debug.Log($\"{n + 1}\");
+                string s = 5;
+                for (int i = 0; i < 2; i++) { Debug.Log(i + true); }
+            }
+            int Other() { return \"x\"; }
+            int Fine() { return 1; }
+        }",
+    );
+    assert_eq!(
+        errors,
+        [
+            "3:31: unknown method `Nope`",
+            "5:25: expected `int`, found `string`",
+            "7:28: expected `string`, found `int`",
+            "8:59: can't apply `+` to `int` and `bool`",
+            "10:34: expected `int`, found `string`",
+        ]
+    );
+    // (none told for a statement that failed)
+    assert!(warnings.is_empty(), "{warnings:?}");
+    // in a `finally` (compiled twice): once
+    let (errors, _) = diagnostics(
+        "class Program { void Main() { try { Debug.Log(\"x\"); } finally { int x = \"y\"; } } }",
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    // as many as `MAX_ERRORS`
+    let many: String = (0..150).map(|_| "int x = ; ").collect();
+    let (errors, _) = diagnostics(&format!("class Program {{ void Main() {{ {many} }} }}"));
+    assert_eq!(errors.len(), ferrite_cc::MAX_ERRORS);
+    // `compile` gives the first
+    let e = build("class Program { void Main() { int a = true; int b = \"x\"; } }").unwrap_err();
+    assert!(e.contains("expected `int`, found `bool`"), "{e}");
+}
+
+/// Warnings: a local never used (or only assigned), unreachable code, a
+/// `catch` an earlier one shadows, an assignment to itself, an `async`
+/// method without `await`; none for `_`-named locals, captured ones, a
+/// local only written into through an index or a field.
+#[test]
+fn warnings() {
+    let (errors, warnings) = diagnostics(
+        "class Program {
+            int f;
+            async Task Run() { Debug.Log(\"x\"); }
+            async Task Waits() { await Task.Delay(1); }
+            int Div(int a) {
+                try { return 10 / a; }
+                catch (Exception e) { return 0; }
+                catch (DivideByZeroException) { return 1; }
+            }
+            void Main() {
+                int unused = 3;
+                int never;
+                int _quiet = 4;
+                int[] a = new int[2];
+                a[0] = 1;
+                int captured = 2;
+                Action show = () => Debug.Log($\"{captured}\");
+                show();
+                int written = 1;
+                written = 2;
+                f = f;
+                this.f = this.f;
+                try { Div(0); } catch (ArgumentException) { } catch when (f == 1) { } catch { }
+                return;
+                Debug.Log(\"never\");
+                Debug.Log(\"not told twice\");
+            }
+        }",
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        warnings,
+        [
+            "3:13: an `async` method without `await`: it runs to its end at once",
+            "7:17: `e` is declared but never used",
+            "8:17: this `catch` is never reached: one before it takes its exceptions",
+            "11:17: `unused` is assigned but its value is never used",
+            "12:17: `never` is declared but never used",
+            "19:17: `written` is assigned but its value is never used",
+            "21:19: an assignment of a thing to itself",
+            "22:24: an assignment of a thing to itself",
+            "25:26: unreachable code",
+        ]
+    );
 }

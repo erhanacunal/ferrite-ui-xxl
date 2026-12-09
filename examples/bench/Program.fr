@@ -113,13 +113,13 @@ class Program {
         Node keep = null;
         t = Debug.Micros();
         for (int i = 0; i < n; i++) {
-            Node g = new Node(i, null);
+            Node _g = new Node(i, null);
             if ((i & 4095) == 0) keep = new Node(i, keep);
         }
         Report("new", n, t);
 
         t = Debug.Micros();
-        for (int i = 0; i < n; i++) { int[] g = new int[2]; }
+        for (int i = 0; i < n; i++) { int[] _g = new int[2]; }
         Report("new[2]", n, t);
 
         int m = 100000;

@@ -263,7 +263,10 @@ Working branch: `main`.
   the GPU: `compose`, a gfx list of SURFACE nodes, the host's software
   player the same), touches by window in its coordinates. The board's
   `display::WM`.
-- `crates/cc` — compiler (lexer, parser, `codegen.rs`, disassembler,
+- `crates/cc` — compiler (lexer, parser, `codegen.rs`, disassembler;
+  every error a run (`compile_all`: the parser on at the next statement
+  or member, `Parser::skip`; the code at the next statement,
+  `Gen::block` / `Fx::checkpoint`) and warnings (`Fx::warnings`),
   `manifest.rs`, `package.rs`: a package's `res/`, its `lib/*.so`, its
   `native/` crate built by cargo and its `c/<name>/` C by
   `arm-none-eabi-gcc` and rust-lld (`lib<name>.so`, in its

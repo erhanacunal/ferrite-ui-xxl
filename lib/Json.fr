@@ -425,7 +425,6 @@ public class JsonReader {
                 throw Fail($"Unknown escape '\\{e}'");
             }
         }
-        return null;
     }
 
     private int Hex4() {
@@ -781,7 +780,7 @@ public abstract class JsonNode {
         if (v == null || v.Type != JsonToken.Integer) { return def; }
         try {
             return v.AsInt();
-        } catch (OverflowException e) {
+        } catch (OverflowException) {
             return def;
         }
     }

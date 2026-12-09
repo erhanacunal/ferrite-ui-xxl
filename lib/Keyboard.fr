@@ -264,7 +264,6 @@ public class Keyboard : Container {
     }
 
     private Row Bottom(string other) {
-        Column to = other == "ABC" ? letters : signs;
         return new Row(spacing: 8, children: new View[] {
             new Expanded(Key(other, v => {
                 if (page.ChildAt(0) == letters) { Page(signs); } else { Page(letters); }

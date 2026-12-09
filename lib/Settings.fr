@@ -46,7 +46,7 @@ public class Settings {
         if (v == null) { return def; }
         try {
             return int.Parse(v);
-        } catch (FormatException e) {
+        } catch (FormatException) {
             return def;
         }
     }

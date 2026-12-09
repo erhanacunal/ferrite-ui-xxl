@@ -11,13 +11,69 @@ pub struct Parser {
     locks: u32,
     /// inside a `lock`'s body (a lambda's body is outside): no `await` there
     in_lock: u32,
+    /// the errors it went on after (`failed`)
+    errors: Vec<Diag>,
 }
 
 type R<T> = Result<T, Diag>;
 
 impl Parser {
     pub fn new(toks: Vec<Token>) -> Parser {
-        Parser { toks, at: 0, locks: 0, in_lock: 0 }
+        Parser { toks, at: 0, locks: 0, in_lock: 0, errors: Vec::new() }
+    }
+
+    /// The file, and every error in it: after one, it goes on at the next
+    /// statement or member (`skip`).
+    pub fn unit_all(mut self) -> (Unit, Vec<Diag>) {
+        let u = self.unit();
+        let mut errors = core::mem::take(&mut self.errors);
+        match u {
+            Ok(u) => (u, errors),
+            Err(d) => {
+                errors.push(d);
+                (Unit::default(), errors)
+            }
+        }
+    }
+
+    /// Error `d` noted, to go on after it; past `MAX_ERRORS`, the end.
+    fn failed(&mut self, d: Diag) -> R<()> {
+        if self.errors.len() + 1 >= crate::MAX_ERRORS {
+            return Err(d);
+        }
+        self.errors.push(d);
+        Ok(())
+    }
+
+    /// After an error in what started at token `at`: from there to its end, a `;` or
+    /// a `{ }` (and an `else`, `catch` or `finally` after it), or to the `}` around it
+    /// (not taken).
+    fn skip(&mut self, at: usize) {
+        self.at = at;
+        let mut depth = 0u32;
+        loop {
+            match self.peek() {
+                Tok::Eof => return,
+                Tok::Sym(";") if depth == 0 => {
+                    self.bump();
+                    return;
+                }
+                Tok::Sym("{") => depth += 1,
+                Tok::Sym("}") if depth == 0 => return,
+                Tok::Sym("}") => {
+                    depth -= 1;
+                    if depth == 0 {
+                        self.bump();
+                        if !matches!(self.peek(), Tok::Sym("else" | "catch" | "finally")) {
+                            return;
+                        }
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            self.bump();
+        }
     }
 
     fn peek(&self) -> &Tok {
@@ -105,11 +161,15 @@ impl Parser {
             if mods.is_const {
                 return Err(Diag::new(pos, "only a field can be `const`"));
             }
-            if self.is("delegate") {
-                u.classes.push(self.delegate()?);
-                continue;
+            let at = self.at;
+            let c = if self.is("delegate") { self.delegate() } else { self.class(mods) };
+            match c {
+                Ok(c) => u.classes.push(c),
+                Err(d) => {
+                    self.failed(d)?;
+                    self.skip(at);
+                }
             }
-            u.classes.push(self.class(mods)?);
         }
         Ok(u)
     }
@@ -183,101 +243,114 @@ impl Parser {
             pos,
         };
         while !self.eat("}") {
-            let pos = self.pos();
-            let mods = self.mods()?;
-            if matches!(self.peek(), Tok::Ident(n) if *n == c.name)
-                && *self.peek_at(1) == Tok::Sym("(")
-            {
-                if mods.is_const {
-                    return Err(Diag::new(pos, "only a field can be `const`"));
-                }
-                self.bump();
-                let params = self.params()?;
-                let base_args = if self.eat(":") {
-                    self.expect("base")?;
-                    Some(self.args()?)
-                } else {
-                    None
-                };
-                let body = Some(self.block()?);
-                let name = ".ctor".into();
-                c.ctors.push(MethodDecl {
-                    name,
-                    ret: Type::Void,
-                    params,
-                    body,
-                    mods,
-                    base_args,
-                    type_params: vec![],
-                    pos,
-                });
-                continue;
+            if *self.peek() == Tok::Eof {
+                return Err(self.unexpected("`}`"));
             }
-            let ty = self.ty()?;
-            // an indexer: `T this[int i] { get ... set ... }`, its accessors
-            // `get_Item(i)` / `set_Item(i, value)`
-            if self.is("this") && *self.peek_at(1) == Tok::Sym("[") {
-                if mods.is_const || mods.is_static {
-                    return Err(Diag::new(pos, "an indexer is neither const nor static"));
-                }
-                self.bump();
-                let params = self.params_in("[", "]")?;
-                if params.len() != 1 || params[0].default.is_some() {
-                    return Err(Diag::new(pos, "an indexer takes one parameter (no default)"));
-                }
-                self.property_with(&mut c, ty, "Item".into(), params, mods, pos)?;
-                continue;
-            }
-            let name = self.ident()?;
-            let mut type_params = if self.is("<") {
-                self.type_params()?
-            } else {
-                vec![]
-            };
-            if !type_params.is_empty() && !self.is("(") {
-                return Err(Diag::new(pos, "only a method has type parameters"));
-            }
-            if mods.is_const && (self.is("{") || self.is("=>") || self.is("(")) {
-                return Err(Diag::new(pos, "only a field can be `const`"));
-            }
-            if self.is("{") || self.is("=>") {
-                self.property(&mut c, ty, name, mods, pos)?;
-            } else if self.is("(") {
-                let params = self.params()?;
-                self.wheres(&mut type_params)?;
-                let body = if mods.is_extern || mods.is_abstract || is_interface {
-                    self.expect(";")?;
-                    None
-                } else {
-                    Some(self.block()?)
-                };
-                c.methods.push(MethodDecl {
-                    name,
-                    ret: ty,
-                    params,
-                    body,
-                    mods,
-                    base_args: None,
-                    type_params,
-                    pos,
-                });
-            } else {
-                let init = if self.eat("=") {
-                    Some(self.expr()?)
-                } else {
-                    None
-                };
-                self.expect(";")?;
-                c.fields.push(FieldDecl {
-                    name,
-                    ty,
-                    init,
-                    mods,
-                    pos,
-                });
+            let at = self.at;
+            if let Err(d) = self.member(&mut c, is_interface) {
+                self.failed(d)?;
+                self.skip(at);
             }
         }
         Ok(c)
+    }
+
+    /// A class's member (`c.name`'s), into `c`.
+    fn member(&mut self, c: &mut ClassDecl, is_interface: bool) -> R<()> {
+        let pos = self.pos();
+        let mods = self.mods()?;
+        if matches!(self.peek(), Tok::Ident(n) if *n == c.name)
+            && *self.peek_at(1) == Tok::Sym("(")
+        {
+            if mods.is_const {
+                return Err(Diag::new(pos, "only a field can be `const`"));
+            }
+            self.bump();
+            let params = self.params()?;
+            let base_args = if self.eat(":") {
+                self.expect("base")?;
+                Some(self.args()?)
+            } else {
+                None
+            };
+            let body = Some(self.block()?);
+            let name = ".ctor".into();
+            c.ctors.push(MethodDecl {
+                name,
+                ret: Type::Void,
+                params,
+                body,
+                mods,
+                base_args,
+                type_params: vec![],
+                pos,
+            });
+            return Ok(());
+        }
+        let ty = self.ty()?;
+        // an indexer: `T this[int i] { get ... set ... }`, its accessors
+        // `get_Item(i)` / `set_Item(i, value)`
+        if self.is("this") && *self.peek_at(1) == Tok::Sym("[") {
+            if mods.is_const || mods.is_static {
+                return Err(Diag::new(pos, "an indexer is neither const nor static"));
+            }
+            self.bump();
+            let params = self.params_in("[", "]")?;
+            if params.len() != 1 || params[0].default.is_some() {
+                return Err(Diag::new(pos, "an indexer takes one parameter (no default)"));
+            }
+            self.property_with(c, ty, "Item".into(), params, mods, pos)?;
+            return Ok(());
+        }
+        let name = self.ident()?;
+        let mut type_params = if self.is("<") {
+            self.type_params()?
+        } else {
+            vec![]
+        };
+        if !type_params.is_empty() && !self.is("(") {
+            return Err(Diag::new(pos, "only a method has type parameters"));
+        }
+        if mods.is_const && (self.is("{") || self.is("=>") || self.is("(")) {
+            return Err(Diag::new(pos, "only a field can be `const`"));
+        }
+        if self.is("{") || self.is("=>") {
+            self.property(c, ty, name, mods, pos)?;
+        } else if self.is("(") {
+            let params = self.params()?;
+            self.wheres(&mut type_params)?;
+            let body = if mods.is_extern || mods.is_abstract || is_interface {
+                self.expect(";")?;
+                None
+            } else {
+                Some(self.block()?)
+            };
+            c.methods.push(MethodDecl {
+                name,
+                ret: ty,
+                params,
+                body,
+                mods,
+                base_args: None,
+                type_params,
+                pos,
+            });
+        } else {
+            let init = if self.eat("=") {
+                Some(self.expr()?)
+            } else {
+                None
+            };
+            self.expect(";")?;
+            c.fields.push(FieldDecl {
+                name,
+                ty,
+                init,
+                mods,
+                pos,
+            });
+        }
+        Ok(())
     }
 
     /// `<T, U>` after a class's name (none: empty).
@@ -774,6 +847,26 @@ impl Parser {
     fn rest_of_block(&mut self) -> R<Block> {
         let mut stmts = Vec::new();
         while !self.eat("}") {
+            if *self.peek() == Tok::Eof {
+                return Err(self.unexpected("`}`"));
+            }
+            let at = self.at;
+            match self.block_stmt(&mut stmts) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(d) => {
+                    self.failed(d)?;
+                    self.skip(at);
+                }
+            }
+        }
+        Ok(stmts)
+    }
+
+    /// A statement of a block into `stmts`; true: it was a `using` declaration, the
+    /// rest of the block its body.
+    fn block_stmt(&mut self, stmts: &mut Block) -> R<bool> {
+        {
             if self.is("using") && *self.peek_at(1) != Tok::Sym("(") {
                 let pos = self.pos();
                 self.bump();
@@ -784,11 +877,11 @@ impl Parser {
                 self.expect(";")?;
                 let body = self.rest_of_block()?;
                 stmts.push(Stmt::Using { name, ty, init, body, pos });
-                break;
+                return Ok(true);
             }
             stmts.push(self.stmt()?);
         }
-        Ok(stmts)
+        Ok(false)
     }
 
     /// Does a local declaration start here?

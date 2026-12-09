@@ -182,6 +182,33 @@ a native method with the permission it needs; calling it without that
 permission faults (`PermissionDenied`). On the device the kernel checks them
 again at every call, since native code could call anything.
 
+### Errors and warnings
+
+`fr` tells every error it finds, each `file:line:col: message`, then
+their count (100 at most):
+
+- **Syntax errors** first: after one, the parser goes on at the next
+  statement (past its `;` or its `{ }`) or the next member of the class.
+  Only these are told then: the rest needs a whole file.
+- Then the **code's errors**: after one, the compiler goes on at the next
+  statement, and with every method. A local whose declaration failed is
+  declared anyway when its type is written (`int n = "x";`); one by `var`
+  isn't, and an error in a statement that names it isn't told again.
+
+Warnings don't stop the build (`file:line:col: warning: message`):
+
+| Warning | When |
+|---|---|
+| `` `x` is declared but never used`` | a local (or a `catch`'s exception) never read |
+| `` `x` is assigned but its value is never used`` | a local given values, never read |
+| `unreachable code` | a statement after a `return`, `throw`, `break`, `continue` or an endless loop (once a block) |
+| ``this `catch` is never reached`` | an earlier `catch` (without a filter) takes its exceptions |
+| `an assignment of a thing to itself` | `x = x;`, `this.f = this.f;` |
+| ``an `async` method without `await` `` | it runs to its end at once |
+
+A local named `_...` is never told of (an object made for its effect:
+`var _g = new Node();`), nor one a lambda captures.
+
 ---
 
 ## 3. Types
@@ -1233,5 +1260,4 @@ What reads like C# but isn't quite:
 
 ## 19. Not yet
 
-- Several compile errors per run, and warnings.
 - Permissions granted by the user at install, not just declared.

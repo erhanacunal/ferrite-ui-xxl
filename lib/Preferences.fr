@@ -49,7 +49,7 @@ public class Preferences {
         if (v == null) { return def; }
         try {
             return int.Parse(v);
-        } catch (FormatException e) {
+        } catch (FormatException) {
             return def;
         }
     }
@@ -59,7 +59,7 @@ public class Preferences {
         if (v == null) { return def; }
         try {
             return float.Parse(v);
-        } catch (FormatException e) {
+        } catch (FormatException) {
             return def;
         }
     }

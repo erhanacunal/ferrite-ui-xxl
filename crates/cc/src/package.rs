@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use ferrite_format::Module;
 
 use crate::manifest::{self, Manifest};
-use crate::{Options, Source, compile};
+use crate::{Options, Source, compile_all};
 
 /// The framework's package id.
 pub const FRAMEWORK: &str = "ferrite.framework";
@@ -387,8 +387,20 @@ pub fn compile_files(files: &[PathBuf], libs: &[Module], opts: &Options) -> Resu
         .zip(&texts)
         .map(|(name, text)| Source { name, text })
         .collect();
-    compile(&sources, libs, opts).map_err(|d| {
-        let names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-        d.render(&names)
-    })
+    let c = compile_all(&sources, libs, opts);
+    let names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+    // the warnings told (on stderr); the errors, each on a line, the error
+    for w in &c.warnings {
+        eprintln!("{}", w.render_warning(&names));
+    }
+    match c.module {
+        Some(m) => Ok(m),
+        None => {
+            let mut text: Vec<String> = c.errors.iter().map(|d| d.render(&names)).collect();
+            if c.errors.len() > 1 {
+                text.push(format!("{} errors", c.errors.len()));
+            }
+            Err(text.join("\n"))
+        }
+    }
 }

@@ -287,6 +287,9 @@ const DELEGATE: &str = "Ferrite.Delegate";
 pub struct Gen<'a> {
     /// the source files' names, by `Pos::file` (a method's `source`)
     files: Vec<String>,
+    /// the errors it went on after (`error`), what it warns of
+    errors: Vec<Diag>,
+    warnings: Vec<Diag>,
     /// own class declarations and the scope (file) of each
     decls: Vec<(&'a ClassDecl, usize)>,
     scopes: Vec<Scope>,
@@ -354,9 +357,39 @@ pub struct Gen<'a> {
     in_method: Option<usize>,
 }
 
-pub fn generate(units: &[Unit], files: &[&str], libs: &[Module], opts: &Options) -> R<Module> {
+/// The module of `units` (`files` their names), or every error found
+/// (`MAX_ERRORS` at most); and what it warns of.
+pub fn generate(
+    units: &[Unit],
+    files: &[&str],
+    libs: &[Module],
+    opts: &Options,
+) -> (Result<Module, Vec<Diag>>, Vec<Diag>) {
+    let (mut errors, mut warnings) = (vec![], vec![]);
+    let r = generate_in(units, files, libs, opts, &mut errors, &mut warnings);
+    let r = match r {
+        Ok(m) if errors.is_empty() => Ok(m),
+        Ok(_) => Err(errors),
+        Err(d) => {
+            errors.push(d);
+            Err(errors)
+        }
+    };
+    (r, warnings)
+}
+
+fn generate_in(
+    units: &[Unit],
+    files: &[&str],
+    libs: &[Module],
+    opts: &Options,
+    errors: &mut Vec<Diag>,
+    warnings: &mut Vec<Diag>,
+) -> R<Module> {
     let mut g = Gen {
         files: files.iter().map(|f| String::from(*f)).collect(),
+        errors: vec![],
+        warnings: vec![],
         decls: vec![],
         scopes: vec![],
         classes: vec![],
@@ -462,12 +495,32 @@ pub fn generate(units: &[Unit], files: &[&str], libs: &[Module], opts: &Options)
     let mut k = 0;
     while k < g.own_methods.len() {
         let mi = g.own_methods[k];
+        k += 1;
+        let info = &g.methods[mi];
         let def = match g.pending.remove(&mi) {
             Some(d) => d,
-            None => g.method(mi)?,
+            // a lambda in a statement that failed
+            None if !g.errors.is_empty()
+                && !g.sources.contains_key(&mi)
+                && !info.is_extern
+                && !info.is_abstract =>
+            {
+                continue;
+            }
+            None => match g.method(mi) {
+                Ok(d) => d,
+                Err(d) => {
+                    g.error(d)?;
+                    continue;
+                }
+            },
         };
         methods.push(def);
-        k += 1;
+    }
+    *warnings = core::mem::take(&mut g.warnings);
+    if !g.errors.is_empty() {
+        *errors = core::mem::take(&mut g.errors);
+        return Err(errors.pop().unwrap());
     }
     let mut classes = Vec::with_capacity(g.own_classes.len());
     for k in 0..g.own_classes.len() {
@@ -3759,6 +3812,9 @@ impl<'a> Gen<'a> {
     /// body: `SetException`, the task returned).
     fn async_end(&mut self, fx: &mut Fx, falls_off: bool, pos: Pos) -> R<()> {
         let a = fx.async_.expect("an async method");
+        if fx.awaits == 0 {
+            fx.warnings.push(Diag::new(pos, "an `async` method without `await`: it runs to its end at once"));
+        }
         let Some((t, tty)) = a.task else {
             fx.emit(&[op::RET_VOID]);
             return Ok(());
@@ -3810,6 +3866,7 @@ impl<'a> Gen<'a> {
         let Some(a) = fx.async_ else {
             return Err(Diag::new(pos, "`await` is only in an `async` method or lambda"));
         };
+        fx.awaits += 1;
         let v = self.expr(fx, e)?;
         let plain = self.by_name.get("Ferrite.Task").copied();
         let generic = self.by_name.get("Ferrite.Task`1").copied();
@@ -3862,7 +3919,15 @@ impl<'a> Gen<'a> {
 
     /// Resolve labels, build the register map.
     fn finish(&mut self, mut fx: Fx, def_base: MethodDef) -> R<MethodDef> {
-        fx.patch()?;
+        for w in core::mem::take(&mut fx.warnings) {
+            if !self.warnings.contains(&w) {
+                self.warnings.push(w);
+            }
+        }
+        // (a method with an error: its labels may be unbound, no module is written)
+        if !fx.failed {
+            fx.patch()?;
+        }
         let regs = fx.kinds.len();
         let mut ref_regs = vec![0u8; regs.div_ceil(8)];
         let mut param_regs = vec![];
@@ -4019,6 +4084,9 @@ impl<'a> Gen<'a> {
         let mut entries = vec![];
         // the filters' `throw`s, when they say no: the later `catch`es' too
         let mut rethrows: Vec<(usize, usize)> = vec![];
+        // the classes the catches before take whatever they are (no
+        // filter; None: any)
+        let mut taken: Vec<Option<usize>> = vec![];
         for c in catches {
             let class = match &c.ty {
                 None => None,
@@ -4032,6 +4100,20 @@ impl<'a> Gen<'a> {
                     }
                 },
             };
+            let reached = taken.iter().all(|t| match (t, class) {
+                (None, _) => false,
+                (Some(t), Some(k)) => !self.is_subclass(k, *t),
+                (Some(_), None) => true,
+            });
+            if !reached {
+                fx.warnings.push(Diag::new(
+                    c.pos,
+                    "this `catch` is never reached: one before it takes its exceptions",
+                ));
+            }
+            if c.filter.is_none() {
+                taken.push(class);
+            }
             let target = fx.code.len();
             fx.push_scope();
             let r = fx.alloc(true, c.pos)?;
@@ -4050,6 +4132,7 @@ impl<'a> Gen<'a> {
             }
             if let (Some(n), Some(k)) = (&c.name, class) {
                 self.bind_local(fx, n, Ty::Class(k), r, c.pos)?;
+                fx.watch(n, c.pos, false, self.captured.contains(&c.pos));
             }
             // (the filter's code, where it goes when it says no)
             let filter = match &c.filter {
@@ -4174,12 +4257,103 @@ impl<'a> Gen<'a> {
         Ok(left)
     }
 
+    /// `T name = init;`, `var name = init;`, `T name;`.
+    fn local_stmt(&mut self, fx: &mut Fx, name: &str, ty: Option<&Type>, init: Option<&Expr>, pos: Pos) -> R<()> {
+        if fx.find(name).is_some() {
+            return Err(Diag::new(
+                pos,
+                format!("`{name}` is already declared here"),
+            ));
+        }
+        let declared = match ty {
+            Some(t) => Some(self.resolve(t, pos)?),
+            None => None,
+        };
+        let ty = match (declared, init) {
+            (Some(Ty::Void), _) => {
+                return Err(Diag::new(pos, "a variable can't be `void`"));
+            }
+            (Some(t), Some(e)) => {
+                let r = fx.alloc(t.rk(), pos)?;
+                self.value_to(fx, e, r, t)?;
+                return self.bind_local(fx, name, t, r, pos);
+            }
+            (Some(t), None) => t,
+            (None, Some(e)) => {
+                let v = self.expr(fx, e)?;
+                if matches!(v.ty, Ty::Void | Ty::Null) {
+                    return Err(Diag::new(pos, "can't infer a type for `var` from this"));
+                }
+                let r = fx.alloc(v.ty.rk(), pos)?;
+                fx.mov(r, v.reg);
+                fx.release(v);
+                return self.bind_local(fx, name, v.ty, r, pos);
+            }
+            (None, None) => return Err(Diag::new(pos, "`var` needs an initializer")),
+        };
+        // declared without initializer: zero / null
+        let r = fx.alloc(ty.rk(), pos)?;
+        fx.emit_ri(op::CONST, r, 0);
+        self.bind_local(fx, name, ty, r, pos)?;
+        Ok(())
+    }
+
+    /// A block's statements; after an error in one, the next (the error
+    /// noted: `error`), the state as it was before it.
     fn block(&mut self, fx: &mut Fx, b: &Block) -> R<()> {
         fx.push_scope();
+        // (a statement after one that never ends there: told once a block)
+        let (mut ended, mut told) = (false, false);
         for s in b {
-            self.stmt(fx, s)?;
+            if ended && !told {
+                if let Some(p) = stmt_pos(s) {
+                    fx.warnings.push(Diag::new(p, "unreachable code"));
+                }
+                told = true;
+            }
+            let at = fx.checkpoint();
+            if let Err(d) = self.stmt(fx, s) {
+                fx.back_to(at);
+                self.stmt_failed(fx, s, d)?;
+            }
+            ended |= !completes(core::slice::from_ref(s));
         }
         fx.pop_scope();
+        Ok(())
+    }
+
+    /// Error `d` in statement `s` noted, unless it names a local whose
+    /// declaration failed before; a local it declares with a type given is
+    /// declared anyway, one by `var` poisoned (`Fx::poisoned`).
+    fn stmt_failed(&mut self, fx: &mut Fx, s: &Stmt, d: Diag) -> R<()> {
+        fx.failed = true;
+        let names = format!("{s:?}");
+        let follows = fx.poisoned.iter().any(|n| names.contains(&format!("Name({n:?})")));
+        if let Stmt::Local { name, ty, pos, .. } = s
+            && fx.find(name).is_none()
+        {
+            match ty.as_ref().map(|t| self.resolve(t, *pos)) {
+                Some(Ok(t)) if t != Ty::Void => {
+                    if let Ok(r) = fx.alloc(t.rk(), *pos) {
+                        let _ = self.bind_local(fx, name, t, r, *pos);
+                    }
+                }
+                _ => fx.poisoned.push(name.clone()),
+            }
+        }
+        if follows { Ok(()) } else { self.error(d) }
+    }
+
+    /// Error `d` noted, to go on after it (the same one again, from a
+    /// `finally`'s copy, once); past `MAX_ERRORS`, the end.
+    fn error(&mut self, d: Diag) -> R<()> {
+        if self.errors.contains(&d) {
+            return Ok(());
+        }
+        if self.errors.len() + 1 >= crate::MAX_ERRORS {
+            return Err(d);
+        }
+        self.errors.push(d);
         Ok(())
     }
 
@@ -4287,42 +4461,8 @@ impl<'a> Gen<'a> {
                 init,
                 pos,
             } => {
-                if fx.find(name).is_some() {
-                    return Err(Diag::new(
-                        *pos,
-                        format!("`{name}` is already declared here"),
-                    ));
-                }
-                let declared = match ty {
-                    Some(t) => Some(self.resolve(t, *pos)?),
-                    None => None,
-                };
-                let ty = match (declared, init) {
-                    (Some(Ty::Void), _) => {
-                        return Err(Diag::new(*pos, "a variable can't be `void`"));
-                    }
-                    (Some(t), Some(e)) => {
-                        let r = fx.alloc(t.rk(), *pos)?;
-                        self.value_to(fx, e, r, t)?;
-                        return self.bind_local(fx, name, t, r, *pos);
-                    }
-                    (Some(t), None) => t,
-                    (None, Some(e)) => {
-                        let v = self.expr(fx, e)?;
-                        if matches!(v.ty, Ty::Void | Ty::Null) {
-                            return Err(Diag::new(*pos, "can't infer a type for `var` from this"));
-                        }
-                        let r = fx.alloc(v.ty.rk(), *pos)?;
-                        fx.mov(r, v.reg);
-                        fx.release(v);
-                        return self.bind_local(fx, name, v.ty, r, *pos);
-                    }
-                    (None, None) => return Err(Diag::new(*pos, "`var` needs an initializer")),
-                };
-                // declared without initializer: zero / null
-                let r = fx.alloc(ty.rk(), *pos)?;
-                fx.emit_ri(op::CONST, r, 0);
-                self.bind_local(fx, name, ty, r, *pos)?;
+                self.local_stmt(fx, name, ty.as_ref(), init.as_ref(), *pos)?;
+                fx.watch(name, *pos, init.is_some(), self.captured.contains(pos));
             }
             // `a?.M();`, `a?.b = v;`: whatever it gives is dropped
             Stmt::Expr(Expr {
@@ -5195,6 +5335,7 @@ impl<'a> Gen<'a> {
                 Ok(Val::fixed(self.this_ty(fx.class), fx.this_reg))
             }
             ExprKind::Name(n) => {
+                fx.note_use(n);
                 if let Some(l) = fx.find(n)
                     && l.field.is_none()
                 {
@@ -6422,6 +6563,9 @@ impl<'a> Gen<'a> {
     fn place(&mut self, fx: &mut Fx, target: &Expr, next: Option<&Expr>) -> R<Place> {
         match &target.kind {
             ExprKind::Name(n) if fx.find(n).is_some() => {
+                if !fx.assigning {
+                    fx.note_use(n);
+                }
                 let l = fx.find(n).unwrap();
                 Ok(match l.field {
                     // captured: a field of its environment
@@ -6891,6 +7035,7 @@ impl<'a> Gen<'a> {
             fx.scopes.push(ScopeFrame {
                 locals,
                 env: Some((r, ec)),
+                watched: vec![],
             });
         }
         // own parameters (a new frame: an inner lambda may capture them)
@@ -7507,7 +7652,13 @@ impl<'a> Gen<'a> {
         if matches!(o, Some(BinOp::Add | BinOp::Sub)) {
             self.event_ok = Some(target.pos);
         }
+        if o.is_none() && same_place(target, value) {
+            fx.warnings.push(Diag::new(pos, "an assignment of a thing to itself"));
+        }
+        // (`x = v` doesn't use `x`)
+        fx.assigning = o.is_none() && matches!(target.kind, ExprKind::Name(_));
         let p = self.place(fx, target, Some(value));
+        fx.assigning = false;
         self.event_ok = None;
         let p = p?;
         let ty = p.ty();
@@ -7761,6 +7912,16 @@ fn arith(o: BinOp) -> (u8, Ty) {
     }
 }
 
+/// Do `a` and `b` name the same variable, field or property (`x`, `this.f`, `a.b.c`)?
+fn same_place(a: &Expr, b: &Expr) -> bool {
+    match (&a.kind, &b.kind) {
+        (ExprKind::Name(x), ExprKind::Name(y)) => x == y,
+        (ExprKind::This, ExprKind::This) => true,
+        (ExprKind::Field(p, f), ExprKind::Field(q, g)) => f == g && same_place(p, q),
+        _ => false,
+    }
+}
+
 /// Where statement `s` is, for its code's line (`Fx::mark`).
 fn stmt_pos(s: &Stmt) -> Option<Pos> {
     match s {
@@ -7813,7 +7974,7 @@ fn has_default(sections: &[Section]) -> bool {
 
 /// Can the code run off the end of `b`? (Not when a statement in it
 /// always leaves: `return`, `throw`, `break`, `continue`, ...)
-fn completes(b: &Block) -> bool {
+fn completes(b: &[Stmt]) -> bool {
     !b.iter().any(|s| match s {
         Stmt::Return { .. } | Stmt::Throw { .. } | Stmt::Break(_) | Stmt::Continue(_) => true,
         Stmt::Block(b) => !completes(b),
@@ -7883,6 +8044,9 @@ struct Local {
 struct ScopeFrame {
     locals: Vec<(String, Local)>,
     env: Option<(u8, usize)>,
+    /// the locals told of if never used (`Fx::watch`): name, where,
+    /// given a value, used
+    watched: Vec<(String, Pos, bool, bool)>,
 }
 
 /// An evaluated expression: its register and whether we own it.
@@ -7988,6 +8152,17 @@ struct Fx {
     /// where the `?.` chains being compiled go when an object is null,
     /// innermost last
     null_exits: Vec<usize>,
+    /// what it warns of (`Gen::finish` takes them)
+    warnings: Vec<Diag>,
+    /// locals whose declaration failed (`var x = <error>`): an error in a
+    /// statement that names one isn't told (it follows from the first)
+    poisoned: Vec<String>,
+    /// the target of an assignment is being found: not a use (`note_use`)
+    assigning: bool,
+    /// `await`s compiled (an `async` method without one is warned of)
+    awaits: u32,
+    /// an error was noted in it (`stmt_failed`): its code is never written
+    failed: bool,
     /// where each line's code starts (`mark`), of source file `file`
     lines: Vec<(u32, u32)>,
     file: Option<u16>,
@@ -8034,7 +8209,56 @@ impl Fx {
             async_: None,
             lines: vec![],
             file: None,
+            warnings: vec![],
+            poisoned: vec![],
+            assigning: false,
+            awaits: 0,
+            failed: false,
         }
+    }
+
+    /// Local `name` (just declared, at `pos`) is told of if never used,
+    /// unless captured (a lambda's use isn't seen here), hidden (`lock#1`)
+    /// or named `_...`.
+    fn watch(&mut self, name: &str, pos: Pos, init: bool, captured: bool) {
+        if captured || name.contains('#') || name.starts_with('_') {
+            return;
+        }
+        if let Some(s) = self.scopes.last_mut() {
+            s.watched.push((name.into(), pos, init, false));
+        }
+    }
+
+    /// Local `name` is used (read; not only assigned).
+    fn note_use(&mut self, name: &str) {
+        if let Some(s) = self.scopes.iter_mut().rev().find(|s| s.locals.iter().any(|(n, _)| n == name))
+            && let Some(w) = s.watched.iter_mut().find(|w| w.0 == name)
+        {
+            w.3 = true;
+        }
+    }
+
+    /// The state a statement starts in, to go back to after an error in it.
+    fn checkpoint(&self) -> [usize; 6] {
+        [
+            self.scopes.len(),
+            self.loops.len(),
+            self.trys.len(),
+            self.catch_regs.len(),
+            self.finally_loops.len(),
+            self.null_exits.len(),
+        ]
+    }
+
+    /// Back to `checkpoint` `c` (an error in the statement after it).
+    fn back_to(&mut self, c: [usize; 6]) {
+        self.scopes.truncate(c[0]);
+        self.loops.truncate(c[1]);
+        self.trys.truncate(c[2]);
+        self.catch_regs.truncate(c[3]);
+        self.finally_loops.truncate(c[4]);
+        self.null_exits.truncate(c[5]);
+        self.assigning = false;
     }
 
     /// The code from here on is line `pos.line`'s (a method's lines, its
@@ -8076,6 +8300,12 @@ impl Fx {
     /// Leave a scope: its registers (and its environment's) are free again.
     fn pop_scope(&mut self) {
         let f = self.scopes.pop().unwrap();
+        for (name, pos, init, used) in &f.watched {
+            if !used {
+                let what = if *init { "is assigned but its value is never used" } else { "is declared but never used" };
+                self.warnings.push(Diag::new(*pos, format!("`{name}` {what}")));
+            }
+        }
         for (_, l) in f.locals {
             if l.field.is_none() {
                 self.free(l.reg);

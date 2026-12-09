@@ -233,7 +233,6 @@ public class XmlReader {
             ReadStart();
             return true;
         }
-        return false;
     }
 
     // what an element holds as text (its descendants' too), the reader
@@ -253,7 +252,6 @@ public class XmlReader {
                 b.Append(value);
             }
         }
-        return null;
     }
 
     // past the node: on an element, all to its EndElement (then the
@@ -922,7 +920,6 @@ public class XmlElement : XmlNode {
             else if (t == XmlNodeType.Text || t == XmlNodeType.Whitespace) { e.Add(new XmlText(r.Value)); }
             else if (t == XmlNodeType.CDATA) { e.Add(new XmlText(r.Value, true)); }
         }
-        return e;
     }
 
     public int AttributeCount => attrCount;

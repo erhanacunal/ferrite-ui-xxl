@@ -144,10 +144,10 @@ class Program {
 
         // objects and tests
         t = Debug.Micros();
-        for (int i = 0; i < n; i++) { Node g = new Node(i); }
+        for (int i = 0; i < n; i++) { Node _g = new Node(i); }
         Report("new Node", n, t);
         t = Debug.Micros();
-        for (int i = 0; i < n; i++) { Bag<Node> g = new Bag<Node>(); }
+        for (int i = 0; i < n; i++) { Bag<Node> _g = new Bag<Node>(); }
         Report("new Bag<Node>", n, t);
         Bag<Node> bag = new Bag<Node>();
         Node nd = na[3];
