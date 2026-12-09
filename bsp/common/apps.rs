@@ -236,6 +236,7 @@ fn keep_info(changes: u32, id: &str, info: Option<PackageInfo>) -> Option<Packag
 
 fn with_pids(id: &str, info: Option<PackageInfo>) -> Option<PackageInfo> {
     let mut p = info?;
+    (p.granted, p.asked) = (granted(id), asked(id));
     p.pids = (crate::procs::list().into_iter())
         .filter(|x| x.running && x.app == id)
         .map(|x| x.pid)
@@ -309,6 +310,10 @@ pub fn uninstall(id: &str) -> Result<(), String> {
     }
     stop(id);
     storage::remove(storage::PACKAGES, &file_name(id)).wait()?;
+    // (installed again, it asks again)
+    if GRANTS.lock().remove(id).is_some() {
+        save_grants();
+    }
     if !in_image {
         let dir = format!("{}/{id}", storage::DATA);
         for (name, _) in storage::list(&dir).wait().unwrap_or_default() {
@@ -540,4 +545,108 @@ impl Natives for Board {
             _ => None,
         }
     }
+}
+
+/// What the user decided of the installed packages' permissions, by package:
+/// (allowed, asked) `ferrite_format::permissions` bits; `xxl/grants.txt`.
+/// The image's packages have what their image module asks for, without a
+/// question (Android's system apps).
+static GRANTS: SpinLock<alloc::collections::BTreeMap<String, (u32, u32)>> =
+    SpinLock::new(alloc::collections::BTreeMap::new());
+
+pub const GRANTS_FILE: &str = "grants.txt";
+
+/// CPU0 at boot, after `storage::init`: the user's decisions read
+/// (`id allowed:internet,storage asked:internet,storage` lines).
+pub fn load_grants() {
+    use ferrite_format::permissions::by_name;
+    let Some(text) = storage::read(storage::DIR, GRANTS_FILE, 64 << 10).wait() else {
+        return;
+    };
+    let bits = |list: &str| list.split(',').filter_map(by_name).fold(0, |a, b| a | b);
+    let mut g = GRANTS.lock();
+    for line in String::from_utf8_lossy(&text).lines() {
+        let mut words = line.split_whitespace();
+        let (Some(id), Some(allowed), Some(asked)) = (words.next(), words.next(), words.next()) else {
+            continue;
+        };
+        let (Some(allowed), Some(asked)) = (allowed.strip_prefix("allowed:"), asked.strip_prefix("asked:")) else {
+            continue;
+        };
+        if valid_id(id) {
+            let asked = bits(asked);
+            g.insert(id.into(), (bits(allowed) & asked, asked));
+        }
+    }
+}
+
+fn save_grants() {
+    use ferrite_format::permissions::NAMES;
+    let names = |b: u32| -> String {
+        let n: Vec<&str> = NAMES.iter().filter(|(_, x)| b & x != 0).map(|(n, _)| *n).collect();
+        n.join(",")
+    };
+    let text: String = (GRANTS.lock().iter())
+        .map(|(id, &(allowed, asked))| format!("{id} allowed:{} asked:{}\n", names(allowed), names(asked)))
+        .collect();
+    if let Err(e) = storage::write(storage::DIR, GRANTS_FILE, text.as_bytes()).wait() {
+        crate::out::say!("{GRANTS_FILE}: {e}");
+    }
+}
+
+/// The permissions package `id`'s image module asks for (0: not the image's).
+fn image_permissions(id: &str) -> u32 {
+    (bundled().into_iter())
+        .find(|(x, _)| x == id)
+        .and_then(|(_, b)| Module::read(b).ok())
+        .map_or(0, |m| m.permissions)
+}
+
+/// The permissions the user allowed package `id` (its image's too): a
+/// process of it has those its module asks for only as far as these.
+pub fn granted(id: &str) -> u32 {
+    image_permissions(id) | GRANTS.lock().get(id).map_or(0, |g| g.0)
+}
+
+/// The permissions the user was asked about for package `id` (allowed or
+/// not; its image's too).
+pub fn asked(id: &str) -> u32 {
+    image_permissions(id) | GRANTS.lock().get(id).map_or(0, |g| g.1)
+}
+
+/// The user allows (`allowed`) or refuses package `id` permission `bit`
+/// (`PackageManager.SetPermission`: a launcher's question, Settings): one
+/// it asks for and the image's module doesn't (those are the system's);
+/// its processes stopped, so the next has it. Whether it was.
+pub fn set_permission(id: &str, bit: u32, allowed: bool) -> bool {
+    let asks = info(id).map_or(0, |p| p.permissions);
+    if bit.count_ones() != 1 || asks & bit == 0 || image_permissions(id) & bit != 0 {
+        return false;
+    }
+    {
+        let mut g = GRANTS.lock();
+        let e = g.entry(id.into()).or_insert((0, 0));
+        e.1 |= bit;
+        if allowed { e.0 |= bit } else { e.0 &= !bit }
+    }
+    save_grants();
+    stop(id);
+    crate::out::say!("{id}: {} {}", if allowed { "allowed" } else { "refused" }, permission_name(bit));
+    crate::procs::packages_changed(id, false);
+    true
+}
+
+/// Every permission package `id`'s module asks for allowed (`PUT
+/// /api/packages/<id>?grant=1`: `fr run --host` shows them and their
+/// reasons to the one who runs it).
+pub fn grant_all(id: &str, m: &Module) {
+    let asks = m.permissions & !image_permissions(id);
+    if asks != 0 {
+        GRANTS.lock().insert(id.into(), (asks, asks));
+        save_grants();
+    }
+}
+
+fn permission_name(bit: u32) -> &'static str {
+    (ferrite_format::permissions::NAMES.iter()).find(|(_, b)| *b == bit).map_or("?", |(n, _)| n)
 }

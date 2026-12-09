@@ -498,7 +498,7 @@ async fn serve_file(fs: &mut storage::Slot, call: ferrite_abi::msg::Call) -> fer
     match call {
         // (what isn't known yet of the packages: read here, not on the asking core)
         C::Packages => A::Strs(crate::apps::ids_in(fs).await),
-        C::Package(id) => A::Package(crate::apps::info_in(fs, &id).await),
+        C::Package(id) => A::Package(crate::apps::info_in(fs, &id).await.map(alloc::boxed::Box::new)),
         C::Info(key) => A::OptStr(storage::info_in(fs, &key).await),
         C::FileRead(app, name) => A::OptBytes(storage::read_in(fs, storage::path(&dir(&app), &name), FILE_MAX).await),
         C::FileWrite(app, name, data) => A::Bool(storage::write_in(fs, &dir(&app), &name, &data).await.is_ok()),
@@ -577,7 +577,9 @@ pub(crate) async fn yield_now() {
 /// Process `pid` of package `app`: loaded with what it requires, started.
 fn spawn(pid: u32, app: &str, mct: Mct) -> Result<Proc, String> {
     let t = mct.count();
-    let prog = apps::program(app)?;
+    let mut prog = apps::program(app)?;
+    // (only what the user allowed it)
+    prog.grant(apps::granted(app));
     let mut vm = Vm::new(prog, Limits::default());
     vm.clock = Some(cpu::read_cycle_counter);
     vm.clock_per_us = cpufreq::arm_hz() / 1_000_000;

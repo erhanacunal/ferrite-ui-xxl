@@ -582,12 +582,14 @@ pub fn spawn_vm(spawner: Spawner, pid: u32, app: &str, at: usize) -> Result<(), 
     // (the window and the permissions its manifest asks: the link in the process checks them
     // too, but it is the process's)
     let app_mod = mods.last().ok_or("no modules")?;
-    let (kind, permissions) = (app_mod.window, app_mod.permissions);
+    // (only as far as the user allowed them: `apps::granted`)
+    let (kind, asked) = (app_mod.window, app_mod.permissions);
+    let permissions = asked & crate::apps::granted(app);
     {
         use ferrite_format::{permissions as p, window};
-        if permissions & !p::ALL != 0
+        if asked & !p::ALL != 0
             || window::name(kind).is_none()
-            || kind != window::APP && permissions & p::WINDOWS == 0
+            || kind != window::APP && asked & p::WINDOWS == 0
         {
             return Err(format!("{app}: its window or permissions refused"));
         }
@@ -636,6 +638,7 @@ fn spawn_zygote(spawner: Spawner, key: u64, first: &ferrite_format::Module, at: 
         modules: alloc::vec![first.write()],
         image: Some((*image).clone()),
         stamp,
+        granted: 0,
     };
     let mut space = Space::new().ok_or("no address space")?;
     let entry = space.load(RUNTIME)?;
@@ -658,6 +661,7 @@ fn fork(l: &Launch, z: &Zygote) -> Option<Box<Proc>> {
         modules: l.mods[1..].iter().map(|m| m.write()).collect(),
         image: None,
         stamp: String::from(crate::version::get()),
+        granted: l.permissions,
     };
     say!(
         "[{}] {}: a copy of the zygote on CPU{} in {} us: {} pages shared",
@@ -683,6 +687,7 @@ fn load_vm(l: &Launch) -> Result<Box<Proc>, String> {
         modules: l.mods.iter().map(|m| m.write()).collect(),
         image: Some((*image).clone()),
         stamp,
+        granted: l.permissions,
     };
     let mut space = Space::new().ok_or("no address space")?;
     let entry = space.load(RUNTIME)?;

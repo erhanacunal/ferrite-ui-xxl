@@ -2157,8 +2157,11 @@ fn build_pkg(
     permissions: u32,
     requires: &[(String, u32)],
 ) -> Result<Module, String> {
+    // (each permission with its reason)
+    let reasons: Vec<String> = (0..permissions.count_ones()).map(|i| format!("why {i}")).collect();
     let opts = Options {
         permissions,
+        reasons: &reasons,
         requires,
         label: Some("Label"),
         ..Options::new(id, 1, src.contains("class Program"))
@@ -2307,6 +2310,28 @@ fn loader_checks_packages() {
         load(vec![fw.clone(), geo.clone(), bad]).err(),
         Some(LoadError::BadPermissions)
     );
+    // each with its reason (version 15), a string, not empty; the user is
+    // shown it
+    let asks = build_pkg("com.app", USES_POINT_LIB, &[fw.clone(), geo.clone()], permissions::INTERNET, &[]).unwrap();
+    assert_eq!(asks.str(asks.reasons[0]), "why 0");
+    let again = Module::read(&asks.write()).unwrap();
+    assert_eq!(again.reasons, asks.reasons);
+    // (none: a module before them; one past the strings)
+    for reasons in [vec![], vec![9_999]] {
+        let bad = Module { reasons, ..asks.clone() };
+        assert_eq!(load(vec![fw.clone(), geo.clone(), bad]).err(), Some(LoadError::BadPermissions));
+    }
+    let mut blank = asks.clone();
+    blank.strings[blank.reasons[0] as usize] = String::from("  ");
+    assert_eq!(load(vec![fw.clone(), geo.clone(), blank]).err(), Some(LoadError::BadPermissions));
+    // none without one: the compiler refuses it
+    let opts = Options { permissions: permissions::INTERNET, ..Options::new("com.app", 1, true) };
+    let e = compile(&[Source { name: "p.fr", text: USES_POINT_LIB }], &[fw.clone(), geo.clone()], &opts).unwrap_err();
+    assert!(e.msg.contains("needs its reason"), "{}", e.msg);
+    // what the user allowed: the program's only as far as that
+    let mut prog = load(vec![fw.clone(), geo.clone(), asks.clone()]).unwrap();
+    prog.grant(0);
+    assert_eq!(prog.permissions, 0);
     // a window: a known one, an app's own, with the permission
     let mut bar = app.clone();
     bar.window = ferrite_format::window::STATUS_BAR;
@@ -2315,6 +2340,8 @@ fn loader_checks_packages() {
         Some(LoadError::BadWindow)
     );
     bar.permissions |= permissions::WINDOWS;
+    bar.strings.push(String::from("To be the status bar"));
+    bar.reasons.push(bar.strings.len() as u32 - 1);
     let prog = load(vec![fw.clone(), geo.clone(), bar.clone()]).unwrap();
     assert_eq!(prog.window, ferrite_format::window::STATUS_BAR);
     // (it is in the module as written)

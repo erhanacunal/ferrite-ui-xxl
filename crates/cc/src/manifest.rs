@@ -5,15 +5,17 @@
 //! version = 3                    # positive integer, raised by every release
 //! label = "Hello"                # display name (optional)
 //! kind = "app"                   # or "library" (default: app)
-//! permissions = ["internet"]     # an app's (docs/language.md "Packages")
 //! window = "statusbar"           # an app's window (default: "app")
+//!
+//! [permissions]                  # an app's, each with why it asks (for the user)
+//! internet = "To fetch the forecast"
 //!
 //! [requires]                     # libraries, minimum versions
 //! "com.example.geo" = 2
 //! ```
 //!
 //! A TOML subset: `key = value` lines (strings, integers, one-line arrays of
-//! strings), `#` comments, the one table `[requires]`.
+//! strings), `#` comments, the tables `[permissions]` and `[requires]`.
 
 use ferrite_format::{permissions, window};
 
@@ -27,6 +29,8 @@ pub struct Manifest {
     pub library: bool,
     /// `permissions` bits
     pub permissions: u32,
+    /// why the app asks for each permission, one a bit set, lowest first
+    pub reasons: Vec<String>,
     /// `window` value
     pub window: u16,
     /// package id, minimum version
@@ -36,7 +40,8 @@ pub struct Manifest {
 enum Value {
     Str(String),
     Int(u32),
-    List(Vec<String>),
+    /// (no key takes one now: `permissions = [...]` is told what to write)
+    List,
 }
 
 /// Parse a manifest; errors point into it (file index `file`).
@@ -46,10 +51,13 @@ pub fn parse(file: u16, text: &str) -> Result<Manifest, Diag> {
     let mut label = None;
     let mut library = false;
     let mut perms = 0;
+    let mut reasons: Vec<(u32, String)> = vec![];
     let mut win = window::APP;
     let mut requires: Vec<(String, u32)> = vec![];
     let mut seen: Vec<String> = vec![];
-    let mut in_requires = false;
+    // the table the lines are in: none, `[requires]`, `[permissions]`
+    let mut table = "";
+    let mut tables: Vec<&str> = vec![];
     for (n, raw) in text.lines().enumerate() {
         let pos = |col: usize| Pos {
             file,
@@ -63,13 +71,21 @@ pub fn parse(file: u16, text: &str) -> Result<Manifest, Diag> {
             continue;
         }
         if body.starts_with('[') {
-            if body != "[requires]" {
-                return Err(Diag::new(pos(indent), "the only table is `[requires]`"));
+            let name = match body {
+                "[requires]" => "requires",
+                "[permissions]" => "permissions",
+                _ => {
+                    return Err(Diag::new(
+                        pos(indent),
+                        "the tables are `[permissions]` and `[requires]`",
+                    ));
+                }
+            };
+            if tables.contains(&name) || seen.iter().any(|k| k == name) {
+                return Err(Diag::new(pos(indent), format!("`{body}` appears twice")));
             }
-            if in_requires {
-                return Err(Diag::new(pos(indent), "`[requires]` appears twice"));
-            }
-            in_requires = true;
+            tables.push(name);
+            table = name;
             continue;
         }
         let Some(eq) = body.find('=') else {
@@ -82,7 +98,35 @@ pub fn parse(file: u16, text: &str) -> Result<Manifest, Diag> {
         };
         let vcol = indent + eq + 1 + (body[eq + 1..].len() - body[eq + 1..].trim_start().len());
         let value = value(body[eq + 1..].trim()).map_err(|m| Diag::new(pos(vcol), m))?;
-        if in_requires {
+        if table == "permissions" {
+            let Some(b) = permissions::by_name(key) else {
+                let known: Vec<&str> = permissions::NAMES.iter().map(|(n, _)| *n).collect();
+                return Err(Diag::new(
+                    pos(indent),
+                    format!("unknown permission `{key}` (known: {})", known.join(", ")),
+                ));
+            };
+            let Value::Str(why) = value else {
+                return Err(Diag::new(pos(vcol), "a permission's value is why the app asks for it: a string"));
+            };
+            let why = why.trim();
+            if why.is_empty() {
+                return Err(Diag::new(pos(vcol), "a permission needs a reason: why the app asks for it"));
+            }
+            if why.chars().count() > REASON_MAX {
+                return Err(Diag::new(
+                    pos(vcol),
+                    format!("a reason is at most {REASON_MAX} characters"),
+                ));
+            }
+            if perms & b != 0 {
+                return Err(Diag::new(pos(indent), format!("`{key}` is asked for twice")));
+            }
+            perms |= b;
+            reasons.push((b, why.to_string()));
+            continue;
+        }
+        if table == "requires" {
             check_id(key).map_err(|m| Diag::new(pos(indent), m))?;
             let Value::Int(v) = value else {
                 return Err(Diag::new(
@@ -117,19 +161,13 @@ pub fn parse(file: u16, text: &str) -> Result<Manifest, Diag> {
                 _ => return Err(wrong("`\"app\"` or `\"library\"`")),
             },
             ("kind", _) => return Err(wrong("`\"app\"` or `\"library\"`")),
-            ("permissions", Value::List(l)) => {
-                for p in l {
-                    let Some(b) = permissions::by_name(&p) else {
-                        let known: Vec<&str> = permissions::NAMES.iter().map(|(n, _)| *n).collect();
-                        return Err(Diag::new(
-                            pos(vcol),
-                            format!("unknown permission `{p}` (known: {})", known.join(", ")),
-                        ));
-                    };
-                    perms |= b;
-                }
+            ("permissions", _) => {
+                return Err(Diag::new(
+                    pos(indent),
+                    "permissions are a table, each with why the app asks for it: \
+                     `[permissions]`, then `internet = \"To fetch the forecast\"`",
+                ));
             }
-            ("permissions", _) => return Err(wrong("a list of strings")),
             ("window", Value::Str(s)) => match window::by_name(&s) {
                 Some(w) => win = w,
                 None => {
@@ -144,7 +182,7 @@ pub fn parse(file: u16, text: &str) -> Result<Manifest, Diag> {
             _ => {
                 return Err(Diag::new(
                     pos(indent),
-                    format!("unknown key `{key}` (id, version, label, kind, permissions, window)"),
+                    format!("unknown key `{key}` (id, version, label, kind, window)"),
                 ));
             }
         }
@@ -171,6 +209,7 @@ pub fn parse(file: u16, text: &str) -> Result<Manifest, Diag> {
             "a window that isn't an app's needs the permission `windows`",
         ));
     }
+    reasons.sort_by_key(|r| r.0);
     if requires.iter().any(|(r, _)| *r == id) {
         return Err(Diag::new(start, "a package can't require itself"));
     }
@@ -180,10 +219,15 @@ pub fn parse(file: u16, text: &str) -> Result<Manifest, Diag> {
         label,
         library,
         permissions: perms,
+        reasons: reasons.into_iter().map(|r| r.1).collect(),
         window: win,
         requires,
     })
 }
+
+/// The longest reason for a permission, in characters (a line or two in the
+/// dialog that asks the user).
+pub const REASON_MAX: usize = 200;
 
 /// Package ids: dot-separated segments of `a-z 0-9 _`, each starting with a
 /// letter.
@@ -224,16 +268,15 @@ fn value(v: &str) -> Result<Value, String> {
         let inner = inner
             .strip_suffix(']')
             .ok_or("a list ends with `]` on its line")?;
-        let mut items = vec![];
         for part in inner.split(',') {
             let p = part.trim();
             if p.is_empty() {
                 continue; // `[]`, a trailing comma
             }
             let s = p.strip_prefix('"').ok_or("list items are strings")?;
-            items.push(string(s)?);
+            string(s)?;
         }
-        return Ok(Value::List(items));
+        return Ok(Value::List);
     }
     match v.replace('_', "").parse::<u32>() {
         Ok(n) if n > 0 => Ok(Value::Int(n)),
@@ -264,7 +307,10 @@ mod tests {
             id = "com.example.hello"
             version = 3
             label = "Hello # world"
-            permissions = ["internet", "audio",]
+
+            [permissions]
+            audio = "To play the alarm"
+            internet = "To fetch # the news"
 
             [requires]
             "com.example.geo" = 2
@@ -277,6 +323,8 @@ mod tests {
         assert_eq!(m.label.as_deref(), Some("Hello # world"));
         assert!(!m.library);
         assert_eq!(m.permissions, permissions::INTERNET | permissions::AUDIO);
+        // (lowest bit first)
+        assert_eq!(m.reasons, ["To fetch # the news", "To play the alarm"]);
         assert_eq!(
             m.requires,
             vec![
@@ -304,12 +352,26 @@ mod tests {
                 "unknown key `name`",
             ),
             (
-                "id = \"a\"\nversion = 1\npermissions = [\"camera\"]",
+                "id = \"a\"\nversion = 1\n[permissions]\ncamera = \"x\"",
                 "unknown permission `camera`",
             ),
             (
-                "id = \"a\"\nversion = 1\nkind = \"library\"\npermissions = [\"audio\"]",
+                "id = \"a\"\nversion = 1\nkind = \"library\"\n[permissions]\naudio = \"x\"",
                 "has no permissions",
+            ),
+            (
+                "id = \"a\"\nversion = 1\npermissions = [\"audio\"]",
+                "permissions are a table",
+            ),
+            ("id = \"a\"\nversion = 1\n[permissions]\naudio = \" \"", "needs a reason"),
+            ("id = \"a\"\nversion = 1\n[permissions]\naudio = 1", "why the app asks"),
+            (
+                "id = \"a\"\nversion = 1\n[permissions]\naudio = \"x\"\naudio = \"y\"",
+                "asked for twice",
+            ),
+            (
+                "id = \"a\"\nversion = 1\n[permissions]\n[permissions]",
+                "appears twice",
             ),
             (
                 "id = \"a\"\nversion = 1\nwindow = \"dock\"",
@@ -323,7 +385,7 @@ mod tests {
                 "id = \"a\"\nversion = 1\nkind = \"library\"\nwindow = \"statusbar\"",
                 "has no window",
             ),
-            ("id = \"a\"\nversion = 1\n[deps]", "only table"),
+            ("id = \"a\"\nversion = 1\n[deps]", "the tables are"),
             (
                 "id = \"a\"\nversion = 1\n[requires]\na = 1",
                 "require itself",

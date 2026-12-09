@@ -20,7 +20,8 @@ class Tile : View {
         this.color = color;
         Icon = icon;
         Text = text;
-        OnClick += v => System.Start(this.id);
+        // (the permissions it asks for asked first, the first time)
+        OnClick += v => PackageManager.StartApp(v, this.id);
     }
 
     int Above => Icon / 9;

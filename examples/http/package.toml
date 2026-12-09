@@ -1,4 +1,6 @@
 id = "com.example.http"
 version = 1
 label = "HTTP"
-permissions = ["internet"]
+
+[permissions]
+internet = "To fetch the pages and the JSON it shows"

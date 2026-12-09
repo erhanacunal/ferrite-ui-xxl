@@ -23,13 +23,13 @@ pub fn module(m: &Module) -> String {
     if m.label != NONE {
         writeln!(out, "label \"{}\"", m.str(m.label)).unwrap();
     }
-    let perms: Vec<&str> = permissions::NAMES
-        .iter()
-        .filter(|(_, b)| m.permissions & b != 0)
-        .map(|(n, _)| *n)
-        .collect();
-    if !perms.is_empty() {
-        writeln!(out, "permissions {}", perms.join(", ")).unwrap();
+    // (NAMES lowest bit first, as the reasons)
+    let perms = permissions::NAMES.iter().filter(|(_, b)| m.permissions & b != 0);
+    for (i, (name, _)) in perms.enumerate() {
+        match m.reasons.get(i) {
+            Some(&r) => writeln!(out, "permission {name}: \"{}\"", m.str(r)).unwrap(),
+            None => writeln!(out, "permission {name} (no reason)").unwrap(),
+        }
     }
     if m.window != window::APP {
         writeln!(out, "window {}", window::name(m.window).unwrap_or("?")).unwrap();

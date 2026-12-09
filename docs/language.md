@@ -130,18 +130,23 @@ id = "com.example.shapes"   # lower-case segments joined by dots
 version = 1                 # a positive integer
 label = "Shapes"            # the name shown (optional)
 kind = "app"                # or "library" (default: app)
-permissions = ["storage"]   # an app's: internet, storage, location,
-                            # audio, settings, packages, windows, apps,
-                            # all_files
 window = "app"              # "app" (default: the screen, one in front),
                             # "statusbar" (a strip along the top, over the
                             # app) or "launcher" (the home screen, under
                             # the apps); any but "app" needs the
                             # permission `windows`
 
+[permissions]               # an app's, each with why it asks (for the user)
+storage = "To save your drawings"
+
 [requires]                  # libraries, with their lowest version
 "com.example.geo" = 2
 ```
+
+The permissions are `internet`, `storage`, `location`, `audio`,
+`settings`, `packages`, `windows`, `apps`, `all_files`. Each needs its
+reason, a string (200 characters at most): there is none without one
+(the compiler refuses it, the loader too). The user is shown it.
 
 ```
 fr build examples/shapes -L examples/geo -o shapes.frx
@@ -176,6 +181,17 @@ An app may subclass a library's class; the library's `private` members are
 hidden from it.
 
 ### Permissions
+
+An app asks for its permissions (its manifest); the **user** allows them.
+The system image's packages have theirs (Android's system apps); an
+installed one has none until the user is asked: the launcher, the first
+time it starts the app (`PackageManager.StartApp`), shows each permission
+not asked about yet with the app's reason, "Allow" or "Don't allow" (both
+start it). Settings' app info shows them again, a switch each; a change
+stops the app (a process has what was allowed when it started).
+`fr install` / `fr run --host` print them with their reasons and allow
+them (you, running it, are the user); `--ask` leaves them to the
+launcher. A local `fr run` has every one it asks for.
 
 Permissions belong to the app's process, never to a library. The host marks
 a native method with the permission it needs; calling it without that
@@ -1260,4 +1276,4 @@ What reads like C# but isn't quite:
 
 ## 19. Not yet
 
-- Permissions granted by the user at install, not just declared.
+- Nothing listed for now.

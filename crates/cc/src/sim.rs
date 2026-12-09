@@ -291,7 +291,10 @@ impl Sim {
         self.last_pid = self.last_pid.max(pid);
         let mods = self.packages.modules(id)?;
         crate::package::no_natives(&mods)?;
-        let prog = self.bases.link(mods, &mut Console::default())?;
+        let mut prog = self.bases.link(mods, &mut Console::default())?;
+        // (what the user allowed it)
+        let info = self.packages.infos().into_iter().find(|p| p.id == id);
+        prog.grant(system_view(|s| info.map_or(0, |p| decided(s, &p).0)));
         let mut vm = Vm::new(prog, Limits::default());
         vm.pid = pid;
         vm.system = Some(&SIM_CLIENT);
@@ -799,6 +802,9 @@ struct SystemView {
     /// its app and its permissions (what its calls may ask, `sys::permit`)
     caller: u32,
     grants: (String, u32),
+    /// what the user decided of the installed packages' permissions: id →
+    /// (allowed, asked); the image's have theirs (the board's `apps::granted`)
+    decided: std::collections::BTreeMap<String, (u32, u32)>,
     /// its `Ferrite.Debug` lines this turn (`System::log`)
     log: Vec<String>,
     mixed_at: u64,
@@ -809,6 +815,15 @@ struct SystemView {
     asks: Vec<Ask>,
     /// Binder's services, handles and transactions (the board's kernel's the same)
     binder: ferrite_abi::binder::Registry,
+}
+
+/// Package `p`'s permissions the user allowed, and those asked about: an image's all it
+/// asks for.
+fn decided(s: &SystemView, p: &PackageInfo) -> (u32, u32) {
+    match p.system {
+        true => (p.permissions, p.permissions),
+        false => s.decided.get(&p.id).copied().unwrap_or_default(),
+    }
 }
 
 /// What Binder's registry says to deliver: to the processes that run (a transaction to one
@@ -914,6 +929,7 @@ impl ferrite_vm::System for SimSystem {
         system_view(|s| {
             let mut p = s.packages.iter().find(|p| p.id == id)?.clone();
             p.pids = (s.running.iter()).filter(|r| r.1 == id).map(|r| r.0).collect();
+            (p.granted, p.asked) = decided(s, &p);
             Some(p)
         })
     }
@@ -930,9 +946,26 @@ impl ferrite_vm::System for SimSystem {
             }
             s.packages.retain(|p| p.id != id);
             s.running.retain(|r| r.1 != id);
+            s.decided.remove(id);
             s.asks.push(Ask::Uninstall(id.into()));
             Ok(())
         })
+    }
+
+    /// As the board's (`apps::set_permission`): an installed package's, its processes
+    /// stopped.
+    fn set_permission(&self, id: &str, bit: u32, allowed: bool) -> bool {
+        let asks = system_view(|s| (s.packages.iter().find(|p| p.id == id)).filter(|p| !p.system).map(|p| p.permissions));
+        if bit.count_ones() != 1 || asks.unwrap_or(0) & bit == 0 {
+            return false;
+        }
+        system_view(|s| {
+            let e = s.decided.entry(id.into()).or_insert((0, 0));
+            e.1 |= bit;
+            if allowed { e.0 |= bit } else { e.0 &= !bit }
+        });
+        self.stop(id);
+        true
     }
 
     fn stop(&self, id: &str) -> u32 {

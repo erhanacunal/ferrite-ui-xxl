@@ -279,7 +279,8 @@ Working branch: `main`.
   apps, switching, the recent apps, a close) against hashes of the screen
   and the windows in `tests/golden/<test>.txt` (`switching`, `scroll`,
   `recycler`, `errors`, `dialogs`, `freecell`, `settings`, `apps`, `files`,
-  `shared_memory_between_processes`, `binder_between_processes`, `worker`); a
+  `shared_memory_between_processes`, `binder_between_processes`, `worker`,
+  `permissions`); a
   difference writes the pictures into `target/golden/<test>/`,
   `FERRITE_BLESS=1` takes new ones (look first).
   `fr sim` shows it in a window (`minifb`; mouse = finger, keys to the
@@ -512,7 +513,13 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   WifiManager on those keys: scan, networks, connect, forget),
   `PackageManager.fr` (Android's: `System::packages` / `package` /
   `uninstall` / `stop`, the board's `apps.rs`; `System.Apps` is built on
-  it; `Input.PackagesChanged` to every process), `Clock.fr`
+  it; `Input.PackagesChanged` to every process; permissions the user
+  allows: the manifest's `[permissions]` a reason each, format 15's
+  `Module::reasons`, the board's `apps::GRANTS` (`xxl/grants.txt`; the
+  image's packages theirs), a process's only as far as
+  `apps::granted` (`Program::grant`, `Boot::granted`),
+  `System::set_permission`; the launcher asks, `PackageManager.StartApp`;
+  Settings' app info a switch each; golden `permissions`), `Clock.fr`
   (`Clock`: the wall clock, `System::wall_offset_us`, the zone, 24-hour;
   `DateTime`: dates in the language),
   `Thread.fr` (`Thread`, `Lock`: `threads.rs`; `lock (x)` the

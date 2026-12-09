@@ -1136,7 +1136,7 @@ class Program {
         TextView size = Summary("");
         TextView data = Summary("");
         TextView running = Summary("");
-        Button open = ActionButton("Open", v => { System.Start(id); });
+        Button open = ActionButton("Open", v => { PackageManager.StartApp(page, id); });
         Button stop = ActionButton("Force stop", v => {
             Dialog.Ask(page, "Force stop?", "If you force stop an app, it may misbehave.", "Force stop", d => {
                 PackageManager.ForceStop(id);
@@ -1211,10 +1211,29 @@ class Program {
                 clear
             })),
             Category("Permissions"),
-            InfoPref("Asked for", Summary(Joined(first.Permissions, "None"))),
+            PermissionPrefs(first, self),
             Category("Requires"),
             InfoPref("Packages", Summary(Joined(first.Requires, "Nothing")))
         });
+    }
+
+    // what it asks for, each with why (its manifest's reason) and whether
+    // the user allows it: a switch (an installed app's; the system image's
+    // have theirs)
+    View PermissionPrefs(PackageInfo p, bool self) {
+        if (p.Permissions.Length == 0) { return InfoPref("Asked for", Summary("None")); }
+        Column list = new Column(crossAxis: CrossAxis.Stretch);
+        for (int i = 0; i < p.Permissions.Length; i++) {
+            string name = p.Permissions[i];
+            Switch sw = new Switch(value: p.IsGranted(name), color: C.Accent);
+            sw.Enabled = !p.IsSystem && !self;
+            sw.OnChanged += on => {
+                PackageManager.SetPermission(p.Id, name, on);
+                infoRefresh();
+            };
+            list.Add(SwitchPref(Permission.Title(name), Summary(p.Reasons[i]), sw));
+        }
+        return list;
     }
 
     View AppsSection() {

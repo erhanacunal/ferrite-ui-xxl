@@ -1,4 +1,7 @@
 id = "ferrite.files"
 version = 1
 label = "Files"
-permissions = ["storage", "all_files"]
+
+[permissions]
+storage = "To show, open and change the files in the shared storage"
+all_files = "To show every app's own files, as a file manager does"

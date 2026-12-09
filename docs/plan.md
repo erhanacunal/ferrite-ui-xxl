@@ -2812,6 +2812,23 @@ phone follows once the tablet runs it (step 9).
   checked to be an `IDisposable` (`lib/Disposable.fr`;
   `SqliteDatabase` / `SqliteStatement` are). Lang tests `stack_traces`,
   `exception_filters`, `using_statement`.
+- 2026-12-09: permissions the user allows (language.md's "Not yet";
+  language.md, "Permissions"). The manifest's `[permissions]` table, a
+  reason each (`name = "why"`; none without one: the manifest, the
+  compiler's `Options::reasons`, the loader's `BadPermissions`); format
+  15, `Module::reasons` (a string a bit set). The board keeps the user's
+  decisions (`apps::GRANTS`, `xxl/grants.txt`: allowed, asked; the
+  image's packages theirs): a process has its module's permissions only
+  as far as `apps::granted` (`Program::grant`; in user mode `Boot`'s
+  `granted`, the kernel's `procs` the same). `System::set_permission` /
+  `Call::SetPermission` (`packages`, never itself; the app stopped);
+  `PackageInfo`'s reasons, granted, asked (`Answer::Package` boxed). The
+  launcher asks (`PackageManager.StartApp`: a dialog, each permission's
+  title and reason, Allow / Don't allow, then `System.Start`); Settings'
+  app info a switch each. `PUT /api/packages/<id>?grant=1`: `fr install`
+  / `fr run --host` print them with their reasons and allow them
+  (`--ask`: the launcher asks). The sim the same (`SystemView::decided`).
+  Lang test `loader_checks_packages`, golden `permissions`.
 - 2026-12-09: several compile errors a run, and warnings (language.md's
   "Not yet"; language.md, "Errors and warnings"). The parser notes an
   error and goes on at the next statement or member (`Parser::failed`,

@@ -160,6 +160,7 @@ fn main(_args: BootArgs) -> ! {
         }
     }
     settings::load();
+    apps::load_grants();
     irq::init();
     embassy::init();
     // the eMMC's transfers awaited on its interrupt (`files::storage_task`)
@@ -291,6 +292,10 @@ impl ferrite_vm::System for BoardSystem {
 
     fn stop(&self, id: &str) -> u32 {
         apps::stop(id)
+    }
+
+    fn set_permission(&self, id: &str, bit: u32, allowed: bool) -> bool {
+        apps::set_permission(id, bit, allowed)
     }
 
     fn clipboard(&self) -> Option<String> {

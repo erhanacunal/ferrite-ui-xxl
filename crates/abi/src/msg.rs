@@ -8,6 +8,7 @@
 //! Nothing in a call points into the caller's memory: strings, bytes and samples are copied.
 //! Sounds are loaded once ([`Call::SoundLoad`]: an id) and then played by id.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -38,6 +39,13 @@ pub struct PackageInfo {
     pub window: u16,
     /// the permissions it asks for (`ferrite_format::permissions`)
     pub permissions: u32,
+    /// why it asks for each: one a bit of `permissions`, lowest first
+    pub reasons: Vec<String>,
+    /// of those, the ones the user allowed (a process of it has them), and
+    /// the ones the user was asked about (allowed or not); the system
+    /// image's are allowed
+    pub granted: u32,
+    pub asked: u32,
     /// the packages it requires: (id, version)
     pub requires: Vec<(String, u32)>,
     /// in the system image; installed (both: an update of the image's)
@@ -64,10 +72,17 @@ impl PackageInfo {
             app: m.entry != NONE,
             window: m.window,
             permissions: m.permissions,
+            reasons: m.reasons.iter().map(|&r| String::from(m.str(r))).collect(),
             requires: m.requires.iter().map(|r| (String::from(m.str(r.name)), r.version)).collect(),
             size,
             ..PackageInfo::default()
         }
+    }
+
+    /// The permissions the user hasn't been asked about yet (a launcher
+    /// asks before it starts it).
+    pub fn unasked(&self) -> u32 {
+        self.permissions & !self.asked
     }
 
     /// One to start from a launcher: an app with an app's window.
@@ -105,6 +120,8 @@ pub enum Call {
     Uninstall(String),
     /// `System::stop` (a package's processes): [`Answer::U32`].
     StopPackage(String),
+    /// `System::set_permission` (package, permission bit, allowed): [`Answer::Bool`].
+    SetPermission(String, u32, bool),
     /// `System::wall_offset_us`: [`Answer::I64`].
     WallOffset,
     /// `System::clipboard`: [`Answer::OptStr`].
@@ -208,6 +225,9 @@ pub struct Boot {
     /// first module and this firmware (`stamp`)
     pub image: Option<Vec<u8>>,
     pub stamp: String,
+    /// the permissions the user allowed its app (`ferrite_format::permissions`; its process
+    /// has those its module asks for only as far as these, `Program::grant`)
+    pub granted: u32,
 }
 
 impl Boot {
@@ -221,6 +241,7 @@ impl Boot {
         w.seq(&self.modules, |w, m| w.bytes(m));
         w.opt(self.image.as_deref(), Writer::bytes);
         w.str(&self.stamp);
+        w.u32(self.granted);
         w.0
     }
 
@@ -234,6 +255,7 @@ impl Boot {
             modules: r.seq(4, Reader::bytes)?,
             image: r.opt(Reader::bytes)?,
             stamp: r.str()?,
+            granted: r.u32()?,
         };
         r.done().then_some(b)
     }
@@ -267,7 +289,8 @@ pub enum Answer {
     OptU64(Option<u64>),
     OptStr(Option<String>),
     Strs(Vec<String>),
-    Package(Option<PackageInfo>),
+    /// (boxed: the answers stay small)
+    Package(Option<Box<PackageInfo>>),
     Done(Result<(), String>),
     OptBytes(Option<Vec<u8>>),
     Entries(Option<Vec<FileEntry>>),
@@ -382,6 +405,9 @@ fn package(w: &mut Writer, p: &PackageInfo) {
     w.bool(p.app);
     w.u16(p.window);
     w.u32(p.permissions);
+    w.seq(&p.reasons, |w, r| w.str(r));
+    w.u32(p.granted);
+    w.u32(p.asked);
     w.seq(&p.requires, |w, (id, v)| {
         w.str(id);
         w.u32(*v);
@@ -400,6 +426,9 @@ fn read_package(r: &mut Reader<'_>) -> Option<PackageInfo> {
         app: r.bool()?,
         window: r.u16()?,
         permissions: r.u32()?,
+        reasons: r.seq(2, Reader::str)?,
+        granted: r.u32()?,
+        asked: r.u32()?,
         requires: r.seq(8, |r| Some((r.str()?, r.u32()?)))?,
         system: r.bool()?,
         installed: r.bool()?,
@@ -457,6 +486,7 @@ impl Call {
             Call::Package(id) => (w.u8(9), w.str(id)).1,
             Call::Uninstall(id) => (w.u8(10), w.str(id)).1,
             Call::StopPackage(id) => (w.u8(11), w.str(id)).1,
+            Call::SetPermission(id, bit, on) => (w.u8(25), w.str(id), w.u32(*bit), w.bool(*on)).3,
             Call::WallOffset => w.u8(12),
             Call::Clipboard => w.u8(13),
             Call::SetClipboard(t) => (w.u8(14), w.str(t)).1,
@@ -542,6 +572,7 @@ impl Call {
             9 => Call::Package(r.str()?),
             10 => Call::Uninstall(r.str()?),
             11 => Call::StopPackage(r.str()?),
+            25 => Call::SetPermission(r.str()?, r.u32()?, r.bool()?),
             12 => Call::WallOffset,
             13 => Call::Clipboard,
             14 => Call::SetClipboard(r.str()?),
@@ -599,7 +630,7 @@ impl Answer {
             Answer::OptU64(v) => (w.u8(5), w.opt(*v, Writer::u64)).1,
             Answer::OptStr(v) => (w.u8(6), w.opt(v.as_deref(), Writer::str)).1,
             Answer::Strs(v) => (w.u8(7), w.seq(v, |w, s| w.str(s))).1,
-            Answer::Package(p) => (w.u8(8), w.opt(p.as_ref(), package)).1,
+            Answer::Package(p) => (w.u8(8), w.opt(p.as_deref(), package)).1,
             Answer::Done(d) => {
                 w.u8(9);
                 w.opt(d.as_ref().err().map(String::as_str), Writer::str);
@@ -623,7 +654,7 @@ impl Answer {
             5 => Answer::OptU64(r.opt(Reader::u64)?),
             6 => Answer::OptStr(r.opt(Reader::str)?),
             7 => Answer::Strs(r.seq(4, Reader::str)?),
-            8 => Answer::Package(r.opt(read_package)?),
+            8 => Answer::Package(r.opt(|r| read_package(r).map(Box::new))?),
             9 => Answer::Done(match r.opt(Reader::str)? {
                 Some(e) => Err(e),
                 None => Ok(()),
@@ -759,6 +790,7 @@ mod tests {
             Call::Package(s("com.b")),
             Call::Uninstall(s("com.c")),
             Call::StopPackage(s("com.d")),
+            Call::SetPermission(s("com.e"), 1 << 3, true),
             Call::WallOffset,
             Call::Clipboard,
             Call::SetClipboard(s("")),
@@ -820,19 +852,22 @@ mod tests {
             Answer::OptU64(Some(u64::MAX)),
             Answer::OptStr(Some(s("x"))),
             Answer::Strs(vec![s("a"), s("")]),
-            Answer::Package(Some(PackageInfo {
+            Answer::Package(Some(Box::new(PackageInfo {
                 id: s("com.a"),
                 label: s("A"),
                 version: 3,
                 app: true,
                 window: 1,
                 permissions: 6,
+                reasons: vec![s("to save"), s("ğ")],
+                granted: 2,
+                asked: 6,
                 requires: vec![(s("ferrite.framework"), 1)],
                 system: true,
                 installed: false,
                 size: 1234,
                 pids: vec![2, 5],
-            })),
+            }))),
             Answer::Package(None),
             Answer::Done(Ok(())),
             Answer::Done(Err(s("no"))),
@@ -905,6 +940,7 @@ mod tests {
             modules: vec![vec![1, 2, 3], vec![]],
             image: Some(vec![9; 10]),
             stamp: s("2026.12.03.9"),
+            granted: 5,
         };
         let e = b.encode();
         assert_eq!(Boot::decode(&e), Some(b));

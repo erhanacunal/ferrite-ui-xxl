@@ -1,7 +1,9 @@
 id = "com.example.shapes"
 version = 1
 label = "Shapes"
-permissions = ["storage"]
+
+[permissions]
+storage = "To show how an app asks for a permission (it saves nothing)"
 
 [requires]
 "com.example.geo" = 2

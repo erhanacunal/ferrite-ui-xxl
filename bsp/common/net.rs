@@ -22,7 +22,7 @@
 //! | `POST /api/counters?on=0\|1` | user code may read and program its core's performance counters (`userland::COUNTERS`) |
 //! | `POST /api/sleep` | standby, as the power key's (the WiFi off: the power key wakes the board) |
 //! | `GET /api/packages` | JSON: installed packages (id, bytes) and the image's |
-//! | `PUT /api/packages/<id>` | installs a module (`.frx`): read, linked with what it requires (as a run would), saved |
+//! | `PUT /api/packages/<id>[?grant=1]` | installs a module (`.frx`): read, linked with what it requires (as a run would), saved; `grant=1`: the permissions it asks for allowed (else the launcher asks the user) |
 //! | `DELETE /api/packages/<id>` | removes an installed one (`apps::uninstall`: its processes stopped; refused while another requires it) |
 //! | `POST /api/run?app=<id>` | starts it as a new process (the others keep running); JSON `{"pid": n, "log": position}` |
 //! | `POST /api/exec?name=<program>` | runs one of the image's user-mode programs (`userland`, the tablet's) as a new process; JSON `{"pid": n, "log": position}` |
@@ -1613,7 +1613,7 @@ async fn json(socket: &mut TcpSocket<'_>, body: &str) -> TcpResult<()> {
 const SEND_MAX: usize = 4096;
 
 const USAGE: &str = "GET /api/status | /api/packages | /api/log?from=N | /api/screen[?scale=N] | /api/pstore\n\
-PUT /api/packages/<id> (a .frx) | DELETE /api/packages/<id>\n\
+PUT /api/packages/<id>[?grant=1] (a .frx) | DELETE /api/packages/<id>\n\
 POST /api/run?app=<id> | /api/stop[?pid=N] | /api/boot?app=<id> | /api/restart[?fastboot=1]\n\
 POST /api/exec?name=<program> (a user-mode program of the image)\n\
 POST /api/send[?pid=N&what=N&arg=N] (the body: the text)\n\
@@ -1702,7 +1702,7 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
                 .and_then(|v| core::str::from_utf8(v).ok()?.parse::<usize>().ok());
             let expect =
                 header(head, b"expect").is_some_and(|v| v.eq_ignore_ascii_case(b"100-continue"));
-            install(socket, &id, length, expect, &early).await
+            install(socket, &id, length, expect, &early, query(q, "grant") == Some("1")).await
         }
         ("DELETE", _) if path.starts_with(PKG) => {
             let id = &path[PKG.len()..];
@@ -1928,14 +1928,17 @@ async fn serve(socket: &mut TcpSocket<'_>) -> TcpResult<()> {
     }
 }
 
-/// `PUT /api/packages/<id>`: the body read, checked (a module of package
-/// `id` that links with what it requires), saved.
+/// `PUT /api/packages/<id>[?grant=1]`: the body read, checked (a module of
+/// package `id` that links with what it requires), saved; with `grant=1`
+/// the permissions it asks for allowed (`fr run --host` showed them and
+/// their reasons; else the launcher asks the user at its first start).
 async fn install(
     socket: &mut TcpSocket<'_>,
     id: &str,
     length: Option<usize>,
     expect: bool,
     early: &[u8],
+    grant: bool,
 ) -> TcpResult<()> {
     if !apps::valid_id(id) {
         return text(socket, "400 Bad Request", "bad package id ([a-z0-9._-])\n").await;
@@ -1965,14 +1968,18 @@ async fn install(
             return Err(format!("the module is package {}, not {id}", m.str(m.name)));
         }
         let mods = apps::modules(id, Some((id, &body)))?;
-        apps::link(mods).map(|_| ())
+        apps::link(mods).map(|_| m)
     })();
-    if let Err(e) = checked {
-        return text(socket, "400 Bad Request", &format!("{e}\n")).await;
-    }
+    let m = match checked {
+        Ok(m) => m,
+        Err(e) => return text(socket, "400 Bad Request", &format!("{e}\n")).await,
+    };
     match storage::write(storage::PACKAGES, &apps::file_name(id), &body).await {
         Ok(()) => {
             say!("net: installed {id} ({length} bytes)");
+            if grant {
+                apps::grant_all(id, &m);
+            }
             if let Err(e) = apps::prepare_base() {
                 say!("net: the framework's base: {e}");
             }

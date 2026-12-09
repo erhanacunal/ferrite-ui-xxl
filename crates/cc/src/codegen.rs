@@ -256,6 +256,9 @@ pub struct Options<'a> {
     pub label: Option<&'a str>,
     /// `permissions` bits (an app's)
     pub permissions: u32,
+    /// why the app asks for each permission (for the user): one a bit set,
+    /// lowest first
+    pub reasons: &'a [String],
     /// an app's window (`ferrite_format::window`)
     pub window: u16,
     /// libraries the manifest names, with minimum versions; each must be
@@ -273,6 +276,7 @@ impl<'a> Options<'a> {
             require_entry,
             label: None,
             permissions: 0,
+            reasons: &[],
             window: 0,
             requires: &[],
         }
@@ -553,6 +557,15 @@ fn generate_in(
         .collect();
     let label = opts.label.map_or(NONE, |l| g.intern(l));
     let name = g.intern(opts.package);
+    if opts.reasons.len() != opts.permissions.count_ones() as usize
+        || opts.reasons.iter().any(|r| r.trim().is_empty())
+    {
+        return Err(Diag::new(
+            Pos::default(),
+            "every permission needs its reason: why the app asks for it",
+        ));
+    }
+    let reasons = opts.reasons.iter().map(|r| g.intern(r)).collect();
     let mut m = Module {
         name,
         package_version: opts.version,
@@ -568,6 +581,7 @@ fn generate_in(
         entry,
         label,
         permissions: opts.permissions,
+        reasons,
         window: opts.window,
         requires,
         resources: Vec::new(),

@@ -79,13 +79,17 @@ fn ok(r: Reply, what: &str) -> Result<Reply, String> {
     }
 }
 
-/// Uploads `mods` (dependencies first).
-pub fn install(host: &str, mods: &[Module]) -> Result<(), String> {
+/// Uploads `mods` (dependencies first). The permissions an app asks for
+/// are printed with their reasons and, with `grant`, allowed (the one who
+/// runs `fr` decides); else the board's launcher asks at its first start.
+pub fn install(host: &str, mods: &[Module], grant: bool) -> Result<(), String> {
     for m in mods {
         let id = m.str(m.name);
         let bytes = m.write();
+        let asks = m.permissions != 0;
+        let q = if asks && grant { "?grant=1" } else { "" };
         ok(
-            request(host, "PUT", &format!("/api/packages/{id}"), &bytes)?,
+            request(host, "PUT", &format!("/api/packages/{id}{q}"), &bytes)?,
             &format!("install {id}"),
         )?;
         println!(
@@ -93,6 +97,13 @@ pub fn install(host: &str, mods: &[Module]) -> Result<(), String> {
             m.package_version,
             bytes.len()
         );
+        let perms = ferrite_format::permissions::NAMES.iter().filter(|(_, b)| m.permissions & b != 0);
+        for ((name, _), &why) in perms.zip(&m.reasons) {
+            println!("  {name}: {}", m.str(why));
+        }
+        if asks {
+            println!("  {}", if grant { "allowed" } else { "the board asks the user at its first start" });
+        }
     }
     Ok(())
 }

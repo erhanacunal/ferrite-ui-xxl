@@ -117,6 +117,7 @@ pub(crate) enum Op {
     PackageUninstall,
     PackageClear,
     PackageStop,
+    PackagePermission,
     ClockSeconds,
     ClockFraction,
     SettingGet,
@@ -402,6 +403,7 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (PACKAGES, "UninstallPackage", Op::PackageUninstall, &[S], S),
     (PACKAGES, "ClearPackageData", Op::PackageClear, &[S], B),
     (PACKAGES, "StopPackage", Op::PackageStop, &[S], I),
+    (PACKAGES, "SetPackagePermission", Op::PackagePermission, &[S, S, B], B),
     ("Ferrite.Exception", "TraceOf", Op::ExceptionTrace, &[IS], S),
     ("Ferrite.Clock", "Seconds", Op::ClockSeconds, &[], I),
     ("Ferrite.Clock", "Fraction", Op::ClockFraction, &[], I),
@@ -522,7 +524,7 @@ pub fn permission(id: u32) -> u32 {
         Some((HTTP, _, Op::HttpBegin, ..)) => ferrite_format::permissions::INTERNET,
         Some((SYSTEM, ..)) => ferrite_format::permissions::APPS,
         Some((SETTINGS, _, Op::SettingSet, ..)) => ferrite_format::permissions::SETTINGS,
-        Some((PACKAGES, _, Op::PackageUninstall | Op::PackageClear | Op::PackageStop, ..)) => {
+        Some((PACKAGES, _, Op::PackageUninstall | Op::PackageClear | Op::PackageStop | Op::PackagePermission, ..)) => {
             ferrite_format::permissions::PACKAGES
         }
         _ => 0,
@@ -1381,6 +1383,16 @@ impl Vm {
                     _ => 0,
                 }
             }
+            // (nor allows itself anything)
+            Op::PackagePermission => {
+                let (id, name) = (self.text(a(0))?, self.text(a(1))?);
+                match (self.system, ferrite_format::permissions::by_name(&name)) {
+                    (Some(s), Some(bit)) if self.app_id().as_deref() != Some(id.as_str()) => {
+                        s.set_permission(&id, bit, a(2) != 0) as u32
+                    }
+                    _ => 0,
+                }
+            }
             Op::SystemStart => {
                 let id = self.text(a(0))?;
                 let pid = self.system.and_then(|s| s.start(&id));
@@ -1897,9 +1909,13 @@ impl Vm {
         use ferrite_format::{permissions, window};
         let one_line = |t: &str| t.replace(['\n', '\r'], " ");
         let yes = |b: bool| if b { "yes" } else { "no" };
-        let perms: Vec<&str> = (permissions::NAMES.iter())
-            .filter(|(_, b)| p.permissions & b != 0)
-            .map(|(n, _)| *n)
+        let names = |bits: u32| -> Vec<&str> {
+            (permissions::NAMES.iter()).filter(|(_, b)| bits & b != 0).map(|(n, _)| *n).collect()
+        };
+        let perms = names(p.permissions);
+        // (why it asks for each: one a line; NAMES lowest bit first, as the reasons)
+        let reasons: String = (perms.iter().zip(&p.reasons))
+            .map(|(n, r)| format!("reason.{n}={}\n", one_line(r)))
             .collect();
         let requires: Vec<String> = (p.requires.iter())
             .map(|(id, v)| format!("{id}@{v}"))
@@ -1913,14 +1929,16 @@ impl Vm {
             }
         }
         format!(
-            "id={}\nlabel={}\nversion={}\nkind={}\nwindow={}\npermissions={}\nrequires={}\n\
-             system={}\ninstalled={}\nsize={}\ndata={data}\nfiles={files}\npids={}\n",
+            "id={}\nlabel={}\nversion={}\nkind={}\nwindow={}\npermissions={}\ngranted={}\nasked={}\n{reasons}\
+             requires={}\nsystem={}\ninstalled={}\nsize={}\ndata={data}\nfiles={files}\npids={}\n",
             p.id,
             one_line(&p.label),
             p.version,
             if p.app { "app" } else { "library" },
             window::name(p.window).unwrap_or("app"),
             perms.join(","),
+            names(p.granted & p.permissions).join(","),
+            names(p.asked & p.permissions).join(","),
             requires.join(","),
             yes(p.system),
             yes(p.installed),

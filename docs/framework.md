@@ -220,8 +220,17 @@ size, its data's size and files, the pids it runs as; null: no such
 package), `GetInstalledPackages()`, `GetLaunchableApps()`. With the
 permission `packages`: `Uninstall(id)` (null, or why not: a system
 package, one another requires; an update goes back to the image's),
-`ClearData(id)`, `ForceStop(id)` (how many processes), never on the caller
-itself. Every process hears of a package installed or removed:
+`ClearData(id)`, `ForceStop(id)` (how many processes),
+`SetPermission(id, name, allowed)` (the user's choice: recorded, the app
+stopped; not a system image package's), never on the caller itself.
+`PackageInfo`'s `Permissions` come with their `Reasons` (the manifest's,
+for the user: `ReasonFor(name)`), `Granted` (`IsGranted(name)`) and
+`Asked`; `Unasked` those the user wasn't asked about.
+`PackageManager.StartApp(view, id)` (`apps` and `packages`: a launcher's
+way) asks for those first in a dialog over `view`'s window, each with
+its reason ("Allow", "Don't allow"; canceled: not started), then starts
+it. `Permission.Title(name)` says what one lets an app do ("Use the
+internet"). Every process hears of a package installed or removed:
 `Input.IsPackagesChanged(what)`, its id the text (the launcher lists its
 apps again).
 

@@ -352,6 +352,14 @@ pub trait System {
         let _ = id;
         0
     }
+    /// Allows or refuses package `id` permission `bit` (one of
+    /// `ferrite_format::permissions`, one it asks for; the user's choice:
+    /// a launcher's question, Settings), its processes stopped (a process
+    /// has what was allowed when it started): whether it was recorded.
+    fn set_permission(&self, id: &str, bit: u32, allowed: bool) -> bool {
+        let _ = (id, bit, allowed);
+        false
+    }
     /// The wall clock (`Ferrite.Clock`): what to add to [`Vm::now`] for
     /// µs since 2000-01-01 00:00 UTC. 0: the clock starts at 2000.
     fn wall_offset_us(&self) -> i64 {

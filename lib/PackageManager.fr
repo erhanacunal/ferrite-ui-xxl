@@ -10,8 +10,15 @@ public class PackageInfo {
     public bool IsApp;
     // its window: "app", "statusbar", "launcher"
     public string Window;
-    // the permissions it asks for ("internet", "settings", ...)
+    // the permissions it asks for ("internet", "settings", ...), and why
+    // (its manifest's reasons, for the user: Reasons[i] is Permissions[i]'s)
     public string[] Permissions;
+    public string[] Reasons;
+    // of those, the ones the user allowed (a process of it has them), and
+    // the ones the user was asked about, allowed or not (the system
+    // image's are allowed without a question)
+    public string[] Granted;
+    public string[] Asked;
     // the packages it requires, "id@version"
     public string[] Requires;
     // in the system image; installed (both: an update of the image's)
@@ -46,6 +53,8 @@ public class PackageInfo {
             if (key == "kind") { IsApp = value == "app"; }
             if (key == "window") { Window = value; }
             if (key == "permissions") { Permissions = List(value); }
+            if (key == "granted") { Granted = List(value); }
+            if (key == "asked") { Asked = List(value); }
             if (key == "requires") { Requires = List(value); }
             if (key == "system") { IsSystem = value == "yes"; }
             if (key == "installed") { IsInstalled = value == "yes"; }
@@ -59,6 +68,19 @@ public class PackageInfo {
             }
         }
         if (Permissions == null) { Permissions = new string[0]; }
+        if (Granted == null) { Granted = new string[0]; }
+        if (Asked == null) { Asked = new string[0]; }
+        // (`reason.<permission>=` lines)
+        Reasons = new string[Permissions.Length];
+        foreach (string line in text.Split('\n')) {
+            for (int i = 0; i < Permissions.Length; i++) {
+                string key = "reason." + Permissions[i] + "=";
+                if (line.StartsWith(key)) { Reasons[i] = line.Substring(key.Length, line.Length - key.Length); }
+            }
+        }
+        for (int i = 0; i < Reasons.Length; i++) {
+            if (Reasons[i] == null) { Reasons[i] = ""; }
+        }
         if (Requires == null) { Requires = new string[0]; }
         if (Pids == null) { Pids = new int[0]; }
     }
@@ -77,8 +99,44 @@ public class PackageInfo {
     }
 
     public bool HasPermission(string name) {
-        foreach (string p in Permissions) {
-            if (p == name) { return true; }
+        return In(Permissions, name);
+    }
+
+    // the user allowed it permission `name`
+    public bool IsGranted(string name) {
+        return In(Granted, name);
+    }
+
+    // why it asks for permission `name` (null: it doesn't)
+    public string ReasonFor(string name) {
+        for (int i = 0; i < Permissions.Length; i++) {
+            if (Permissions[i] == name) { return Reasons[i]; }
+        }
+        return null;
+    }
+
+    // the permissions it asks for that the user wasn't asked about yet
+    public string[] Unasked {
+        get {
+            int n = 0;
+            foreach (string p in Permissions) {
+                if (!In(Asked, p)) { n++; }
+            }
+            string[] out = new string[n];
+            n = 0;
+            foreach (string p in Permissions) {
+                if (!In(Asked, p)) {
+                    out[n] = p;
+                    n++;
+                }
+            }
+            return out;
+        }
+    }
+
+    static bool In(string[] list, string name) {
+        foreach (string x in list) {
+            if (x == name) { return true; }
         }
         return false;
     }
@@ -105,6 +163,7 @@ public class PackageManager {
     static extern string UninstallPackage(string id);
     static extern bool ClearPackageData(string id);
     static extern int StopPackage(string id);
+    static extern bool SetPackagePermission(string id, string name, bool allowed);
 
     // the package ids, the system image's first
     public static string[] GetPackageIds() {
@@ -171,5 +230,65 @@ public class PackageManager {
     public static int ForceStop(string id) {
         if (id == null) { throw new ArgumentNullException("id"); }
         return StopPackage(id);
+    }
+
+    // the user allows (`allowed`) or refuses package `id` permission
+    // `name`, one it asks for (not one of a system image's package: those
+    // are the system's); its processes are stopped (a process has what
+    // was allowed when it started). Whether it was recorded. Needs the
+    // permission `packages`; an app can't do it to itself.
+    public static bool SetPermission(string id, string name, bool allowed) {
+        if (id == null) { throw new ArgumentNullException("id"); }
+        if (name == null) { throw new ArgumentNullException("name"); }
+        return SetPackagePermission(id, name, allowed);
+    }
+
+    // Starts app `id` (System.Start), first asking the user, in a dialog
+    // over `view`'s window, for the permissions it asks for that they
+    // weren't asked about: each with the app's reason, "Allow" or "Don't
+    // allow" (canceled: it doesn't start). A launcher's way to start an
+    // app; needs the permissions `apps` and `packages`.
+    public static void StartApp(View view, string id) {
+        PackageInfo p = GetPackageInfo(id);
+        string[] ask = p == null ? new string[0] : p.Unasked;
+        if (ask.Length == 0) {
+            System.Start(id);
+            return;
+        }
+        Column list = new Column(crossAxis: CrossAxis.Stretch, spacing: 14);
+        foreach (string name in ask) {
+            list.Add(new Column(crossAxis: CrossAxis.Stretch, spacing: 2, children: new View[] {
+                new TextView(Permission.Title(name), size: 22, color: 0xffeceff1),
+                new TextView(p.ReasonFor(name), size: 19, color: 0xffb0bec5)
+            }));
+        }
+        Dialog d = new Dialog(view, $"Allow {p.Label} to:", content: list, icon: DialogIcon.Question);
+        d.SetNegativeButton("Don't allow", x => {
+            foreach (string name in ask) { SetPermission(id, name, false); }
+            System.Start(id);
+        });
+        d.SetPositiveButton("Allow", x => {
+            foreach (string name in ask) { SetPermission(id, name, true); }
+            System.Start(id);
+        });
+        d.Show();
+    }
+}
+
+// What a permission lets an app do, for the user (a package's manifest
+// says why it asks: PackageInfo.ReasonFor).
+public class Permission {
+    // its title: "internet" → "Use the internet"
+    public static string Title(string name) {
+        if (name == "internet") { return "Use the internet"; }
+        if (name == "storage") { return "Read and change files in the shared storage"; }
+        if (name == "location") { return "Know your location"; }
+        if (name == "audio") { return "Use the sound"; }
+        if (name == "settings") { return "Change the device's settings"; }
+        if (name == "packages") { return "Manage the apps: stop, remove, allow"; }
+        if (name == "windows") { return "Show a window of the system's"; }
+        if (name == "apps") { return "List and start the apps"; }
+        if (name == "all_files") { return "Read and change every app's files"; }
+        return name;
     }
 }

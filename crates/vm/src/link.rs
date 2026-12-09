@@ -40,7 +40,8 @@ pub enum LoadError {
     },
     /// a class imported from a package the module doesn't require
     NotRequired(String),
-    /// unknown permission bits, or permissions on a library
+    /// unknown permission bits, permissions on a library, or one without
+    /// its reason
     BadPermissions,
     /// an unknown window, one on a library, or one that isn't an app's
     /// without the permission `windows`
@@ -436,6 +437,13 @@ impl Program {
         &self.methods[mi as usize]
     }
 
+    /// The app's permissions only as far as `granted` (`permissions`
+    /// bits: what the user allowed; the host's to know): what its process
+    /// may do.
+    pub fn grant(&mut self, granted: u32) {
+        self.permissions &= granted;
+    }
+
     /// Load one module (its imports must already be loaded). On error the
     /// program is left as it was.
     pub fn load(&mut self, module: Module, natives: &mut impl Natives) -> Result<(), LoadError> {
@@ -566,7 +574,10 @@ impl Program {
         if self.packages.iter().any(|p| p.id == id) {
             return Err(LoadError::DuplicatePackage(id.to_string()));
         }
-        if m.permissions & !permissions::ALL != 0 || m.entry == NONE && m.permissions != 0 {
+        // (each with why it asks: a string, not empty; the user is shown it)
+        let reasons_ok = m.reasons.len() == m.permissions.count_ones() as usize
+            && (m.reasons.iter()).all(|&r| m.strings.get(r as usize).is_some_and(|s| !s.trim().is_empty()));
+        if m.permissions & !permissions::ALL != 0 || m.entry == NONE && m.permissions != 0 || !reasons_ok {
             return Err(LoadError::BadPermissions);
         }
         if window::name(m.window).is_none()

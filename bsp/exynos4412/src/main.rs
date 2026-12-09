@@ -142,6 +142,7 @@ fn main(_args: BootArgs) -> ! {
     let stored = storage::init();
     if stored {
         settings::load();
+        apps::load_grants();
     }
     Gic::new().init();
     sampler::init();
@@ -279,6 +280,10 @@ impl ferrite_vm::System for BoardSystem {
 
     fn stop(&self, id: &str) -> u32 {
         apps::stop(id)
+    }
+
+    fn set_permission(&self, id: &str, bit: u32, allowed: bool) -> bool {
+        apps::set_permission(id, bit, allowed)
     }
 
     fn clipboard(&self) -> Option<String> {

@@ -112,6 +112,7 @@ pub fn build_package(dir: &Path, libs: Option<&Libraries>) -> Result<(Module, Ma
     let opts = Options {
         label: man.label.as_deref(),
         permissions: man.permissions,
+        reasons: &man.reasons,
         window: man.window,
         requires: &man.requires,
         ..Options::new(&man.id, man.version, !man.library)

@@ -913,6 +913,57 @@ fn apps() {
     g.finish();
 }
 
+/// The permissions an installed app asks for (Files, installed here): asked with their
+/// reasons at its first start from the launcher (it starts only then, with what was
+/// allowed), not again; in Settings' info a switch each, one turned off stopping it.
+#[test]
+fn permissions() {
+    let packages = Dirs::examples(&["statusbar", "launcher", "files", "settings"])
+        .unwrap()
+        .installed(&["ferrite.files"]);
+    let mut s = Sim::new(Box::new(packages));
+    let mut g = Golden::new_in("permissions");
+    s.boot(&[]).unwrap();
+    s.settle(SECOND);
+    s.tap(tile(0).0, tile(0).1);
+    s.run_for(SECOND);
+    g.step(&s, "1-asked", &[]);
+    assert!(s.pid("ferrite.files").is_none(), "{:?}", s.log);
+    s.tap(ALLOW.0, ALLOW.1);
+    s.settle(2 * SECOND);
+    g.step(&s, "2-allowed", &[]);
+    assert!(s.pid("ferrite.files").is_some(), "{:?}", s.log);
+    // not asked again
+    s.home();
+    s.settle(SECOND);
+    s.tap(tile(0).0, tile(0).1);
+    s.settle(SECOND);
+    g.step(&s, "3-again", &[]);
+    // Settings, Apps, Files' info: its permissions
+    s.home();
+    s.settle(SECOND);
+    s.tap(tile(1).0, tile(1).1);
+    s.settle(2 * SECOND);
+    s.tap(220, 572);
+    s.run_for(SECOND);
+    s.tap(600, 219);
+    s.run_for(SECOND);
+    s.drag((900, 700), (900, 300), 10);
+    s.run_for(3 * SECOND);
+    g.step(&s, "4-info", &[SETTINGS]);
+    // every app's files refused: it stops
+    s.tap(ALL_FILES_SWITCH.0, ALL_FILES_SWITCH.1);
+    s.run_for(SECOND);
+    g.step(&s, "5-refused", &[SETTINGS]);
+    assert!(s.pid("ferrite.files").is_none(), "{:?}", s.log);
+    g.finish();
+}
+
+/// The permission dialog's Allow (`PackageManager.StartApp`), Settings' switch of Files'
+/// `all_files` (its info scrolled to the end).
+const ALLOW: (i32, i32) = (846, 540);
+const ALL_FILES_SWITCH: (i32, i32) = (1183, 622);
+
 /// `SharedMemory` between two of the sim's processes (`examples/ping`, `echo`): the round
 /// trips, a megabyte of ints summed by the echo where it is, the same region given only to
 /// read.

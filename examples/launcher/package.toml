@@ -1,5 +1,9 @@
 id = "ferrite.launcher"
 version = 1
 label = "Launcher"
-permissions = ["windows", "apps"]
 window = "launcher"
+
+[permissions]
+windows = "To be the home screen, under the apps"
+apps = "To list the apps and start the one you tap"
+packages = "To ask you for the permissions an app wants, the first time you open it"

@@ -1,4 +1,8 @@
 id = "ferrite.settings"
 version = 1
 label = "Settings"
-permissions = ["apps", "settings", "packages"]
+
+[permissions]
+apps = "To open an app from its info"
+settings = "To change the device's settings"
+packages = "To show the apps, stop, uninstall them and change their permissions"

@@ -5,8 +5,8 @@
 //! fr build <package> [-o out.frx] [-L DIR]...       compile an app or a library
 //! fr run   <package> | <app.frx> [-L DIR]...        build if needed, load, run Main()
 //! fr dis   <package> | <module.frx> [-L DIR]...     disassemble (`fr dis --framework`)
-//! fr install <package> --host H [-L DIR]...         upload it and what it requires to a board
-//! fr run   <package> --host H [-L DIR]...           install, run on the board, print its output
+//! fr install <package> --host H [-L DIR] [--ask]    upload it and what it requires to a board
+//! fr run   <package> --host H [-L DIR] [--ask]      install, run on the board, print its output
 //! fr stop [<pid>] --host H | fr ps --host H | fr boot [<id>] --host H | fr packages --host H
 //! fr send <text> [--pid N] [--what N] [--arg N] --host H    a message to a process's looper
 //! fr front <pid> [--anim slide|fade|scale|none] --host H   that app's window in front
@@ -16,7 +16,10 @@
 //! ```
 //!
 //! `--host` (or `FERRITE_HOST`) is a board running the firmware with WiFi
-//! (`name` or `address[:port]`; see `board.rs`).
+//! (`name` or `address[:port]`; see `board.rs`). `install` and `run --host`
+//! print the permissions an app asks for, each with its reason, and allow
+//! them (you are its user); with `--ask` they are left to the board, whose
+//! launcher asks at the app's first start.
 //!
 //! A package is a directory (or its `package.toml`): the manifest and every
 //! `.fr` below it (docs/language.md "Packages"). Loose `.fr` files also work:
@@ -70,6 +73,8 @@ struct Args {
     package: Option<String>,
     framework: bool,
     prof: bool,
+    /// `install` / `run --host`: the permissions left to the board to ask
+    ask: bool,
     host: Option<String>,
     /// `send`'s `--pid`, `--what`, `--arg` as `key=value`
     msg: Vec<String>,
@@ -99,6 +104,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         package: None,
         framework: false,
         prof: false,
+        ask: false,
         host: std::env::var("FERRITE_HOST").ok().filter(|h| !h.is_empty()),
         msg: vec![],
         screen: None,
@@ -116,6 +122,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--package" => a.package = Some(it.next().ok_or("--package needs an id")?.clone()),
             "--framework" => a.framework = true,
             "--prof" => a.prof = true,
+            "--ask" => a.ask = true,
             "--screen" => a.screen = Some(it.next().ok_or("--screen needs a file")?.into()),
             "--data" => a.data = Some(it.next().ok_or("--data needs a directory")?.into()),
             "--host" => a.host = Some(it.next().ok_or("--host needs a board")?.clone()),
@@ -220,7 +227,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let m = module(&a, &libs)?.0;
             let mut mods = libs.closure(&requires_ids(&m))?;
             mods.push(m);
-            board::install(&host()?, &mods)
+            board::install(&host()?, &mods, !a.ask)
         }
         "run" if a.host.is_some() => {
             let m = module(&a, &libs)?.0;
@@ -231,7 +238,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let mut mods = libs.closure(&requires_ids(&m))?;
             mods.push(m);
             let h = host()?;
-            board::install(&h, &mods)?;
+            board::install(&h, &mods, !a.ask)?;
             board::run(&h, &id)
         }
         "sim" => sim(&a),

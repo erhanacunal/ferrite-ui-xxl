@@ -41,6 +41,8 @@ pub fn permit(call: Call, app: &str, permissions: u32) -> Result<Call, Answer> {
             return Err(Answer::Done(Err(String::from("not permitted"))));
         }
         Call::StopPackage(id) if !may(PACKAGES) || !other(&id) => return Err(Answer::U32(0)),
+        // (an app never allows itself anything)
+        Call::SetPermission(id, ..) if !may(PACKAGES) || !other(&id) => return Err(Answer::Bool(false)),
         Call::HttpStart(..) if !may(INTERNET) => return Err(Answer::Bool(false)),
         // (a negative `what` is the system's: a key, a touch, a notice)
         Call::Send(_, what, ..) if what < 0 => return Err(Answer::Bool(false)),
@@ -215,7 +217,7 @@ impl System for Client {
     }
     fn package(&self, id: &str) -> Option<PackageInfo> {
         match self.ask(Call::Package(id.into())) {
-            Some(Answer::Package(p)) => p,
+            Some(Answer::Package(p)) => p.map(|p| *p),
             _ => None,
         }
     }
@@ -227,6 +229,9 @@ impl System for Client {
     }
     fn stop(&self, id: &str) -> u32 {
         self.u32(Call::StopPackage(id.into()))
+    }
+    fn set_permission(&self, id: &str, bit: u32, allowed: bool) -> bool {
+        self.bool(Call::SetPermission(id.into(), bit, allowed))
     }
     fn wall_offset_us(&self) -> i64 {
         match self.ask(Call::WallOffset) {
@@ -381,9 +386,10 @@ pub fn serve_call(system: &dyn System, files: Option<&dyn Files>, pid: u32, call
         Call::Info(k) => Answer::OptStr(system.info(&k)),
         Call::SetSetting(k, v) => Answer::Bool(system.set_setting(&k, &v)),
         Call::Packages => Answer::Strs(system.packages()),
-        Call::Package(id) => Answer::Package(system.package(&id)),
+        Call::Package(id) => Answer::Package(system.package(&id).map(alloc::boxed::Box::new)),
         Call::Uninstall(id) => Answer::Done(system.uninstall(&id)),
         Call::StopPackage(id) => Answer::U32(system.stop(&id)),
+        Call::SetPermission(id, bit, on) => Answer::Bool(system.set_permission(&id, bit, on)),
         Call::WallOffset => Answer::I64(system.wall_offset_us()),
         Call::Clipboard => Answer::OptStr(system.clipboard()),
         Call::SetClipboard(t) => Answer::Bool(system.set_clipboard(&t)),
@@ -450,6 +456,7 @@ mod tests {
             Call::SetSetting(s("brightness"), s("10")),
             Call::Uninstall(s("com.b")),
             Call::StopPackage(s("com.b")),
+            Call::SetPermission(s("com.b"), 1, true),
             Call::HttpStart(1, Default::default()),
         ] {
             assert!(none(c.clone()).is_err(), "{c:?}");
@@ -465,6 +472,7 @@ mod tests {
         // not itself
         assert!(all(Call::Uninstall(s("com.a"))).is_err());
         assert!(all(Call::StopPackage(s("com.a"))).is_err());
+        assert!(all(Call::SetPermission(s("com.a"), 1, true)).is_err());
         // the system's alone
         assert!(all(Call::Ended(s("ok"), 0)).is_err());
         assert!(all(Call::Libraries(Vec::new())).is_err());

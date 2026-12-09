@@ -22,6 +22,8 @@
 //! magic "FRX\0"  version u16  flags u16 (bits 0-3: an app's window, `window`)
 //! name u32 (string: package id)  package version u32  entry u32 (own class or NONE)
 //! label u32 (string or NONE)  permissions u32
+//! reasons:        (version 15) a string u32 for each permission bit set,
+//!                 lowest first: why the app asks for it (for the user)
 //! requires:       count u16, each: package id u32, minimum version u32
 //! strings:        count u32, each: len u16 + UTF-8 bytes
 //! import classes: count u32, each: full name u32
@@ -62,14 +64,17 @@
 //! a primitive type).
 //!
 //! A module is written as version 10 unless a class has consts (11) or it
-//! has generics (13; 12 had no `types`) or its methods' lines (14): the
-//! ones written before them read it as they did.
+//! has generics (13; 12 had no `types`) or its methods' lines (14) or its
+//! permissions' reasons (15): the ones written before them read it as they
+//! did.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const MAGIC: [u8; 4] = *b"FRX\0";
-pub const VERSION: u16 = 14;
+pub const VERSION: u16 = 15;
+/// The version written for a module without its permissions' reasons.
+pub const VERSION_NO_REASONS: u16 = 14;
 /// The version written for a module without its methods' lines.
 pub const VERSION_NO_LINES: u16 = 13;
 /// The version written for a module without generics.
@@ -640,6 +645,10 @@ pub struct Module {
     pub label: u32,
     /// `permissions` bits an app asks for (a library: 0)
     pub permissions: u32,
+    /// why it asks for each (a string), one per bit set, lowest first
+    /// (version 15; an older module: none, and the loader refuses its
+    /// permissions)
+    pub reasons: Vec<u32>,
     /// an app's [`window`] (a library: 0)
     pub window: u16,
     /// packages it imports from (or declared it needs), with minimum versions
@@ -715,15 +724,17 @@ impl Module {
     pub fn write(&self) -> Vec<u8> {
         let mut w = Vec::new();
         w.extend_from_slice(&MAGIC);
-        let lines = self.methods.iter().any(|m| m.source != NONE || !m.lines.is_empty());
+        let reasons = !self.reasons.is_empty();
+        let lines = reasons || self.methods.iter().any(|m| m.source != NONE || !m.lines.is_empty());
         let generics = lines || self.has_generics();
         let consts = generics || self.classes.iter().any(|c| !c.consts.is_empty());
         put16(
             &mut w,
-            match (lines, generics, consts) {
-                (true, _, _) => VERSION,
-                (false, true, _) => VERSION_NO_LINES,
-                (false, false, true) => VERSION_NO_GENERICS,
+            match (reasons, lines, generics, consts) {
+                (true, ..) => VERSION,
+                (false, true, ..) => VERSION_NO_REASONS,
+                (false, false, true, _) => VERSION_NO_LINES,
+                (false, false, false, true) => VERSION_NO_GENERICS,
                 _ => VERSION_NO_CONSTS,
             },
         );
@@ -733,6 +744,12 @@ impl Module {
         put32(&mut w, self.entry);
         put32(&mut w, self.label);
         put32(&mut w, self.permissions);
+        if reasons {
+            // (one a bit: the loader checks their count)
+            for &r in &self.reasons {
+                put32(&mut w, r);
+            }
+        }
         put16(&mut w, self.requires.len() as u16);
         for r in &self.requires {
             put32(&mut w, r.name);
@@ -881,6 +898,11 @@ impl Module {
             permissions: r.u32()?,
             ..Module::default()
         };
+        if version > VERSION_NO_REASONS {
+            for _ in 0..m.permissions.count_ones() {
+                m.reasons.push(r.u32()?);
+            }
+        }
         for _ in 0..r.u16()? {
             m.requires.push(Require {
                 name: r.u32()?,
@@ -1228,6 +1250,7 @@ mod tests {
             entry: 0,
             label: 3,
             permissions: permissions::INTERNET | permissions::AUDIO,
+            reasons: vec![],
             window: window::STATUS_BAR,
             requires: vec![Require {
                 name: 3,
@@ -1288,8 +1311,14 @@ mod tests {
         assert_eq!(l.methods[0].line_at(5_000), Some(7));
         assert_eq!(lines::at(&[0x80], 0), None);
         let bytes = l.write();
-        assert_eq!(bytes[4..6], VERSION.to_le_bytes());
+        assert_eq!(bytes[4..6], VERSION_NO_REASONS.to_le_bytes());
         assert_eq!(Module::read(&bytes), Ok(l.clone()));
+        // the permissions' reasons: version 15
+        let mut why = l.clone();
+        why.reasons = vec![0, 2];
+        let bytes = why.write();
+        assert_eq!(bytes[4..6], VERSION.to_le_bytes());
+        assert_eq!(Module::read(&bytes), Ok(why.clone()));
         assert_eq!(g.class_name(2), "App.Program");
         assert_eq!(g.method_ref(2), Some(MemberRef { class: 1, name: 1 }));
         // no consts: version 10, as a firmware before them reads it

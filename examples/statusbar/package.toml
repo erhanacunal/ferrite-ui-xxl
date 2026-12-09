@@ -1,5 +1,8 @@
 id = "ferrite.statusbar"
 version = 1
 label = "Status bar"
-permissions = ["windows", "apps"]
 window = "statusbar"
+
+[permissions]
+windows = "To be the strip along the top of the screen"
+apps = "To open the recent apps and go home from its buttons"

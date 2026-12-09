@@ -1,4 +1,6 @@
 id = "com.example.async"
 version = 1
 label = "Async"
-permissions = ["internet"]
+
+[permissions]
+internet = "To show an await on a real HTTP request"

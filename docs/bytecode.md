@@ -5,8 +5,9 @@ it, the VM reads it. This page explains; the code is the reference.
 
 ## Module (`.frx`)
 
-Little-endian. Header `FRX\0`, version (14; 13 is still read, without
-the methods' lines, and written for a module that has none; 12 without
+Little-endian. Header `FRX\0`, version (15; 14 is still read, without
+the permissions' reasons, and written for a module that has none; 13
+without the methods' lines, and written for a module that has none; 12 without
 run-time types; 11 too, without generics, and written for a module that
 has none; 10 without consts,
 written for a module that has neither, so a firmware before them reads
@@ -15,8 +16,10 @@ window, `window::NAMES`: 0 an app's, 1 the status bar; the others 0),
 package id (string),
 package version, entry class (an own class, `Program`, or `NONE` =
 0xFFFFFFFF for a library), label (string or `NONE`), permission bits
-(`permissions::NAMES`; a library: 0), requires (count u16, each a package
-id string + minimum version). Then the tables:
+(`permissions::NAMES`; a library: 0), (version 15) the reasons: a string
+for each permission bit set, lowest first (why the app asks: the user is
+shown it; the loader refuses a permission without one, or an empty one),
+requires (count u16, each a package id string + minimum version). Then the tables:
 
 - **strings:** names and string literals. Length u16 + UTF-8.
 - **import classes:** full names of classes defined by modules loaded before.

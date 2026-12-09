@@ -239,7 +239,7 @@ fn main() -> i32 {
     let t0 = ferrite_sys::time_us();
     let boot = boot();
     let mut rt = Runtime::default();
-    let (prog, boot, t0, how) = if boot.app.is_empty() {
+    let (mut prog, boot, t0, how) = if boot.app.is_empty() {
         let (prog, boot, t0) = zygote(boot, &mut rt);
         (prog, boot, t0, "a copy of the zygote")
     } else {
@@ -255,6 +255,8 @@ fn main() -> i32 {
         };
         (prog, boot, t0, if had_image { "the base read from its image" } else { "the base linked here" })
     };
+    // (what the user allowed its app: the kernel checks its calls by the same)
+    prog.grant(boot.granted);
     rt.natives.set_program(&prog);
     if let Some(s) = rt.natives.summary() {
         println!("{}: natives {s}", boot.app);
