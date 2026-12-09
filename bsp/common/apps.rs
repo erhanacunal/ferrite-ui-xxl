@@ -78,6 +78,10 @@ fn find(id: &str, extra: Option<(&str, &[u8])>, image: bool) -> Result<Module, S
     {
         match (read(&b), &bundled) {
             (Err(e), Some(_)) => crate::out::say!("{e}: the image's instead"),
+            // (installed before the permissions had reasons: the loader refuses it)
+            (Ok(m), Some(_)) if m.reasons.len() != m.permissions.count_ones() as usize => {
+                crate::out::say!("{id}: installed without its permissions' reasons: the image's instead");
+            }
             (r, _) => return r,
         }
     }
@@ -354,9 +358,17 @@ fn imports_found(mods: &[Module]) -> bool {
     use ferrite_format::module::NONE;
     // a class's name: its module and its index there
     let mut classes: BTreeMap<&str, (usize, u32)> = BTreeMap::new();
-    // module `m`'s local class `c` (its own, then its imports) where it is defined
-    let resolve = |classes: &BTreeMap<&str, (usize, u32)>, m: usize, c: u32| {
-        let own = mods[m].classes.len() as u32;
+    // module `m`'s local class `c` (its own, then its imports, then its
+    // instantiations: `List<int>` is `List`'s) where it is defined
+    let resolve = |classes: &BTreeMap<&str, (usize, u32)>, m: usize, mut c: u32| {
+        let (own, imports) = (mods[m].classes.len() as u32, mods[m].import_classes.len() as u32);
+        // (an instantiation names a class before it)
+        for _ in 0..8 {
+            if c < own + imports {
+                break;
+            }
+            c = mods[m].insts.get((c - own - imports) as usize)?.class;
+        }
         if c < own {
             return Some((m, c));
         }

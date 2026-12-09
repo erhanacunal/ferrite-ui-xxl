@@ -2829,6 +2829,13 @@ phone follows once the tablet runs it (step 9).
   / `fr run --host` print them with their reasons and allow them
   (`--ask`: the launcher asks). The sim the same (`SystemView::decided`).
   Lang test `loader_checks_packages`, golden `permissions`.
+  On the boards: an installed package from before the reasons (the
+  loader refuses it) gives way to the image's (`apps::find`); and
+  `apps::imports_found` resolves a generic class's instantiations (it
+  said no to every module set since the framework had generics, so an
+  older installed framework was never set aside for the image's: the
+  new launcher failed on it, `MissingMethod`). Tablet: Shapes installed
+  with `--ask`, the launcher asked, Allow: started, not asked again.
 - 2026-12-09: several compile errors a run, and warnings (language.md's
   "Not yet"; language.md, "Errors and warnings"). The parser notes an
   error and goes on at the next statement or member (`Parser::failed`,
