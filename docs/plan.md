@@ -2890,6 +2890,19 @@ phone follows once the tablet runs it (step 9).
   others' bar window and sizes blessed again. Phone (RAM boot): the
   narrow panel, Sound and Battery % switched and back, the gear; the
   Wi-Fi tile not tried on a board (off ends the HTTP API).
+- 2026-12-10: the power menu (the user's ask: Android's global actions).
+  The power key held half a second, the screen on (both boards'
+  `buttons.rs`, `MENU_US`): `display::power_menu` sends the status bar
+  `Input.PowerMenu` (-13) and the press doesn't sleep the screen; the bar
+  shows its whole window, Power off and Restart, which ask the system
+  (`PowerManager`, the permission `power`, bit 10; `msg::Call::Power`,
+  `System::power`; the board's `buttons::ask`: CPU0's task does it
+  300 ms later, the settings saved). Power with a volume key held 2 s is
+  as before (a restart, fastboot / download); with no status bar the
+  power key alone still turns it off at 2 s, and with the menu up at 8 s.
+  The sim keeps what was asked (`Sim::power_asked`), `fr sim`'s F4 the
+  key. Golden test `power_menu`. Phone (RAM boot): the menu by the
+  key's message, closed by a tap, Restart restarted it.
 - 2026-12-06: past an end a `Scroller` bounces instead of stretching
   (the user: the stretch looked bad): the content goes on along the axis
   by its `TranslationY` / `TranslationX`, UIScrollView's rubber band

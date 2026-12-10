@@ -470,6 +470,12 @@ pub trait System {
         let _ = (pid, rows);
         false
     }
+    /// The device off (`off`) or restarted, asked by process `pid` (the permission `power`):
+    /// whether it will be (a host without a device: no).
+    fn power(&self, pid: u32, off: bool) -> bool {
+        let _ = (pid, off);
+        false
+    }
     /// Binder's (`ferrite_abi::binder::Call`) for process `pid`: a host with a registry
     /// answers; without one there are no services and nothing to call.
     fn binder(&self, pid: u32, call: ferrite_abi::binder::Call) -> ferrite_abi::msg::Answer {

@@ -267,6 +267,13 @@ Wi-Fi, the sound (muted, and back to where it was), Stay awake and the
 battery's percentage, the gear to Settings; golden test
 `quick_settings`.
 
+The power (`PowerManager`, Android's, the permission `power`):
+`PowerOff()`, `Restart()` (true: it will be, the settings saved first; a
+host without a device: false). The power key held half a second (the
+screen on) sends the status bar `Input.PowerMenu`: its power menu over
+the whole screen (Android's global actions: Power off, Restart; a tap
+beside them or back closes it). Golden test `power_menu`; `fr sim`'s F4.
+
 The device's settings (`Settings`, the permission `settings` to change
 one): `Brightness`, `Volume`, `StayAwake`, `ScreenTimeout`,
 `BatteryPercent`, `Dns`, `Gpu`, `WifiEnabled`. The WiFi (`Wifi`, Android's

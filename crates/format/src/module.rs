@@ -132,9 +132,12 @@ pub mod permissions {
     /// post notifications (`Ferrite.Notifications`; Android's POST_NOTIFICATIONS): without it
     /// an app's are not shown
     pub const NOTIFICATIONS: u32 = 1 << 9;
+    /// turn the device off or restart it (`Ferrite.PowerManager`; Android's REBOOT): the
+    /// status bar's power menu
+    pub const POWER: u32 = 1 << 10;
 
     /// Manifest names, by bit.
-    pub const NAMES: [(&str, u32); 10] = [
+    pub const NAMES: [(&str, u32); 11] = [
         ("internet", INTERNET),
         ("storage", STORAGE),
         ("location", LOCATION),
@@ -145,6 +148,7 @@ pub mod permissions {
         ("apps", APPS),
         ("all_files", ALL_FILES),
         ("notifications", NOTIFICATIONS),
+        ("power", POWER),
     ];
     pub const ALL: u32 = (1 << NAMES.len()) - 1;
 

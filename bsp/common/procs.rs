@@ -143,6 +143,8 @@ pub const NOTIFICATIONS_CHANGED: i32 = -10;
 pub const NOTIFICATION_OPENED: i32 = -11;
 /// `Ferrite.Input.CollapsePanels`: to the status bar, its panel to close.
 pub const COLLAPSE_PANELS: i32 = -12;
+/// To the status bar: the power key held, its power menu to show.
+pub const POWER_MENU: i32 = -13;
 
 /// Message `what` (`arg`, `text`) to every running process (Android's
 /// broadcasts).

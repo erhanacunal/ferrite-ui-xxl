@@ -130,6 +130,7 @@ pub(crate) enum Op {
     NotifyOpen,
     NotifyDismiss,
     BarExpand,
+    PowerAsk,
     FileRead,
     FileWrite,
     FileDelete,
@@ -424,6 +425,7 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (NOTIFICATIONS, "OpenOf", Op::NotifyOpen, &[S, I], B),
     (NOTIFICATIONS, "DismissOf", Op::NotifyDismiss, &[S, I], V),
     ("Ferrite.StatusBar", "ExpandOf", Op::BarExpand, &[I], B),
+    ("Ferrite.PowerManager", "Ask", Op::PowerAsk, &[B], B),
     (FILES, "ReadFile", Op::FileRead, &[S], BS),
     (FILES, "WriteFile", Op::FileWrite, &[S, BS], B),
     (FILES, "DeleteFile", Op::FileDelete, &[S], B),
@@ -541,6 +543,7 @@ pub fn permission(id: u32) -> u32 {
             ferrite_format::permissions::WINDOWS
         }
         Some((SETTINGS, _, Op::SettingSet, ..)) => ferrite_format::permissions::SETTINGS,
+        Some((_, _, Op::PowerAsk, ..)) => ferrite_format::permissions::POWER,
         Some((PACKAGES, _, Op::PackageUninstall | Op::PackageClear | Op::PackageStop | Op::PackagePermission, ..)) => {
             ferrite_format::permissions::PACKAGES
         }
@@ -1518,6 +1521,7 @@ impl Vm {
                 0
             }
             Op::BarExpand => self.system.is_some_and(|s| s.expand_bar(self.pid, (a(0) as i32).max(0) as u32)) as u32,
+            Op::PowerAsk => self.system.is_some_and(|s| s.power(self.pid, a(0) != 0)) as u32,
             Op::SettingSet => {
                 let (key, value) = (self.text(a(0))?, self.text(a(1))?);
                 self.system.is_some_and(|s| s.set_setting(&key, &value)) as u32

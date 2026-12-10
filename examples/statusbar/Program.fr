@@ -27,6 +27,11 @@ using Ferrite;
 // percentage (a tap switches it, the permission `settings`), Settings
 // (the gear). On a wide screen they are on the left of the notifications
 // (Android's split shade), on a narrow one over them.
+//
+// The power menu (Android's global actions): the power key held, the
+// system sends Input.PowerMenu; the whole window shown, Power off and
+// Restart (PowerManager, the permission `power`); a tap elsewhere, back
+// or home closes it.
 class Bar : Container {
     public Action Tapped;
     Shade shade;
@@ -59,6 +64,11 @@ class Shade {
     int way;
     public Action Opening;
     public Action Closed;
+
+    // the rows shown again (after the power menu had the screen)
+    public void Reshow() {
+        StatusBar.Expand((int)rows);
+    }
 
     public Shade(int strip, int screen) {
         this.strip = strip;
@@ -202,6 +212,54 @@ class Handle : View {
     public override bool OnTouch(int action, int x, int y) {
         if (!shade.Drag(action, y) && Input.IsUp(action)) { shade.Close(); }
         return true;
+    }
+}
+
+// A power menu's button: a disc, the power sign or a restart's arrow on
+// it, its name under it; a tap calls `chosen`.
+class PowerGlyph : View {
+    Paint paint = new Paint();
+    bool restart;
+
+    public PowerGlyph(bool restart) {
+        this.restart = restart;
+    }
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(int.Max(minWidth, 72), int.Max(minHeight, 72));
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        float cx = Width / 2.0;
+        float cy = Height / 2.0;
+        paint.Style = Paint.Fill;
+        paint.Color = Pressed ? 0xff4fc3f7 : 0xffeceff1;
+        canvas.DrawCircle(cx, cy, 36, paint);
+        paint.Color = 0xff0b1014;
+        paint.Style = Paint.Stroke;
+        paint.StrokeWidth = 3;
+        paint.StrokeCap = Paint.CapRound;
+        float r = 14;
+        canvas.DrawArc(cx - r, cy - r, cx + r, cy + r, -60, 300, false, paint);
+        if (!restart) {
+            canvas.DrawLine(cx, cy - 18, cx, cy - 4, paint);
+            return;
+        }
+        // an arrowhead where the arc ends (at 240 degrees, going on clockwise)
+        float a = 240 * 3.14159265 / 180;
+        float px = cx + r * Math.Cos(a);
+        float py = cy + r * Math.Sin(a);
+        float tx = -Math.Sin(a);
+        float ty = Math.Cos(a);
+        float nx = Math.Cos(a);
+        float ny = Math.Sin(a);
+        paint.Style = Paint.Fill;
+        Path head = new Path();
+        head.MoveTo(px + tx * 6, py + ty * 6);
+        head.LineTo(px - tx * 2 + nx * 6, py - ty * 2 + ny * 6);
+        head.LineTo(px - tx * 2 - nx * 6, py - ty * 2 - ny * 6);
+        head.Close();
+        canvas.DrawPath(head, paint);
     }
 }
 
@@ -483,6 +541,10 @@ class Program {
     int loud = 50;
     // the brightness's slider set to the setting (not the user's change)
     bool showing;
+    // the power menu, its buttons, what it does
+    View power;
+    Row powerChoices;
+    TextView powerNote;
     TextView clock;
     TextView taps;
     TextView percent;
@@ -508,7 +570,61 @@ class Program {
             if (shade.IsOpen) { Quick(); }
         }
         if (Input.IsNotificationsChanged(what)) { Notes(); }
-        if (Input.IsCollapsePanels(what) || Input.IsKey(what) && Input.Code(arg) == Input.KeyBack) { shade.Close(); }
+        if (Input.IsPowerMenu(what)) { ShowPower(); }
+        if (Input.IsCollapsePanels(what) || Input.IsKey(what) && Input.Code(arg) == Input.KeyBack) {
+            if (power.Visible) {
+                HidePower();
+            } else {
+                shade.Close();
+            }
+        }
+    }
+
+    // the power menu over the whole screen
+    void ShowPower() {
+        powerNote.Text = "";
+        powerChoices.Visible = true;
+        power.Visible = true;
+        StatusBar.Expand(Screen.Height());
+    }
+
+    void HidePower() {
+        power.Visible = false;
+        shade.Reshow();
+    }
+
+    void Choose(bool off) {
+        powerChoices.Visible = false;
+        powerNote.Text = off ? "Powering off…" : "Restarting…";
+        bool will = off ? PowerManager.PowerOff() : PowerManager.Restart();
+        if (!will) {
+            powerNote.Text = "";
+            HidePower();
+        }
+    }
+
+    // one of the power menu's buttons
+    View PowerButton(bool off) {
+        Column b = new Column(spacing: 12, crossAxis: CrossAxis.Center, children: new View[] {
+            new PowerGlyph(!off),
+            new TextView(off ? "Power off" : "Restart", size: 18, color: 0xffeceff1),
+        });
+        b.OnClick += v => Choose(off);
+        return b;
+    }
+
+    View PowerMenu() {
+        powerNote = new TextView("", size: 20, color: 0xffeceff1);
+        powerChoices = new Row(spacing: 64, shrink: true, children: new View[] { PowerButton(true), PowerButton(false) });
+        Container menu = new Container(color: 0xff0b0f12, width: Screen.Width(), height: Screen.Height(),
+            child: new Center(new Column(spacing: 24, shrink: true,
+            crossAxis: CrossAxis.Center, children: new View[] { powerChoices, powerNote })));
+        menu.OnClick += v => {
+            if (powerChoices.Visible) { HidePower(); }
+        };
+        power = new Positioned(menu, 0, 0, 0, 0);
+        power.Visible = false;
+        return power;
     }
 
     // the notifications shown: the strip's count, the panel's list
@@ -629,9 +745,12 @@ class Program {
             new Handle(shade),
         }));
         shade.Closed = () => scroll.Offset = 0;
-        return new Column(crossAxis: 3, children: new View[] {
-            new SizedBox(height: strip, child: bar),
-            new Expanded(panel),
+        return new Stack(children: new View[] {
+            new Column(crossAxis: 3, children: new View[] {
+                new SizedBox(height: strip, child: bar),
+                new Expanded(panel),
+            }),
+            PowerMenu(),
         });
     }
 

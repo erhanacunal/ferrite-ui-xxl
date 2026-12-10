@@ -178,6 +178,8 @@ pub enum Call {
     DismissNotification(String, i32),
     /// `System::expand_bar` (the rows shown, in units): [`Answer::Bool`].
     ExpandBar(u32),
+    /// `System::power` (true: off, false: a restart): [`Answer::Bool`].
+    Power(bool),
     /// `Files::read` (app, name): [`Answer::OptBytes`].
     FileRead(String, String),
     /// `Files::write` (app, name, data): [`Answer::Bool`].
@@ -561,6 +563,7 @@ impl Call {
             Call::OpenNotification(app, id) => (w.u8(73), w.str(app), w.u32(*id as u32)).2,
             Call::DismissNotification(app, id) => (w.u8(74), w.str(app), w.u32(*id as u32)).2,
             Call::ExpandBar(rows) => (w.u8(75), w.u32(*rows)).1,
+            Call::Power(off) => (w.u8(76), w.u8(*off as u8)).1,
             Call::FileRead(app, name) => (w.u8(30), w.str(app), w.str(name)).2,
             Call::FileWrite(app, name, data) => (w.u8(31), w.str(app), w.str(name), w.bytes(data)).3,
             Call::FileDelete(app, name) => (w.u8(32), w.str(app), w.str(name)).2,
@@ -647,6 +650,7 @@ impl Call {
             73 => Call::OpenNotification(r.str()?, r.u32()? as i32),
             74 => Call::DismissNotification(r.str()?, r.u32()? as i32),
             75 => Call::ExpandBar(r.u32()?),
+            76 => Call::Power(r.u8()? != 0),
             30 => Call::FileRead(r.str()?, r.str()?),
             31 => Call::FileWrite(r.str()?, r.str()?, r.bytes()?),
             32 => Call::FileDelete(r.str()?, r.str()?),
@@ -909,6 +913,8 @@ mod tests {
             Call::OpenNotification(s("com.a"), 1),
             Call::DismissNotification(s("com.b"), -1),
             Call::ExpandBar(240),
+            Call::Power(true),
+            Call::Power(false),
         ]
     }
 

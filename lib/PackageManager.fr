@@ -290,6 +290,7 @@ public class Permission {
         if (name == "apps") { return "List and start the apps"; }
         if (name == "all_files") { return "Read and change every app's files"; }
         if (name == "notifications") { return "Show notifications"; }
+        if (name == "power") { return "Turn the device off or restart it"; }
         return name;
     }
 }

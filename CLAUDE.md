@@ -283,11 +283,12 @@ Working branch: `main`.
   and the windows in `tests/golden/<test>.txt` (`switching`, `scroll`,
   `recycler`, `errors`, `dialogs`, `freecell`, `settings`, `apps`, `files`,
   `shared_memory_between_processes`, `binder_between_processes`, `worker`,
-  `permissions`, `notifications`, `quick_settings`); a
+  `permissions`, `notifications`, `quick_settings`, `power_menu`); a
   difference writes the pictures into `target/golden/<test>/`,
   `FERRITE_BLESS=1` takes new ones (look first).
   `fr sim` shows it in a window (`minifb`; mouse = finger, keys to the
-  app in front (`ferrite_wm::keys`), F1 home, F2 the recent apps, F3 back; `--release` for the real pace).
+  app in front (`ferrite_wm::keys`), F1 home, F2 the recent apps, F3 back,
+  F4 the power key held (the power menu); `--release` for the real pace).
 - `bsp/common` — what the boards' firmware share, each BSP including it
   by `#[path]` (`out`, `version`, `build.rs`, `files`: USERDATA's files (async `ext4_rs`: each call a
   job, an `Op` awaited, `wait`ed or taken; the jobs driven by
@@ -436,7 +437,9 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   a short press: standby, `display::set_asleep` (xl's: no frames, the
   other cores parked in `wfe`, `standby.rs`, CPU3 with the WiFi chip
   off; the GPU off; the HAL's `standby::enter` on CPU0 until the power
-  key); held 2 s: off, + volume up a restart, + down fastboot; the
+  key); held half a second: the status bar's power menu
+  (`display::power_menu`; `buttons::ask` does what it chose), 8 s: off;
+  + volume up 2 s a restart, + down fastboot; the
   screen's timeout, `screen.timeout`, not while charging with
   `screen.stay_awake`; `POST /api/sleep`),
   `battery.rs` (CPU0: the MAX17040 gauge on I2C3, the MAX8903's pins,
@@ -592,7 +595,9 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   permission `notifications`; the system keeps them, `ferrite_vm::notify`,
   the board's `process.rs`; `StatusBar.Expand`: the bar's panel; the
   status bar's `Active` / `Open` / `Dismiss`, `windows`;
-  `examples/notify`);
+  `examples/notify`); `Power.fr`: `PowerManager` (`PowerOff` / `Restart`,
+  the permission `power`; the status bar's power menu, `Input.PowerMenu`
+  from the boards' `buttons.rs` when the power key is held);
   `Snackbar.fr`: Material's snackbar; `Sound.fr`: sounds (SoundPool's); `Http.fr`: HTTP / HTTPS (OkHttp's way: `Http.Get` / `Post` / `Send`, the callbacks on the looper, `HttpCall.Cancel`; permission `internet`; the VM keeps the calls, `Vm::http`, their actions roots; `examples/http`); `Vibrator.fr`: the motor (`System::vibrate`, a long press's buzz);
   `Dialog.fr`: modal dialogs over a scrim (`Cancelable`,
   `CanceledOnTouchOutside`, `ShouldCancel`), the standard ones with an

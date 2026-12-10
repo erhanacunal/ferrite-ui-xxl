@@ -79,6 +79,7 @@ const NOTIFICATIONS_CHANGED: i32 = -10;
 const NOTIFICATION_OPENED: i32 = -11;
 /// `Ferrite.Input.CollapsePanels`: to the status bar, its panel to close.
 const COLLAPSE_PANELS: i32 = -12;
+const POWER_MENU: i32 = -13;
 
 /// Where the apps come from (`Ferrite.PackageManager`'s packages).
 pub trait Packages {
@@ -233,6 +234,7 @@ impl Sim {
             s.wifi = Some(SIM_NETWORKS[0].0.into());
             s.wifi_failed = false;
             s.wifi_off = false;
+            s.power = None;
             s.scans = 1;
             s.now = 0;
             s.wall_offset = SIM_TIME * 1_000_000;
@@ -410,6 +412,20 @@ impl Sim {
             self.send(bar, COLLAPSE_PANELS, 0, None);
         }
         open
+    }
+
+    /// The power key held: the status bar's power menu (`Input.PowerMenu`).
+    pub fn power_menu(&mut self) {
+        let bar = self.wm.bar();
+        if bar.is_some() {
+            self.send(bar, POWER_MENU, 0, None);
+        }
+    }
+
+    /// What an app asked of the power (`PowerManager`): Some(true) off,
+    /// Some(false) a restart; the sim does neither.
+    pub fn power_asked(&self) -> Option<bool> {
+        system_view(|s| s.power)
     }
 
     /// Android's back key (a phone's): the status bar's panel closed if it
@@ -841,6 +857,8 @@ struct SystemView {
     wifi_failed: bool,
     /// `Settings.WifiEnabled` off: the network kept, not joined
     wifi_off: bool,
+    /// `PowerManager`'s last ask (true: off), not done
+    power: Option<bool>,
     scans: u32,
     /// the sim's clock (µs) as the process running now has it; the wall
     /// clock's offset from it (µs since 2000 UTC); the time's settings
@@ -1285,6 +1303,13 @@ impl ferrite_vm::System for SimSystem {
                 s.notes_changed();
             }
         });
+    }
+
+    /// Neither off nor a restart: what was asked kept for a test
+    /// ([`Sim::power_asked`]); false, as nothing will happen.
+    fn power(&self, _pid: u32, off: bool) -> bool {
+        system_view(|s| s.power = Some(off));
+        false
     }
 
     fn expand_bar(&self, pid: u32, rows: u32) -> bool {

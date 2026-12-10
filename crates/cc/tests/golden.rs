@@ -1268,5 +1268,51 @@ fn quick_settings() {
     g.finish();
 }
 
+/// The power key held: the status bar's power menu over the whole screen;
+/// closed by a tap beside its buttons and by back; Restart and Power off
+/// asked of the system (the sim does neither: the menu goes).
+#[test]
+fn power_menu() {
+    let packages = Dirs::examples(&["statusbar", "launcher"]).unwrap();
+    let mut s = Sim::new(Box::new(packages));
+    let mut g = Golden::new_in("power_menu");
+    s.boot(&[]).unwrap();
+    s.settle(SECOND);
+    s.power_menu();
+    s.run_for(SECOND / 2);
+    assert!(s.wm.bar_open());
+    g.step(&s, "1-menu", &[]);
+    // a tap beside the buttons
+    s.tap(200, 600);
+    s.run_for(SECOND / 2);
+    assert!(!s.wm.bar_open());
+    g.step(&s, "2-closed", &[STATUS_BAR]);
+    // back
+    s.power_menu();
+    s.run_for(SECOND / 2);
+    s.back();
+    s.run_for(SECOND / 2);
+    assert!(!s.wm.bar_open());
+    assert_eq!(s.power_asked(), None);
+    // Restart, then Power off
+    s.power_menu();
+    s.run_for(SECOND / 2);
+    s.tap(RESTART.0, RESTART.1);
+    s.run_for(SECOND / 2);
+    assert_eq!(s.power_asked(), Some(false));
+    assert!(!s.wm.bar_open());
+    s.power_menu();
+    s.run_for(SECOND / 2);
+    s.tap(POWER_OFF.0, POWER_OFF.1);
+    s.run_for(SECOND / 2);
+    assert_eq!(s.power_asked(), Some(true));
+    g.step(&s, "3-asked", &[]);
+    g.finish();
+}
+
+/// The power menu's buttons.
+const POWER_OFF: (i32, i32) = (570, 360);
+const RESTART: (i32, i32) = (710, 360);
+
 /// The status bar's bell (after Recents), when there are notifications.
 const BELL: (i32, i32) = (270, 16);

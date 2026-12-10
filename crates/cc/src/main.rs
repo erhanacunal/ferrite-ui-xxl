@@ -392,7 +392,8 @@ fn sim(a: &Args) -> Result<(), String> {
         }
         down = pressed;
         // keys to the app in front: characters as typed, the others
-        // with their modifiers; F1 home, F2 the recent apps, F3 back
+        // with their modifiers; F1 home, F2 the recent apps, F3 back, F4
+        // the power key held (the power menu)
         let held = |a: Key, b: Key| win.is_key_down(a) || win.is_key_down(b);
         let mods = if held(Key::LeftShift, Key::RightShift) { keys::SHIFT } else { 0 }
             | if held(Key::LeftCtrl, Key::RightCtrl) { keys::CTRL } else { 0 }
@@ -409,6 +410,10 @@ fn sim(a: &Args) -> Result<(), String> {
                 }
                 Key::F3 => {
                     s.back();
+                    continue;
+                }
+                Key::F4 => {
+                    s.power_menu();
                     continue;
                 }
                 Key::Left => keys::LEFT,

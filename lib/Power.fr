@@ -1,0 +1,19 @@
+namespace Ferrite;
+
+// The device's power (Android's PowerManager, the little of it there is):
+// off or restarted, with the permission `power` (the status bar's power
+// menu). What the settings hold is saved first. Without a device (a run on
+// the host) nothing happens: false.
+public class PowerManager {
+    // turns the device off: whether it will be
+    public static bool PowerOff() {
+        return Ask(true);
+    }
+
+    // restarts the device: whether it will be
+    public static bool Restart() {
+        return Ask(false);
+    }
+
+    private static extern bool Ask(bool off);
+}

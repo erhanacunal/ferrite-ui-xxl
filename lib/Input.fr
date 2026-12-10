@@ -50,6 +50,10 @@ public class Input {
     // the back key while it is open; Android's collapsePanels)
     public static int CollapsePanels => -12;
     public static bool IsCollapsePanels(int what) { return what == -12; }
+    // to the status bar: the power key held, the power menu to show
+    // (Android's global actions)
+    public static int PowerMenu => -13;
+    public static bool IsPowerMenu(int what) { return what == -13; }
     public static int X(int arg) { return arg & 4095; }
     public static int Y(int arg) { return (arg >> 12) & 4095; }
     // which finger, from 0 (several may touch at once)

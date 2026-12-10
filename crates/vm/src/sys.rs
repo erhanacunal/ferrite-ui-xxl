@@ -27,7 +27,7 @@ use crate::{Files, Notification, PackageInfo, System};
 /// volume's top removed or moved, no folder into itself.
 pub fn permit(call: Call, app: &str, permissions: u32) -> Result<Call, Answer> {
     use ferrite_abi::msg::{NOTIFICATION_TEXT_MAX, NOTIFICATION_TITLE_MAX};
-    use ferrite_format::permissions::{APPS, INTERNET, NOTIFICATIONS, PACKAGES, SETTINGS, WINDOWS};
+    use ferrite_format::permissions::{APPS, INTERNET, NOTIFICATIONS, PACKAGES, POWER, SETTINGS, WINDOWS};
     use crate::{FILE_MAX, FILE_SIZE_MAX};
     let may = |p: u32| permissions & p == p;
     let other = |id: &str| id != app;
@@ -55,6 +55,7 @@ pub fn permit(call: Call, app: &str, permissions: u32) -> Result<Call, Answer> {
         Call::Notifications if !may(WINDOWS) => return Err(Answer::Notifications(Vec::new())),
         Call::OpenNotification(..) | Call::ExpandBar(_) if !may(WINDOWS) => return Err(Answer::Bool(false)),
         Call::DismissNotification(..) if !may(WINDOWS) => return Err(Answer::Unit),
+        Call::Power(_) if !may(POWER) => return Err(Answer::Bool(false)),
         // (a negative `what` is the system's: a key, a touch, a notice)
         Call::Send(_, what, ..) if what < 0 => return Err(Answer::Bool(false)),
         Call::FileRead(_, n) if bad(&n) => return Err(Answer::OptBytes(None)),
@@ -277,6 +278,9 @@ impl System for Client {
     fn expand_bar(&self, _pid: u32, rows: u32) -> bool {
         self.bool(Call::ExpandBar(rows))
     }
+    fn power(&self, _pid: u32, off: bool) -> bool {
+        self.bool(Call::Power(off))
+    }
     fn sound_load(&self, _pid: u32, pcm: ferrite_audio::Pcm) -> u32 {
         self.u32(Call::SoundLoad(pcm.frames))
     }
@@ -441,6 +445,7 @@ pub fn serve_call(system: &dyn System, files: Option<&dyn Files>, pid: u32, call
         Call::OpenNotification(app, id) => Answer::Bool(system.open_notification(&app, id)),
         Call::DismissNotification(app, id) => (system.dismiss_notification(&app, id), Answer::Unit).1,
         Call::ExpandBar(rows) => Answer::Bool(system.expand_bar(pid, rows)),
+        Call::Power(off) => Answer::Bool(system.power(pid, off)),
         Call::FileRead(app, name) => Answer::OptBytes(files.and_then(|f| f.read(&app, &name))),
         Call::FileWrite(app, name, data) => Answer::Bool(files.is_some_and(|f| f.write(&app, &name, &data))),
         Call::FileDelete(app, name) => Answer::Bool(files.is_some_and(|f| f.delete(&app, &name))),
@@ -519,7 +524,7 @@ mod tests {
     #[test]
     fn notifications_an_apps_own_or_the_bars() {
         use ferrite_abi::msg::NOTIFICATION_TEXT_MAX;
-        use ferrite_format::permissions::{NOTIFICATIONS, WINDOWS};
+        use ferrite_format::permissions::{APPS, NOTIFICATIONS, POWER, WINDOWS};
         let p = |c: Call, perms: u32| permit(c, "com.a", perms);
         let post = Call::Notify(1, s("T"), s("x"));
         assert_eq!(p(post.clone(), 0), Err(Answer::Bool(false)));
@@ -538,6 +543,9 @@ mod tests {
             assert!(p(c.clone(), NOTIFICATIONS).is_err(), "{c:?}");
             assert_eq!(p(c.clone(), WINDOWS), Ok(c));
         }
+        // off or a restart: `power`'s
+        assert_eq!(p(Call::Power(true), WINDOWS | APPS), Err(Answer::Bool(false)));
+        assert_eq!(p(Call::Power(false), POWER), Ok(Call::Power(false)));
     }
 
     #[test]

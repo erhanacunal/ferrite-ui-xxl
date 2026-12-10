@@ -112,6 +112,13 @@ pub fn collapse_panels() -> bool {
     open
 }
 
+/// The power key held: the status bar told to show its power menu
+/// (`Input.PowerMenu`). Whether there is one to tell.
+pub fn power_menu() -> bool {
+    let bar = WM.lock().bar();
+    bar.is_some() && procs::send(bar, procs::Msg::new(procs::POWER_MENU, 0, None)).is_ok()
+}
+
 /// The app in front (keys and messages without a pid go to it).
 pub fn focus() -> Option<u32> {
     WM.lock().focus()

@@ -324,6 +324,10 @@ impl ferrite_vm::System for BoardSystem {
         display::expand_bar(pid, rows)
     }
 
+    fn power(&self, _pid: u32, off: bool) -> bool {
+        buttons::ask(off)
+    }
+
     fn clipboard(&self) -> Option<String> {
         let c = CLIPBOARD.lock();
         (!c.is_empty()).then(|| c.clone())
