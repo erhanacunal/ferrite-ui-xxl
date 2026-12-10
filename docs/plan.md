@@ -2853,6 +2853,30 @@ phone follows once the tablet runs it (step 9).
   as before; `fr` prints them. The framework's and the examples' warnings
   fixed (unreachable `return`s after endless loops, unused `catch`
   names, a local). Lang tests `several_errors`, `warnings`.
+- 2026-12-10: notifications (the user's choice; framework.md,
+  "Notifications"). Android's NotificationManager: `Notifications.Notify`
+  / `Cancel` / `CancelAll` with the permission `notifications` (bit 9,
+  the user allows it: Android 13's POST_NOTIFICATIONS); the system keeps
+  them (`ferrite_vm::notify`: one per app and id, newest first, 24 an
+  app, 64 in all; the board's `process.rs`, the sim's `SystemView`), the
+  calls `msg::Call::Notify` ... (`permit`: posting with
+  `notifications`, the rest the status bar's, `windows`), every process
+  told (`Input.NotificationsChanged`), gone with a force stop or the
+  package. The status bar (Android's SystemUI) lists them in a panel
+  pulled down from its strip: its window is now the screen's size, the
+  window manager shows its first rows (`Layer::rows`, `Plane::rows`,
+  `Manager::expand_bar`, asked by `StatusBar.Expand`; the board's FIMD
+  window that high, `screen::Plane::rows`; `compose` clips its node), so
+  pulling it moves no pixels: the panel is drawn once and shown further
+  down; the bar animates the rows itself. Opened (`Notifications.Open`):
+  its app in front, started if it doesn't run, told
+  (`Input.NotificationOpened`); home, the recent apps and back close the
+  panel (`Input.CollapsePanels`). `examples/notify`; golden test
+  `notifications` (posted, pulled down, updated, opened, the bell, back,
+  the app started again, cancelled); `switching`'s bar window and
+  `apps`' sizes blessed again (the screens the same). Tablet (RAM boot):
+  posted, the panel dragged by `/api/send` touches (half way: the app
+  under it), a card tapped opens the app.
 - 2026-12-06: past an end a `Scroller` bounces instead of stretching
   (the user: the stretch looked bad): the content goes on along the axis
   by its `TranslationY` / `TranslationX`, UIScrollView's rubber band

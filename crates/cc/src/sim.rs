@@ -73,6 +73,12 @@ const SIM_SYSTEM_KB: u64 = 18_250;
 const PACKAGES_CHANGED: i32 = -8;
 /// `Ferrite.Input.NoticeError`: a title and the reason (an error dialog).
 const NOTICE_ERROR: i32 = 1;
+/// `Ferrite.Input.NotificationsChanged`: to every process, arg how many.
+const NOTIFICATIONS_CHANGED: i32 = -10;
+/// `Ferrite.Input.NotificationOpened`: to its app, arg its id.
+const NOTIFICATION_OPENED: i32 = -11;
+/// `Ferrite.Input.CollapsePanels`: to the status bar, its panel to close.
+const COLLAPSE_PANELS: i32 = -12;
 
 /// Where the apps come from (`Ferrite.PackageManager`'s packages).
 pub trait Packages {
@@ -243,6 +249,7 @@ impl Sim {
             s.clip = None;
             s.sounds.clear();
             s.last_sound = 0;
+            s.notes = Default::default();
         });
         Sim {
             now: 0,
@@ -387,15 +394,30 @@ impl Sim {
         self.run_for(FRAME_US);
     }
 
-    /// The home screen (the status bar's Home).
+    /// The home screen (the status bar's Home): the bar's panel closed.
     pub fn home(&mut self) {
+        self.collapse_panels();
         self.wm.home();
     }
 
-    /// Android's back key (a phone's): out of the recent apps to the app
-    /// that was in front, else `Input.KeyBack` to the app in front
-    /// (`Window.Back`).
+    /// The status bar told to close its panel, if it is open (the home key,
+    /// the recent apps, back).
+    fn collapse_panels(&mut self) -> bool {
+        let open = self.wm.bar_open();
+        if open {
+            let bar = self.wm.bar();
+            self.send(bar, COLLAPSE_PANELS, 0, None);
+        }
+        open
+    }
+
+    /// Android's back key (a phone's): the status bar's panel closed if it
+    /// is open, else out of the recent apps to the app that was in front,
+    /// else `Input.KeyBack` to the app in front (`Window.Back`).
     pub fn back(&mut self) {
+        if self.collapse_panels() {
+            return;
+        }
         if self.wm.recents() {
             self.recents();
         } else {
@@ -405,6 +427,7 @@ impl Sim {
 
     /// The recent apps, or back from them (the status bar's Recents).
     pub fn recents(&mut self) {
+        self.collapse_panels();
         if self.wm.recents() {
             if let Some(top) = self.wm.focus() {
                 self.wm.raise(top, Anim::Scale);
@@ -628,6 +651,42 @@ impl Sim {
                     }),
                 },
                 Ask::Stop(id) => self.stop_package(&id),
+                Ask::Broadcast(what, arg) => {
+                    let pids: Vec<u32> = self.procs.iter().map(|p| p.pid).collect();
+                    for pid in pids {
+                        self.send(Some(pid), what, arg, None);
+                    }
+                }
+                Ask::Opened(app, id) => {
+                    let pid = match self.procs.iter().rev().find(|p| p.app == app) {
+                        Some(p) => {
+                            let pid = p.pid;
+                            self.wm.raise(pid, Anim::Scale);
+                            Some(pid)
+                        }
+                        None => {
+                            let pid = self.last_pid + 1;
+                            match self.spawn(pid, &app) {
+                                Ok(()) => {
+                                    self.wm.expect(pid, Anim::Scale);
+                                    Some(pid)
+                                }
+                                Err(e) => {
+                                    self.say(format!("[{pid}] {e}"));
+                                    None
+                                }
+                            }
+                        }
+                    };
+                    if let Some(pid) = pid {
+                        self.send(Some(pid), NOTIFICATION_OPENED, id, None);
+                    }
+                }
+                Ask::Bar(pid, px) => {
+                    if self.wm.bar() == Some(pid) {
+                        self.wm.expand_bar(px);
+                    }
+                }
                 Ask::Uninstall(id) => {
                     self.stop_package(&id);
                     self.packages.remove(&id);
@@ -741,6 +800,13 @@ enum Ask {
     Stop(String),
     /// those, and the package removed (its own files too)
     Uninstall(String),
+    /// a message to every process (Android's broadcasts)
+    Broadcast(i32, i32),
+    /// the user opened app `.0`'s notification `.1`: the app in front (started if it doesn't
+    /// run), told
+    Opened(String, i32),
+    /// the status bar `.0`'s window shown `.1` px down
+    Bar(u32, i32),
 }
 
 /// The networks the sim's WiFi finds: name, dBm, channel, secure,
@@ -815,6 +881,20 @@ struct SystemView {
     asks: Vec<Ask>,
     /// Binder's services, handles and transactions (the board's kernel's the same)
     binder: ferrite_abi::binder::Registry,
+    /// `Ferrite.Notifications`: the ones shown
+    notes: ferrite_vm::notify::Notifications,
+}
+
+impl SystemView {
+    /// Process `pid`'s app.
+    fn app_of(&self, pid: u32) -> Option<String> {
+        self.running.iter().find(|r| r.0 == pid).map(|r| r.1.clone())
+    }
+
+    /// Every process told the notifications changed.
+    fn notes_changed(&mut self) {
+        self.asks.push(Ask::Broadcast(NOTIFICATIONS_CHANGED, self.notes.len() as i32));
+    }
 }
 
 /// Package `p`'s permissions the user allowed, and those asked about: an image's all it
@@ -947,6 +1027,9 @@ impl ferrite_vm::System for SimSystem {
             s.packages.retain(|p| p.id != id);
             s.running.retain(|r| r.1 != id);
             s.decided.remove(id);
+            if s.notes.cancel(id, None) {
+                s.notes_changed();
+            }
             s.asks.push(Ask::Uninstall(id.into()));
             Ok(())
         })
@@ -968,8 +1051,12 @@ impl ferrite_vm::System for SimSystem {
         true
     }
 
+    /// As the board's: its notifications go too (Android's force stop).
     fn stop(&self, id: &str) -> u32 {
         system_view(|s| {
+            if s.notes.cancel(id, None) {
+                s.notes_changed();
+            }
             let n = s.running.iter().filter(|r| r.1 == id).count();
             if n > 0 {
                 s.running.retain(|r| r.1 != id);
@@ -1069,6 +1156,7 @@ impl ferrite_vm::System for SimSystem {
                 "battery.status" => "discharging".into(),
                 "battery.interval" => "5".into(),
                 "battery.history" => sim_battery_history(),
+                "statusbar.height" => BAR_HEIGHT.to_string(),
                 "device.model" => "Ferrite sim".into(),
                 "device.cpu" => "The host's".into(),
                 "device.mhz" => "1000".into(),
@@ -1147,6 +1235,58 @@ impl ferrite_vm::System for SimSystem {
 
     fn sound_stop(&self, pid: u32, id: u32) {
         system_view(|s| s.mixer.stop(pid, id));
+    }
+
+    fn notify(&self, pid: u32, id: i32, title: &str, text: &str) -> bool {
+        system_view(|s| {
+            let Some(app) = s.app_of(pid) else { return false };
+            let when = ((s.now as i64 + s.wall_offset) / 1_000_000).clamp(0, u32::MAX as i64) as u32;
+            let n = ferrite_vm::Notification { app, id, title: title.into(), text: text.into(), when };
+            let shown = s.notes.post(n);
+            if shown {
+                s.notes_changed();
+            }
+            shown
+        })
+    }
+
+    fn cancel_notification(&self, pid: u32, id: Option<i32>) {
+        system_view(|s| {
+            if let Some(app) = s.app_of(pid)
+                && s.notes.cancel(&app, id)
+            {
+                s.notes_changed();
+            }
+        });
+    }
+
+    fn notifications(&self) -> Vec<ferrite_vm::Notification> {
+        system_view(|s| s.notes.list())
+    }
+
+    fn open_notification(&self, app: &str, id: i32) -> bool {
+        system_view(|s| {
+            let there = s.notes.take(app, id).is_some();
+            if there {
+                s.asks.push(Ask::Opened(app.into(), id));
+                s.notes_changed();
+            }
+            there
+        })
+    }
+
+    fn dismiss_notification(&self, app: &str, id: i32) {
+        system_view(|s| {
+            if s.notes.take(app, id).is_some() {
+                s.notes_changed();
+            }
+        });
+    }
+
+    fn expand_bar(&self, pid: u32, rows: u32) -> bool {
+        let px = rows.min(1 << 16) as i32;
+        system_view(|s| s.asks.push(Ask::Bar(pid, px)));
+        true
     }
 
     /// Over the host's network (`crate::net`), by the real clock: an app

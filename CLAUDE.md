@@ -255,7 +255,9 @@ Working branch: `main`.
   instruction budget, `resume` back after each looper entry, `steps`
   only `step`'s; the sim and tests keep the budget.
 - `crates/wm` — the window manager (`no_std`, tested on the host): the
-  apps' order (a stack, the one in front has the focus), the status bar,
+  apps' order (a stack, the one in front has the focus), the status bar
+  (its window the screen's size, its first rows shown: `Layer::rows`,
+  `expand_bar`, its notifications' panel pulled down),
   transitions as layers moving between `Pose`s (corner, scale, alpha;
   slide / fade / scale, `fast_out_slow_in`, 300 ms), the recent apps
   (cards: drag, tap), the `Scene` it shows and `Scene::split` (an unscaled
@@ -280,7 +282,7 @@ Working branch: `main`.
   and the windows in `tests/golden/<test>.txt` (`switching`, `scroll`,
   `recycler`, `errors`, `dialogs`, `freecell`, `settings`, `apps`, `files`,
   `shared_memory_between_processes`, `binder_between_processes`, `worker`,
-  `permissions`); a
+  `permissions`, `notifications`); a
   difference writes the pictures into `target/golden/<test>/`,
   `FERRITE_BLESS=1` takes new ones (look first).
   `fr sim` shows it in a window (`minifb`; mouse = finger, keys to the
@@ -585,6 +587,11 @@ FILL_RECT, is numbered by the colour alone: `Damage::cover`); `Shape`:
   `List`, `Dictionary`, `HashSet`, `Queue`, `Stack`; `foreach` by their
   `GetEnumerator()`; lang test `collections`; `Action<T>` / `Func<...>`
   in `Action.fr`);
+  `Notifications.fr`: Android's NotificationManager (`Notify`, the
+  permission `notifications`; the system keeps them, `ferrite_vm::notify`,
+  the board's `process.rs`; `StatusBar.Expand`: the bar's panel; the
+  status bar's `Active` / `Open` / `Dismiss`, `windows`;
+  `examples/notify`);
   `Snackbar.fr`: Material's snackbar; `Sound.fr`: sounds (SoundPool's); `Http.fr`: HTTP / HTTPS (OkHttp's way: `Http.Get` / `Post` / `Send`, the callbacks on the looper, `HttpCall.Cancel`; permission `internet`; the VM keeps the calls, `Vm::http`, their actions roots; `examples/http`); `Vibrator.fr`: the motor (`System::vibrate`, a long press's buzz);
   `Dialog.fr`: modal dialogs over a scrim (`Cancelable`,
   `CanceledOnTouchOutside`, `ShouldCancel`), the standard ones with an

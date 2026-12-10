@@ -1159,3 +1159,67 @@ fn files() {
     g.step(&s, "13-delete-asked", &[FILES]);
     g.finish();
 }
+
+/// Notifications (`examples/notify`, the status bar's panel): two posted, the bell and their
+/// count on the strip; the panel pulled down from the strip; one updated while it shows (to
+/// the top); a tap on it opens it (the app told which, the panel closed); back closes the
+/// panel; the app ended and one opened starts it again; all cancelled, the bell gone.
+#[test]
+fn notifications() {
+    const NOTIFY: &str = "com.example.notify";
+    let packages = Dirs::examples(&["statusbar", "launcher", "notify"]).unwrap();
+    let mut s = Sim::new(Box::new(packages));
+    let mut g = Golden::new_in("notifications");
+    s.boot(&[NOTIFY]).unwrap();
+    s.settle(SECOND);
+    let pid = s.pid(NOTIFY).unwrap();
+    assert!(s.send(Some(pid), 1, 0, None));
+    s.run_for(SECOND / 10);
+    assert!(s.send(Some(pid), 1, 0, None));
+    s.run_for(SECOND / 2);
+    g.step(&s, "1-posted", &[NOTIFY, STATUS_BAR]);
+    // pulled down from the strip (the panel's own animation: half a second is plenty)
+    s.drag((640, 10), (640, 420), 12);
+    s.run_for(SECOND / 2);
+    assert!(s.wm.bar_open());
+    g.step(&s, "2-panel", &[]);
+    // the first updated: to the top
+    assert!(s.send(Some(pid), 2, 0, None));
+    s.run_for(SECOND / 2);
+    g.step(&s, "3-updated", &[]);
+    // a tap on it: the app told, the panel closed
+    s.tap(640, 120);
+    s.run_for(SECOND / 2);
+    assert!(!s.wm.bar_open());
+    g.step(&s, "4-opened", &[NOTIFY, STATUS_BAR]);
+    // opened again by a tap on the bell, closed by back
+    s.tap(BELL.0, BELL.1);
+    s.run_for(SECOND / 2);
+    assert!(s.wm.bar_open());
+    g.step(&s, "5-bell", &[]);
+    s.back();
+    s.run_for(SECOND / 2);
+    assert!(!s.wm.bar_open());
+    // the app ends (its notification stays); opened: it starts again
+    assert!(s.send(Some(pid), 4, 0, None));
+    s.run_for(SECOND / 2);
+    assert!(s.pid(NOTIFY).is_none());
+    s.drag((640, 10), (640, 420), 12);
+    s.run_for(SECOND / 2);
+    g.step(&s, "6-ended", &[]);
+    s.tap(640, 120);
+    s.run_for(SECOND / 2);
+    let again = s.pid(NOTIFY).expect("started again");
+    assert_ne!(again, pid);
+    g.step(&s, "7-started-again", &[NOTIFY, STATUS_BAR]);
+    // all cancelled: the bell gone
+    assert!(s.send(Some(again), 1, 0, None));
+    s.run_for(SECOND / 2);
+    assert!(s.send(Some(again), 3, 0, None));
+    s.run_for(SECOND / 2);
+    g.step(&s, "8-cancelled", &[STATUS_BAR]);
+    g.finish();
+}
+
+/// The status bar's bell (after Recents), when there are notifications.
+const BELL: (i32, i32) = (270, 16);

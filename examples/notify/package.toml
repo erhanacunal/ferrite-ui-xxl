@@ -1,0 +1,6 @@
+id = "com.example.notify"
+version = 1
+label = "Notify"
+
+[permissions]
+notifications = "To tell you when something is done while you are elsewhere"

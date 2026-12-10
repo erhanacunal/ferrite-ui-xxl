@@ -13,13 +13,188 @@ using Ferrite;
 // is its own (counted, to show it). On a narrow screen (a phone's, under
 // 600 units) as Android's there: the time on the left, the volume and the
 // battery on the right (home and the recent apps are the phone's keys).
+//
+// The notifications (Ferrite.Notifications, Android's SystemUI): a bell
+// and how many there are on the strip; the panel under it, pulled down
+// from the strip (or opened by a tap on the bell), lists them: a tap opens
+// one (its app in front), its x dismisses it, Clear all. The window is the
+// screen's size, the system shows its top: the strip, and as far down as
+// the panel is pulled (StatusBar.Expand); closed by dragging it back up,
+// by back, home or the recent apps (Input.CollapsePanels).
 class Bar : Container {
     public Action Tapped;
+    Shade shade;
 
-    public Bar(View child) : base(child, color: 0xff0b1014, padding: 4) { }
+    public Bar(View child, Shade shade) : base(child, color: 0xff0b1014, padding: 4) {
+        this.shade = shade;
+    }
 
     public override bool OnTouch(int action, int x, int y) {
+        // a drag down pulls the panel; else a tap
+        if (shade.Drag(action, y)) { return true; }
         if (Input.IsUp(action) && Tapped != null) { Tapped(); }
+        return true;
+    }
+}
+
+// The panel's rows shown: dragged by a finger, then on to open or closed.
+class Shade {
+    // the strip's height, the screen's (units)
+    int strip;
+    int screen;
+    // the rows shown now
+    float rows;
+    Animator anim;
+    // a finger: where it went down, the rows then, whether it drags, its
+    // last way (1 down, -1 up)
+    int y0;
+    float rows0;
+    bool dragging;
+    int way;
+    public Action Opening;
+    public Action Closed;
+
+    public Shade(int strip, int screen) {
+        this.strip = strip;
+        this.screen = screen;
+        rows = strip;
+    }
+
+    public bool IsOpen => rows > strip;
+
+    void Show(float v) {
+        int before = (int)rows;
+        rows = v;
+        if (rows < strip) { rows = strip; }
+        if (rows > screen) { rows = screen; }
+        if ((int)rows != before) { StatusBar.Expand((int)rows); }
+    }
+
+    // A touch at `y` (its view doesn't move): whether it drags the panel.
+    public bool Drag(int action, int y) {
+        if (Input.IsDown(action)) {
+            y0 = y;
+            rows0 = rows;
+            dragging = false;
+            way = 0;
+            return false;
+        }
+        int dy = y - y0;
+        if (!dragging && Input.IsMove(action) && (dy > 8 || dy < -8)) {
+            dragging = true;
+            if (anim != null) { anim.Cancel(); }
+            if (!IsOpen && Opening != null) { Opening(); }
+        }
+        if (!dragging) { return false; }
+        if (Input.IsMove(action)) {
+            float to = rows0 + dy;
+            if (to > rows + 0.5) { way = 1; }
+            if (to < rows - 0.5) { way = -1; }
+            Show(to);
+        } else {
+            dragging = false;
+            // on the way it went; held still, to the nearer end
+            bool open = way > 0 || way == 0 && rows > strip + (screen - strip) / 3;
+            To(open ? screen : strip);
+        }
+        return true;
+    }
+
+    public void Open() {
+        if (!IsOpen && Opening != null) { Opening(); }
+        To(screen);
+    }
+
+    public void Close() {
+        To(strip);
+    }
+
+    void To(float end) {
+        if (anim != null) { anim.Cancel(); }
+        if (rows == end) { return; }
+        anim = new Animator(rows, end, 250, v => Show(v), Curves.FastOutSlowIn);
+        if (end == strip) {
+            anim.OnEnd += () => { if (Closed != null) { Closed(); } };
+        }
+        anim.Start();
+    }
+}
+
+// A bell (the notifications' sign).
+class BellIcon : View {
+    Paint paint = new Paint();
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(int.Max(minWidth, 18), int.Max(minHeight, 24));
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        float cx = Width / 2.0;
+        float cy = Height / 2.0;
+        paint.Style = Paint.Fill;
+        paint.Color = 0xffeceff1;
+        Path bell = new Path();
+        bell.MoveTo(cx - 7, cy + 4);
+        bell.LineTo(cx - 5, cy + 2);
+        bell.LineTo(cx - 5, cy - 3);
+        bell.QuadTo(cx - 5, cy - 8, cx, cy - 8);
+        bell.QuadTo(cx + 5, cy - 8, cx + 5, cy - 3);
+        bell.LineTo(cx + 5, cy + 2);
+        bell.LineTo(cx + 7, cy + 4);
+        bell.Close();
+        canvas.DrawPath(bell, paint);
+        canvas.DrawCircle(cx, cy + 6.5, 2, paint);
+        canvas.DrawRect(cx - 1, cy - 10, cx + 1, cy - 7, paint);
+    }
+}
+
+// A notification in the panel: its app, when, its title and text; a tap
+// opens it, its x dismisses it.
+class Card : Container {
+    public Card(Notification n, Program p) : base(color: 0xff263238, padding: 12, radius: 12) {
+        string label = n.App;
+        PackageInfo info = PackageManager.GetPackageInfo(n.App);
+        if (info != null) { label = info.Label; }
+        DateTime local = new DateTime(n.When.Seconds + Clock.Zone * 60);
+        TextView x = new TextView("×", size: 22, color: 0xff90a4ae);
+        x.OnClick += v => p.Dismiss(n);
+        View top = new Row(spacing: 8, children: new View[] {
+            new TextView(label, size: 14, color: 0xff4fc3f7),
+            new TextView(local.TimeText(Clock.Is24Hour), size: 14, color: 0xff90a4ae),
+            new Spacer(),
+            x,
+        });
+        Column body = new Column(crossAxis: 0, spacing: 4, children: new View[] {
+            top,
+            new TextView(n.Title, size: 18, color: 0xffeceff1, maxLines: 1),
+        });
+        if (n.Text.Length > 0) { body.Add(new TextView(n.Text, size: 16, color: 0xffb0bec5, maxLines: 3)); }
+        Add(body);
+        OnClick += v => p.OpenNote(n);
+    }
+}
+
+// The bottom of the panel: a handle to drag it back up.
+class Handle : View {
+    Shade shade;
+    Paint paint = new Paint();
+
+    public Handle(Shade shade) {
+        this.shade = shade;
+    }
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(maxWidth, int.Max(minHeight, 32));
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        paint.Color = 0xff546e7a;
+        float cx = Width / 2.0;
+        canvas.DrawRoundRect(cx - 24, 13, cx + 24, 18, 2.5, 2.5, paint);
+    }
+
+    public override bool OnTouch(int action, int x, int y) {
+        if (!shade.Drag(action, y) && Input.IsUp(action)) { shade.Close(); }
         return true;
     }
 }
@@ -134,6 +309,15 @@ class VolumeBar : View {
 
 class Program {
     Window window;
+    Shade shade;
+    // the strip's bell and count (hidden without notifications)
+    View notes;
+    TextView noteCount;
+    // the panel's list, its empty note, its Clear all
+    Column list;
+    ScrollView scroll;
+    TextView empty;
+    TextView clear;
     TextView clock;
     TextView taps;
     TextView percent;
@@ -155,6 +339,68 @@ class Program {
 
     void On(int what, int arg, string text) {
         if (Input.IsVolumeChanged(what)) { Volume(arg); }
+        if (Input.IsNotificationsChanged(what)) { Notes(); }
+        if (Input.IsCollapsePanels(what) || Input.IsKey(what) && Input.Code(arg) == Input.KeyBack) { shade.Close(); }
+    }
+
+    // the notifications shown: the strip's count, the panel's list
+    void Notes() {
+        Notification[] all = Notifications.Active();
+        notes.Visible = all.Length > 0;
+        noteCount.Text = "" + all.Length;
+        clear.Visible = all.Length > 0;
+        empty.Visible = all.Length == 0;
+        list.RemoveAll();
+        foreach (Notification n in all) { list.Add(new Card(n, this)); }
+    }
+
+    public void OpenNote(Notification n) {
+        Notifications.Open(n);
+        shade.Close();
+    }
+
+    public void Dismiss(Notification n) {
+        Notifications.Dismiss(n);
+    }
+
+    void ClearAll() {
+        foreach (Notification n in Notifications.Active()) { Notifications.Dismiss(n); }
+        shade.Close();
+    }
+
+    // The window: the strip `bar` on top, the panel under it.
+    View Whole(View bar) {
+        int strip = StatusBar.Height;
+        clear = new TextView("Clear all", size: 16, color: 0xff4fc3f7);
+        clear.OnClick += v => ClearAll();
+        empty = new TextView("No notifications", size: 18, color: 0xff90a4ae);
+        list = new Column(spacing: 8, crossAxis: 3);
+        scroll = new ScrollView(new Padding(list, left: 12, right: 12));
+        View panel = new Container(color: 0xff141b1f, child: new Column(crossAxis: 3, children: new View[] {
+            new Padding(new Row(children: new View[] {
+                new TextView("Notifications", size: 20, color: 0xffeceff1),
+                new Spacer(),
+                clear,
+            }), left: 16, right: 16, top: 12, bottom: 12),
+            new Center(empty),
+            new Expanded(scroll),
+            new Handle(shade),
+        }));
+        shade.Closed = () => scroll.Offset = 0;
+        return new Column(crossAxis: 3, children: new View[] {
+            new SizedBox(height: strip, child: bar),
+            new Expanded(panel),
+        });
+    }
+
+    // the bell and the count, on the strip
+    View NotesView() {
+        noteCount = new TextView("", size: 20, color: 0xffeceff1);
+        Row r = new Row(spacing: 2, children: new View[] { new BellIcon(), noteCount });
+        r.OnClick += v => shade.Open();
+        r.Visible = false;
+        notes = r;
+        return r;
     }
 
     void Tick() {
@@ -180,14 +426,19 @@ class Program {
         bool narrow = Screen.Width() < 600;
         volume = new VolumeBar(width: narrow ? 120 : 180);
         View power = new Row(spacing: 4, children: new View[] { percent, battery });
+        shade = new Shade(StatusBar.Height, Screen.Height());
+        // (the panel's list as it is when it starts to show)
+        shade.Opening = Notes;
         if (narrow) {
-            window = new Window(new Bar(new Padding(new Row(spacing: 12, children: new View[] {
+            window = new Window(Whole(new Bar(new Padding(new Row(spacing: 12, children: new View[] {
                 clock,
+                NotesView(),
                 new Spacer(),
                 volume,
                 power,
-            }), left: 8, right: 8)));
+            }), left: 8, right: 8), shade)));
             window.Handler = On;
+            Notes();
             Tick();
             return;
         }
@@ -199,15 +450,17 @@ class Program {
             new TextView("Ferrite", size: 20, color: 0xff4fc3f7),
             home,
             recents,
+            NotesView(),
             new Spacer(),
             volume,
             taps,
             power,
             clock,
-        }));
+        }), shade);
         bar.Tapped = Tap;
-        window = new Window(bar);
+        window = new Window(Whole(bar));
         window.Handler = On;
+        Notes();
         Tick();
     }
 }

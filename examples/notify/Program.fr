@@ -1,0 +1,67 @@
+namespace NotifyDemo;
+
+using Ferrite;
+
+// Notifications (Ferrite.Notifications): "Notify" posts a new one (a
+// number each), "Update the first" changes notification 1 in place, "Cancel
+// all" takes this app's away. The status bar shows how many there are; its
+// panel, pulled down from the strip, lists them. A tap there opens this app
+// (started again if it was stopped) and tells it which one
+// (Input.NotificationOpened). Messages 1, 2, 3 press the buttons, 4 ends
+// the app (its notifications stay) (the golden test's).
+class Program {
+    Window window;
+    TextView status;
+    TextView opened;
+    int posted;
+    int updates;
+
+    void Notify() {
+        posted++;
+        string title = "Message " + posted;
+        string text = posted == 1 ? "The first one, from the Notify app" : "Number " + posted + " of them";
+        bool shown = Notifications.Notify(posted, title, text);
+        status.Text = shown ? posted + " posted" : "Not shown (no permission?)";
+    }
+
+    void Update() {
+        updates++;
+        Notifications.Notify(1, "Message 1 (updated " + updates + ")", "Changed in place, moved to the top");
+        status.Text = "The first updated";
+    }
+
+    void CancelAll() {
+        Notifications.CancelAll();
+        status.Text = "All cancelled";
+    }
+
+    void On(int what, int arg, string text) {
+        if (Input.IsNotificationOpened(what)) {
+            opened.Text = "Opened from notification " + arg;
+        }
+        if (what == 1) { Notify(); }
+        if (what == 2) { Update(); }
+        if (what == 3) { CancelAll(); }
+        if (what == 4) { Looper.Quit(); }
+    }
+
+    void Main() {
+        status = new TextView("Nothing posted yet", size: 26);
+        opened = new TextView("", size: 22, color: 0xff80cbc4);
+        window = new Window(new Container(
+            color: 0xff11171a,
+            padding: 32,
+            child: new Column(
+                crossAxis: CrossAxis.Stretch,
+                spacing: 20,
+                children: new View[] {
+                    new TextView("Notifications", size: 34, color: 0xff4fc3f7),
+                    status,
+                    opened,
+                    new Button("Notify", onClick: b => Notify()),
+                    new Button("Update the first", onClick: b => Update()),
+                    new Button("Cancel all", onClick: b => CancelAll()),
+                })));
+        window.Handler = On;
+    }
+}

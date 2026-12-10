@@ -91,6 +91,24 @@ impl PackageInfo {
     }
 }
 
+/// A notification an app posted (`Ferrite.Notifications`, Android's): kept by the system
+/// until its app cancels it, the user dismisses or opens it, or the app is stopped or removed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Notification {
+    /// its app's package
+    pub app: String,
+    /// the app's number for it (another with the same replaces it)
+    pub id: i32,
+    pub title: String,
+    pub text: String,
+    /// when it was posted: seconds since 2000 UTC (`Ferrite.DateTime`'s)
+    pub when: u32,
+}
+
+/// The most of a notification's title and text (bytes of UTF-8): longer ones are cut.
+pub const NOTIFICATION_TITLE_MAX: usize = 256;
+pub const NOTIFICATION_TEXT_MAX: usize = 1024;
+
 /// A process's request, one of `System`'s or `Files`' methods. Who asks (the pid, the
 /// package) is the host's to know, not the call's: where a method of `System` takes a pid,
 /// the caller's is meant, but where it names another process (`Front`, `Send`).
@@ -148,6 +166,18 @@ pub enum Call {
     Vibrate(u32),
     /// `System::send` (to, what, arg, text): [`Answer::Bool`].
     Send(u32, i32, i32, Option<String>),
+    /// `System::notify` (id, title, text): [`Answer::Bool`].
+    Notify(i32, String, String),
+    /// `System::cancel_notification` (an id, None: all the caller's): [`Answer::Unit`].
+    CancelNotification(Option<i32>),
+    /// `System::notifications`: [`Answer::Notifications`].
+    Notifications,
+    /// `System::open_notification` (app, id): [`Answer::Bool`].
+    OpenNotification(String, i32),
+    /// `System::dismiss_notification` (app, id): [`Answer::Unit`].
+    DismissNotification(String, i32),
+    /// `System::expand_bar` (the rows shown, in units): [`Answer::Bool`].
+    ExpandBar(u32),
     /// `Files::read` (app, name): [`Answer::OptBytes`].
     FileRead(String, String),
     /// `Files::write` (app, name, data): [`Answer::Bool`].
@@ -295,6 +325,7 @@ pub enum Answer {
     OptBytes(Option<Vec<u8>>),
     Entries(Option<Vec<FileEntry>>),
     Entry(Option<FileEntry>),
+    Notifications(Vec<Notification>),
 }
 
 /// Bytes being written.
@@ -448,6 +479,24 @@ fn read_entry(r: &mut Reader<'_>) -> Option<FileEntry> {
     Some(FileEntry { name: r.str()?, dir: r.bool()?, size: r.u64()?, modified: r.u64()? })
 }
 
+fn notification(w: &mut Writer, n: &Notification) {
+    w.str(&n.app);
+    w.u32(n.id as u32);
+    w.str(&n.title);
+    w.str(&n.text);
+    w.u32(n.when);
+}
+
+fn read_notification(r: &mut Reader<'_>) -> Option<Notification> {
+    Some(Notification {
+        app: r.str()?,
+        id: r.u32()? as i32,
+        title: r.str()?,
+        text: r.str()?,
+        when: r.u32()?,
+    })
+}
+
 fn request(w: &mut Writer, q: &Request) {
     w.str(&q.method);
     w.str(&q.url);
@@ -506,6 +555,12 @@ impl Call {
                 w.u32(*arg as u32);
                 w.opt(text.as_deref(), Writer::str);
             }
+            Call::Notify(id, title, text) => (w.u8(70), w.u32(*id as u32), w.str(title), w.str(text)).3,
+            Call::CancelNotification(id) => (w.u8(71), w.opt(id.map(|i| i as u32), Writer::u32)).1,
+            Call::Notifications => w.u8(72),
+            Call::OpenNotification(app, id) => (w.u8(73), w.str(app), w.u32(*id as u32)).2,
+            Call::DismissNotification(app, id) => (w.u8(74), w.str(app), w.u32(*id as u32)).2,
+            Call::ExpandBar(rows) => (w.u8(75), w.u32(*rows)).1,
             Call::FileRead(app, name) => (w.u8(30), w.str(app), w.str(name)).2,
             Call::FileWrite(app, name, data) => (w.u8(31), w.str(app), w.str(name), w.bytes(data)).3,
             Call::FileDelete(app, name) => (w.u8(32), w.str(app), w.str(name)).2,
@@ -586,6 +641,12 @@ impl Call {
             22 => Call::HasVibrator,
             23 => Call::Vibrate(r.u32()?),
             24 => Call::Send(r.u32()?, r.u32()? as i32, r.u32()? as i32, r.opt(Reader::str)?),
+            70 => Call::Notify(r.u32()? as i32, r.str()?, r.str()?),
+            71 => Call::CancelNotification(r.opt(Reader::u32)?.map(|i| i as i32)),
+            72 => Call::Notifications,
+            73 => Call::OpenNotification(r.str()?, r.u32()? as i32),
+            74 => Call::DismissNotification(r.str()?, r.u32()? as i32),
+            75 => Call::ExpandBar(r.u32()?),
             30 => Call::FileRead(r.str()?, r.str()?),
             31 => Call::FileWrite(r.str()?, r.str()?, r.bytes()?),
             32 => Call::FileDelete(r.str()?, r.str()?),
@@ -638,6 +699,7 @@ impl Answer {
             Answer::OptBytes(v) => (w.u8(10), w.opt(v.as_deref(), Writer::bytes)).1,
             Answer::Entries(v) => (w.u8(11), w.opt(v.as_deref(), |w, v| w.seq(v, entry))).1,
             Answer::Entry(v) => (w.u8(12), w.opt(v.as_ref(), entry)).1,
+            Answer::Notifications(v) => (w.u8(13), w.seq(v, notification)).1,
         }
         w.0
     }
@@ -663,6 +725,8 @@ impl Answer {
             // (21 bytes an entry at least)
             11 => Answer::Entries(r.opt(|r| r.seq(21, read_entry))?),
             12 => Answer::Entry(r.opt(read_entry)?),
+            // (20 bytes a notification at least)
+            13 => Answer::Notifications(r.seq(20, read_notification)?),
             _ => return None,
         };
         r.done().then_some(a)
@@ -838,6 +902,13 @@ mod tests {
             Call::Ended(s("uncaught X"), 12345),
             Call::Libraries(vec![(s("libplasma.so"), 0x3800_0000, 0x3801_0000), (s("libc.so"), 1, 2)]),
             Call::Threads(3, 1),
+            Call::Notify(-4, s("Download"), s("ğ done")),
+            Call::CancelNotification(Some(7)),
+            Call::CancelNotification(None),
+            Call::Notifications,
+            Call::OpenNotification(s("com.a"), 1),
+            Call::DismissNotification(s("com.b"), -1),
+            Call::ExpandBar(240),
         ]
     }
 
@@ -879,6 +950,14 @@ mod tests {
             ])),
             Answer::Entry(Some(FileEntry::default())),
             Answer::Entry(None),
+            Answer::Notifications(vec![]),
+            Answer::Notifications(vec![Notification {
+                app: s("com.a"),
+                id: -2,
+                title: s("A title"),
+                text: s(""),
+                when: 849_001_260,
+            }]),
         ]
     }
 

@@ -119,7 +119,9 @@ fn key(button: Button) {
         }
         Button::Back => {
             let recents = display::WM.lock().recents();
-            if recents {
+            if display::collapse_panels() {
+                // (the status bar's panel closed)
+            } else if recents {
                 display::recents();
             } else {
                 let back = ferrite_wm::keys::BACK;

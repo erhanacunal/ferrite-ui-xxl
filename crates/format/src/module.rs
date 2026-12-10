@@ -129,9 +129,12 @@ pub mod permissions {
     /// every app's own files (`Ferrite.Storage`'s `/Ferrite/data/<id>/`: a file manager;
     /// Android's MANAGE_EXTERNAL_STORAGE); the shared storage is `STORAGE`'s
     pub const ALL_FILES: u32 = 1 << 8;
+    /// post notifications (`Ferrite.Notifications`; Android's POST_NOTIFICATIONS): without it
+    /// an app's are not shown
+    pub const NOTIFICATIONS: u32 = 1 << 9;
 
     /// Manifest names, by bit.
-    pub const NAMES: [(&str, u32); 9] = [
+    pub const NAMES: [(&str, u32); 10] = [
         ("internet", INTERNET),
         ("storage", STORAGE),
         ("location", LOCATION),
@@ -141,6 +144,7 @@ pub mod permissions {
         ("windows", WINDOWS),
         ("apps", APPS),
         ("all_files", ALL_FILES),
+        ("notifications", NOTIFICATIONS),
     ];
     pub const ALL: u32 = (1 << NAMES.len()) - 1;
 

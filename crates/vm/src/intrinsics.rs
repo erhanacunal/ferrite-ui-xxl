@@ -124,6 +124,12 @@ pub(crate) enum Op {
     SettingSet,
     ClipGet,
     ClipSet,
+    NotifyPost,
+    NotifyCancel,
+    NotifyList,
+    NotifyOpen,
+    NotifyDismiss,
+    BarExpand,
     FileRead,
     FileWrite,
     FileDelete,
@@ -276,6 +282,7 @@ const HTTP: &str = "Ferrite.HttpCall";
 const ISOLATE: &str = crate::isolate::ISOLATE;
 const SQL_DB: &str = "Ferrite.SqliteDatabase";
 const SQL_ST: &str = "Ferrite.SqliteStatement";
+const NOTIFICATIONS: &str = "Ferrite.Notifications";
 
 /// class, method, op, parameters, return
 const TABLE: &[(&str, &str, Op, &[T], T)] = &[
@@ -411,6 +418,12 @@ const TABLE: &[(&str, &str, Op, &[T], T)] = &[
     (SETTINGS, "SetValue", Op::SettingSet, &[S, S], B),
     ("Ferrite.Clipboard", "GetText", Op::ClipGet, &[], S),
     ("Ferrite.Clipboard", "SetText", Op::ClipSet, &[S], V),
+    (NOTIFICATIONS, "Post", Op::NotifyPost, &[I, S, S], B),
+    (NOTIFICATIONS, "CancelOf", Op::NotifyCancel, &[I, B], V),
+    (NOTIFICATIONS, "ListOf", Op::NotifyList, &[], SS),
+    (NOTIFICATIONS, "OpenOf", Op::NotifyOpen, &[S, I], B),
+    (NOTIFICATIONS, "DismissOf", Op::NotifyDismiss, &[S, I], V),
+    ("Ferrite.StatusBar", "ExpandOf", Op::BarExpand, &[I], B),
     (FILES, "ReadFile", Op::FileRead, &[S], BS),
     (FILES, "WriteFile", Op::FileWrite, &[S, BS], B),
     (FILES, "DeleteFile", Op::FileDelete, &[S], B),
@@ -523,6 +536,10 @@ pub fn permission(id: u32) -> u32 {
     match TABLE.get((id & !BIT) as usize) {
         Some((HTTP, _, Op::HttpBegin, ..)) => ferrite_format::permissions::INTERNET,
         Some((SYSTEM, ..)) => ferrite_format::permissions::APPS,
+        // every app's notifications, the status bar's window: the status bar's
+        Some((NOTIFICATIONS, _, Op::NotifyList | Op::NotifyOpen | Op::NotifyDismiss, ..) | (_, _, Op::BarExpand, ..)) => {
+            ferrite_format::permissions::WINDOWS
+        }
         Some((SETTINGS, _, Op::SettingSet, ..)) => ferrite_format::permissions::SETTINGS,
         Some((PACKAGES, _, Op::PackageUninstall | Op::PackageClear | Op::PackageStop | Op::PackagePermission, ..)) => {
             ferrite_format::permissions::PACKAGES
@@ -1465,6 +1482,42 @@ impl Vm {
                 }
                 0
             }
+            // (without the permission `notifications` an app's aren't shown: Android's)
+            Op::NotifyPost => {
+                use ferrite_abi::msg::{NOTIFICATION_TEXT_MAX, NOTIFICATION_TITLE_MAX};
+                let (title, text) = (self.text(a(1))?, self.text(a(2))?);
+                let (title, text) = (crate::notify::cut(&title, NOTIFICATION_TITLE_MAX), crate::notify::cut(&text, NOTIFICATION_TEXT_MAX));
+                let may = self.prog.permissions & ferrite_format::permissions::NOTIFICATIONS != 0;
+                (may && self.system.is_some_and(|s| s.notify(self.pid, a(0) as i32, &title, &text))) as u32
+            }
+            Op::NotifyCancel => {
+                if let Some(s) = self.system {
+                    s.cancel_notification(self.pid, (a(1) == 0).then_some(a(0) as i32));
+                }
+                0
+            }
+            // each one's app, id, title, text, when (seconds since 2000 UTC)
+            Op::NotifyList => {
+                let all = self.system.map(|s| s.notifications()).unwrap_or_default();
+                let parts: Vec<String> = all
+                    .iter()
+                    .flat_map(|n| [n.app.clone(), alloc::format!("{}", n.id), n.title.clone(), n.text.clone(), alloc::format!("{}", n.when)])
+                    .collect();
+                let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+                self.new_strings(&parts)?
+            }
+            Op::NotifyOpen => {
+                let app = self.text(a(0))?;
+                self.system.is_some_and(|s| s.open_notification(&app, a(1) as i32)) as u32
+            }
+            Op::NotifyDismiss => {
+                let app = self.text(a(0))?;
+                if let Some(s) = self.system {
+                    s.dismiss_notification(&app, a(1) as i32);
+                }
+                0
+            }
+            Op::BarExpand => self.system.is_some_and(|s| s.expand_bar(self.pid, (a(0) as i32).max(0) as u32)) as u32,
             Op::SettingSet => {
                 let (key, value) = (self.text(a(0))?, self.text(a(1))?);
                 self.system.is_some_and(|s| s.set_setting(&key, &value)) as u32

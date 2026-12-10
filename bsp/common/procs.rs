@@ -137,6 +137,12 @@ pub const PACKAGES_CHANGED: i32 = -8;
 /// `Ferrite.Input.VolumeChanged`: the system's volume, arg; to every
 /// process.
 pub const VOLUME_CHANGED: i32 = -9;
+/// `Ferrite.Input.NotificationsChanged`: arg how many there are; to every process.
+pub const NOTIFICATIONS_CHANGED: i32 = -10;
+/// `Ferrite.Input.NotificationOpened`: arg its id; to its app.
+pub const NOTIFICATION_OPENED: i32 = -11;
+/// `Ferrite.Input.CollapsePanels`: to the status bar, its panel to close.
+pub const COLLAPSE_PANELS: i32 = -12;
 
 /// Message `what` (`arg`, `text`) to every running process (Android's
 /// broadcasts).

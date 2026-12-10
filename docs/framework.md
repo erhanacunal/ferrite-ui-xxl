@@ -18,7 +18,7 @@ language's: [language.md](language.md), "Exceptions and faults".
 - [The looper](#the-looper), [Messages from outside](#messages-from-outside),
   [Shared memory](#shared-memory), [Binder](#binder)
 - [The system's services](#the-systems-services), [Packages](#packages),
-  [Battery and device](#battery-and-device)
+  [Notifications](#notifications), [Battery and device](#battery-and-device)
 - [The screen](#the-screen-before-views), [Images](#images),
   [Drawing](#drawing-shapes-paths-clips-the-matrix), [Touches](#touches),
   [Sound](#sound), [HTTP](#http), [JSON and XML](#json-and-xml), [Files](#files),
@@ -233,6 +233,35 @@ it. `Permission.Title(name)` says what one lets an app do ("Use the
 internet"). Every process hears of a package installed or removed:
 `Input.IsPackagesChanged(what)`, its id the text (the launcher lists its
 apps again).
+
+## Notifications
+
+`Notifications`, Android's NotificationManager (`lib/Notifications.fr`),
+with the permission `notifications` (the user allows it; without it
+nothing shows): `Notify(id, title, text)` shows one (`true`: shown; one of
+the app's own with the same id replaced, put first again; at most 24 an
+app, a title of 256 bytes, a text of 1024, longer cut), `Cancel(id)`,
+`CancelAll()`. The system keeps them (the board's `process.rs`, the sim's
+own: `ferrite_vm::notify`) until the app cancels one, the user dismisses
+or opens it, or the app is force-stopped or removed; not across a
+restart. Every process hears when they change:
+`Input.IsNotificationsChanged(what)` (`arg` how many). The user opens one
+from the status bar's panel: it goes, its app comes in front (started if
+it doesn't run) and its handler gets `Input.NotificationOpened` (`arg`
+the id). `examples/notify`; golden test `notifications`.
+
+The status bar's side (the permission `windows`; Android's
+NotificationListenerService and SystemUI): `Notifications.Active()` (a
+`Notification`: `App`, `Id`, `Title`, `Text`, `When`; newest first),
+`Open(n)`, `Dismiss(n)`. Its window is the screen's size and the system
+shows only its top: `StatusBar.Height` (the strip, in units) normally,
+`StatusBar.Expand(rows)` more of it (its panel pulled down; the window
+manager's `expand_bar`, a FIMD window of that height on the board). The
+home key, the recent apps and back (while it is open) send it
+`Input.CollapsePanels`. `examples/statusbar`: the bell and the count on
+the strip, the panel pulled down from it (or a tap on the bell): a tap on
+a card opens it, its × dismisses it, Clear all; dragged back up, or by
+its handle.
 
 ## Battery and device
 

@@ -60,7 +60,7 @@ pub fn init() -> Result<Display, String> {
     panel::init(&first, calibration.as_ref(), level).map_err(|e| format!("{e:?}"))?;
     // (`panel::init` shows it on SBOOT's window 2: ours, the lowest)
     hold_updates(ALL_WINDOWS);
-    let moved = set_plane(0, Some(Plane { fb: &blank, x: 0, y: 0, alpha: 255 }));
+    let moved = set_plane(0, Some(Plane { fb: &blank, x: 0, y: 0, alpha: 255, rows: HEIGHT }));
     let hidden = set_plane(2, None);
     release_updates(ALL_WINDOWS);
     moved.and(hidden)?;
@@ -86,12 +86,14 @@ fn on_vsync(_id: u16) {
     }
 }
 
-/// What a FIMD window shows: a buffer, where, how opaque.
+/// What a FIMD window shows: a buffer (its first `rows` rows), where, how
+/// opaque.
 pub struct Plane<'a> {
     pub fb: &'a Framebuffer,
     pub x: i32,
     pub y: i32,
     pub alpha: u8,
+    pub rows: usize,
 }
 
 /// Holds what [`set_plane`] writes for `windows` (bit n: window n) until
@@ -110,7 +112,7 @@ pub fn set_plane(k: usize, plane: Option<Plane>) -> Result<(), String> {
         address: p.fb.address(),
         stride: p.fb.stride(),
         width: p.fb.width(),
-        height: p.fb.height(),
+        height: p.rows.min(p.fb.height()),
         x: p.x,
         y: p.y,
         alpha: p.alpha,
@@ -158,7 +160,7 @@ pub fn standby(gpu: &mut Option<gpu::Player>, blank: &Framebuffer) -> bool {
     }
     // (`display::power_on` shows `blank` on window 2, as at boot)
     hold_updates(ALL_WINDOWS);
-    let _ = set_plane(0, Some(Plane { fb: blank, x: 0, y: 0, alpha: 255 }));
+    let _ = set_plane(0, Some(Plane { fb: blank, x: 0, y: 0, alpha: 255, rows: HEIGHT }));
     for k in 1..fimd::WINDOWS {
         let _ = set_plane(k, None);
     }

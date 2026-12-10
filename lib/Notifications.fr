@@ -1,0 +1,99 @@
+namespace Ferrite;
+
+// Notifications (Android's NotificationManager): an app tells the user
+// something while it isn't in front; the status bar shows that there are
+// some, its panel (pulled down from the bar) lists them. The system keeps
+// them until the app cancels one, the user dismisses it or opens it, or
+// the app is stopped or removed. Needs the permission `notifications`
+// (the user allows it): without it Notify shows nothing.
+//
+//     Notifications.Notify(1, "Download", "photos.zip is done");
+//     ...
+//     Notifications.Cancel(1);
+//
+// Opened by the user (a tap in the panel): it goes, the app comes in front
+// (started if it doesn't run) and its handler gets Input.NotificationOpened,
+// arg the id.
+public class Notifications {
+    // `title` and `text` shown as notification `id` of this app (one with
+    // the same id replaced): whether it shows (not without the permission,
+    // nor past 24 at once). The title at most 256 bytes, the text 1024.
+    public static bool Notify(int id, string title, string text = "") {
+        return Post(id, title ?? "", text ?? "");
+    }
+
+    // this app's notification `id` gone
+    public static void Cancel(int id) {
+        CancelOf(id, false);
+    }
+
+    // all of this app's gone
+    public static void CancelAll() {
+        CancelOf(0, true);
+    }
+
+    // The status bar's (Android's NotificationListenerService; the
+    // permission `windows`): the ones shown, newest first.
+    public static Notification[] Active() {
+        string[] parts = ListOf();
+        Notification[] out = new Notification[parts.Length / 5];
+        for (int i = 0; i < out.Length; i++) {
+            int k = i * 5;
+            out[i] = new Notification(parts[k], int.Parse(parts[k + 1]), parts[k + 2], parts[k + 3], int.Parse(parts[k + 4]));
+        }
+        return out;
+    }
+
+    // the user opened `n` (the status bar's): whether it was still there
+    public static bool Open(Notification n) {
+        return OpenOf(n.App, n.Id);
+    }
+
+    // the user dismissed `n` (the status bar's)
+    public static void Dismiss(Notification n) {
+        DismissOf(n.App, n.Id);
+    }
+
+    private static extern bool Post(int id, string title, string text);
+    private static extern void CancelOf(int id, bool all);
+    private static extern string[] ListOf();
+    private static extern bool OpenOf(string app, int id);
+    private static extern void DismissOf(string app, int id);
+}
+
+// A notification shown (Notifications.Active).
+public class Notification {
+    // its app's package id
+    public string App;
+    // the app's number for it
+    public int Id;
+    public string Title;
+    public string Text;
+    // when it was posted
+    public DateTime When;
+
+    public Notification(string app, int id, string title, string text, int when) {
+        App = app;
+        Id = id;
+        Title = title;
+        Text = text;
+        When = new DateTime(when);
+    }
+}
+
+// The status bar's window (the permission `windows`): a strip along the
+// top of the screen (Height units), its panel under it pulled down by
+// Expand. The window is the screen's size; the system shows only its top
+// `rows` units, over the apps.
+public class StatusBar {
+    // the strip's height, in units
+    public static int Height => Device.InfoInt("statusbar.height", 32);
+
+    // the window shown `rows` units down from its top (Height at least,
+    // the screen at most): whether this is the status bar
+    public static bool Expand(int rows) {
+        return ExpandOf(rows);
+    }
+
+    private static extern bool ExpandOf(int rows);
+}

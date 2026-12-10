@@ -289,6 +289,7 @@ public class Permission {
         if (name == "windows") { return "Show a window of the system's"; }
         if (name == "apps") { return "List and start the apps"; }
         if (name == "all_files") { return "Read and change every app's files"; }
+        if (name == "notifications") { return "Show notifications"; }
         return name;
     }
 }

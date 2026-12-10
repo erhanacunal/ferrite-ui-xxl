@@ -253,6 +253,8 @@ impl ferrite_vm::System for BoardSystem {
             "device.mhz" => Some((cpufreq::arm_hz() / 1_000_000).to_string()),
             "device.gpu" => Some(String::from("ARM Mali-400 MP4")),
             "device.firmware" => Some(String::from(version::get())),
+            // the status bar's strip, in units
+            "statusbar.height" => Some((screen::BAR_HEIGHT / display::DENSITY).to_string()),
             "device.uptime" => Some(Instant::now().as_secs().to_string()),
             // KiB: the RAM, the system's heap (the apps' VMs live in it)
             // and what is used of it
@@ -284,6 +286,30 @@ impl ferrite_vm::System for BoardSystem {
 
     fn set_permission(&self, id: &str, bit: u32, allowed: bool) -> bool {
         apps::set_permission(id, bit, allowed)
+    }
+
+    fn notify(&self, pid: u32, id: i32, title: &str, text: &str) -> bool {
+        process::notify(pid, id, title, text)
+    }
+
+    fn cancel_notification(&self, pid: u32, id: Option<i32>) {
+        process::cancel_notification(pid, id);
+    }
+
+    fn notifications(&self) -> alloc::vec::Vec<ferrite_vm::Notification> {
+        process::notifications()
+    }
+
+    fn open_notification(&self, app: &str, id: i32) -> bool {
+        process::take_notification(app, id, true)
+    }
+
+    fn dismiss_notification(&self, app: &str, id: i32) {
+        process::take_notification(app, id, false);
+    }
+
+    fn expand_bar(&self, pid: u32, rows: u32) -> bool {
+        display::expand_bar(pid, rows)
     }
 
     fn clipboard(&self) -> Option<String> {

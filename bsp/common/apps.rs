@@ -286,6 +286,8 @@ pub async fn info_in(fs: &mut storage::Slot, id: &str) -> Option<PackageInfo> {
 
 /// Stops package `id`'s processes: how many.
 pub fn stop(id: &str) -> u32 {
+    // (its notifications too: Android's force stop)
+    crate::process::cancel_notes(id, None);
     let pids: Vec<u32> = (crate::procs::list().into_iter())
         .filter(|x| x.running && x.app == id)
         .map(|x| x.pid)

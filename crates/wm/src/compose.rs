@@ -29,7 +29,9 @@ pub fn compose(layers: &[Layer], background: u32, width: i32, height: i32) -> Li
     for (k, l) in layers[from.unwrap_or(0)..].iter().enumerate() {
         let mut own = List::default();
         own.surface(l.pid, 0, 0, l.width, l.height);
-        let mut node = Node::new(Arc::new(own), 0, 0, l.width, l.height, false);
+        // (only its first rows: the status bar's strip, its panel's part)
+        let cut = l.rows < l.height;
+        let mut node = Node::new(Arc::new(own), 0, 0, l.width, l.rows, cut);
         node.matrix = Matrix([l.scale, 0.0, l.x as f32, 0.0, l.scale, l.y as f32]);
         node.alpha = l.alpha;
         let id = k as u32 + 1;

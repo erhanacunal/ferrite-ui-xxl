@@ -202,7 +202,12 @@ fn the_coming_app_ends_during_its_transition() {
 }
 
 fn at(pid: u32, x: i32, alpha: u8) -> Option<Plane> {
-    Some(Plane { pid, x, y: 0, alpha })
+    Some(Plane { pid, x, y: 0, alpha, rows: H })
+}
+
+/// The status bar `pid`'s plane: its strip.
+fn bar(pid: u32) -> Option<Plane> {
+    Some(Plane { rows: BAR, ..at(pid, 0, 255)? })
 }
 
 #[test]
@@ -213,7 +218,7 @@ fn split_direct() {
     // at rest: the app on window 0, the bar on 1
     let s = m.scene(0).split(W, H);
     assert!(s.composed.is_empty());
-    assert_eq!(s.planes, [at(1, 0, 255), at(2, 0, 255), None, None, None]);
+    assert_eq!(s.planes, [at(1, 0, 255), bar(2), None, None, None]);
     m.sync(&[(1, APP), (2, STATUS), (3, APP)]);
     m.raise(1, Anim::Slide);
     m.scene(0);
@@ -222,7 +227,7 @@ fn split_direct() {
     let x = s.layers[1].x;
     assert_eq!(
         s.split(W, H).planes,
-        [at(3, 0, 255), at(1, x, 255), at(2, 0, 255), None, None]
+        [at(3, 0, 255), at(1, x, 255), bar(2), None, None]
     );
     // off the screen: no window
     let mut m = wm();
@@ -249,7 +254,7 @@ fn split_composes_what_is_scaled_and_under_it() {
     let pids: Vec<u32> = s.composed.iter().map(|l| l.pid).collect();
     assert_eq!(pids, [2, 1]);
     // window 0 the composition, the bar over it
-    assert_eq!(s.planes, [None, at(3, 0, 255), None, None, None]);
+    assert_eq!(s.planes, [None, bar(3), None, None, None]);
 }
 
 #[test]
@@ -261,6 +266,7 @@ fn too_many_layers_compose_the_lowest() {
         y: 0,
         width: W,
         height: H,
+        rows: H,
         scale: 1.0,
         alpha,
         input: true,
@@ -281,12 +287,48 @@ fn insets_and_sizes() {
     assert_eq!(m.inset_top(), 0);
     m.sync(&[(5, STATUS)]);
     assert_eq!(m.inset_top(), BAR);
-    assert_eq!(m.size(STATUS), (W, BAR));
+    // (the bar's window is the screen's: its strip shows)
+    assert_eq!(m.size(STATUS), (W, H));
     assert_eq!(m.size(APP), (W, H));
     // the bar is no app: no focus
     assert_eq!(m.focus(), None);
     m.sync(&[]);
     assert_eq!(m.inset_top(), 0);
+}
+
+#[test]
+fn the_bars_panel_pulled_down() {
+    let mut m = wm();
+    m.open = Anim::None;
+    m.sync(&[(1, APP), (2, STATUS)]);
+    assert_eq!(m.bar(), Some(2));
+    assert!(!m.bar_open());
+    let rows = |m: &mut Manager| m.scene(0).layers.last().map(|l| (l.pid, l.height, l.rows));
+    assert_eq!(rows(&mut m), Some((2, H, BAR)));
+    // under the strip: the app's
+    assert_eq!(m.touch(-2, 100, 200, 0), Some((1, 100, 200)));
+    m.touch(-4, 100, 200, 0);
+    // pulled down to 300: the bar's there, its inset the same
+    assert!(m.expand_bar(300));
+    assert!(!m.expand_bar(300));
+    assert!(m.bar_open());
+    assert_eq!(rows(&mut m), Some((2, H, 300)));
+    assert_eq!(m.inset_top(), BAR);
+    assert_eq!(m.touch(-2, 100, 200, 0), Some((2, 100, 200)));
+    m.touch(-4, 100, 200, 0);
+    assert_eq!(m.scene(0).split(W, H).planes[1], Some(Plane { rows: 300, ..bar(2).unwrap() }));
+    // at most the screen, at least the strip
+    m.expand_bar(5000);
+    assert_eq!(rows(&mut m), Some((2, H, H)));
+    m.expand_bar(0);
+    assert_eq!(rows(&mut m), Some((2, H, BAR)));
+    assert!(!m.bar_open());
+    // a new bar starts as a strip
+    m.expand_bar(300);
+    m.sync(&[(1, APP)]);
+    assert!(!m.bar_open());
+    m.sync(&[(1, APP), (3, STATUS)]);
+    assert_eq!(rows(&mut m), Some((3, H, BAR)));
 }
 
 #[test]
@@ -382,7 +424,7 @@ fn recents_show_the_apps_as_cards() {
     // all composed (scaled), the bar on a window
     let split = s.split(W, H);
     assert_eq!(split.composed.len(), 2, "the oldest is off the screen");
-    assert_eq!(split.planes[1], at(9, 0, 255));
+    assert_eq!(split.planes[1], bar(9));
 }
 
 #[test]
@@ -609,6 +651,7 @@ fn compose_draws_the_pictures() {
         y,
         width: w,
         height: h,
+        rows: h,
         scale,
         alpha,
         input: true,
@@ -639,6 +682,13 @@ fn compose_draws_the_pictures() {
     // under one that covers the screen: nothing but it
     let all = [layer(2, 0, 0, 1.0, 255), layer(1, 0, 0, 1.0, 255)];
     assert_eq!(compose(&all, 0, w, h).words(), compose(&all[1..], 0, w, h).words());
+    // a status bar's: its first rows, the picture unscaled
+    let strip = [Layer { rows: 5, ..layer(1, 0, 0, 1.0, 255) }];
+    let mut px = vec![0u32; (w * h) as usize];
+    let mut s = Surface::new(&mut px, w as usize, h as usize, w as usize).unwrap();
+    compose(&strip, 0x10_2030, w, h).play_over(&mut s, &mut Scratch::default(), &pictures);
+    let get = |x: i32, y: i32| px[(y * w + x) as usize] & 0xff_ffff;
+    assert_eq!((get(39, 4), get(0, 5), get(39, 19)), (0xff_0000, 0x10_2030, 0x10_2030));
 }
 
 #[test]

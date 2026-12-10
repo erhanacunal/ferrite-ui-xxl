@@ -82,12 +82,14 @@ pub fn on_interrupt(id: u16) -> bool {
     true
 }
 
-/// What a FIMD window shows: a buffer, where, how opaque.
+/// What a FIMD window shows: a buffer (its first `rows` rows), where, how
+/// opaque.
 pub struct Plane<'a> {
     pub fb: &'a Framebuffer,
     pub x: i32,
     pub y: i32,
     pub alpha: u8,
+    pub rows: usize,
 }
 
 /// Holds what [`set_plane`] writes for `windows` (bit n: window n) until
@@ -112,7 +114,7 @@ pub fn set_plane(k: usize, plane: Option<Plane>) -> Result<(), String> {
                 address: p.fb.address(),
                 stride: p.fb.stride(),
                 width: p.fb.width(),
-                height: p.fb.height(),
+                height: p.rows.min(p.fb.height()),
                 x: p.x,
                 y: p.y,
                 alpha: p.alpha,

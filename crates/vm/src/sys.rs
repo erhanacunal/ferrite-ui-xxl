@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 use ferrite_abi::binder::Call as BinderCall;
 use ferrite_abi::msg::{Answer, Call};
 
-use crate::{Files, PackageInfo, System};
+use crate::{Files, Notification, PackageInfo, System};
 
 /// Whether app `app` with `permissions` (its manifest's, `ferrite_format::permissions`) may
 /// make `call`: the call to serve (its files made its own app's), or the answer it gets
@@ -26,7 +26,8 @@ use crate::{Files, PackageInfo, System};
 /// the shared volume with `storage`, another app's with `all_files`, paths checked, no
 /// volume's top removed or moved, no folder into itself.
 pub fn permit(call: Call, app: &str, permissions: u32) -> Result<Call, Answer> {
-    use ferrite_format::permissions::{APPS, INTERNET, PACKAGES, SETTINGS};
+    use ferrite_abi::msg::{NOTIFICATION_TEXT_MAX, NOTIFICATION_TITLE_MAX};
+    use ferrite_format::permissions::{APPS, INTERNET, NOTIFICATIONS, PACKAGES, SETTINGS, WINDOWS};
     use crate::{FILE_MAX, FILE_SIZE_MAX};
     let may = |p: u32| permissions & p == p;
     let other = |id: &str| id != app;
@@ -44,6 +45,16 @@ pub fn permit(call: Call, app: &str, permissions: u32) -> Result<Call, Answer> {
         // (an app never allows itself anything)
         Call::SetPermission(id, ..) if !may(PACKAGES) || !other(&id) => return Err(Answer::Bool(false)),
         Call::HttpStart(..) if !may(INTERNET) => return Err(Answer::Bool(false)),
+        // notifications: an app's own, with `notifications`; all of them, the status bar's
+        Call::Notify(..) if !may(NOTIFICATIONS) => return Err(Answer::Bool(false)),
+        Call::Notify(_, ref title, ref text)
+            if title.len() > NOTIFICATION_TITLE_MAX || text.len() > NOTIFICATION_TEXT_MAX =>
+        {
+            return Err(Answer::Bool(false));
+        }
+        Call::Notifications if !may(WINDOWS) => return Err(Answer::Notifications(Vec::new())),
+        Call::OpenNotification(..) | Call::ExpandBar(_) if !may(WINDOWS) => return Err(Answer::Bool(false)),
+        Call::DismissNotification(..) if !may(WINDOWS) => return Err(Answer::Unit),
         // (a negative `what` is the system's: a key, a touch, a notice)
         Call::Send(_, what, ..) if what < 0 => return Err(Answer::Bool(false)),
         Call::FileRead(_, n) if bad(&n) => return Err(Answer::OptBytes(None)),
@@ -245,6 +256,27 @@ impl System for Client {
     fn set_clipboard(&self, text: &str) -> bool {
         self.bool(Call::SetClipboard(text.into()))
     }
+    fn notify(&self, _pid: u32, id: i32, title: &str, text: &str) -> bool {
+        self.bool(Call::Notify(id, title.into(), text.into()))
+    }
+    fn cancel_notification(&self, _pid: u32, id: Option<i32>) {
+        self.unit(Call::CancelNotification(id))
+    }
+    fn notifications(&self) -> Vec<Notification> {
+        match self.ask(Call::Notifications) {
+            Some(Answer::Notifications(v)) => v,
+            _ => Vec::new(),
+        }
+    }
+    fn open_notification(&self, app: &str, id: i32) -> bool {
+        self.bool(Call::OpenNotification(app.into(), id))
+    }
+    fn dismiss_notification(&self, app: &str, id: i32) {
+        self.unit(Call::DismissNotification(app.into(), id))
+    }
+    fn expand_bar(&self, _pid: u32, rows: u32) -> bool {
+        self.bool(Call::ExpandBar(rows))
+    }
     fn sound_load(&self, _pid: u32, pcm: ferrite_audio::Pcm) -> u32 {
         self.u32(Call::SoundLoad(pcm.frames))
     }
@@ -403,6 +435,12 @@ pub fn serve_call(system: &dyn System, files: Option<&dyn Files>, pid: u32, call
         Call::HasVibrator => Answer::Bool(system.has_vibrator()),
         Call::Vibrate(ms) => (system.vibrate(pid, ms), Answer::Unit).1,
         Call::Send(to, what, arg, text) => Answer::Bool(system.send(to, what, arg, text.as_deref())),
+        Call::Notify(id, title, text) => Answer::Bool(system.notify(pid, id, &title, &text)),
+        Call::CancelNotification(id) => (system.cancel_notification(pid, id), Answer::Unit).1,
+        Call::Notifications => Answer::Notifications(system.notifications()),
+        Call::OpenNotification(app, id) => Answer::Bool(system.open_notification(&app, id)),
+        Call::DismissNotification(app, id) => (system.dismiss_notification(&app, id), Answer::Unit).1,
+        Call::ExpandBar(rows) => Answer::Bool(system.expand_bar(pid, rows)),
         Call::FileRead(app, name) => Answer::OptBytes(files.and_then(|f| f.read(&app, &name))),
         Call::FileWrite(app, name, data) => Answer::Bool(files.is_some_and(|f| f.write(&app, &name, &data))),
         Call::FileDelete(app, name) => Answer::Bool(files.is_some_and(|f| f.delete(&app, &name))),
@@ -476,6 +514,30 @@ mod tests {
         // the system's alone
         assert!(all(Call::Ended(s("ok"), 0)).is_err());
         assert!(all(Call::Libraries(Vec::new())).is_err());
+    }
+
+    #[test]
+    fn notifications_an_apps_own_or_the_bars() {
+        use ferrite_abi::msg::NOTIFICATION_TEXT_MAX;
+        use ferrite_format::permissions::{NOTIFICATIONS, WINDOWS};
+        let p = |c: Call, perms: u32| permit(c, "com.a", perms);
+        let post = Call::Notify(1, s("T"), s("x"));
+        assert_eq!(p(post.clone(), 0), Err(Answer::Bool(false)));
+        assert_eq!(p(post.clone(), NOTIFICATIONS), Ok(post));
+        let long = Call::Notify(1, s("T"), "x".repeat(NOTIFICATION_TEXT_MAX + 1));
+        assert_eq!(p(long, NOTIFICATIONS), Err(Answer::Bool(false)));
+        // its own: free
+        assert!(p(Call::CancelNotification(None), 0).is_ok());
+        // every app's: the status bar's
+        for c in [
+            Call::Notifications,
+            Call::OpenNotification(s("com.b"), 1),
+            Call::DismissNotification(s("com.b"), 1),
+            Call::ExpandBar(100),
+        ] {
+            assert!(p(c.clone(), NOTIFICATIONS).is_err(), "{c:?}");
+            assert_eq!(p(c.clone(), WINDOWS), Ok(c));
+        }
     }
 
     #[test]

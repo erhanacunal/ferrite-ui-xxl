@@ -73,13 +73,43 @@ pub static WM: SpinLock<Manager> = SpinLock::new(Manager::new(WIDTH as i32, HEIG
 /// The screen's pixels to the apps' unit (the board's).
 pub const DENSITY: usize = screen::DENSITY;
 
-/// A window's size in pixels by its kind (`ferrite_format::window`): an
-/// app's is the screen, whatever lies over it.
+/// A window's size in pixels by its kind (`ferrite_format::window`): the
+/// screen, whatever lies over it (the status bar's too: its top shows,
+/// [`expand_bar`]).
 pub fn window_size(kind: u16) -> (usize, usize) {
-    match kind {
-        window::STATUS_BAR => (WIDTH, BAR_HEIGHT),
-        _ => (WIDTH, HEIGHT),
+    let _ = kind;
+    (WIDTH, HEIGHT)
+}
+
+/// The status bar `pid`'s window shown `rows` units down (its panel pulled
+/// down; `ferrite_wm::Manager::expand_bar`): whether `pid` is the status
+/// bar.
+pub fn expand_bar(pid: u32, rows: u32) -> bool {
+    let px = rows.min(1 << 16) as i32 * DENSITY as i32;
+    let changed = {
+        let mut wm = WM.lock();
+        if wm.bar() != Some(pid) {
+            return false;
+        }
+        wm.expand_bar(px)
+    };
+    if changed {
+        procs::FRAME.signal(());
     }
+    true
+}
+
+/// The status bar told to close its panel if it is open (the home key, the
+/// recent apps, back: `Input.CollapsePanels`): whether it was open.
+pub fn collapse_panels() -> bool {
+    let (open, bar) = {
+        let wm = WM.lock();
+        (wm.bar_open(), wm.bar())
+    };
+    if open && bar.is_some() {
+        let _ = procs::send(bar, procs::Msg::new(procs::COLLAPSE_PANELS, 0, None));
+    }
+    open
 }
 
 /// The app in front (keys and messages without a pid go to it).
@@ -96,8 +126,10 @@ pub fn raise(pid: u32, anim: Anim) -> bool {
     raised
 }
 
-/// The launcher in front (`ferrite_wm::Manager::home`). False: none shows.
+/// The launcher in front (`ferrite_wm::Manager::home`), the status bar's
+/// panel closed. False: none shows.
 pub fn home() -> bool {
+    collapse_panels();
     let home = WM.lock().home();
     procs::FRAME.signal(());
     home
@@ -123,8 +155,9 @@ pub fn touch(what: i32, x: i32, y: i32, finger: usize) -> Option<(u32, i32, i32)
 }
 
 /// The recent apps shown, or (when they are) the app that was in front
-/// again. False: no app.
+/// again; the status bar's panel closed. False: no app.
 pub fn recents() -> bool {
+    collapse_panels();
     let shown = {
         let mut wm = WM.lock();
         if wm.recents() {
@@ -174,6 +207,8 @@ struct Shown {
     x: i32,
     y: i32,
     alpha: u8,
+    /// its first rows (the status bar's strip, or more of it)
+    rows: i32,
 }
 
 /// Frames played by the GPU when it is up (else in software); the setting
@@ -275,7 +310,7 @@ impl Display {
     /// screen's size), `gpu` the player if the GPU is up; the frame
     /// interrupt on if `ticking`.
     pub fn new(blank: Framebuffer, gpu: Option<gpu::Player>, ticking: bool) -> Display {
-        SCANNED.lock()[0] = layer(&blank, 0, 0, 255);
+        SCANNED.lock()[0] = layer(&blank, 0, 0, 255, HEIGHT as i32);
         GPU_OK.store(gpu.is_some(), Ordering::Relaxed);
         TICKING.store(ticking, Ordering::Release);
         Display {
@@ -331,11 +366,11 @@ async fn vsync() {
     }
 }
 
-fn layer(fb: &Framebuffer, x: i32, y: i32, alpha: u8) -> Layer {
+fn layer(fb: &Framebuffer, x: i32, y: i32, alpha: u8, rows: i32) -> Layer {
     Layer {
         pixels: fb.pixels().as_ptr() as usize,
         width: fb.width(),
-        height: fb.height(),
+        height: (rows.max(0) as usize).min(fb.height()),
         x,
         y,
         alpha,
@@ -784,6 +819,7 @@ pub async fn task(mut d: Display) {
                 x: 0,
                 y: 0,
                 alpha: 255,
+                rows: HEIGHT as i32,
             });
         }
         let pic = |pid: u32| pics.iter().find(|p| p.0 == pid).copied();
@@ -797,6 +833,7 @@ pub async fn task(mut d: Display) {
                 x: p.x,
                 y: p.y,
                 alpha: p.alpha,
+                rows: p.rows,
             };
             Some((shown, at))
         });
@@ -809,8 +846,14 @@ pub async fn task(mut d: Display) {
             screen::hold_updates(ALL_WINDOWS);
             // (window 0 without a layer shows the blank buffer)
             let plane = |k: usize| match (k, want[k]) {
-                (0, None) => Some(screen::Plane { fb: &d.blank, x: 0, y: 0, alpha: 255 }),
-                (_, w) => w.map(|(s, at)| screen::Plane { fb: buffer(at), x: s.x, y: s.y, alpha: s.alpha }),
+                (0, None) => Some(screen::Plane { fb: &d.blank, x: 0, y: 0, alpha: 255, rows: HEIGHT }),
+                (_, w) => w.map(|(s, at)| screen::Plane {
+                    fb: buffer(at),
+                    x: s.x,
+                    y: s.y,
+                    alpha: s.alpha,
+                    rows: s.rows.max(0) as usize,
+                }),
             };
             for k in (0..PLANES).filter(|&k| changes[k]) {
                 let r = screen::set_plane(k, plane(k));
@@ -858,10 +901,10 @@ pub async fn task(mut d: Display) {
             }
             if any {
                 let mut scanned = [NO_LAYER; PLANES];
-                scanned[0] = layer(&d.blank, 0, 0, 255);
+                scanned[0] = layer(&d.blank, 0, 0, 255, HEIGHT as i32);
                 for (k, w) in want.iter().enumerate() {
                     if let Some((s, (_, i, _))) = *w {
-                        scanned[k] = layer(&d.surfaces[i].buffers[0], s.x, s.y, s.alpha);
+                        scanned[k] = layer(&d.surfaces[i].buffers[0], s.x, s.y, s.alpha, s.rows);
                     }
                 }
                 *SCANNED.lock() = scanned;

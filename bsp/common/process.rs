@@ -44,6 +44,65 @@ struct Proc {
 /// The clipboard (`Ferrite.Clipboard`): every app's, any core's.
 pub static CLIPBOARD: SpinLock<String> = SpinLock::new(String::new());
 
+/// The notifications shown (`Ferrite.Notifications`): every app's, any core's; kept while the
+/// board runs (not across a restart, as Android's).
+static NOTES: SpinLock<ferrite_vm::notify::Notifications> = SpinLock::new(ferrite_vm::notify::Notifications::new());
+
+/// Every process told the notifications changed (the status bar lists them again).
+fn notes_changed() {
+    let n = NOTES.lock().len();
+    procs::broadcast(procs::NOTIFICATIONS_CHANGED, n as i32, None);
+}
+
+/// Process `pid`'s app posts notification `id`: whether it shows.
+pub fn notify(pid: u32, id: i32, title: &str, text: &str) -> bool {
+    let Some(app) = procs::list().into_iter().find(|p| p.pid == pid).map(|p| p.app) else {
+        return false;
+    };
+    let when = (crate::clock::now_us() / 1_000_000).clamp(0, u32::MAX as i64) as u32;
+    let n = ferrite_vm::Notification { app, id, title: title.into(), text: text.into(), when };
+    let shown = NOTES.lock().post(n);
+    if shown {
+        notes_changed();
+    }
+    shown
+}
+
+/// App `app`'s notification `id` (None: all of its) gone (its own cancel; the app stopped or
+/// removed).
+pub fn cancel_notes(app: &str, id: Option<i32>) {
+    let gone = NOTES.lock().cancel(app, id);
+    if gone {
+        notes_changed();
+    }
+}
+
+/// Process `pid`'s app's notification `id` (None: all of its) gone.
+pub fn cancel_notification(pid: u32, id: Option<i32>) {
+    if let Some(app) = procs::list().into_iter().find(|p| p.pid == pid).map(|p| p.app) {
+        cancel_notes(&app, id);
+    }
+}
+
+/// The notifications shown, newest first.
+pub fn notifications() -> Vec<ferrite_vm::Notification> {
+    NOTES.lock().list()
+}
+
+/// The user opened app `app`'s notification `id` (dismissed: `open` false): it goes; opened,
+/// the app comes in front (started if it doesn't run) and is told. Whether it was there.
+pub fn take_notification(app: &str, id: i32, open: bool) -> bool {
+    let there = NOTES.lock().take(app, id).is_some();
+    if !there {
+        return false;
+    }
+    notes_changed();
+    if open && let Some(pid) = ferrite_vm::System::start(&crate::SYSTEM, app) {
+        let _ = procs::send(Some(pid), procs::Msg::new(procs::NOTIFICATION_OPENED, id, None));
+    }
+    true
+}
+
 /// The processes' sounds (`System::sound_load`): id → (pid, frames).
 static SOUNDS: SpinLock<BTreeMap<u32, (u32, Arc<ferrite_audio::Pcm>)>> = SpinLock::new(BTreeMap::new());
 static LAST_SOUND: AtomicU32 = AtomicU32::new(0);

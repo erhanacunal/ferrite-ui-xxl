@@ -16,6 +16,7 @@ pub mod isolate;
 mod binder;
 pub mod aot;
 pub mod memory;
+pub mod notify;
 mod generic;
 mod image;
 mod inline;
@@ -292,7 +293,7 @@ const IDLE_AFTER_US: u64 = 51_000;
 const IDLE_DEADLINE_US: u64 = 100_000;
 
 /// A package as `Ferrite.PackageManager` tells of it ([`System::package`]).
-pub use ferrite_abi::msg::{FileEntry, PackageInfo};
+pub use ferrite_abi::msg::{FileEntry, Notification, PackageInfo};
 
 /// `Vm::system`: the system's services `Ferrite.System` asks for (the
 /// board's packages, processes and window manager).
@@ -435,6 +436,39 @@ pub trait System {
     /// host's natives send it here), for the console.
     fn log(&self, pid: u32, text: &str) {
         let _ = (pid, text);
+    }
+    /// Process `pid`'s app posts notification `id` (`Ferrite.Notifications.Notify`, with the
+    /// permission `notifications`; another of its own with the same id replaced): whether it
+    /// shows. Every process is told (`Input.NotificationsChanged`).
+    fn notify(&self, pid: u32, id: i32, title: &str, text: &str) -> bool {
+        let _ = (pid, id, title, text);
+        false
+    }
+    /// Process `pid`'s app's notification `id` gone (None: all of its own).
+    fn cancel_notification(&self, pid: u32, id: Option<i32>) {
+        let _ = (pid, id);
+    }
+    /// The notifications shown, newest first (the status bar's: the permission `windows`).
+    fn notifications(&self) -> Vec<Notification> {
+        Vec::new()
+    }
+    /// The user opened app `app`'s notification `id` (the status bar's panel): it goes, the
+    /// app comes in front (started if it doesn't run) and is told
+    /// (`Input.NotificationOpened`, arg `id`): whether there was the notification.
+    fn open_notification(&self, app: &str, id: i32) -> bool {
+        let _ = (app, id);
+        false
+    }
+    /// The user dismissed app `app`'s notification `id`.
+    fn dismiss_notification(&self, app: &str, id: i32) {
+        let _ = (app, id);
+    }
+    /// The status bar's window shown `rows` units down from its top (its strip at least, the
+    /// screen at most: its panel pulled down), for process `pid` (the status bar's): whether
+    /// it is the status bar.
+    fn expand_bar(&self, pid: u32, rows: u32) -> bool {
+        let _ = (pid, rows);
+        false
     }
     /// Binder's (`ferrite_abi::binder::Call`) for process `pid`: a host with a registry
     /// answers; without one there are no services and nothing to call.

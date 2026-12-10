@@ -138,6 +138,9 @@ pub struct Layer {
     /// the window's own size; on the screen times `scale`
     pub width: i32,
     pub height: i32,
+    /// the rows of it shown, from its top: its height, but the status
+    /// bar's (its strip, more while its panel is pulled down)
+    pub rows: i32,
     pub scale: f32,
     pub alpha: u8,
     /// touches go to it (not to an app that is going, nor a card)
@@ -153,6 +156,7 @@ impl Layer {
             y: round(p.y),
             width,
             height,
+            rows: height,
             scale: p.scale,
             alpha: round(255.0 * p.alpha).clamp(0, 255) as u8,
             input,
@@ -162,11 +166,11 @@ impl Layer {
     /// Its size on the screen.
     pub fn shown_size(&self) -> (i32, i32) {
         if self.scale == 1.0 {
-            return (self.width, self.height);
+            return (self.width, self.rows);
         }
         (
             round(self.width as f32 * self.scale),
-            round(self.height as f32 * self.scale),
+            round(self.rows as f32 * self.scale),
         )
     }
 
@@ -196,13 +200,15 @@ impl Layer {
     }
 }
 
-/// A FIMD window's layer: `pid`'s surface at (`x`, `y`) with `alpha`.
+/// A FIMD window's layer: `pid`'s surface at (`x`, `y`) with `alpha`, its
+/// first `rows` rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plane {
     pub pid: u32,
     pub x: i32,
     pub y: i32,
     pub alpha: u8,
+    pub rows: i32,
 }
 
 /// How a scene is shown ([`Scene::split`]).
@@ -243,11 +249,12 @@ impl Scene {
             x: l.x,
             y: l.y,
             alpha: l.alpha,
+            rows: l.rows,
         };
         let mut out = Split::default();
         let scaled = seen.iter().rposition(|l| !l.direct()).map_or(0, |i| i + 1);
         let full = |l: &Layer| {
-            (l.x, l.y, l.width, l.height, l.alpha) == (0, 0, width, height, 255) && l.direct()
+            (l.x, l.y, l.width, l.rows, l.alpha) == (0, 0, width, height, 255) && l.direct()
         };
         let over = if scaled == 0 && seen.first().is_some_and(full) && seen.len() <= PLANES {
             out.planes[0] = Some(plane(&seen[0]));
@@ -350,6 +357,9 @@ pub struct Manager {
     width: i32,
     height: i32,
     bar_height: i32,
+    /// the status bar's rows shown (its strip, more while its panel is
+    /// pulled down: [`expand_bar`](Self::expand_bar))
+    bar_rows: i32,
     /// the apps' windows, the one in front last
     apps: Vec<u32>,
     /// the status bars', the newest (shown) last
@@ -389,6 +399,7 @@ impl Manager {
             width,
             height,
             bar_height,
+            bar_rows: bar_height,
             apps: Vec::new(),
             bars: Vec::new(),
             home: None,
@@ -407,13 +418,30 @@ impl Manager {
         }
     }
 
-    /// A window's size by its kind: an app's is the screen, whatever lies
-    /// over it.
+    /// A window's size by its kind: the screen, whatever lies over it (the
+    /// status bar's too: only its top shows, [`expand_bar`](Self::expand_bar)).
     pub fn size(&self, kind: u16) -> (i32, i32) {
-        match kind {
-            window::STATUS_BAR => (self.width, self.bar_height),
-            _ => (self.width, self.height),
-        }
+        let _ = kind;
+        (self.width, self.height)
+    }
+
+    /// The status bar's window shown `rows` px down from its top (its strip
+    /// at least, the screen at most): whether that changed.
+    pub fn expand_bar(&mut self, rows: i32) -> bool {
+        let rows = rows.clamp(self.bar_height, self.height);
+        let changed = rows != self.bar_rows;
+        self.bar_rows = rows;
+        changed
+    }
+
+    /// Whether the status bar's panel shows (pulled down past its strip).
+    pub fn bar_open(&self) -> bool {
+        !self.bars.is_empty() && self.bar_rows > self.bar_height
+    }
+
+    /// The status bar shown (its process).
+    pub fn bar(&self) -> Option<u32> {
+        self.bars.last().copied()
     }
 
     /// The windows are `live` (pid, kind; oldest first): a new app goes in
@@ -433,7 +461,11 @@ impl Manager {
                 continue;
             }
             match kind {
-                window::STATUS_BAR => self.bars.push(pid),
+                window::STATUS_BAR => {
+                    // (a new one starts as a strip)
+                    self.bars.push(pid);
+                    self.bar_rows = self.bar_height;
+                }
                 _ => {
                     if kind == window::LAUNCHER {
                         self.home = Some(pid);
@@ -864,8 +896,9 @@ impl Manager {
             layers.push(Layer::at(top, window::APP, size, Pose::FULL, true));
         }
         if let Some(&bar) = self.bars.last() {
-            let size = (self.width, self.bar_height);
-            layers.push(Layer::at(bar, window::STATUS_BAR, size, Pose::FULL, true));
+            let mut l = Layer::at(bar, window::STATUS_BAR, size, Pose::FULL, true);
+            l.rows = self.bar_rows;
+            layers.push(l);
         }
         self.shown.clone_from(&layers);
         Scene { layers, animating }

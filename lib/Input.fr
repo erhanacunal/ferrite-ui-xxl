@@ -37,6 +37,19 @@ public class Input {
     // status bar shows it)
     public static int VolumeChanged => -9;
     public static bool IsVolumeChanged(int what) { return what == -9; }
+    // the notifications shown changed (Ferrite.Notifications: one posted,
+    // cancelled, opened, dismissed), to every process: arg how many there
+    // are (the status bar lists them again)
+    public static int NotificationsChanged => -10;
+    public static bool IsNotificationsChanged(int what) { return what == -10; }
+    // the user opened one of this app's notifications (the status bar's
+    // panel): arg its id; the app is in front
+    public static int NotificationOpened => -11;
+    public static bool IsNotificationOpened(int what) { return what == -11; }
+    // to the status bar: close its panel (the home key, the recent apps,
+    // the back key while it is open; Android's collapsePanels)
+    public static int CollapsePanels => -12;
+    public static bool IsCollapsePanels(int what) { return what == -12; }
     public static int X(int arg) { return arg & 4095; }
     public static int Y(int arg) { return (arg >> 12) & 4095; }
     // which finger, from 0 (several may touch at once)
