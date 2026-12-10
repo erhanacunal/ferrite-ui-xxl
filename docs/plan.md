@@ -2903,6 +2903,12 @@ phone follows once the tablet runs it (step 9).
   The sim keeps what was asked (`Sim::power_asked`), `fr sim`'s F4 the
   key. Golden test `power_menu`. Phone (RAM boot): the menu by the
   key's message, closed by a tap, Restart restarted it.
+  The window is shown whole only two frames after the menu is made
+  visible (`Looper.PostFrame` twice: a frame's work runs before its
+  drawing), and shrinks first when it closes: on the phone the panel
+  under the strip showed a moment before the menu (the window manager
+  shows the rows at once, the bar's frame with the menu comes at its
+  next vsync; the sim's comes in the same turn, so no test sees it).
 - 2026-12-06: past an end a `Scroller` bounces instead of stretching
   (the user: the stretch looked bad): the content goes on along the axis
   by its `TranslationY` / `TranslationX`, UIScrollView's rubber band

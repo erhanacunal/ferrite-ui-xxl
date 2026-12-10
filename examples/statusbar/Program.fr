@@ -541,7 +541,8 @@ class Program {
     int loud = 50;
     // the brightness's slider set to the setting (not the user's change)
     bool showing;
-    // the power menu, its buttons, what it does
+    // the power menu (shown, or about to be), its buttons, what it does
+    bool powerOpen;
     View power;
     Row powerChoices;
     TextView powerNote;
@@ -572,7 +573,7 @@ class Program {
         if (Input.IsNotificationsChanged(what)) { Notes(); }
         if (Input.IsPowerMenu(what)) { ShowPower(); }
         if (Input.IsCollapsePanels(what) || Input.IsKey(what) && Input.Code(arg) == Input.KeyBack) {
-            if (power.Visible) {
+            if (powerOpen) {
                 HidePower();
             } else {
                 shade.Close();
@@ -580,17 +581,27 @@ class Program {
         }
     }
 
-    // the power menu over the whole screen
+    // The power menu over the whole screen. The window is shown whole
+    // only once a frame with the menu has been drawn (the frame after it:
+    // a frame's work runs before its drawing), else the one before, with
+    // the panel, would show a moment; closed, the window shrinks first,
+    // the menu goes the same two frames later.
     void ShowPower() {
+        powerOpen = true;
         powerNote.Text = "";
         powerChoices.Visible = true;
         power.Visible = true;
-        StatusBar.Expand(Screen.Height());
+        Looper.PostFrame(() => Looper.PostFrame(() => {
+            if (powerOpen) { StatusBar.Expand(Screen.Height()); }
+        }));
     }
 
     void HidePower() {
-        power.Visible = false;
+        powerOpen = false;
         shade.Reshow();
+        Looper.PostFrame(() => Looper.PostFrame(() => {
+            if (!powerOpen) { power.Visible = false; }
+        }));
     }
 
     void Choose(bool off) {
@@ -620,7 +631,7 @@ class Program {
             child: new Center(new Column(spacing: 24, shrink: true,
             crossAxis: CrossAxis.Center, children: new View[] { powerChoices, powerNote })));
         menu.OnClick += v => {
-            if (powerChoices.Visible) { HidePower(); }
+            if (powerOpen && powerChoices.Visible) { HidePower(); }
         };
         power = new Positioned(menu, 0, 0, 0, 0);
         power.Visible = false;
