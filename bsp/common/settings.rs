@@ -55,6 +55,11 @@ fn isolated_available() -> bool {
     cfg!(feature = "user")
 }
 
+/// The WiFi is on (`wifi.enabled`; Android's Wi-Fi switch): off, the
+/// network is left and kept, not joined (`net`'s `wifi_task`; the chip
+/// stays up). Off also ends the HTTP API until it is on again.
+pub static WIFI_ON: AtomicBool = AtomicBool::new(true);
+
 /// The screen's timeout doesn't apply while charging (`screen.stay_awake`).
 static STAY_AWAKE: AtomicBool = AtomicBool::new(true);
 
@@ -108,6 +113,7 @@ pub fn load() {
                 }
             }
             "screen.stay_awake" => STAY_AWAKE.store(v.trim() != "off", Ordering::Relaxed),
+            "wifi.enabled" => WIFI_ON.store(v.trim() != "off", Ordering::Relaxed),
             "screen.timeout" => {
                 if let Some(t) = v.trim().parse::<u32>().ok().filter(|t| timeout_ok(*t)) {
                     TIMEOUT.store(t, Ordering::Relaxed);
@@ -237,6 +243,7 @@ pub fn get(key: &str) -> Option<String> {
         "screen.timeout" => TIMEOUT.load(Ordering::Relaxed).to_string(),
         "volume" => VOLUME.load(Ordering::Relaxed).to_string(),
         "screen.stay_awake" => on_off(STAY_AWAKE.load(Ordering::Relaxed)),
+        "wifi.enabled" => on_off(WIFI_ON.load(Ordering::Relaxed)),
         "net.dns" => dns_text(&DNS.lock()),
         _ => return None,
     })
@@ -324,6 +331,16 @@ pub fn set(key: &str, value: &str) -> bool {
                 return false;
             };
             if STAY_AWAKE.swap(on, Ordering::Relaxed) != on {
+                changed();
+            }
+            true
+        }
+        "wifi.enabled" => {
+            let Some(on) = switch(value) else {
+                return false;
+            };
+            if WIFI_ON.swap(on, Ordering::Release) != on {
+                crate::net::enabled_changed();
                 changed();
             }
             true
@@ -425,7 +442,7 @@ pub fn service() {
     {
         DIRTY.store(false, Ordering::Release);
         let text = format!(
-            "brightness={}\ngpu={}\ntime.auto={}\ntime.zone={}\ntime.24h={}\nnet.dns={}\nbattery.percent={}\nscreen.timeout={}\nvolume={}\nscreen.stay_awake={}\nprocess.isolated={}\nvm.aot={}\n",
+            "brightness={}\ngpu={}\ntime.auto={}\ntime.zone={}\ntime.24h={}\nnet.dns={}\nbattery.percent={}\nscreen.timeout={}\nvolume={}\nscreen.stay_awake={}\nprocess.isolated={}\nvm.aot={}\nwifi.enabled={}\n",
             BRIGHTNESS.load(Ordering::Relaxed),
             on_off(display::GPU.load(Ordering::Relaxed)),
             on_off(TIME_AUTO.load(Ordering::Relaxed)),
@@ -438,6 +455,7 @@ pub fn service() {
             on_off(STAY_AWAKE.load(Ordering::Relaxed)),
             on_off(ISOLATED.load(Ordering::Relaxed)),
             on_off(AOT.load(Ordering::Relaxed)),
+            on_off(WIFI_ON.load(Ordering::Relaxed)),
         );
         if let Err(e) = storage::write(storage::DIR, FILE, text.as_bytes()).wait() {
             say!("settings: not saved: {e}");

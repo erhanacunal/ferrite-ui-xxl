@@ -1,6 +1,6 @@
 1-home.launcher 6c8644bf786452a1
 1-home.screen 79bdeede3353262a
-1-home.statusbar 8f46ea4175269371
+1-home.statusbar cea245ddceb43634
 2-views-opening.screen 584bdc3e29043c55
 3-views.screen ef3943d12cab3f23
 3-views.views 12020419d8fe4078
@@ -11,5 +11,5 @@
 7-recents.screen f93d0d1d2f6d64a3
 8-closed.screen 051d9c88f2af26a0
 9-views-again.screen fd381eb11e4e5e2a
-9-views-again.statusbar 8f46ea4175269371
+9-views-again.statusbar cea245ddceb43634
 9-views-again.views 2797aca4fe006fa9

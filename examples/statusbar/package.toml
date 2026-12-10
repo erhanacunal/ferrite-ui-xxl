@@ -6,3 +6,4 @@ window = "statusbar"
 [permissions]
 windows = "To be the strip along the top of the screen"
 apps = "To open the recent apps and go home from its buttons"
+settings = "To switch the Wi-Fi, the sound and the screen's settings from its quick settings"

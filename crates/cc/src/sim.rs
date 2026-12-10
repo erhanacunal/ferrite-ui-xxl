@@ -232,6 +232,7 @@ impl Sim {
             s.brightness = SIM_BRIGHTNESS;
             s.wifi = Some(SIM_NETWORKS[0].0.into());
             s.wifi_failed = false;
+            s.wifi_off = false;
             s.scans = 1;
             s.now = 0;
             s.wall_offset = SIM_TIME * 1_000_000;
@@ -838,6 +839,8 @@ struct SystemView {
     /// failed, scans done
     wifi: Option<String>,
     wifi_failed: bool,
+    /// `Settings.WifiEnabled` off: the network kept, not joined
+    wifi_off: bool,
     scans: u32,
     /// the sim's clock (µs) as the process running now has it; the wall
     /// clock's offset from it (µs since 2000 UTC); the time's settings
@@ -1112,7 +1115,7 @@ impl ferrite_vm::System for SimSystem {
     /// one at once (with [`SIM_PASSWORD`]).
     fn info(&self, key: &str) -> Option<String> {
         system_view(|s| {
-            let on = s.wifi.as_deref();
+            let on = s.wifi.as_deref().filter(|_| !s.wifi_off);
             let found = on.and_then(|n| SIM_NETWORKS.iter().find(|k| k.0 == n));
             let joined = found.filter(|_| !s.wifi_failed);
             Some(match key {
@@ -1122,8 +1125,8 @@ impl ferrite_vm::System for SimSystem {
                     _ => "connected".into(),
                 },
                 "wifi.available" => "yes".into(),
-                "wifi.ssid" => on?.into(),
-                "wifi.error" if s.wifi_failed => "Couldn't connect: check the password".into(),
+                "wifi.ssid" => s.wifi.clone()?,
+                "wifi.error" if s.wifi_failed && !s.wifi_off => "Couldn't connect: check the password".into(),
                 "wifi.scanning" => "no".into(),
                 "wifi.scans" => s.scans.to_string(),
                 "wifi.networks" => SIM_NETWORKS
@@ -1183,6 +1186,7 @@ impl ferrite_vm::System for SimSystem {
             "screen.timeout" => Some(system_view(|s| s.screen_timeout).to_string()),
             "volume" => Some(system_view(|s| s.volume).to_string()),
             "screen.stay_awake" => Some(on_off(system_view(|s| s.stay_awake))),
+            "wifi.enabled" => Some(on_off(system_view(|s| !s.wifi_off))),
             "net.dns" => Some(system_view(|s| s.dns.clone())),
             _ => None,
         }
@@ -1347,6 +1351,10 @@ impl ferrite_vm::System for SimSystem {
                 system_view(|s| s.stay_awake = v == "on");
                 true
             }
+            ("wifi.enabled", v @ ("on" | "off")) => {
+                system_view(|s| s.wifi_off = v == "off");
+                true
+            }
             ("battery.percent", v @ ("on" | "off")) => {
                 system_view(|s| s.battery_percent = v == "on");
                 true
@@ -1391,6 +1399,7 @@ impl ferrite_vm::System for SimSystem {
                     system_view(|s| {
                         let known = SIM_NETWORKS.iter().any(|n| n.0 == ssid && n.4);
                         s.wifi = Some(ssid.into());
+                        s.wifi_off = false;
                         s.wifi_failed = !known || password != SIM_PASSWORD;
                     });
                     true

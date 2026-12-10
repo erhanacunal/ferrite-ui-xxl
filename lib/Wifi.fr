@@ -23,16 +23,26 @@ public class WifiNetwork {
     public int Bars => Wifi.BarsOf(Signal);
 }
 
-// The WiFi (Android's WifiManager, the little of it there is): its state,
-// the saved network, scanning, joining another, forgetting it. Reading
-// needs nothing; Scan, Connect and Forget need the permission `settings`.
+// The WiFi (Android's WifiManager, the little of it there is): on or off,
+// its state, the saved network, scanning, joining another, forgetting it.
+// Reading needs nothing; SetEnabled, Scan, Connect and Forget need the
+// permission `settings`.
 // The network is saved for the next boot (on the board: system/wifi.txt,
 // which uart_boot uses too: forgetting it leaves the board without WiFi
 // until one is joined again). One network at a time.
 public class Wifi {
     // whether there is a WiFi chip that works
     public static bool Available => Device.Info("wifi.available") == "yes";
-    // "off" (no network), "connecting", "connected" (with an address),
+    // whether it is on (Android's Wi-Fi switch, Settings.WifiEnabled)
+    public static bool Enabled => Settings.GetBool(Settings.WifiEnabled, true);
+
+    // turns it on or off (off: the network left, kept for when it is on
+    // again; on the board the HTTP API stops with it): whether it took it
+    public static bool SetEnabled(bool on) {
+        return Settings.SetBool(Settings.WifiEnabled, on);
+    }
+
+    // "off" (turned off, or no network), "connecting", "connected" (with an address),
     // "failed" (tried again a while later)
     public static string State {
         get {

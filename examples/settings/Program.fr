@@ -826,6 +826,7 @@ class Program {
 
     // what the WiFi does, in a few words
     string WifiState() {
+        if (!Wifi.Enabled) { return "Wi-Fi is off"; }
         string state = Wifi.State;
         if (state == "connected") { return "Connected"; }
         if (state == "connecting") { return "Connecting…"; }
@@ -836,6 +837,7 @@ class Program {
     string NetworkSummary() {
         string ssid = Wifi.Ssid;
         if (!Wifi.Available) { return "Wi-Fi unavailable"; }
+        if (!Wifi.Enabled) { return "Off"; }
         if (ssid == null) { return "Not connected"; }
         return Wifi.Connected ? ssid : $"{ssid}: {WifiState()}";
     }

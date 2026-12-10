@@ -261,7 +261,18 @@ home key, the recent apps and back (while it is open) send it
 `Input.CollapsePanels`. `examples/statusbar`: the bell and the count on
 the strip, the panel pulled down from it (or a tap on the bell): a tap on
 a card opens it, its × dismisses it, Clear all; dragged back up, or by
-its handle.
+its handle. Over the notifications (on their left on a wide screen,
+Android's split shade) its quick settings: the brightness, tiles for the
+Wi-Fi, the sound (muted, and back to where it was), Stay awake and the
+battery's percentage, the gear to Settings; golden test
+`quick_settings`.
+
+The device's settings (`Settings`, the permission `settings` to change
+one): `Brightness`, `Volume`, `StayAwake`, `ScreenTimeout`,
+`BatteryPercent`, `Dns`, `Gpu`, `WifiEnabled`. The WiFi (`Wifi`, Android's
+WifiManager): `Enabled` / `SetEnabled(on)` (off: the network left and
+kept, not joined; joining one turns it on; on the board the HTTP API goes
+with it), `State`, `Ssid`, `Scan`, `Networks`, `Connect`, `Forget`.
 
 ## Battery and device
 

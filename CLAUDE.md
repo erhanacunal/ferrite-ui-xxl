@@ -257,7 +257,8 @@ Working branch: `main`.
 - `crates/wm` — the window manager (`no_std`, tested on the host): the
   apps' order (a stack, the one in front has the focus), the status bar
   (its window the screen's size, its first rows shown: `Layer::rows`,
-  `expand_bar`, its notifications' panel pulled down),
+  `expand_bar`, its notifications' panel pulled down, its quick
+  settings on it),
   transitions as layers moving between `Pose`s (corner, scale, alpha;
   slide / fade / scale, `fast_out_slow_in`, 300 ms), the recent apps
   (cards: drag, tap), the `Scene` it shows and `Scene::split` (an unscaled
@@ -282,7 +283,7 @@ Working branch: `main`.
   and the windows in `tests/golden/<test>.txt` (`switching`, `scroll`,
   `recycler`, `errors`, `dialogs`, `freecell`, `settings`, `apps`, `files`,
   `shared_memory_between_processes`, `binder_between_processes`, `worker`,
-  `permissions`, `notifications`); a
+  `permissions`, `notifications`, `quick_settings`); a
   difference writes the pictures into `target/golden/<test>/`,
   `FERRITE_BLESS=1` takes new ones (look first).
   `fr sim` shows it in a window (`minifb`; mouse = finger, keys to the

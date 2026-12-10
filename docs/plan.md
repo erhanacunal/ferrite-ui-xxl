@@ -2877,6 +2877,19 @@ phone follows once the tablet runs it (step 9).
   `apps`' sizes blessed again (the screens the same). Tablet (RAM boot):
   posted, the panel dragged by `/api/send` touches (half way: the app
   under it), a card tapped opens the app.
+- 2026-12-10: quick settings (the user's ask: Android's control panel).
+  At the top of the status bar's panel (wide: on the left of the
+  notifications, Android 13's split shade; narrow: over them): the
+  brightness's slider, tiles (`QsTile`: Wi-Fi, Sound, Stay awake,
+  Battery %; a tap switches one), the gear to Settings; the bar asks for
+  `settings`. The Wi-Fi's switch is new: `wifi.enabled`
+  (`Settings.WifiEnabled`, `Wifi.Enabled` / `SetEnabled`; the board's
+  `settings::WIFI_ON`, saved; `net`'s `wifi_task` leaves the network and
+  waits while it is off, the chip up; `connect` turns it on; the sim's
+  `wifi_off`); Settings says "Off". Golden test `quick_settings`; the
+  others' bar window and sizes blessed again. Phone (RAM boot): the
+  narrow panel, Sound and Battery % switched and back, the gear; the
+  Wi-Fi tile not tried on a board (off ends the HTTP API).
 - 2026-12-06: past an end a `Scroller` bounces instead of stretching
   (the user: the stretch looked bad): the content goes on along the axis
   by its `TranslationY` / `TranslationX`, UIScrollView's rubber band

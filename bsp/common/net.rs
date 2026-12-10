@@ -441,6 +441,8 @@ pub fn connect(ssid: &str, password: &str) -> bool {
     }
     *NETWORK.lock() = Some((String::from(ssid), String::from(password)));
     ERROR.lock().clear();
+    // (a network chosen: the WiFi on)
+    crate::settings::set("wifi.enabled", "on");
     REJOIN.store(true, Ordering::Release);
     WAKE.signal(());
     true
@@ -461,6 +463,14 @@ pub fn forget() -> bool {
     REJOIN.store(true, Ordering::Release);
     WAKE.signal(());
     true
+}
+
+/// The WiFi turned on or off (`settings`' `wifi.enabled`, any core):
+/// off, the network left; on, joined again.
+pub fn enabled_changed() {
+    ERROR.lock().clear();
+    REJOIN.store(true, Ordering::Release);
+    WAKE.signal(());
 }
 
 /// Whether CPU3 serves (or is joining): CPU0 then stays up after a run.
@@ -781,6 +791,12 @@ async fn wifi_task(chip: Chip, mut port: wifi::Port<'static>) {
             let _ = c.disassociate();
             CHANNEL.store(0, Ordering::Release);
             say!("net: left the network");
+        }
+        if !crate::settings::WIFI_ON.load(Ordering::Acquire) {
+            // turned off: no network until it is on again
+            STATE.store(State::Off as u8, Ordering::Release);
+            WAKE.wait().await;
+            continue;
         }
         if let Some(supplicant) = joined.as_mut() {
             if STATE.load(Ordering::Acquire) != State::Up as u8 {

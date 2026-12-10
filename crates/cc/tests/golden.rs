@@ -1221,5 +1221,52 @@ fn notifications() {
     g.finish();
 }
 
+/// The quick settings at the top of the status bar's panel (on the left
+/// on the wide screen): Wi-Fi off, the sound muted and back, the
+/// brightness by a tap on its slider, the gear to Settings.
+#[test]
+fn quick_settings() {
+    const SETTINGS: &str = "ferrite.settings";
+    let packages = Dirs::examples(&["statusbar", "launcher", "settings"]).unwrap();
+    let mut s = Sim::new(Box::new(packages));
+    let mut g = Golden::new_in("quick_settings");
+    s.boot(&[]).unwrap();
+    s.settle(SECOND);
+    s.drag((640, 10), (640, 420), 12);
+    s.run_for(SECOND / 2);
+    assert!(s.wm.bar_open());
+    g.step(&s, "1-open", &[]);
+    // Wi-Fi off: the network kept, not joined
+    s.tap(110, 118);
+    s.run_for(SECOND / 2);
+    assert_eq!(s.setting("wifi.enabled").as_deref(), Some("off"));
+    assert_eq!(s.setting_info("wifi").as_deref(), Some("off"));
+    assert!(s.setting_info("wifi.ssid").is_some());
+    g.step(&s, "2-wifi-off", &[]);
+    // the sound muted, then back to where it was
+    s.tap(326, 118);
+    s.run_for(SECOND / 2);
+    assert_eq!(s.setting("volume").as_deref(), Some("0"));
+    g.step(&s, "3-muted", &[]);
+    s.tap(326, 118);
+    s.run_for(SECOND / 2);
+    assert_eq!(s.setting("volume").as_deref(), Some("50"));
+    // Stay awake off, the brightness at a quarter of its track
+    s.tap(110, 187);
+    s.tap(134, 60);
+    s.run_for(SECOND / 2);
+    assert_eq!(s.setting("screen.stay_awake").as_deref(), Some("off"));
+    let b: u32 = s.setting("brightness").unwrap().parse().unwrap();
+    assert!((20..=30).contains(&b), "brightness {b}");
+    g.step(&s, "4-awake-off-dimmer", &[]);
+    // the gear: Settings in front (Wi-Fi off on its first page), the panel closed
+    s.tap(404, 60);
+    s.settle(SECOND);
+    assert!(!s.wm.bar_open());
+    assert!(s.pid(SETTINGS).is_some());
+    g.step(&s, "5-settings", &[SETTINGS, STATUS_BAR]);
+    g.finish();
+}
+
 /// The status bar's bell (after Recents), when there are notifications.
 const BELL: (i32, i32) = (270, 16);

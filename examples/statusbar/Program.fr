@@ -21,6 +21,12 @@ using Ferrite;
 // screen's size, the system shows its top: the strip, and as far down as
 // the panel is pulled (StatusBar.Expand); closed by dragging it back up,
 // by back, home or the recent apps (Input.CollapsePanels).
+//
+// The quick settings (Android's) at the panel's top: the brightness, a
+// tile each for the Wi-Fi, the sound, Stay awake and the battery's
+// percentage (a tap switches it, the permission `settings`), Settings
+// (the gear). On a wide screen they are on the left of the notifications
+// (Android's split shade), on a narrow one over them.
 class Bar : Container {
     public Action Tapped;
     Shade shade;
@@ -199,6 +205,155 @@ class Handle : View {
     }
 }
 
+// What a quick setting's icon shows.
+class Glyph {
+    public static int Wifi => 0;
+    public static int Sound => 1;
+    public static int Awake => 2;
+    public static int Battery => 3;
+    public static int Sun => 4;
+    public static int Gear => 5;
+}
+
+// A quick setting's icon, 24 units, in `Ink`; `Off`: crossed out.
+class QsIcon : View {
+    Paint paint = new Paint();
+    int glyph;
+    int ink;
+    bool off;
+
+    public QsIcon(int glyph, int ink) {
+        this.glyph = glyph;
+        this.ink = ink;
+    }
+
+    public void Set(int ink, bool off) {
+        if (ink == this.ink && off == this.off) { return; }
+        this.ink = ink;
+        this.off = off;
+        Invalidate();
+    }
+
+    public override void OnLayout(int minWidth, int maxWidth, int minHeight, int maxHeight) {
+        SetSize(int.Max(minWidth, 24), int.Max(minHeight, 24));
+    }
+
+    public override void OnDraw(Canvas canvas) {
+        float cx = Width / 2.0;
+        float cy = Height / 2.0;
+        paint.Color = ink;
+        paint.Style = Paint.Fill;
+        paint.StrokeCap = Paint.CapRound;
+        if (glyph == Glyph.Wifi) {
+            // Android's: a quarter of a disc, pointing down
+            canvas.DrawArc(cx - 16, cy - 8, cx + 16, cy + 24, 225, 90, true, paint);
+        }
+        if (glyph == Glyph.Sound) {
+            Path cone = new Path();
+            cone.MoveTo(cx - 10, cy - 3.5);
+            cone.LineTo(cx - 5.5, cy - 3.5);
+            cone.LineTo(cx, cy - 9);
+            cone.LineTo(cx, cy + 9);
+            cone.LineTo(cx - 5.5, cy + 3.5);
+            cone.LineTo(cx - 10, cy + 3.5);
+            cone.Close();
+            canvas.DrawPath(cone, paint);
+            if (!off) {
+                paint.Style = Paint.Stroke;
+                paint.StrokeWidth = 2;
+                for (int i = 1; i <= 2; i++) {
+                    float w = 4.5 * i;
+                    canvas.DrawArc(cx - w, cy - w, cx + w, cy + w, -50, 100, false, paint);
+                }
+            }
+        }
+        if (glyph == Glyph.Awake) {
+            // a cup, steam over it
+            canvas.DrawRoundRect(cx - 8, cy - 2, cx + 4, cy + 9, 3, 3, paint);
+            paint.Style = Paint.Stroke;
+            paint.StrokeWidth = 2;
+            canvas.DrawArc(cx + 1, cy, cx + 9, cy + 7, -90, 180, false, paint);
+            canvas.DrawLine(cx - 5, cy - 9, cx - 5, cy - 5, paint);
+            canvas.DrawLine(cx - 1, cy - 10, cx - 1, cy - 5, paint);
+            canvas.DrawLine(cx + 3, cy - 9, cx + 3, cy - 5, paint);
+        }
+        if (glyph == Glyph.Battery) {
+            paint.Style = Paint.Stroke;
+            paint.StrokeWidth = 2;
+            canvas.DrawRoundRect(cx - 5.5, cy - 7, cx + 5.5, cy + 10, 2, 2, paint);
+            paint.Style = Paint.Fill;
+            canvas.DrawRect(cx - 2.5, cy - 10, cx + 2.5, cy - 7, paint);
+            canvas.DrawRect(cx - 5.5, cy + 1, cx + 5.5, cy + 10, paint);
+        }
+        if (glyph == Glyph.Sun) {
+            canvas.DrawCircle(cx, cy, 4.5, paint);
+            paint.Style = Paint.Stroke;
+            paint.StrokeWidth = 2;
+            for (int i = 0; i < 8; i++) {
+                float a = i * 3.14159265 / 4;
+                float dx = Math.Cos(a);
+                float dy = Math.Sin(a);
+                canvas.DrawLine(cx + dx * 7.5, cy + dy * 7.5, cx + dx * 10.5, cy + dy * 10.5, paint);
+            }
+        }
+        if (glyph == Glyph.Gear) {
+            paint.Style = Paint.Stroke;
+            paint.StrokeWidth = 3.5;
+            for (int i = 0; i < 8; i++) {
+                float a = i * 3.14159265 / 4;
+                float dx = Math.Cos(a);
+                float dy = Math.Sin(a);
+                canvas.DrawLine(cx + dx * 6, cy + dy * 6, cx + dx * 9.5, cy + dy * 9.5, paint);
+            }
+            paint.StrokeWidth = 3;
+            canvas.DrawCircle(cx, cy, 5.5, paint);
+        }
+        if (off && glyph != Glyph.Sound) {
+            // a slash across it
+            paint.Style = Paint.Stroke;
+            paint.StrokeWidth = 2;
+            canvas.DrawLine(cx - 10, cy - 10, cx + 10, cy + 10, paint);
+        }
+        if (off && glyph == Glyph.Sound) {
+            paint.Style = Paint.Stroke;
+            paint.StrokeWidth = 2;
+            canvas.DrawLine(cx + 3, cy - 4, cx + 11, cy + 4, paint);
+            canvas.DrawLine(cx + 3, cy + 4, cx + 11, cy - 4, paint);
+        }
+    }
+}
+
+// A quick setting (Android's QS tile): its icon, its name and its state;
+// lit while on. A tap calls `tapped`.
+class QsTile : Container {
+    QsIcon icon;
+    TextView name;
+    TextView state;
+    bool on = true;
+
+    public QsTile(int glyph, string label, Action tapped) : base(color: 0xff4fc3f7, padding: 12, radius: 16) {
+        icon = new QsIcon(glyph, 0xff0b1014);
+        name = new TextView(label, size: 16, color: 0xff0b1014, maxLines: 1);
+        state = new TextView("", size: 14, color: 0xff0b1014, maxLines: 1);
+        Add(new Row(spacing: 12, children: new View[] {
+            icon,
+            new Expanded(new Column(crossAxis: CrossAxis.Start, spacing: 2, children: new View[] { name, state })),
+        }));
+        OnClick += v => tapped();
+    }
+
+    public void Set(bool on, string text) {
+        if (state.Text != text) { state.Text = text; }
+        if (on == this.on) { return; }
+        this.on = on;
+        int ink = on ? 0xff0b1014 : 0xffeceff1;
+        Color = on ? 0xff4fc3f7 : 0xff263238;
+        name.TextColor = ink;
+        state.TextColor = on ? 0xff0b1014 : 0xff90a4ae;
+        icon.Set(ink, !on);
+    }
+}
+
 // The battery: a body filled as far as its level (red under 15 %), a
 // cap; a bolt over it while it charges. Nothing when there is no gauge.
 class BatteryIcon : View {
@@ -318,6 +473,16 @@ class Program {
     ScrollView scroll;
     TextView empty;
     TextView clear;
+    // the quick settings
+    QsTile wifi;
+    QsTile sound;
+    QsTile awake;
+    QsTile batteryPercent;
+    Slider brightness;
+    // the volume before the sound was turned off
+    int loud = 50;
+    // the brightness's slider set to the setting (not the user's change)
+    bool showing;
     TextView clock;
     TextView taps;
     TextView percent;
@@ -338,7 +503,10 @@ class Program {
     }
 
     void On(int what, int arg, string text) {
-        if (Input.IsVolumeChanged(what)) { Volume(arg); }
+        if (Input.IsVolumeChanged(what)) {
+            Volume(arg);
+            if (shade.IsOpen) { Quick(); }
+        }
         if (Input.IsNotificationsChanged(what)) { Notes(); }
         if (Input.IsCollapsePanels(what) || Input.IsKey(what) && Input.Code(arg) == Input.KeyBack) { shade.Close(); }
     }
@@ -352,6 +520,67 @@ class Program {
         empty.Visible = all.Length == 0;
         list.RemoveAll();
         foreach (Notification n in all) { list.Add(new Card(n, this)); }
+    }
+
+    // the quick settings as they are
+    void Quick() {
+        string ssid = Wifi.Ssid;
+        string w = Wifi.State;
+        string wifiText = !Wifi.Available ? "Unavailable" : !Wifi.Enabled ? "Off"
+            : w == "connected" ? ssid : w == "connecting" ? "Connecting…" : "Not connected";
+        wifi.Set(Wifi.Available && Wifi.Enabled, wifiText);
+        int v = Settings.GetInt(Settings.Volume, 50);
+        if (v > 0) { loud = v; }
+        sound.Set(v > 0, v > 0 ? v + "%" : "Muted");
+        bool stay = Settings.GetBool(Settings.StayAwake, true);
+        awake.Set(stay, stay ? "While charging" : "Off");
+        bool shown = Settings.GetBool(Settings.BatteryPercent, true);
+        batteryPercent.Set(shown, shown ? "Shown" : "Hidden");
+        if (!brightness.Dragging) {
+            showing = true;
+            brightness.Value = Settings.GetInt(Settings.Brightness, 50);
+            showing = false;
+        }
+    }
+
+    // The quick settings' view: the brightness, the tiles two a row, the gear.
+    View QuickView() {
+        wifi = new QsTile(Glyph.Wifi, "Wi-Fi", () => {
+            Wifi.SetEnabled(!Wifi.Enabled);
+            Quick();
+        });
+        sound = new QsTile(Glyph.Sound, "Sound", () => {
+            int v = Settings.GetInt(Settings.Volume, 50);
+            Settings.SetInt(Settings.Volume, v > 0 ? 0 : loud);
+            Quick();
+        });
+        awake = new QsTile(Glyph.Awake, "Stay awake", () => {
+            Settings.SetBool(Settings.StayAwake, !Settings.GetBool(Settings.StayAwake, true));
+            Quick();
+        });
+        batteryPercent = new QsTile(Glyph.Battery, "Battery %", () => {
+            Settings.SetBool(Settings.BatteryPercent, !Settings.GetBool(Settings.BatteryPercent, true));
+            Quick();
+            Power();
+        });
+        brightness = new Slider(50, 0, 100, v => {
+            if (!showing) { Settings.SetInt(Settings.Brightness, (int)v); }
+        }, thumb: 10, color: 0xff4fc3f7);
+        QsIcon gear = new QsIcon(Glyph.Gear, 0xffeceff1);
+        View settings = new Padding(gear, left: 8, right: 8, top: 8, bottom: 8);
+        settings.OnClick += v => {
+            System.Start("ferrite.settings");
+            shade.Close();
+        };
+        return new Padding(new Column(spacing: 8, crossAxis: CrossAxis.Stretch, children: new View[] {
+            new Row(spacing: 12, children: new View[] {
+                new QsIcon(Glyph.Sun, 0xffeceff1),
+                new Expanded(brightness),
+                settings,
+            }),
+            new Row(spacing: 8, children: new View[] { new Expanded(wifi), new Expanded(sound) }),
+            new Row(spacing: 8, children: new View[] { new Expanded(awake), new Expanded(batteryPercent) }),
+        }), left: 12, right: 12, top: 8, bottom: 8);
     }
 
     public void OpenNote(Notification n) {
@@ -376,7 +605,7 @@ class Program {
         empty = new TextView("No notifications", size: 18, color: 0xff90a4ae);
         list = new Column(spacing: 8, crossAxis: 3);
         scroll = new ScrollView(new Padding(list, left: 12, right: 12));
-        View panel = new Container(color: 0xff141b1f, child: new Column(crossAxis: 3, children: new View[] {
+        View notifications = new Column(crossAxis: 3, children: new View[] {
             new Padding(new Row(children: new View[] {
                 new TextView("Notifications", size: 20, color: 0xffeceff1),
                 new Spacer(),
@@ -384,6 +613,19 @@ class Program {
             }), left: 16, right: 16, top: 12, bottom: 12),
             new Center(empty),
             new Expanded(scroll),
+        });
+        View body;
+        if (Screen.Width() < 600) {
+            body = new Column(crossAxis: 3, children: new View[] { QuickView(), new Expanded(notifications) });
+        } else {
+            // Android's split shade: the quick settings on the left
+            body = new Row(crossAxis: 3, children: new View[] {
+                new SizedBox(width: 440, child: new Column(crossAxis: 3, children: new View[] { QuickView() })),
+                new Expanded(notifications),
+            });
+        }
+        View panel = new Container(color: 0xff141b1f, child: new Column(crossAxis: 3, children: new View[] {
+            new Expanded(body),
             new Handle(shade),
         }));
         shade.Closed = () => scroll.Offset = 0;
@@ -403,11 +645,17 @@ class Program {
         return r;
     }
 
-    void Tick() {
+    // the battery's icon and its level
+    void Power() {
         int level = Battery.Level;
         battery.Set(level, Battery.Status == Battery.Charging);
         string p = level >= 0 && Settings.GetBool(Settings.BatteryPercent) ? level + "%" : "";
         if (percent.Text != p) { percent.Text = p; }
+    }
+
+    void Tick() {
+        Power();
+        if (shade.IsOpen) { Quick(); }
         string now = DateTime.Now.TimeText(Clock.Is24Hour);
         if (clock.Text != now) { clock.Text = now; }
         Looper.PostDelayed(1000 - Clock.Fraction(), Tick);
@@ -427,8 +675,11 @@ class Program {
         volume = new VolumeBar(width: narrow ? 120 : 180);
         View power = new Row(spacing: 4, children: new View[] { percent, battery });
         shade = new Shade(StatusBar.Height, Screen.Height());
-        // (the panel's list as it is when it starts to show)
-        shade.Opening = Notes;
+        // (the panel as it is when it starts to show)
+        shade.Opening = () => {
+            Notes();
+            Quick();
+        };
         if (narrow) {
             window = new Window(Whole(new Bar(new Padding(new Row(spacing: 12, children: new View[] {
                 clock,
